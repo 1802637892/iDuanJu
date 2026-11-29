@@ -632,6 +632,42 @@ final class PluginTests: XCTestCase {
 
     // MARK: content filter
 
+    /// 词表交给用户维护后：默认种子仍是同一份，自定义词立即生效，清空即不再命中，恢复默认回到出厂表。
+    func testContentFilterIsUserConfigurable() {
+        let suite = UserDefaults(suiteName: "ContentFilterTests-\(UUID().uuidString)")!
+        let store = ContentFilterStore(defaults: suite)
+        XCTAssertEqual(store.cjk, ContentFilterStore.defaultCJK)
+        XCTAssertTrue(store.rules.blocks(["萝莉"]))
+
+        store.save(cjk: ["自定义词"], latin: [], nonConsent: [])
+        XCTAssertTrue(store.rules.blocks(["这是自定义词"]))
+        XCTAssertFalse(store.rules.blocks(["萝莉"]), "用户删掉的词不应再命中")
+        XCTAssertNil(store.rules.latinRegex, "空拉丁表不能退化成匹配一切")
+        XCTAssertFalse(store.isDefault)
+        XCTAssertTrue(store.isMinorsFilterOff == false)
+
+        // 持久化到同一 suite 的新实例读回同样的词表。
+        XCTAssertEqual(ContentFilterStore(defaults: suite).cjk, ["自定义词"])
+
+        store.save(cjk: [], latin: [], nonConsent: [])
+        XCTAssertTrue(store.isMinorsFilterOff)
+        XCTAssertFalse(store.rules.blocks(["萝莉"]))
+
+        store.resetToDefaults()
+        XCTAssertTrue(store.isDefault)
+        XCTAssertTrue(store.rules.blocks(["萝莉"]))
+        XCTAssertTrue(store.rules.blocksWithTheme(["普通标题", "迷奸"]))
+
+        store.save(cjk: [], latin: [], nonConsent: [])
+        XCTAssertFalse(store.rules.blocksWithTheme(["迷奸"]), "非自愿表也随用户清空失效")
+    }
+
+    func testContentFilterParseNormalizesInput() {
+        XCTAssertEqual(ContentFilterStore.parse("loli\n正太，joshi kousei\n\n"), ["loli", "正太", "joshi kousei"])
+        XCTAssertEqual(ContentFilterStore.parse("JK制服\njk\nJK制服"), ["JK制服", "jk"])
+        XCTAssertEqual(ContentFilterStore.normalize(["  ", "\t"]), [])
+    }
+
     func testMinorsFilter() {
         for blocked in [["Loli Collection"], ["x", "lolicon"], ["正太"], ["萝莉"], ["蘿莉"], ["Schoolgirl"], ["school-girl"], ["age_regression"],
                         ["未成年"], ["女子高生"], ["JK"], ["ロリ"], ["Hasunosora Jogakuin"], ["little girl"]] {

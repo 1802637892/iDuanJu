@@ -164,9 +164,10 @@ class HuangguoClient(private val dir: File? = null, private val prefs: MutableMa
         /** JSONSerialization(.sortedKeys)-style compact encoding of a flat map. */
         fun encodeSorted(m: Map<String, Any>): String = m.toSortedMap().entries.joinToString(",", "{", "}") { (k, v) -> JSONObject.quote(k) + ":" + (if (v is String) JSONObject.quote(v) else v.toString()) }
         fun queryEscape(s: String): String = URLEncoder.encode(s, "UTF-8")
-        /** Non-consensual themes are excluded on top of the minors rule (ContentFilter). */
-        val nonConsent = listOf("强奸", "強姦", "强暴", "強暴", "迷奸", "迷姦", "轮奸", "輪姦", "下药", "下藥", "迷药", "迷藥", "催眠", "胁迫", "脅迫", "强迫", "強迫", "被迫",
+        /** Non-consensual themes are excluded on top of the minors rule (ContentFilter); user-editable in 内容过滤词表. */
+        val defaultNonConsent = listOf("强奸", "強姦", "强暴", "強暴", "迷奸", "迷姦", "轮奸", "輪姦", "下药", "下藥", "迷药", "迷藥", "催眠", "胁迫", "脅迫", "强迫", "強迫", "被迫",
             "肉偿", "肉償", "凌辱", "侵犯", "猥亵", "猥褻", "非自愿", "囚禁", "绑架", "綁架", "偷拍", "盗摄", "醉奸", "睡奸", "性奴", "调教", "調教", "rape", "forced", "drugged", "hypno")
+        @Volatile var nonConsent: List<String> = defaultNonConsent
         val cfHosts = listOf(java.net.URI(videoBase).host)
         fun isCFHost(host: String?) = host != null && cfHosts.any { app.iduanju.core.util.CFDetect.domainMatches(it, host) }
         const val cfUAKey = "stv.huangguo.cfUA"

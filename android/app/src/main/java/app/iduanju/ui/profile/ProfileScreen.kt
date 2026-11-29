@@ -216,6 +216,13 @@ fun ProfileScreen(onOpenDetail: (String) -> Unit = {}) {
             val n = ia.plugins.plugins.count { !it.adult || adult } + ia.cms.sites.count { !it.adult || adult }
             LinkRow("插件", ProfileIcons.plugin, trailing = n.takeIf { it > 0 }?.let { "$it 个" }) { go("plugins") }
             RowDivider()
+            LinkRow(
+                "内容过滤词表",
+                ProfileIcons.sources,
+                sub = "自维护未成年人与非自愿题材词表，保存后立即生效",
+                trailing = if (ia.contentFilter.isDefault) "默认" else "已自定义",
+            ) { go("content-filter") }
+            RowDivider()
             LinkRow("开源许可", ProfileIcons.license) { go("licenses") }
             RowDivider()
             val up = ia.updater
