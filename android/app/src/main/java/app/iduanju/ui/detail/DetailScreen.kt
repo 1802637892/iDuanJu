@@ -183,7 +183,8 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
     var episodeDrawerOpen by remember { mutableStateOf(false) }
 
     val live = d?.isLive == true
-    val startEp = (if (live && resume != null) eps.getOrNull(app.iduanju.core.tvbox.LiveKey(resume.episodeNumber, resume.episodeGroup, resume.episodeTitle).find(eps))?.ep else resume?.episodeNumber)
+    val resumeEp = resume?.let { r -> eps.firstOrNull { it.ep == r.episodeNumber } ?: eps.getOrNull(r.episodeIndex) }
+    val startEp = (if (live && resume != null) eps.getOrNull(app.iduanju.core.tvbox.LiveKey(resume.episodeNumber, resume.episodeGroup, resume.episodeTitle).find(eps))?.ep else resumeEp?.ep ?: resume?.episodeNumber)
         ?: eps.firstOrNull()?.ep ?: 1
     val play: (String, Int) -> Unit = { s, ep ->
         if (live) eps.firstOrNull { it.ep == ep }?.let { app.iduanju.data.Catalog.rememberChannel(s, app.iduanju.core.tvbox.LiveKey(ep, it.page.orEmpty(), it.title)) }
@@ -193,7 +194,7 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
         live -> "观看直播"
         resume == null -> "开始播放"
         eps.size <= 1 -> "继续播放 " + clockText(resume.seconds)
-        else -> "继续第 ${resume.episodeNumber} 集"
+        else -> "继续第 ${resumeEp?.ep ?: resume.episodeNumber} 集"
     }
     val resumeFraction = if (resume != null && !live) resume.fraction else 0f
 
@@ -417,7 +418,7 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 PrimaryPlayButton(playTitle, resumeFraction, true, Modifier.weight(1f), height = 46.dp) { play(seriesId, startEp) }
-                d?.let { Heart(seriesId, it, 46.dp) }
+                d?.let { Heart(seriesId, it, 46.dp, floating = true) }
             }
         }
     }
@@ -502,9 +503,9 @@ private fun PrimaryPlayButton(
             Text(title, color = fg, fontSize = 15.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (resumeFraction > 0.02f) {
-            val barColor = Color(0xFF286DEF)
+            val barColor = c.accent
             Box(
-                Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.5.dp).background(barColor.copy(alpha = 0.20f)),
+                Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.5.dp).background(barColor.copy(alpha = 0.24f)),
             ) {
                 Box(Modifier.fillMaxHeight().fillMaxWidth(resumeFraction.coerceIn(0.06f, 1f)).background(barColor))
             }
@@ -633,9 +634,9 @@ private fun InlineStatsRow(d: HGSeriesDetail, modifier: Modifier = Modifier) {
     }
 }
 
-/** Coral-red Heart button (`c.favorite` #FF4D6A when active, matching iOS STVTheme.favorite). */
+/** Coral-red Heart button (`c.favorite` #FF5FA8 when active, matching iOS STVTheme.favorite). */
 @Composable
-private fun Heart(sid: String, d: HGSeriesDetail, size: Dp) {
+private fun Heart(sid: String, d: HGSeriesDetail, size: Dp, floating: Boolean = false) {
     val c = IdjThemeColors
     val lib = IdjApp.instance.library
     val haptics = rememberHaptics()
@@ -643,9 +644,16 @@ private fun Heart(sid: String, d: HGSeriesDetail, size: Dp) {
     val s by animateFloatAsState(if (fav) 1f else 0.9f, DS.press(), label = "heart")
     Box(
         Modifier.size(size)
-            .clip(CircleShape)
-            .background(if (fav) c.favorite.copy(alpha = if (c.dark) 0.18f else 0.12f) else c.glass)
-            .border(1.dp, if (fav) c.favorite.copy(alpha = 0.42f) else c.hairline, CircleShape)
+            .then(
+                if (fav) {
+                    Modifier
+                        .clip(CircleShape)
+                        .background(c.favorite.copy(alpha = if (c.dark) 0.18f else 0.12f))
+                        .ymDashedRim(CircleShape, c.favorite.copy(alpha = 0.42f), strokeWidth = 1.1.dp, dashOn = 5.5.dp, dashOff = 3.8.dp)
+                } else {
+                    Modifier.ymControlSurface(CircleShape, floating = floating)
+                },
+            )
             .pressClick(label = if (fav) "取消收藏" else "收藏") {
                 haptics.tick()
                 lib.toggleFavorite(sid, d.title, d.cover)
@@ -667,9 +675,7 @@ private fun ShareButton(title: String, size: Dp) {
     val ctx = LocalContext.current
     Box(
         Modifier.size(size)
-            .clip(CircleShape)
-            .background(c.glass)
-            .border(1.dp, c.hairline, CircleShape)
+            .ymControlSurface(CircleShape, floating = false)
             .pressClick(label = "分享") {
                 if (title.isNotBlank()) {
                     val intent = Intent(Intent.ACTION_SEND).apply {

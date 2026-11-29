@@ -535,6 +535,7 @@ actor HongguoClient {
                     let n = J.int(m["chapter_index"])
                     eps.append(HGEpisode(ep: n > 0 ? n : i + 1, vid: vid, duration: 0, title: J.str(m["title"])))
                 }
+                eps = Self.normalizeSeasonEpisodes(eps)
                 if eps.isEmpty && webRes == nil { webRes = try? await self.webDetail(seriesId: sid) }
                 let title = J.firstNonEmpty(J.str(info["book_name"]), J.str(info["original_book_name"]), webRes?.title ?? "")
                 let cover = J.firstNonEmpty(J.str(info["thumb_url"]), webRes?.cover ?? "")
@@ -564,6 +565,7 @@ actor HongguoClient {
             let vid = J.str(em["vid"]); if vid.isEmpty { continue }
             eps.append(HGEpisode(ep: J.int(em["vid_index"]), vid: vid, duration: J.int(em["duration"]), title: J.str(em["title"])))
         }
+        eps = Self.normalizeSeasonEpisodes(eps)
         var actors = Self.celebrities(vd)
         if actors.isEmpty { actors = Self.names(info["roles"], info["role"]) }
         let title = J.str(vd["series_title"])
@@ -575,6 +577,49 @@ actor HongguoClient {
                               author: J.firstNonEmpty(J.str(info["author"]), J.str(info["source"])), actors: actors,
                               onlineTime: Int(J.unix(info["create_time"])), totalEps: J.int(vd["episode_cnt"]), episodes: eps,
                               relatedSeries: related), with: webRes)
+    }
+
+    /// Normalizes per-season episode numbers to `1...count` so multi-season Hongguo dramas whose upstream
+    /// `vid_index` / `chapter_index` / `title` continue cumulatively from prior seasons (e.g. S3 starting at 161)
+    /// always show accurate within-season numbers while preserving genuine plot titles.
+    static func normalizeSeasonEpisodes(_ raw: [HGEpisode]) -> [HGEpisode] {
+        guard !raw.isEmpty else { return raw }
+        let ordered: [HGEpisode] = {
+            let nums = raw.map(\.ep)
+            if nums.allSatisfy({ $0 > 0 }), Set(nums).count == raw.count {
+                return raw.sorted { $0.ep < $1.ep }
+            }
+            return raw
+        }()
+        let count = ordered.count
+        let pureNumericRe = try? NSRegularExpression(pattern: #"^第?\s*0*(\d{1,5})\s*[集话話回期章]?$"#)
+        let prefixNumericRe = try? NSRegularExpression(pattern: #"^第\s*0*(\d{1,5})\s*集(?:\s*[·:\-\s]\s*(.+))?$"#)
+        return ordered.enumerated().map { idx, e in
+            let localEp = idx + 1
+            let trimmed = e.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            var cleanTitle = e.title
+            if trimmed.isEmpty {
+                cleanTitle = "第\(localEp)集"
+            } else {
+                let ns = trimmed as NSString
+                let fullRange = NSRange(location: 0, length: ns.length)
+                if let m = pureNumericRe?.firstMatch(in: trimmed, range: fullRange),
+                   let r1 = Range(m.range(at: 1), in: trimmed),
+                   let parsed = Int(trimmed[r1]), parsed != localEp {
+                    cleanTitle = "第\(localEp)集"
+                } else if let m = prefixNumericRe?.firstMatch(in: trimmed, range: fullRange),
+                          let r1 = Range(m.range(at: 1), in: trimmed),
+                          let parsed = Int(trimmed[r1]), parsed > count && parsed != localEp {
+                    if m.numberOfRanges > 2, let r2 = Range(m.range(at: 2), in: trimmed) {
+                        let sub = trimmed[r2].trimmingCharacters(in: .whitespacesAndNewlines)
+                        cleanTitle = sub.isEmpty ? "第\(localEp)集" : "第\(localEp)集 · \(sub)"
+                    } else {
+                        cleanTitle = "第\(localEp)集"
+                    }
+                }
+            }
+            return HGEpisode(ep: localEp, vid: e.vid, duration: e.duration, title: cleanTitle, page: e.page, media: e.media)
+        }
     }
 
     /// DEBUG: logs how long a 红果 request took since `t0` (one line per call, for latency work).

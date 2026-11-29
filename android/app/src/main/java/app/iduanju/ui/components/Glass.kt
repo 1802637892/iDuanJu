@@ -332,7 +332,7 @@ fun Modifier.glassPill(
     }
 }
 
-/** Round glass icon button (back / favourite / more) built on [glassSurface]. */
+/** Round obsidian/paper sketch-rimmed icon button (back / favourite / more), synced with iOS `YMControlSurface`. */
 @Composable
 fun GlassIconButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
@@ -347,16 +347,11 @@ fun GlassIconButton(
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
+    val onMedia = (dark && !IdjThemeColors.dark) || fallbackAlpha < 0.45f
     Box(
         modifier
             .size(size)
-            .glassSurface(
-                shape = CircleShape,
-                backdrop = backdrop,
-                dark = dark,
-                shadowRadius = 8.dp,
-                fallbackAlpha = fallbackAlpha,
-            )
+            .ymControlSurface(shape = CircleShape, onMedia = onMedia, floating = true)
             .pressClick(0.92f, enabled = enabled, label = label, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {

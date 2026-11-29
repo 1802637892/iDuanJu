@@ -716,4 +716,276 @@ final class MusicModuleTests: XCTestCase {
         let disabledQQ = await MusicProviderHub.shared.fetchCharts(for: .qq, enabledSources: [.netease], forceRefresh: false)
         XCTAssertTrue(disabledQQ.isEmpty, "Explicitly requesting a disabled source chart must return empty")
     }
+
+    // MARK: - LX Music (洛雪自定义音源 .js) QuickJS Sandbox & Protocol Tests
+
+    func testLXMusicSourceScriptProbeCryptoAndDispatch() async throws {
+        // 1. Private/loopback SSRF guard
+        for blocked in ["localhost", "127.0.0.1", "10.0.0.5", "192.168.1.20", "172.16.0.1", "172.31.255.1", "::1", "mybox.local", ""] {
+            XCTAssertTrue(LXMusicRuntime.isBlockedHost(blocked), "Should block host: \(blocked)")
+        }
+        for allowed in ["music.example.com", "172.32.0.1", "8.8.8.8"] {
+            XCTAssertFalse(LXMusicRuntime.isBlockedHost(allowed), "Should allow host: \(allowed)")
+        }
+
+        // 2. Standard LX Music v2 script exercising lx.on / lx.send / lx.utils.{buffer,crypto,zlib}
+        let sampleScript = """
+        /**
+         * @name 测试洛雪源
+         * @description 本地单测验证 LX Music v2 协议
+         * @version 2.1.0
+         * @author iDuanJuTest
+         * @homepage https://example.com/lx
+         */
+        const { EVENT_NAMES, on, send, utils } = globalThis.lx;
+        // Exercise browser-bundled obfuscator globals + self-script integrity check (like Sixyin v1.0.7)
+        if (typeof window !== 'object' || !document.getElementsByTagName('script')[0].innerText.includes('@name 测试洛雪源')) {
+            throw new Error('missing browser/script shim');
+        }
+        localStorage.setItem('lx_k', 'v1');
+        const u = new URL('https://cdn.example.com/path?a=1');
+        if (u.searchParams.get('a') !== '1' || localStorage.getItem('lx_k') !== 'v1') {
+            throw new Error('url/storage shim mismatch');
+        }
+        setInterval(() => {}, 4000);
+        on(EVENT_NAMES.request, async ({ source, action, info }) => {
+            if (action === 'musicUrl') {
+                if (info.type === 'flac24bit') throw new Error('tier unavailable');
+                const sig = utils.crypto.md5(source + ':' + info.musicInfo.songmid + ':' + info.type);
+                const key = utils.buffer.from('0123456789abcdef', 'utf8');
+                const iv = utils.buffer.from('abcdef0123456789', 'utf8');
+                const enc = utils.crypto.aesEncrypt(utils.buffer.from('ok', 'utf8'), 'aes-128-cbc', key, iv);
+                const dec = utils.buffer.bufToString(utils.crypto.aesDecrypt(enc, 'aes-128-cbc', key, iv), 'utf8');
+                const z = await utils.zlib.deflate(utils.buffer.from('hello-lx', 'utf8'));
+                const unzip = utils.buffer.bufToString(await utils.zlib.inflate(z), 'utf8');
+                const zSync = utils.zlib.deflateSync(utils.buffer.from('sync-ok', 'utf8'));
+                const unzipSync = utils.buffer.bufToString(utils.zlib.inflateSync(zSync), 'utf8');
+                return 'https://cdn.example.com/' + source + '/' + info.musicInfo.songmid + '/' + info.type + '.flac?sig=' + sig + '&dec=' + dec + '&z=' + unzip + '&zs=' + unzipSync;
+            }
+            if (action === 'lyric') {
+                return Promise.resolve({
+                    lyric: '[00:01.00]第一句测试歌词\\n[00:05.50]第二句测试歌词',
+                    tlyric: '[00:01.00]First translated line'
+                });
+            }
+            return Promise.reject(new Error('unsupported action'));
+        });
+        send(EVENT_NAMES.inited, {
+            status: true,
+            openDevTools: false,
+            sources: {
+                wy: { name: '网易云', type: 'music', actions: ['musicUrl', 'lyric'], qualitys: ['128k', '320k', 'flac', 'flac24bit'] },
+                tx: { name: 'QQ音乐', type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k'] }
+            }
+        });
+        """
+
+        let meta = LXScriptHeaderMeta.parse(from: sampleScript)
+        XCTAssertEqual(meta.name, "测试洛雪源")
+        XCTAssertEqual(meta.version, "2.1.0")
+        XCTAssertEqual(meta.author, "iDuanJuTest")
+
+        let declared = try await LXMusicRuntime.probe(script: sampleScript, meta: meta)
+        XCTAssertEqual(declared["wy"]?.qualitys, ["128k", "320k", "flac", "flac24bit"])
+        XCTAssertEqual(declared["tx"]?.actions, ["musicUrl"])
+
+        let cfg = LXMusicSourceConfig(
+            id: "test-lx-1",
+            name: meta.name,
+            description: meta.description,
+            version: meta.version,
+            author: meta.author,
+            homepage: meta.homepage,
+            sourceURL: nil,
+            script: sampleScript,
+            enabled: true,
+            sources: declared,
+            addedAt: Date(),
+            lastError: nil
+        )
+        let track = MusicTrack(
+            id: "ne:123456",
+            source: .netease,
+            sourceId: "123456",
+            title: "测试曲目",
+            artist: "测试歌手",
+            album: "测试专辑",
+            coverURL: "",
+            durationSec: 200,
+            qualityLabel: "试听",
+            entitlement: .preview
+        )
+
+        // Requesting .hires tries flac24bit (throws) -> seamlessly falls back to flac in the SAME QuickJS VM!
+        let resolved = await LXMusicRuntime.resolveAudio(for: track, preferredQuality: .hires, sources: [cfg])
+        XCTAssertNotNil(resolved, "LXMusicRuntime must resolve musicUrl via QuickJS")
+        XCTAssertEqual(resolved?.entitlement, .full)
+        XCTAssertTrue(resolved?.url.absoluteString.contains("https://cdn.example.com/wy/123456/flac.flac") == true)
+        XCTAssertTrue(resolved?.url.absoluteString.contains("&dec=ok&z=hello-lx&zs=sync-ok") == true, "Crypto AES + zlib round-trip must succeed, got: \(resolved?.url.absoluteString ?? "nil")")
+        XCTAssertEqual(resolved?.qualityLabel, "FLAC 无损 · 测试洛雪源")
+
+        let lyrics = await LXMusicRuntime.resolveLyrics(for: track, sources: [cfg])
+        XCTAssertEqual(lyrics.count, 2)
+        XCTAssertEqual(lyrics[0].text, "第一句测试歌词")
+        XCTAssertEqual(lyrics[0].translation, "First translated line")
+
+        // 3. Invalid script without LX protocol must fail probe cleanly
+        do {
+            _ = try await LXMusicRuntime.probe(script: "const x = 1 + 1;", meta: LXScriptHeaderMeta.parse(from: ""))
+            XCTFail("Expected invalid non-LX script to throw")
+        } catch {
+            XCTAssertFalse(error.localizedDescription.isEmpty)
+        }
+    }
+
+    // MARK: - Novel Book-Source Bulk Management (3,000+ Sources O(N) Performance)
+
+    @MainActor
+    func testLegadoSourceStoreBulk3000ImportAndBatchManagement() throws {
+        let store = LegadoSourceStore.shared
+        let backup = store.sources
+        defer {
+            store.removeAll()
+            if !backup.isEmpty { store.add(backup) }
+        }
+
+        store.removeAll()
+        let start = CFAbsoluteTimeGetCurrent()
+        let count = 3000
+        var jsonParts: [String] = []
+        jsonParts.reserveCapacity(count)
+        for i in 0..<count {
+            let group = i % 3 == 0 ? "精选" : (i % 3 == 1 ? "玄幻" : "都市")
+            jsonParts.append(#"{"bookSourceUrl":"https://bulk-test-\#(i).example.com","bookSourceName":"测试书源 \#(i)","bookSourceGroup":"\#(group)","bookSourceType":0,"enabled":true,"searchUrl":"/s?q={{key}}"}"#)
+        }
+        let payload = "[\(jsonParts.joined(separator: ","))]"
+        let parsed = try LegadoSourceStore.parse(Data(payload.utf8))
+        XCTAssertEqual(parsed.count, count)
+
+        let res = store.add(parsed)
+        XCTAssertEqual(res.added, count)
+        XCTAssertEqual(store.sources.count, count)
+
+        // Batch disable first 1,500 atomically
+        let firstHalf = Set(store.sources.prefix(1500).map(\.id))
+        store.setEnabledBatch(firstHalf, false)
+        XCTAssertEqual(store.sources.filter { !$0.isOn }.count, 1500)
+        XCTAssertEqual(store.sources.filter { $0.isOn }.count, 1500)
+
+        // Batch delete 750 atomically
+        let quarter = Set(store.sources.prefix(750).map(\.id))
+        store.remove(quarter)
+        XCTAssertEqual(store.sources.count, 2250)
+
+        // Clear all atomically
+        store.removeAll()
+        XCTAssertTrue(store.sources.isEmpty)
+
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        XCTAssertLessThan(elapsed, 4.0, "Bulk 3,000-source parse + import + batch disable + delete + clear must finish quickly (took \(elapsed)s)")
+    }
+
+    // MARK: - Qishui Accurate Preview Detection, Real Bitrate Selection & Per-Platform Quality + Yimeng EQ DSP
+
+    func testQishuiPreviewDetectionAndRealBitrateSelection() async {
+        let previewVM: [String: Any] = [
+            "video_id": "v_preview_123",
+            "video_duration": 30.001,
+            "video_list": [
+                ["main_url": "https://cdn.example.com/med.m4a", "video_meta": ["quality": "medium", "vtype": "m4a", "codec_type": "aac", "real_bitrate": 65940, "audio_sample_rate": "44100"]],
+                ["main_url": "https://cdn.example.com/high.m4a", "video_meta": ["quality": "highest", "vtype": "m4a", "codec_type": "aac", "real_bitrate": 258021, "audio_sample_rate": "44100"]],
+                ["main_url": "https://cdn.example.com/mid.m4a", "video_meta": ["quality": "higher", "vtype": "m4a", "codec_type": "aac", "real_bitrate": 129937, "audio_sample_rate": "44100"]]
+            ]
+        ]
+
+        let highPicked = MusicProviderHub.parseQishuiVideoModel(previewVM, previewVid: "v_preview_123", fullDurationSec: 199.7, preferredQuality: .hires)
+        XCTAssertNotNil(highPicked)
+        XCTAssertTrue(highPicked?.isPreview == true, "Matching previewVid + 30s stream on 199s song must be flagged as preview")
+        XCTAssertEqual(highPicked?.url, "https://cdn.example.com/high.m4a", "Must pick highest bitrate instead of v[0] medium 64k")
+        XCTAssertTrue(highPicked?.qualityLabel.contains("258k") == true && highPicked?.qualityLabel.contains("30s试听") == true, "Got: \(highPicked?.qualityLabel ?? "nil")")
+
+        let stdPicked = MusicProviderHub.parseQishuiVideoModel(previewVM, previewVid: "v_preview_123", fullDurationSec: 199.7, preferredQuality: .standard)
+        XCTAssertEqual(stdPicked?.url, "https://cdn.example.com/mid.m4a", "Standard quality should pick higher 128k tier")
+        XCTAssertTrue(stdPicked?.isPreview == true)
+
+        let fullVM: [String: Any] = [
+            "video_id": "v_full_999",
+            "video_duration": 267.314,
+            "video_list": [
+                ["main_url": "https://cdn.example.com/med.m4a", "video_meta": ["quality": "medium", "vtype": "m4a", "codec_type": "aac", "real_bitrate": 65405, "audio_sample_rate": "44100"]],
+                ["main_url": "https://cdn.example.com/high.m4a", "video_meta": ["quality": "highest", "vtype": "m4a", "codec_type": "aac", "real_bitrate": 257418, "audio_sample_rate": "44100"]]
+            ]
+        ]
+        let fullPicked = MusicProviderHub.parseQishuiVideoModel(fullVM, previewVid: "v_preview_other", fullDurationSec: 267.3, preferredQuality: .exhigh)
+        XCTAssertEqual(fullPicked?.isPreview, false)
+        XCTAssertEqual(fullPicked?.qualityLabel, "AAC 257k")
+
+        // Live Qishui check: full track vs 30s preview track
+        async let liveFull = MusicProviderHub.shared.resolveQishuiStream(trackId: "7089913034272933890", cookie: nil, preferredQuality: .hires, expectedDurationSec: 267.0)
+        async let livePrev = MusicProviderHub.shared.resolveQishuiStream(trackId: "6715018485514110978", cookie: nil, preferredQuality: .hires, expectedDurationSec: 199.7)
+        let (fRes, pRes) = await (liveFull, livePrev)
+        if let fRes {
+            XCTAssertEqual(fRes.entitlement, .full, "Full Qishui track 7089913034272933890 must resolve as .full, got \(fRes.qualityLabel)")
+            XCTAssertTrue(fRes.qualityLabel.contains("25") || fRes.qualityLabel.contains("AAC") || fRes.qualityLabel.contains("FLAC"), "Got \(fRes.qualityLabel)")
+        }
+        if let pRes {
+            XCTAssertEqual(pRes.entitlement, .preview, "30s Qishui audition track 6715018485514110978 must NEVER be mislabeled .full! got \(pRes.qualityLabel)")
+            XCTAssertTrue(pRes.qualityLabel.contains("试听"), "Preview Qishui badge must show 试听, got \(pRes.qualityLabel)")
+        }
+    }
+
+    func testPerPlatformQualityTiersAndYimengEQDSP() {
+        // Per-platform distinct quality tiers & copy
+        XCTAssertEqual(MusicAudioQuality.supportedQualities(for: .netease), [.hires, .lossless, .exhigh, .standard])
+        XCTAssertFalse(MusicAudioQuality.supportedQualities(for: .qishui).contains(.hires))
+        XCTAssertTrue(MusicAudioQuality.exhigh.platformDetail(for: .qishui).contains("256"))
+        XCTAssertNotEqual(MusicAudioQuality.exhigh.platformDetail(for: .netease), MusicAudioQuality.exhigh.platformDetail(for: .qishui))
+        XCTAssertEqual(MusicAudioQuality.supportedQualities(for: .navidrome), [.hires])
+
+        // Yimeng EQ presets + auto-headroom + RBJ 12-biquad DSP coefficients
+        XCTAssertEqual(MusicFXSettings.presets.count, 11)
+        var fx = MusicFXSettings()
+        fx.on = true
+        fx.bands = [6, 5, 3, 1, -1, 1, 2, 3, 4, 5]
+        fx.bass = 4
+        fx.vocal = 2
+        fx.autoHeadroom = true
+        // peak = 6 + 4*0.7 + 2*0.5 = 9.8 -> effectivePreamp = -9.8 dB
+        XCTAssertEqual(fx.effectivePreamp, -9.8, accuracy: 0.01)
+
+        let coeffs44 = MusicFXParams.coefficients(fx, sampleRate: 44_100)
+        XCTAssertEqual(coeffs44.count, 12 * 5, "10 non-zero bands + 80Hz low-shelf + 2.8kHz vocal peak = 12 biquads (60 coeffs)")
+        XCTAssertTrue(coeffs44.allSatisfy(\.isFinite))
+
+        let coeffs48 = MusicFXParams.coefficients(fx, sampleRate: 48_000)
+        XCTAssertEqual(coeffs48.count, 12 * 5)
+        XCTAssertTrue(coeffs48.allSatisfy(\.isFinite))
+    }
+
+    // MARK: - Multi-Season Hongguo Short-Drama Episode Numbering Normalization
+
+    func testHongguoMultiSeasonCumulativeEpisodesNormalizeToLocalSeasonNumbers() {
+        // Season 3 upstream returns cumulative indices 161..164 with mixed numeric, prefixed, and plot titles
+        let rawS3 = [
+            HGEpisode(ep: 161, vid: "v1", duration: 90, title: "第161集"),
+            HGEpisode(ep: 162, vid: "v2", duration: 90, title: "第162集 反转归来"),
+            HGEpisode(ep: 163, vid: "v3", duration: 90, title: "云渺破局"),
+            HGEpisode(ep: 164, vid: "v4", duration: 90, title: ""),
+        ]
+        let norm = HongguoClient.normalizeSeasonEpisodes(rawS3)
+        XCTAssertEqual(norm.map(\.ep), [1, 2, 3, 4], "Season 3 episodes must re-index to 1...N within the season")
+        XCTAssertEqual(norm[0].title, "第1集")
+        XCTAssertEqual(norm[1].title, "第2集 · 反转归来")
+        XCTAssertEqual(norm[2].title, "云渺破局", "Genuine plot title must be preserved")
+        XCTAssertEqual(norm[3].title, "第4集")
+
+        // Normal Season 1 starting at 1 remains untouched
+        let rawS1 = [
+            HGEpisode(ep: 1, vid: "a1", duration: 90, title: "第1集"),
+            HGEpisode(ep: 2, vid: "a2", duration: 90, title: "第2集"),
+        ]
+        let normS1 = HongguoClient.normalizeSeasonEpisodes(rawS1)
+        XCTAssertEqual(normS1.map(\.ep), [1, 2])
+        XCTAssertEqual(normS1.map(\.title), ["第1集", "第2集"])
+    }
 }

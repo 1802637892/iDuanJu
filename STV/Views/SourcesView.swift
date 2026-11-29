@@ -137,15 +137,20 @@ struct SourcesView: View {
         @ObservedObject private var pluginStore = PluginStore.shared
         @ObservedObject private var cmsStore = CMSStore.shared
         @State private var list: [HomeSource] = HomeSource.all
+        @State private var draggingRow = false
 
         var body: some View {
-            DSSheet("首页来源排序", subtitle: "调整顶部栏与左右横滑页面的排列顺序", onClose: { dismiss() }) {
+            DSSheet("首页来源排序", subtitle: "点 ↑↓ 调序，或按住右侧 ≡ 拖动", onClose: { dismiss() }) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        HomeSourceOrderRows(sources: list) { updated in
-                            list = updated
-                            gate.setHomeOrder(updated.map(\.key))
-                        }
+                        HomeSourceOrderRows(
+                            sources: list,
+                            onChange: { updated in
+                                list = updated
+                                gate.setHomeOrder(updated.map(\.key))
+                            },
+                            onDraggingChange: { draggingRow = $0 }
+                        )
                         if !gate.homeOrder.isEmpty {
                             Button {
                                 DS.tick()
@@ -163,6 +168,7 @@ struct SourcesView: View {
                     }
                     .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 28)
                 }
+                .scrollDisabled(draggingRow)
             }
             .compatOnChange(of: "\(gate.revision)-\(pluginStore.revision)-\(cmsStore.revision)") { _ in list = HomeSource.all }
             .dsSheetChrome([.medium, .large])

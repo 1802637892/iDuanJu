@@ -259,6 +259,7 @@ struct HomeView: View {
     @State private var safeSpan: VSpan?
     @State private var showChannels = false
     @State private var reorderingSources = false
+    @State private var draggingSourceRow = false
     @State private var channelQuery = ""
     @State private var channelFilter = "全部"
     @Environment(\.layoutMetrics) private var layout
@@ -387,7 +388,7 @@ struct HomeView: View {
         .overlay(alignment: .top) { header }
         .dsAmbient(visible: !pinned)
         .toolbar(.hidden, for: .navigationBar)
-        .sheet(isPresented: $showChannels, onDismiss: { reorderingSources = false }) { channelPanel }
+        .sheet(isPresented: $showChannels, onDismiss: { reorderingSources = false; draggingSourceRow = false }) { channelPanel }
         .compatOnChange(of: sourceRevisionToken) { _ in refreshSources() }
         .compatOnChange(of: scrollSourceKey) { nextKey in
             guard let nextKey, nextKey != source.key, let next = sources.first(where: { $0.key == nextKey }) else { return }
@@ -432,6 +433,10 @@ struct HomeView: View {
         return "频道"
     }
 
+    private var hasCustomChannels: Bool {
+        HomeSource.allManageable.count > sources.count || HomeSource.allManageable.count > 7
+    }
+
     private var header: some View {
         VStack(spacing: 0) {
             if layout.useRail {
@@ -439,41 +444,41 @@ struct HomeView: View {
                     HomeChannelBar(items: sources, selection: $source, label: \.label, ink: STVTheme.text, horizontalPadding: layout.pagePadding)
                     Button { showChannels = true } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: "line.3.horizontal.decrease").font(.system(size: 13, weight: .semibold))
-                            Text(channelButtonLabel).font(.system(size: 14, weight: .medium))
+                            Image(systemName: "line.3.horizontal.decrease").font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(hasCustomChannels ? STVTheme.accent : STVTheme.secondary)
+                            Text(channelButtonLabel).font(.system(size: 13.5, weight: .semibold))
                         }
                         .foregroundStyle(STVTheme.text)
                         .padding(.horizontal, 14).frame(height: 38).contentShape(Capsule())
-                        .liquidGlassCapsule(interactive: true)
+                        .background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
                     }
                     .buttonStyle(GlassPress()).accessibilityLabel("筛选与全部频道").accessibilityIdentifier("home.filter")
                     .padding(.trailing, layout.pagePadding)
                 }
                 .padding(.top, 6)
             } else {
-                LiquidGlassGroup(spacing: 10) {
-                    HStack(spacing: 10) {
-                        NavigationLink(value: Route.searchFromSource(activeSearchSource)) {
-                            DSSearchBarLabel()
-                                .padding(.horizontal, 16).frame(height: 46).contentShape(Capsule())
-                                .liquidGlassCapsule(interactive: true)
-                        }
-                        .buttonStyle(GlassPress()).accessibilityLabel("搜索").accessibilityIdentifier("home.search")
-                        Button { showChannels = true } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "line.3.horizontal.decrease").font(.system(size: 14, weight: .semibold))
-                                Text(channelButtonLabel).font(.system(size: 14, weight: .medium))
-                            }
-                            .foregroundStyle(STVTheme.text)
-                            .padding(.horizontal, 16).frame(height: 46).contentShape(Capsule())
-                            .liquidGlassCapsule(interactive: true)
-                        }
-                        .buttonStyle(GlassPress()).accessibilityLabel("筛选与全部频道").accessibilityIdentifier("home.filter")
+                HStack(spacing: 10) {
+                    NavigationLink(value: Route.searchFromSource(activeSearchSource)) {
+                        DSSearchBarLabel()
+                            .padding(.horizontal, 14).frame(height: 42).contentShape(Capsule())
+                            .background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
                     }
+                    .buttonStyle(GlassPress()).accessibilityLabel("搜索").accessibilityIdentifier("home.search")
+                    Button { showChannels = true } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "line.3.horizontal.decrease").font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(hasCustomChannels ? STVTheme.accent : STVTheme.secondary)
+                            Text(channelButtonLabel).font(.system(size: 13.5, weight: .semibold))
+                        }
+                        .foregroundStyle(STVTheme.text)
+                        .padding(.horizontal, 14).frame(height: 42).contentShape(Capsule())
+                        .background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
+                    }
+                    .buttonStyle(GlassPress()).accessibilityLabel("筛选与全部频道").accessibilityIdentifier("home.filter")
                 }
                 .padding(.horizontal, layout.pagePadding)
                 HomeChannelBar(items: sources, selection: $source, label: \.label, ink: STVTheme.text, horizontalPadding: layout.pagePadding)
-                    .padding(.top, 12)
+                    .padding(.top, 10)
             }
         }
         .padding(.top, 8)
@@ -647,13 +652,13 @@ struct HomeView: View {
                             }
                         }
 
-                        // Visible sources (press-and-drag reorder + pin + fold off Home)
+                        // Visible sources (1-tap ↑↓ / 置顶 / 收起 + trailing ≡ drag handle that never blocks ScrollView)
                         if !filteredVisible.isEmpty {
                             VStack(alignment: .leading, spacing: 10) {
                                 HStack {
                                     Text("首页已显示（\(filteredVisible.count)）").dsFont(13, .semibold, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
                                     Spacer()
-                                    Text("长按或拖 ≡ 排序").dsFont(11.5, relativeTo: .caption).foregroundStyle(STVTheme.tertiary)
+                                    Text("点 ↑↓ 调序，或拖右侧 ≡").dsFont(11.5, relativeTo: .caption).foregroundStyle(STVTheme.tertiary)
                                 }
                                 HomeSourceOrderRows(
                                     sources: filteredVisible,
@@ -683,7 +688,8 @@ struct HomeView: View {
                                             gate.setHomeHidden(item.key, hidden: true)
                                             refreshSources()
                                         }
-                                    }
+                                    },
+                                    onDraggingChange: { draggingSourceRow = $0 }
                                 )
                             }
                         }
@@ -833,6 +839,7 @@ struct HomeView: View {
                 }
                 .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 28)
             }
+            .scrollDisabled(draggingSourceRow)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("home.channelPanel")
@@ -860,12 +867,15 @@ struct HomeView: View {
     }
 }
 
-/// Shared inline press-and-drag reorder list for Home sources (supports 长按拖动 / 左侧 ≡ 即时拖动 / 置顶 / 从首页收起).
+/// Shared inline reorder list for Home sources:
+/// Row bodies never attach Drag/LongPress gestures so parent ScrollViews always scroll cleanly;
+/// reordering uses 1-tap ↑ / ↓ / 置顶 buttons or the dedicated trailing ≡ drag handle.
 struct HomeSourceOrderRows: View {
     let sources: [HomeSource]
     let onChange: ([HomeSource]) -> Void
     var onPinToTop: ((HomeSource) -> Void)? = nil
     var onHideFromHome: ((HomeSource) -> Void)? = nil
+    var onDraggingChange: ((Bool) -> Void)? = nil
 
     @State private var draggingKey: String? = nil
     @State private var dragAnchorY: CGFloat = 0
@@ -878,22 +888,11 @@ struct HomeSourceOrderRows: View {
             ForEach(sources, id: \.id) { item in
                 let idx = sources.firstIndex(where: { $0.id == item.id }) ?? 0
                 let isDragging = draggingKey == item.key
-                HStack(spacing: 8) {
-                    // Instant drag handle (touch-and-drag immediately without ScrollView contention)
-                    Image(systemName: "line.3.horizontal")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(isDragging ? STVTheme.accent : STVTheme.tertiary)
-                        .frame(width: 28, height: rowHeight)
-                        .contentShape(Rectangle())
-                        .highPriorityGesture(
-                            DragGesture(minimumDistance: 2, coordinateSpace: .named("homeOrderList"))
-                                .onChanged { v in handleDragChanged(item: item, locationY: v.location.y) }
-                                .onEnded { _ in finishDrag() }
-                        )
+                HStack(spacing: 6) {
                     Text("\(idx + 1)")
                         .dsFont(12, .bold, relativeTo: .caption)
                         .foregroundStyle(idx == 0 ? STVTheme.accent : STVTheme.tertiary)
-                        .frame(width: 20, alignment: .center)
+                        .frame(width: 22, alignment: .center)
                     Text(item.label)
                         .dsFont(15, isDragging ? .semibold : .medium, relativeTo: .body)
                         .foregroundStyle(STVTheme.text)
@@ -902,22 +901,48 @@ struct HomeSourceOrderRows: View {
                         DSTag(text: s.pluginID != nil ? "插件" : (s.cmsKey != nil ? "采集站" : "内置"))
                     }
                     Spacer(minLength: 0)
+                    Button { move(item, by: -1) } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(idx > 0 ? STVTheme.secondary : STVTheme.tertiary.opacity(0.32))
+                            .frame(width: 26, height: 34).contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressScale()).disabled(idx == 0).accessibilityLabel("上移 \(item.label)")
+                    Button { move(item, by: 1) } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(idx + 1 < sources.count ? STVTheme.secondary : STVTheme.tertiary.opacity(0.32))
+                            .frame(width: 26, height: 34).contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressScale()).disabled(idx + 1 >= sources.count).accessibilityLabel("下移 \(item.label)")
                     Button { moveTop(item) } label: {
                         Image(systemName: "arrow.up.to.line")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(idx > 0 ? STVTheme.secondary : STVTheme.tertiary.opacity(0.35))
-                            .frame(width: 32, height: 36).contentShape(Rectangle())
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(idx > 0 ? STVTheme.secondary : STVTheme.tertiary.opacity(0.32))
+                            .frame(width: 26, height: 34).contentShape(Rectangle())
                     }
                     .buttonStyle(PressScale()).disabled(idx == 0 && onPinToTop == nil).accessibilityLabel("置顶 \(item.label)")
                     if let onHide = onHideFromHome, item.canHideFromHome {
                         Button { onHide(item) } label: {
                             Image(systemName: "eye.slash")
-                                .font(.system(size: 13, weight: .medium))
+                                .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(STVTheme.secondary)
-                                .frame(width: 32, height: 36).contentShape(Rectangle())
+                                .frame(width: 26, height: 34).contentShape(Rectangle())
                         }
                         .buttonStyle(PressScale()).accessibilityLabel("从首页收起 \(item.label)")
                     }
+                    // Dedicated trailing drag grip (isolated from row body so normal vertical scrolling never stalls)
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(isDragging ? STVTheme.accent : STVTheme.tertiary)
+                        .frame(width: 30, height: rowHeight)
+                        .contentShape(Rectangle())
+                        .highPriorityGesture(
+                            DragGesture(minimumDistance: 6, coordinateSpace: .named("homeOrderList"))
+                                .onChanged { v in handleDragChanged(item: item, locationY: v.location.y) }
+                                .onEnded { _ in finishDrag() }
+                        )
+                        .accessibilityLabel("拖动排序 \(item.label)")
                 }
                 .padding(.horizontal, 10)
                 .frame(height: rowHeight)
@@ -930,40 +955,20 @@ struct HomeSourceOrderRows: View {
                         .strokeBorder(isDragging ? STVTheme.accent.opacity(0.75) : Color.clear, lineWidth: 1.2)
                 )
                 .overlay(alignment: .bottom) {
-                    if !isDragging && idx < sources.count - 1 { Hairline().padding(.leading, 46) }
+                    if !isDragging && idx < sources.count - 1 { Hairline().padding(.leading, 38) }
                 }
                 .shadow(color: isDragging ? Color.black.opacity(0.24) : .clear, radius: 10, y: 4)
                 .scaleEffect(isDragging ? 1.02 : 1.0)
                 .offset(y: isDragging ? dragOffsetY : 0)
                 .zIndex(isDragging ? 10 : 0)
-                .contentShape(Rectangle())
-                // Press-and-hold anywhere on the row to lift and drag smoothly
-                .simultaneousGesture(
-                    LongPressGesture(minimumDuration: 0.22)
-                        .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("homeOrderList")))
-                        .onChanged { phase in
-                            switch phase {
-                            case .second(true, nil):
-                                if draggingKey != item.key {
-                                    draggingKey = item.key
-                                    dragAnchorSet = false
-                                    dragOffsetY = 0
-                                    DS.tick()
-                                }
-                            case .second(true, let drag?):
-                                handleDragChanged(item: item, locationY: drag.location.y)
-                            default:
-                                break
-                            }
-                        }
-                        .onEnded { _ in finishDrag() }
-                )
                 .accessibilityAction(named: "上移") { move(item, by: -1) }
                 .accessibilityAction(named: "下移") { move(item, by: 1) }
             }
         }
         .coordinateSpace(name: "homeOrderList")
         .background(STVTheme.glass, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .onDisappear { finishDrag() }
+        .compatOnChange(of: sources.count) { _ in finishDrag() }
     }
 
     private func handleDragChanged(item: HomeSource, locationY: CGFloat) {
@@ -972,6 +977,7 @@ struct HomeSourceOrderRows: View {
             dragAnchorY = locationY
             dragAnchorSet = true
             dragOffsetY = 0
+            onDraggingChange?(true)
             DS.tick()
             return
         }
@@ -999,6 +1005,8 @@ struct HomeSourceOrderRows: View {
     }
 
     private func finishDrag() {
+        onDraggingChange?(false)
+        guard draggingKey != nil || dragAnchorSet || dragOffsetY != 0 else { return }
         withAnimation(DS.select) {
             draggingKey = nil
             dragAnchorSet = false
@@ -1620,7 +1628,7 @@ private struct PosterHero: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 18)
                             .frame(height: 44)
-                            .liquidGlassCapsule(tone: .clear, interactive: true, onMedia: true)
+                            .background(YMControlSurface(shape: Capsule(style: .continuous), onMedia: true, floating: true))
                     }
                     .buttonStyle(PressScale(scale: 0.96))
 
@@ -1629,7 +1637,7 @@ private struct PosterHero: View {
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(fav ? STVTheme.favorite : .white)
                             .frame(width: 44, height: 44)
-                            .liquidGlass(Circle(), tone: .clear, interactive: true, onMedia: true)
+                            .background(YMControlSurface(shape: Circle(), onMedia: true, floating: true))
                     }
                     .buttonStyle(PressScale(scale: 0.92))
                     .accessibilityLabel(fav ? "取消收藏" : "收藏")

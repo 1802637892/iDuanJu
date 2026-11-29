@@ -60,11 +60,15 @@ internal fun rememberEpisodeLabel(session: PlayerSession, startEp: Int): String 
     val ep = session.episode
     val n = session.episodes.size
     return remember(d, ep, n, session.epIndex) {
+        val shifted = !session.live && !session.queued && n > 1 &&
+            (session.episodes.firstOrNull()?.ep ?: 1) > 1 && (session.episodes.lastOrNull()?.ep ?: 0) > n
+        val safeEp = if (shifted) session.epIndex + 1 else (ep?.ep ?: startEp)
         when {
             d == null -> ""
             session.queued -> "第 ${session.epIndex + 1} 章 · ${ep?.title.orEmpty()}"
             ep == null -> "第 $startEp 集"
-            n <= 1 -> ep.title.ifBlank { "第 ${ep.ep} 集" }
+            n <= 1 -> ep.title.ifBlank { "第 $safeEp 集" }
+            shifted -> "第 $safeEp 集 / 共 ${maxOf(if (d.lines.size > 1) 0 else d.totalEps, n)} 集"
             else -> "${EpisodeNames.full(ep)} / 共 ${maxOf(if (d.lines.size > 1) 0 else d.totalEps, n)} 集"
         }
     }
@@ -245,9 +249,12 @@ private fun PortraitDock(session: PlayerSession, ui: PlayerUi, enabled: Boolean,
     val dm = session.danmakuCapable
     val ep = session.episode
     val total = maxOf(if (session.lines.size > 1) 0 else (session.detail?.totalEps ?: 0), session.episodes.size)
+    val shifted = !session.live && !session.queued && session.episodes.size > 1 &&
+        (session.episodes.firstOrNull()?.ep ?: 1) > 1 && (session.episodes.lastOrNull()?.ep ?: 0) > session.episodes.size
+    val epNum = if (shifted) session.epIndex + 1 else (ep?.ep ?: 1)
     val epPillText = when {
         session.queued -> "章节 ${session.epIndex + 1}/$total"
-        total > 1 && ep != null -> "第 ${ep.ep}/$total 集"
+        total > 1 && ep != null -> "第 $epNum/$total 集"
         else -> "选集"
     }
     Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {

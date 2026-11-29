@@ -1,6 +1,7 @@
 import SwiftUI
 import WebKit
 import CoreImage.CIFilterBuiltins
+import UniformTypeIdentifiers
 
 // MARK: - 1. Dedicated Music & Sources Settings Page (Mounted in 我的 -> 音乐与音源设置)
 
@@ -8,11 +9,16 @@ struct MusicSettingsView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.layoutMetrics) private var layout
     @ObservedObject private var store = MusicStore.shared
+    @ObservedObject private var lxStore = LXMusicSourceStore.shared
+    @ObservedObject private var fxStore = MusicFXStore.shared
+    @ObservedObject private var audioRoute = MusicAudioRoute.shared
     @ObservedObject private var arbiter = AppAudioArbiter.shared
     @ObservedObject private var player = MusicPlayerEngine.shared
 
     @State private var loginSource: MusicSourcePref?
     @State private var showAddNAS = false
+    @State private var showImportLX = false
+    @State private var showEffects = false
     @State private var toast: String?
 
     private var pad: CGFloat { layout.pagePadding }
@@ -99,9 +105,37 @@ struct MusicSettingsView: View {
                     }
                 }
 
+                // 1.4 Yimeng 10-Band Equalizer & Live Audio Route
+                VStack(alignment: .leading, spacing: 10) {
+                    sectionTitle("译梦音效与均衡器", subtitle: audioRoute.capabilityNote)
+                    Button { showEffects = true } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "slider.vertical.3")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(fxStore.settings.on ? YMTheme.accent(scheme) : YMTheme.secondary(scheme))
+                                .frame(width: 28)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(fxStore.settings.on ? "10 段均衡器 · \(fxStore.settings.preset)" : "10 段图形均衡器（关闭 · 原始直通）")
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .foregroundStyle(YMTheme.fg(scheme))
+                                Text("11 种预设曲线 · 低音增强 · 人声清晰 · 防削波峰值限制器")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(YMTheme.secondary(scheme))
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12))
+                                .foregroundStyle(YMTheme.secondary(scheme))
+                        }
+                        .padding(14)
+                        .ymCard(radius: 16)
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 // 1.5 Preferred Audio Quality
                 VStack(alignment: .leading, spacing: 10) {
-                    sectionTitle("默认播放音质", subtitle: "切换后对正在播放与后续曲目生效，不满足时自动降级")
+                    sectionTitle("全局首选播放音质", subtitle: "各平台按真实支持档位匹配（网易云支持 Hi-Res / QQ·酷狗至 FLAC / 汽水直连多为 AAC 256k）")
                     VStack(spacing: 8) {
                         ForEach(MusicAudioQuality.allCases) { q in
                             let selected = store.settings.preferredQuality == q
@@ -200,6 +234,151 @@ struct MusicSettingsView: View {
                     }
                     .padding(14)
                     .ymCard(radius: 16)
+                }
+
+                // 2.5 LX Music (洛雪音乐) Custom Source JS Scripts
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        sectionTitle("洛雪自定义音源（LX Music .js）", subtitle: "本机 QuickJS 沙箱运行 · 兼容洛雪 v2 协议")
+                        Spacer()
+                        Button {
+                            showImportLX = true
+                        } label: {
+                            Label("导入", systemImage: "plus")
+                                .font(.system(size: 12.5, weight: .bold))
+                                .foregroundStyle(scheme == .dark ? .black : .white)
+                                .padding(.horizontal, 12).frame(height: 30)
+                                .background(Capsule().fill(YMTheme.fg(scheme)))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("music.lx.import")
+                    }
+
+                    if lxStore.sources.isEmpty {
+                        Button { showImportLX = true } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "curlybraces.square")
+                                    .font(.system(size: 18))
+                                    .foregroundStyle(YMTheme.accent(scheme))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("导入洛雪音乐自定义音源脚本（.js）")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(YMTheme.fg(scheme))
+                                    Text("支持链接、剪贴板或本地 .js 文件，未登录或仅试听时自动补全完整直链与无损")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(YMTheme.secondary(scheme))
+                                        .multilineTextAlignment(.leading)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.system(size: 12)).foregroundStyle(YMTheme.secondary(scheme))
+                            }
+                            .padding(14)
+                            .ymCard(radius: 16)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("优先使用洛雪音源解析")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(YMTheme.fg(scheme))
+                                Text("关闭时仅在官方直连失败或仅返 30 秒试听时自动启用洛雪源")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(YMTheme.secondary(scheme))
+                            }
+                            Spacer()
+                            Toggle("", isOn: $lxStore.preferLXSource)
+                                .labelsHidden()
+                                .toggleStyle(YMToggleStyle())
+                        }
+                        .padding(14)
+                        .ymCard(radius: 16)
+
+                        ForEach(Array(lxStore.sources.enumerated()), id: \.element.id) { idx, cfg in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 6) {
+                                            Text(cfg.name)
+                                                .font(.system(size: 14.5, weight: .bold))
+                                                .foregroundStyle(YMTheme.fg(scheme))
+                                                .lineLimit(1)
+                                            Text("v\(cfg.version)")
+                                                .font(.system(size: 10, weight: .bold))
+                                                .foregroundStyle(YMTheme.accent(scheme))
+                                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                                .background(Capsule().fill(YMTheme.accent(scheme).opacity(0.16)))
+                                        }
+                                        let metaLine = [cfg.author.isEmpty ? nil : cfg.author, cfg.qualitySummary].compactMap { $0 }.joined(separator: " · ")
+                                        Text(metaLine)
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(YMTheme.secondary(scheme))
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    if idx > 0 {
+                                        Button {
+                                            withAnimation(.snappy) { lxStore.promote(cfg.id) }
+                                        } label: {
+                                            Image(systemName: "arrow.up.to.line")
+                                                .font(.system(size: 12, weight: .bold))
+                                                .foregroundStyle(YMTheme.secondary(scheme))
+                                                .frame(width: 28, height: 28)
+                                                .background(Circle().fill(YMTheme.fill(scheme)))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    if cfg.sourceURL != nil {
+                                        Button {
+                                            Task {
+                                                do {
+                                                    let updated = try await lxStore.refresh(cfg)
+                                                    showToast("已更新 \(updated.name) v\(updated.version)")
+                                                } catch {
+                                                    showToast("更新失败：\(error.localizedDescription)")
+                                                }
+                                            }
+                                        } label: {
+                                            Image(systemName: "arrow.clockwise")
+                                                .font(.system(size: 12, weight: .bold))
+                                                .foregroundStyle(YMTheme.secondary(scheme))
+                                                .frame(width: 28, height: 28)
+                                                .background(Circle().fill(YMTheme.fill(scheme)))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    Toggle("", isOn: Binding(
+                                        get: { cfg.enabled },
+                                        set: { lxStore.setEnabled(cfg.id, $0) }
+                                    ))
+                                    .labelsHidden()
+                                    .toggleStyle(YMToggleStyle())
+                                    Button {
+                                        lxStore.remove(cfg.id)
+                                        showToast("已移除 \(cfg.name)")
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(YMTheme.secondary(scheme))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                if !cfg.platformBadges.isEmpty {
+                                    HStack(spacing: 6) {
+                                        ForEach(cfg.platformBadges, id: \.self) { badge in
+                                            Text(badge)
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .foregroundStyle(YMTheme.secondary(scheme))
+                                                .padding(.horizontal, 7).padding(.vertical, 2.5)
+                                                .background(Capsule().fill(YMTheme.fill(scheme)))
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(14)
+                            .ymCard(radius: 16)
+                        }
+                    }
                 }
 
                 // 3. Personal NAS direct servers
@@ -376,6 +555,9 @@ struct MusicSettingsView: View {
                 showToast(msg)
             }
         }
+        .sheet(isPresented: $showEffects) {
+            MusicEffectsSheet()
+        }
         .sheet(isPresented: $showAddNAS) {
             MusicAddNASSheet { cfg in
                 store.saveNAS(cfg)
@@ -386,6 +568,9 @@ struct MusicSettingsView: View {
                     if !tracks.isEmpty { showToast("已直连 \(cfg.name)：加载 \(tracks.count) 首曲目") }
                 }
             }
+        }
+        .sheet(isPresented: $showImportLX) {
+            MusicImportLXSheet { msg in showToast(msg) }
         }
     }
 
@@ -414,6 +599,146 @@ struct MusicSettingsView: View {
 
     private func showToast(_ msg: String) {
         toast = msg
+    }
+}
+
+private struct MusicImportLXSheet: View {
+    let onDone: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var urlText = ""
+    @State private var rawScript = ""
+    @State private var busy = false
+    @State private var errorMsg: String?
+
+    var body: some View {
+        DSSheet("导入洛雪自定义音源", subtitle: "支持 LX Music 标准 .js 脚本链接、剪贴板或本地文件", onClose: { dismiss() }) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("通过链接导入（.js）")
+                        .dsFont(13, .semibold, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
+                    HStack(spacing: 8) {
+                        DSTextField("https://example.com/lx-source.js", text: $urlText, icon: "link")
+                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        Button {
+                            urlText = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        } label: { MiniButtonLabel(title: "粘贴") }
+                        .buttonStyle(PressScale())
+                    }
+                    Button {
+                        Task { await submitURL() }
+                    } label: {
+                        ZStack {
+                            PillButtonLabel(title: busy ? "" : "下载并校验导入", tone: .accent, expand: true)
+                            if busy { DSSpinner(size: 18, tint: STVTheme.onAccent) }
+                        }
+                    }
+                    .buttonStyle(PressScale(scale: 0.98)).disabled(busy || urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    VStack(spacing: 0) {
+                        Button {
+                            Task { await importFromClipboard() }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "doc.on.clipboard").foregroundStyle(STVTheme.accent)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("从剪贴板导入").font(.system(size: 15, weight: .semibold)).foregroundStyle(STVTheme.text)
+                                    Text("自动识别链接或完整洛雪 JS 脚本源码").font(.system(size: 12)).foregroundStyle(STVTheme.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.system(size: 12)).foregroundStyle(STVTheme.tertiary)
+                            }
+                            .padding(.vertical, 12).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).disabled(busy)
+                        Hairline()
+                        Button {
+                            Task { await pickJSFile() }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "folder").foregroundStyle(STVTheme.accent)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("从本地文件导入").font(.system(size: 15, weight: .semibold)).foregroundStyle(STVTheme.text)
+                                    Text("选择 .js / .txt 洛雪音源脚本文件").font(.system(size: 12)).foregroundStyle(STVTheme.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.system(size: 12)).foregroundStyle(STVTheme.tertiary)
+                            }
+                            .padding(.vertical, 12).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).disabled(busy)
+                    }
+                    .padding(.horizontal, 14)
+                    .background(STVTheme.glass, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                    if let errorMsg {
+                        Text(errorMsg)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(DSTone.danger)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(DSTone.dangerSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
+                    Text("说明：洛雪音乐源（LX Music 自定义音源）是符合 globalThis.lx 规范的社区 JS 解析脚本。本软件不内置第三方音源，导入后仅在本机 QuickJS 沙箱中执行，禁止访问局域网/本机地址。")
+                        .font(.system(size: 12)).foregroundStyle(STVTheme.tertiary).lineSpacing(4)
+                }
+                .padding(.horizontal, 20).padding(.bottom, 28)
+            }
+        }
+        .dsSheetChrome([.medium, .large])
+    }
+
+    private func submitURL() async {
+        busy = true; errorMsg = nil
+        do {
+            let cfg = try await LXMusicSourceStore.shared.importFromURL(urlText)
+            busy = false
+            onDone("已导入洛雪源「\(cfg.name)」(\(cfg.platformBadges.joined(separator: "/")))")
+            dismiss()
+        } catch {
+            busy = false
+            errorMsg = error.localizedDescription
+        }
+    }
+
+    private func importFromClipboard() async {
+        let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !clip.isEmpty else { errorMsg = "剪贴板为空"; return }
+        if clip.hasPrefix("http://") || clip.hasPrefix("https://"), !clip.contains("\n") {
+            urlText = clip
+            await submitURL()
+            return
+        }
+        busy = true; errorMsg = nil
+        do {
+            let cfg = try await LXMusicSourceStore.shared.importScript(clip)
+            busy = false
+            onDone("已导入洛雪源「\(cfg.name)」(\(cfg.platformBadges.joined(separator: "/")))")
+            dismiss()
+        } catch {
+            busy = false
+            errorMsg = error.localizedDescription
+        }
+    }
+
+    private func pickJSFile() async {
+        let urls = await SystemFilePicker.pick(types: [.javaScript, .sourceCode, .plainText, .text, .data, .item])
+        guard let u = urls.first else { return }
+        busy = true; errorMsg = nil
+        do {
+            let loaded = try await Task.detached(priority: .userInitiated) {
+                try SystemFilePicker.readAndClean(u, maxBytes: 4 << 20)
+            }.value
+            let text = String(decoding: loaded.data, as: UTF8.self)
+            let fallback = u.deletingPathExtension().lastPathComponent
+            let cfg = try await LXMusicSourceStore.shared.importScript(text, sourceURL: nil, fallbackName: fallback)
+            busy = false
+            onDone("已导入洛雪源「\(cfg.name)」(\(cfg.platformBadges.joined(separator: "/")))")
+            dismiss()
+        } catch {
+            busy = false
+            errorMsg = error.localizedDescription
+        }
     }
 }
 

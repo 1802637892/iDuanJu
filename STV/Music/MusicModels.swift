@@ -91,6 +91,91 @@ enum MusicAudioQuality: String, Codable, CaseIterable, Identifiable, Hashable {
         case .hires: "最高解析度母带 · 优先 Hi-Res / FLAC"
         }
     }
+
+    /// Real quality tiers supported by each specific platform (avoids showing identical fake tiers across sources).
+    static func supportedQualities(for source: MusicSourceKind) -> [MusicAudioQuality] {
+        switch source {
+        case .netease: return [.hires, .lossless, .exhigh, .standard]
+        case .qq: return [.lossless, .exhigh, .standard]
+        case .kugou: return [.lossless, .exhigh, .standard]
+        case .qishui: return [.lossless, .exhigh, .standard]
+        case .navidrome, .emby, .fnos: return [.hires]
+        case .plugin: return [.hires, .lossless, .exhigh, .standard]
+        case .itunes: return [.exhigh]
+        }
+    }
+
+    func platformLabel(for source: MusicSourceKind) -> String {
+        switch source {
+        case .netease:
+            switch self {
+            case .hires: "Hi-Res 母带 (网易云)"
+            case .lossless: "FLAC 无损 (网易云)"
+            case .exhigh: "极高 320k (网易云)"
+            case .standard: "标准 128k (网易云)"
+            }
+        case .qq:
+            switch self {
+            case .hires, .lossless: "SQ 无损 FLAC (F000)"
+            case .exhigh: "HQ 320k MP3 (M800)"
+            case .standard: "标准 128k / AAC"
+            }
+        case .kugou:
+            switch self {
+            case .hires, .lossless: "FLAC 无损 (酷狗)"
+            case .exhigh: "高品 320k MP3"
+            case .standard: "标准 128k MP3"
+            }
+        case .qishui:
+            switch self {
+            case .hires, .lossless: "优先无损 / 最高 AAC 256k"
+            case .exhigh: "极高 AAC ~256k (highest)"
+            case .standard: "标准 AAC 128k / 64k"
+            }
+        case .navidrome, .emby, .fnos:
+            "原始文件直通（不转码）"
+        case .plugin:
+            label
+        case .itunes:
+            "AAC 256k（30 秒预览）"
+        }
+    }
+
+    func platformDetail(for source: MusicSourceKind) -> String {
+        switch source {
+        case .netease:
+            switch self {
+            case .hires: "24-bit / 96–192 kHz FLAC · 需黑胶 SVIP，否则自动降级"
+            case .lossless: "16-bit / 44.1 kHz FLAC · 需黑胶 VIP"
+            case .exhigh: "MP3 320 kbps · 免费曲目与会员通用"
+            case .standard: "MP3 128 kbps · 省流量快速起播"
+            }
+        case .qq:
+            switch self {
+            case .hires, .lossless: "16-bit / 44.1 kHz FLAC · 需登录绿钻账号"
+            case .exhigh: "MP3 320 kbps · 需登录 QQ 音乐"
+            case .standard: "MP3 128k / M4A 96k · 自动向下兼容"
+            }
+        case .kugou:
+            switch self {
+            case .hires, .lossless: "FLAC 16-bit 无损 · 需酷狗会员"
+            case .exhigh: "MP3 320 kbps · 平衡听感与流量"
+            case .standard: "MP3 128 kbps · 省流量"
+            }
+        case .qishui:
+            switch self {
+            case .hires, .lossless: "汽水网页/直连流最高多为 AAC 256k M4A，仅曲目带无损流时输出 FLAC"
+            case .exhigh: "M4A AAC ~256 kbps · 44.1 kHz（汽水最高直连档）"
+            case .standard: "M4A AAC 128k / 64k · 省流"
+            }
+        case .navidrome, .emby, .fnos:
+            "按个人曲库原始格式（FLAC / ALAC / WAV / MP3）直接解码"
+        case .plugin:
+            detail
+        case .itunes:
+            "Apple 公共预览流（30 秒试听）"
+        }
+    }
 }
 
 struct MusicTrack: Identifiable, Codable, Hashable {
@@ -276,7 +361,9 @@ struct MusicSignalPath: Equatable {
     var sourceStage: String
     var streamStage: String
     var decodeStage: String
+    var processingStage: String = "无处理 · 原始直通"
     var outputStage: String
+    var deviceCapabilityNote: String = ""
     var isLossless: Bool
     var isCached: Bool
 }

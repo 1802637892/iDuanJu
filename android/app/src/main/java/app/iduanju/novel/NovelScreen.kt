@@ -789,9 +789,30 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
             if (i >= 0) sources[i] = NovelSource(JSONObject(sc.json.toString()).put("enabled", on))
             saveSources()
         },
+        onToggleBatch = { ids, on ->
+            if (ids.isNotEmpty()) {
+                val updated = sources.map { sc ->
+                    if (sc.id in ids && sc.enabled != on) NovelSource(JSONObject(sc.json.toString()).put("enabled", on)) else sc
+                }
+                sources.clear(); sources.addAll(updated)
+                saveSources()
+            }
+        },
         onDelete = { sc ->
             sources.removeAll { it.id == sc.id }; saveSources()
             if (selected == sc.id) selected = sources.firstOrNull()?.id.orEmpty()
+        },
+        onDeleteBatch = { ids ->
+            if (ids.isNotEmpty()) {
+                sources.removeAll { it.id in ids }; saveSources()
+                if (selected in ids) selected = sources.firstOrNull()?.id.orEmpty()
+            }
+        },
+        onClearAll = {
+            if (sources.isNotEmpty()) {
+                sources.clear(); saveSources()
+                selected = ""
+            }
         },
         loading = !sourcesReady,
         onLogin = { loginSource = it },
@@ -812,9 +833,10 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
     if (showBatchCheck) NovelSourceCheckSheet(
         sources = sources.filter { it.enabled },
         onDisableInvalid = { badIds ->
-            for (i in sources.indices) {
-                if (sources[i].id in badIds) sources[i] = NovelSource(JSONObject(sources[i].json.toString()).put("enabled", false))
+            val updated = sources.map { sc ->
+                if (sc.id in badIds && sc.enabled) NovelSource(JSONObject(sc.json.toString()).put("enabled", false)) else sc
             }
+            sources.clear(); sources.addAll(updated)
             saveSources()
         },
         onDeleteInvalid = { badIds ->

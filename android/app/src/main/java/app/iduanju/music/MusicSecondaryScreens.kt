@@ -34,14 +34,18 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.AlertDialog
@@ -107,12 +111,15 @@ object MusicRoutes {
 @Composable
 fun MusicSettingsScreen(onBack: () -> Unit) {
     val store = IdjApp.instance.musicStore
+    val lxStore = IdjApp.instance.lxMusicStore
     val player = IdjApp.instance.musicPlayer
     val metrics = LocalLayoutMetrics.current
     val scope = rememberCoroutineScope()
 
     var loginPref by remember { mutableStateOf<MusicSourcePref?>(null) }
     var showAddNAS by remember { mutableStateOf(false) }
+    var showImportLX by remember { mutableStateOf(false) }
+    var showEffects by remember { mutableStateOf(false) }
     var toast by remember { mutableStateOf<String?>(null) }
 
     fun notify(msg: String) {
@@ -205,8 +212,34 @@ fun MusicSettingsScreen(onBack: () -> Unit) {
                     }
                 }
 
+                // 1.4 Yimeng 10-Band Equalizer & Live Audio Route
+                item("fx_hdr") { Text("译梦音效与 10 段均衡器", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = YMColors.secondary) }
+                item("fx_card") {
+                    val fx = player.fxStore.settings
+                    val routeInfo = player.audioRoute.info
+                    YMDashedCard(Modifier.fillMaxWidth().clickable { showEffects = true }) {
+                        Row(
+                            Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(
+                                    if (fx.on) "10 段均衡器 · ${fx.preset}" else "10 段图形均衡器（关闭 · 原始直通）",
+                                    fontSize = 14.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (fx.on) YMColors.accent else YMColors.fg,
+                                )
+                                Text("11 种预设曲线 · 低音增强 · 人声清晰 · 峰值限制器", fontSize = 11.5.sp, color = YMColors.secondary)
+                                Text("当前输出：${routeInfo.deviceName} · ${routeInfo.capabilityNote}", fontSize = 11.sp, color = YMColors.tertiary)
+                            }
+                            Text(if (fx.on) "已开启 ▸" else "设置 ▸", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = YMColors.accent)
+                        }
+                    }
+                }
+
                 // 1.5 Preferred Audio Quality
-                item("quality_hdr") { Text("默认播放音质（支持播放中实时切换）", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = YMColors.secondary) }
+                item("quality_hdr") { Text("全局首选播放音质（各平台按真实支持档位匹配）", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = YMColors.secondary) }
                 item("quality_card") {
                     YMDashedCard(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -265,6 +298,96 @@ fun MusicSettingsScreen(onBack: () -> Unit) {
                                 onCheckedChange = { store.setSourceEnabled(pref.id, it) },
                                 colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = YMColors.Lime),
                             )
+                        }
+                    }
+                }
+
+                // 2.5 LX Music (洛雪自定义音源 .js)
+                item("lx_hdr") {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column {
+                            Text("洛雪自定义音源（LX Music .js）", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = YMColors.secondary)
+                            Text("本机 QuickJS 沙箱运行 · 兼容洛雪 v2 协议", fontSize = 11.sp, color = YMColors.tertiary)
+                        }
+                        Text("导入音源", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = YMColors.accent, modifier = Modifier.clickable { showImportLX = true })
+                    }
+                }
+                if (lxStore.sources.isEmpty()) {
+                    item("lx_empty") {
+                        YMDashedCard(Modifier.fillMaxWidth().clickable { showImportLX = true }) {
+                            Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Icon(Icons.Filled.Code, null, tint = YMColors.accent)
+                                Column(Modifier.weight(1f)) {
+                                    Text("导入洛雪音乐自定义音源脚本（.js）", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = YMColors.fg)
+                                    Text("支持链接、剪贴板或本地 .js 文件，未登录或仅试听时自动补全完整直链与无损", fontSize = 11.5.sp, color = YMColors.secondary, lineHeight = 16.sp)
+                                }
+                                Icon(Icons.Filled.ChevronRight, null, tint = YMColors.tertiary)
+                            }
+                        }
+                    }
+                } else {
+                    item("lx_prefer") {
+                        YMDashedCard(Modifier.fillMaxWidth()) {
+                            Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("优先使用洛雪音源解析", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = YMColors.fg)
+                                    Text("关闭时仅在官方直连失败或仅返试听片段时自动启用洛雪源", fontSize = 11.5.sp, color = YMColors.secondary)
+                                }
+                                Switch(
+                                    checked = lxStore.preferLXSource,
+                                    onCheckedChange = { lxStore.setPrefer(it) },
+                                    colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = YMColors.Lime),
+                                )
+                            }
+                        }
+                    }
+                    itemsIndexed(lxStore.sources, key = { _, cfg -> "lx-${cfg.id}" }) { idx, cfg ->
+                        YMDashedCard(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Column(Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Text(cfg.name, fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = YMColors.fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            YMQualityPill("v${cfg.version}", isLossless = true)
+                                        }
+                                        val metaLine = listOfNotNull(cfg.author.takeIf { it.isNotBlank() }, cfg.qualitySummary).joinToString(" · ")
+                                        Text(metaLine, fontSize = 11.5.sp, color = YMColors.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    if (idx > 0) {
+                                        IconButton(onClick = { lxStore.promote(cfg.id) }, modifier = Modifier.size(30.dp)) {
+                                            Icon(Icons.Filled.ArrowUpward, "置顶", tint = YMColors.secondary, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                    if (!cfg.sourceURL.isNullOrBlank()) {
+                                        IconButton(onClick = {
+                                            scope.launch {
+                                                runCatching { lxStore.refresh(cfg) }
+                                                    .onSuccess { notify("已更新 ${it.name} v${it.version}") }
+                                                    .onFailure { notify("更新失败：${it.message}") }
+                                            }
+                                        }, modifier = Modifier.size(30.dp)) {
+                                            Icon(Icons.Filled.Refresh, "更新", tint = YMColors.secondary, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                    Switch(
+                                        checked = cfg.enabled,
+                                        onCheckedChange = { lxStore.setEnabled(cfg.id, it) },
+                                        colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = YMColors.Lime),
+                                    )
+                                    IconButton(onClick = { lxStore.remove(cfg.id); notify("已移除 ${cfg.name}") }, modifier = Modifier.size(30.dp)) {
+                                        Icon(Icons.Filled.DeleteOutline, "删除", tint = YMColors.tertiary, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                                if (cfg.platformBadges.isNotEmpty()) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        cfg.platformBadges.forEach { badge ->
+                                            Box(Modifier.clip(CircleShape).background(YMColors.fill).padding(horizontal = 8.dp, vertical = 2.dp)) {
+                                                Text(badge, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = YMColors.secondary)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -412,6 +535,115 @@ fun MusicSettingsScreen(onBack: () -> Unit) {
             },
         )
     }
+
+    if (showImportLX) {
+        MusicImportLXDialog(
+            onDismiss = { showImportLX = false },
+            onImported = { msg ->
+                showImportLX = false
+                notify(msg)
+            },
+        )
+    }
+
+    if (showEffects) {
+        player.audioRoute.refresh()
+        MusicEffectsDialog(
+            fxStore = player.fxStore,
+            routeInfo = player.audioRoute.info,
+            onDismiss = { showEffects = false },
+        )
+    }
+}
+
+@Composable
+private fun MusicImportLXDialog(
+    onDismiss: () -> Unit,
+    onImported: (String) -> Unit,
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
+    val lxStore = IdjApp.instance.lxMusicStore
+    var urlText by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            busy = true; errorMsg = null
+            runCatching {
+                val text = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) } ?: error("无法读取文件")
+                }
+                lxStore.importScript(text)
+            }.onSuccess { cfg ->
+                busy = false
+                onImported("已导入洛雪源「${cfg.name}」(${cfg.platformBadges.joinToString("/")})")
+            }.onFailure { e ->
+                busy = false
+                errorMsg = e.message ?: "导入失败"
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        containerColor = YMColors.card,
+        title = { Text("导入洛雪自定义音源（.js）", color = YMColors.fg, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("兼容洛雪音乐 (LX Music) globalThis.lx 标准自定义音源脚本，本机 QuickJS 沙箱运行、不内置第三方音源。", fontSize = 12.sp, color = YMColors.secondary, lineHeight = 17.sp)
+                OutlinedTextField(
+                    value = urlText,
+                    onValueChange = { urlText = it },
+                    placeholder = { Text("https://example.com/lx-source.js", fontSize = 12.5.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(enabled = !busy, onClick = {
+                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                        val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+                        if (clip.isEmpty()) { errorMsg = "剪贴板为空"; return@TextButton }
+                        if ((clip.startsWith("http://") || clip.startsWith("https://")) && !clip.contains('\n')) {
+                            urlText = clip
+                        } else {
+                            scope.launch {
+                                busy = true; errorMsg = null
+                                runCatching { lxStore.importScript(clip) }
+                                    .onSuccess { cfg -> busy = false; onImported("已导入洛雪源「${cfg.name}」(${cfg.platformBadges.joinToString("/")})") }
+                                    .onFailure { e -> busy = false; errorMsg = e.message ?: "导入失败" }
+                            }
+                        }
+                    }) { Text("粘贴/导入剪贴板", color = YMColors.accent, fontSize = 12.5.sp, fontWeight = FontWeight.Bold) }
+                    TextButton(enabled = !busy, onClick = { filePicker.launch(arrayOf("*/*")) }) {
+                        Text("选本地 .js 文件", color = YMColors.accent, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                if (busy) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = YMColors.accent)
+                        Text("正在下载并校验洛雪协议…", fontSize = 12.sp, color = YMColors.secondary)
+                    }
+                }
+                errorMsg?.let { Text(it, fontSize = 12.sp, color = YMColors.Pink) }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy && urlText.isNotBlank(), onClick = {
+                scope.launch {
+                    busy = true; errorMsg = null
+                    runCatching { lxStore.importFromUrl(urlText) }
+                        .onSuccess { cfg -> busy = false; onImported("已导入洛雪源「${cfg.name}」(${cfg.platformBadges.joinToString("/")})") }
+                        .onFailure { e -> busy = false; errorMsg = e.message ?: "导入失败" }
+                }
+            }) { Text("链接导入", color = YMColors.accent, fontWeight = FontWeight.Bold) }
+        },
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = onDismiss) { Text("取消", color = YMColors.secondary) }
+        },
+    )
 }
 
 // ── 2. Real Serverless Source Login Dialog (Phone SMS/Pwd + Native QR + Anti-H5 Desktop WebView + Manual) ──

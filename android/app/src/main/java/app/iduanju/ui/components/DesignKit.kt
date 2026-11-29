@@ -425,6 +425,71 @@ fun Modifier.ymDockSurface(shape: Shape = CircleShape, shadowElevation: Dp = 16.
         }
 }
 
+/**
+ * Unified Yimeng obsidian/paper control surface for search pills, nav circles, toolbar capsules and heart buttons.
+ * Matches iOS `YMControlSurface`: crisp deep-ink translucency + signature dashed sketch rim (zero muddy grey fog).
+ */
+@Composable
+fun Modifier.ymControlSurface(
+    shape: Shape = CircleShape,
+    onMedia: Boolean = false,
+    floating: Boolean = true,
+): Modifier {
+    val c = IdjThemeColors
+    val isDark = onMedia || c.dark
+    val fill = when {
+        onMedia -> Color(0x990B0B0F)
+        floating -> if (isDark) Color(0xD9121216) else Color(0xEBFCFBF8)
+        else -> c.card
+    }
+    val rim = when {
+        onMedia -> Color.White.copy(alpha = 0.22f)
+        isDark -> Color.White.copy(alpha = if (floating) 0.13f else 0.15f)
+        else -> Color.Black.copy(alpha = if (floating) 0.10f else 0.11f)
+    }
+    val shadowElev = when {
+        onMedia -> 6.dp
+        floating -> if (isDark) 8.dp else 5.dp
+        else -> if (isDark) 0.dp else 3.dp
+    }
+    val shadowCol = Color.Black.copy(alpha = if (onMedia) 0.26f else if (isDark) 0.28f else 0.08f)
+    return this
+        .then(if (shadowElev > 0.dp) Modifier.shadow(shadowElev, shape, ambientColor = shadowCol, spotColor = shadowCol) else Modifier)
+        .clip(shape)
+        .background(fill)
+        .ymDashedRim(shape, rim, strokeWidth = 1.dp, dashOn = 5.5.dp, dashOff = 3.8.dp)
+}
+
+/** Draws an inset dashed sketch border along any Compose [Shape]. */
+fun Modifier.ymDashedRim(
+    shape: Shape,
+    color: Color,
+    strokeWidth: Dp = 1.dp,
+    dashOn: Dp = 6.dp,
+    dashOff: Dp = 4.dp,
+): Modifier = this.drawWithContent {
+    drawContent()
+    val sw = strokeWidth.toPx()
+    val innerSize = androidx.compose.ui.geometry.Size(
+        (size.width - sw).coerceAtLeast(1f),
+        (size.height - sw).coerceAtLeast(1f),
+    )
+    val outline = shape.createOutline(innerSize, layoutDirection, this)
+    translate(sw / 2f, sw / 2f) {
+        drawOutline(
+            outline = outline,
+            color = color,
+            style = androidx.compose.ui.graphics.drawscope.Stroke(
+                width = sw,
+                cap = androidx.compose.ui.graphics.StrokeCap.Round,
+                pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(
+                    floatArrayOf(dashOn.toPx(), dashOff.toPx()),
+                ),
+            ),
+        )
+    }
+}
+
 /** Floating glass bar (tab bar, sticky strip, play bar). Real blur on API 31+ through Haze. */
 @Composable
 fun Modifier.dsBar(radius: Dp, haze: HazeState? = null): Modifier {

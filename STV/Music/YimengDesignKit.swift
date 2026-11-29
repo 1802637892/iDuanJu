@@ -304,6 +304,57 @@ struct YMDockSurface<S: InsettableShape>: View {
     }
 }
 
+/// Unified Yimeng obsidian/paper control surface for search pills, nav circles, toolbar capsules and heart buttons.
+/// Replaces stock iOS 26 `.glassEffect(.regular/.clear)` muddy grey fog & glaring white lens rings with crisp
+/// deep-ink translucency + signature hand-drawn dashed sketch rim.
+struct YMControlSurface<S: InsettableShape>: View {
+    let shape: S
+    var onMedia: Bool = false
+    var floating: Bool = true
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var isDark: Bool { onMedia || scheme == .dark }
+
+    var body: some View {
+        ZStack {
+            if onMedia {
+                if !reduceTransparency {
+                    shape.fill(.ultraThinMaterial)
+                        .environment(\.colorScheme, .dark)
+                }
+                shape.fill(Color(red: 0.045, green: 0.045, blue: 0.058).opacity(reduceTransparency ? 0.86 : 0.56))
+            } else if floating {
+                if !reduceTransparency {
+                    shape.fill(.ultraThinMaterial)
+                        .environment(\.colorScheme, isDark ? .dark : .light)
+                }
+                shape.fill(
+                    isDark
+                        ? Color(red: 0.072, green: 0.072, blue: 0.088).opacity(reduceTransparency ? 0.96 : 0.84)
+                        : Color(red: 0.992, green: 0.988, blue: 0.980).opacity(reduceTransparency ? 0.98 : 0.90)
+                )
+            } else {
+                shape.fill(STVTheme.card)
+            }
+            shape.strokeBorder(
+                onMedia
+                    ? Color.white.opacity(0.22)
+                    : (isDark ? Color.white.opacity(floating ? 0.13 : 0.15) : Color.black.opacity(floating ? 0.10 : 0.11)),
+                style: StrokeStyle(lineWidth: 1.0, lineCap: .round, dash: [5.5, 3.8])
+            )
+        }
+        .shadow(
+            color: onMedia
+                ? Color.black.opacity(0.24)
+                : (floating ? Color.black.opacity(isDark ? 0.28 : 0.07) : STVTheme.shadowSoft),
+            radius: onMedia ? 8 : (floating ? 9 : 6),
+            y: onMedia ? 3 : (floating ? 4 : 3)
+        )
+        .allowsHitTesting(false)
+    }
+}
+
 /// Delicate 4-point hand-drawn sparkle accent used next to editorial section titles.
 struct YMDoodleSparkle: Shape {
     func path(in r: CGRect) -> Path {

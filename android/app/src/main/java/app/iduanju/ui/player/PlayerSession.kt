@@ -314,7 +314,13 @@ class PlayerSession internal constructor(
                 if (d.episodes.isEmpty()) throw IllegalStateException("empty")
                 detail = d
                 lineIndex = lib.preferredLine(seriesId)?.let { id -> d.lines.indexOfFirst { it.id == id && it.episodes.isNotEmpty() } }?.takeIf { it >= 0 } ?: 0
-                val at = if (d.isLive) app.iduanju.data.Catalog.channel(seriesId, startEp).find(episodes) else episodes.indexOfFirst { it.ep == startEp }
+                val at = if (d.isLive) {
+                    app.iduanju.data.Catalog.channel(seriesId, startEp).find(episodes)
+                } else {
+                    val byEp = episodes.indexOfFirst { it.ep == startEp }
+                    if (byEp >= 0) byEp
+                    else lib.progress(seriesId)?.episodeIndex?.takeIf { it in episodes.indices } ?: 0
+                }
                 moveTo(at.takeIf { it >= 0 } ?: 0)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {

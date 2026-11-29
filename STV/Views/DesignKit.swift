@@ -512,7 +512,13 @@ struct CapsuleLabel: View {
         }
         .padding(.horizontal, 14).frame(height: 40)
         .contentShape(Capsule())
-        if onGlass { label.background(Capsule().fill(STVTheme.glass)) } else { label.liquidGlassCapsule(interactive: true) }
+        if onGlass {
+            label
+                .background(Capsule().fill(STVTheme.glass))
+                .overlay(Capsule().strokeBorder(STVTheme.hairline, style: StrokeStyle(lineWidth: 0.9, lineCap: .round, dash: [5, 3.5])))
+        } else {
+            label.background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
+        }
     }
 }
 
@@ -664,11 +670,11 @@ struct DSBackButton: View {
     var tone: RoundIconButton.Tone = .glass
     var action: () -> Void
     var body: some View {
-        RoundIconButton(systemName: "chevron.left", tone: tone, size: 44, action: action).accessibilityLabel("返回").accessibilityIdentifier("nav.back")
+        RoundIconButton(systemName: "chevron.left", tone: tone, size: 40, action: action).accessibilityLabel("返回").accessibilityIdentifier("nav.back")
     }
 }
 
-/// Trailing bar action: one glass capsule (text) or circle (icon) like a system toolbar item.
+/// Trailing bar action: one obsidian/paper dashed capsule (text) or circle (icon).
 struct DSBarButton: View {
     var title: String? = nil
     var systemName: String? = nil
@@ -689,14 +695,20 @@ struct DSBarLabel: View {
     @Environment(\.onGlass) private var onGlass
     var body: some View {
         let label = Group {
-            if let systemName { Image(systemName: systemName).font(.system(size: 17, weight: .medium)) }
-            else if let title { Text(title).font(.system(size: 15, weight: .semibold)).lineLimit(1).fixedSize() }
+            if let systemName { Image(systemName: systemName).font(.system(size: 16, weight: .semibold)) }
+            else if let title { Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1).fixedSize() }
         }
         .foregroundStyle(tint ?? STVTheme.text)
         .padding(.horizontal, systemName == nil ? 14 : 0)
-        .frame(minWidth: 44, minHeight: 44)
+        .frame(minWidth: 40, minHeight: 40)
         .contentShape(Capsule())
-        if onGlass { label.background(Capsule().fill(STVTheme.glass)) } else { label.liquidGlassCapsule(interactive: true) }
+        if onGlass {
+            label
+                .background(Capsule().fill(STVTheme.glass))
+                .overlay(Capsule().strokeBorder(STVTheme.hairline, style: StrokeStyle(lineWidth: 0.9, lineCap: .round, dash: [5, 3.5])))
+        } else {
+            label.background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
+        }
     }
 }
 
@@ -734,9 +746,9 @@ struct DSSearchBarLabel: View {
     var placeholder = "搜索你想看的作品"
     var ink: Color? = nil
     var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass").font(.system(size: 17, weight: .medium))
-            Text(placeholder).font(.system(size: 16)).lineLimit(1)
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").font(.system(size: 15, weight: .semibold))
+            Text(placeholder).font(.system(size: 14.5, weight: .regular)).lineLimit(1)
             Spacer(minLength: 0)
         }
         .foregroundStyle(ink ?? STVTheme.secondary)

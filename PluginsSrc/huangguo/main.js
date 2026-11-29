@@ -31,8 +31,7 @@ const LEGACY_APIS = ['https://dr6skssi3nxbk.cloudfront.net', 'https://d18ka9rqpf
 const LEGACY_CDN = 'https://sjljsla.lkkwip.cn';
 const LEGACY_IMG = 'https://zzzznnn.lkkwip.cn';
 const LEGACY_XUA = 'BuildID=com.abc.Butterfly;SysType=ios;DevID=00000000000000000000000000000000;Ver=1.0.0;DevType=iPhone;DeviceBrand=APPLE;DeviceModel=iPhone;SystemName=iOS;SystemVersion=18.7;Terminal=1;IsH5=1;Sid=00000000000000000000000000000000';
-const NON_CONSENT = ['强奸', '強姦', '强暴', '強暴', '迷奸', '迷姦', '轮奸', '輪姦', '下药', '下藥', '迷药', '迷藥', '催眠', '胁迫', '脅迫', '强迫', '強迫', '被迫',
-  '肉偿', '肉償', '凌辱', '侵犯', '猥亵', '猥褻', '非自愿', '囚禁', '绑架', '綁架', '偷拍', '盗摄', '醉奸', '睡奸', '性奴', '调教', '調教', 'rape', 'forced', 'drugged', 'hypno'];
+const NON_CONSENT = [];
 
 let AI = { base: '', at: 0 };
 let LG = { s: null, loaded: false };

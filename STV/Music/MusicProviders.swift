@@ -1427,14 +1427,28 @@ actor MusicProviderHub {
             )
         }
 
-        // 2) Try primary source resolver
-        if let primary = await resolveSingleSource(track: track, cookies: cookies, preferredQuality: preferredQuality) {
+        // 2) LX Music custom JS sources (if user enabled "优先使用洛雪音源" or as automatic full-track upgrade when native fails/previews)
+        let (lxSources, preferLX) = await MainActor.run { LXMusicSourceStore.shared.snapshotForResolver() }
+        if preferLX, !lxSources.isEmpty,
+           let lxResolved = await LXMusicRuntime.resolveAudio(for: track, preferredQuality: preferredQuality, sources: lxSources) {
+            return lxResolved
+        }
+
+        // 2.5) Try primary native source resolver
+        let primary = await resolveSingleSource(track: track, cookies: cookies, preferredQuality: preferredQuality)
+        if let primary, primary.entitlement == .full {
             return primary
         }
 
-        guard autoFallback else { return nil }
+        // Upgrade preview-only or unavailable native results via enabled LX Music custom sources
+        if !preferLX, !lxSources.isEmpty,
+           let lxResolved = await LXMusicRuntime.resolveAudio(for: track, preferredQuality: preferredQuality, sources: lxSources) {
+            return lxResolved
+        }
 
-        // 3) Cross-source automatic fallback (NAS lossless first -> NetEase free -> iTunes AAC preview)
+        guard autoFallback else { return primary }
+
+        // 3) Cross-source automatic fallback (NAS lossless first -> NetEase full -> primary preview -> iTunes preview)
         let q = "\(track.title) \(track.artist.components(separatedBy: "/").first ?? track.artist)"
         for nas in nasConfigs where nas.enabled {
             let hits = await searchNAS(config: nas, query: track.title)
@@ -1454,9 +1468,14 @@ actor MusicProviderHub {
         if track.source != .netease && enabledSources.contains(.netease) {
             let neHits = await searchNetEase(query: q, limit: 5)
             if let best = Self.bestMatch(in: neHits, target: track),
-               let resolved = await resolveSingleSource(track: best, cookies: cookies, preferredQuality: preferredQuality) {
+               let resolved = await resolveSingleSource(track: best, cookies: cookies, preferredQuality: preferredQuality),
+               resolved.entitlement == .full || primary == nil {
                 return resolved
             }
+        }
+
+        if let primary {
+            return primary
         }
 
         if enabledSources.contains(.itunes) {
@@ -1466,7 +1485,7 @@ actor MusicProviderHub {
                 return ResolvedAudio(
                     url: u,
                     headers: [:],
-                    qualityLabel: "AAC 256k · 试听换源",
+                    qualityLabel: "AAC 256k · 30s试听",
                     entitlement: .preview,
                     actualSource: .itunes,
                     isCached: false
@@ -1609,11 +1628,11 @@ actor MusicProviderHub {
             return nil
         case .kugou:
             if let cookie = cookies[.kugou], !cookie.isEmpty {
-                return await resolveKugouStream(hash: track.extraHash ?? track.sourceId, cookie: cookie, preferredQuality: preferredQuality)
+                return await resolveKugouStream(hash: track.extraHash ?? track.sourceId, cookie: cookie, preferredQuality: preferredQuality, expectedDurationSec: track.durationSec)
             }
             return nil
         case .qishui:
-            return await resolveQishuiStream(trackId: track.sourceId, cookie: cookies[.qishui])
+            return await resolveQishuiStream(trackId: track.sourceId, cookie: cookies[.qishui], preferredQuality: preferredQuality, expectedDurationSec: track.durationSec)
         default:
             return nil
         }
@@ -1655,21 +1674,30 @@ actor MusicProviderHub {
            let first = arr.first,
            let urlStr = first["url"] as? String, !urlStr.isEmpty,
            let audioURL = URL(string: Self.httpsURL(urlStr)) {
-            let br = (first["br"] as? Int ?? 320_000) / 1000
+            let br = max(0, (first["br"] as? Int ?? 0) / 1000)
             let typeStr = (first["type"] as? String ?? "mp3").uppercased()
             let actualLevel = (first["level"] as? String ?? level).lowercased()
-            let isTrial = (first["freeTrialInfo"] is [String: Any])
+            let trialObj = first["freeTrialInfo"] as? [String: Any]
+            let isTrial = trialObj != nil
+            let trialSec: Int = {
+                guard let t = trialObj else { return 30 }
+                let s = (t["start"] as? Double) ?? Double(t["start"] as? Int ?? 0)
+                let e = (t["end"] as? Double) ?? Double(t["end"] as? Int ?? 30)
+                let diff = Int(round(e - s))
+                return (5...90).contains(diff) ? diff : 30
+            }()
+            let brText = br > 0 ? "\(br)k" : "128k"
             let qLabel: String
             if isTrial {
-                qLabel = "30秒试听 · \(br)k"
+                qLabel = "\(typeStr) \(brText) · \(trialSec)s试听"
             } else if actualLevel == "hires" || actualLevel == "jymaster" || br >= 1200 {
-                qLabel = "Hi-Res 母带"
+                qLabel = br > 0 ? "Hi-Res FLAC · \(br)k" : "Hi-Res 母带"
             } else if actualLevel == "lossless" || typeStr == "FLAC" || br >= 700 {
-                qLabel = "FLAC 无损"
+                qLabel = br > 0 ? "FLAC 无损 · \(br)k" : "FLAC 无损"
             } else if br >= 300 {
-                qLabel = "HQ 320k"
+                qLabel = "\(typeStr) \(br)k"
             } else {
-                qLabel = "标准 \(br)k"
+                qLabel = "\(typeStr) \(brText)"
             }
             return ResolvedAudio(
                 url: audioURL,
@@ -2620,7 +2648,8 @@ actor MusicProviderHub {
         hash: String,
         cookie: String,
         allowRefresh: Bool = true,
-        preferredQuality: MusicAudioQuality = .hires
+        preferredQuality: MusicAudioQuality = .hires,
+        expectedDurationSec: Double = 0
     ) async -> ResolvedAudio? {
         let cleanHash = hash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let parsed = Self.parseKugouCookie(cookie)
@@ -2629,9 +2658,9 @@ actor MusicProviderHub {
         let ts = "\(Int(Date().timeIntervalSince1970))"
         let skey = Self.md5Hex("\(cleanHash)57ae12eb6890223e355ccfcb74edf70d1005\(mid)\(parsed.userid)")
         let specs: [(q: String, label: String)] = switch preferredQuality {
-        case .hires, .lossless: [("flac", "FLAC 无损"), ("320", "HQ 320k"), ("128", "标准 128k")]
-        case .exhigh: [("320", "HQ 320k"), ("128", "标准 128k")]
-        case .standard: [("128", "标准 128k")]
+        case .hires, .lossless: [("flac", "FLAC 无损"), ("320", "MP3 320k"), ("128", "MP3 128k")]
+        case .exhigh: [("320", "MP3 320k"), ("128", "MP3 128k")]
+        case .standard: [("128", "MP3 128k")]
         }
         for spec in specs {
             var qp: [String: String] = [
@@ -2656,18 +2685,37 @@ actor MusicProviderHub {
                   let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
             let urls = (root["url"] as? [String])?.filter { !$0.isEmpty } ?? []
             if let firstStr = urls.first, let streamURL = URL(string: Self.httpsURL(firstStr)) {
+                let rawBr = (root["bitRate"] as? Int) ?? (root["bitrate"] as? Int) ?? 0
+                let kbps = rawBr > 2000 ? rawBr / 1000 : rawBr
+                let ext = ((root["extName"] as? String) ?? (root["extname"] as? String) ?? (spec.q == "flac" ? "flac" : "mp3")).uppercased()
+                let timeLen = Double((root["timeLength"] as? Int) ?? (root["timelength"] as? Int) ?? 0)
+                let durSec = timeLen > 1000 ? timeLen / 1000.0 : timeLen
+                let isPreview = (root["is_free_part"] as? Int) == 1
+                    || (expectedDurationSec > 75 && durSec > 5 && durSec <= 65 && durSec < expectedDurationSec * 0.6)
+                var realLabel: String
+                if ext == "FLAC" || kbps >= 700 {
+                    realLabel = kbps > 0 ? "FLAC 无损 · \(kbps)k" : "FLAC 无损"
+                } else if kbps > 0 {
+                    realLabel = "\(ext) \(kbps)k"
+                } else {
+                    realLabel = spec.label
+                }
+                if isPreview {
+                    let sec = durSec > 5 ? Int(round(durSec)) : 60
+                    realLabel += " · \(sec)s试听"
+                }
                 return ResolvedAudio(
                     url: streamURL,
                     headers: [:],
-                    qualityLabel: spec.label,
-                    entitlement: .full,
+                    qualityLabel: realLabel,
+                    entitlement: isPreview ? .preview : .full,
                     actualSource: .kugou,
                     isCached: false
                 )
             }
             if allowRefresh, (root["errcode"] as? Int) == 20010 || (root["status"] as? Int) == 0 {
                 if let refreshed = await refreshKugouCookie(cookie) {
-                    return await resolveKugouStream(hash: cleanHash, cookie: refreshed, allowRefresh: false, preferredQuality: preferredQuality)
+                    return await resolveKugouStream(hash: cleanHash, cookie: refreshed, allowRefresh: false, preferredQuality: preferredQuality, expectedDurationSec: expectedDurationSec)
                 }
             }
         }
@@ -3268,11 +3316,11 @@ actor MusicProviderHub {
         guard !parsed.uin.isEmpty, !parsed.musickey.isEmpty, !songMid.isEmpty else { return nil }
         let specs: [(prefix: String, ext: String, label: String)] = switch preferredQuality {
         case .hires, .lossless:
-            [("F000", ".flac", "FLAC 无损"), ("M800", ".mp3", "HQ 320k"), ("M500", ".mp3", "标准 128k"), ("C400", ".m4a", "AAC 96k")]
+            [("F000", ".flac", "FLAC 无损"), ("M800", ".mp3", "MP3 320k"), ("M500", ".mp3", "MP3 128k"), ("C400", ".m4a", "AAC 96k")]
         case .exhigh:
-            [("M800", ".mp3", "HQ 320k"), ("M500", ".mp3", "标准 128k"), ("C400", ".m4a", "AAC 96k")]
+            [("M800", ".mp3", "MP3 320k"), ("M500", ".mp3", "MP3 128k"), ("C400", ".m4a", "AAC 96k")]
         case .standard:
-            [("M500", ".mp3", "标准 128k"), ("C400", ".m4a", "AAC 96k")]
+            [("M500", ".mp3", "MP3 128k"), ("C400", ".m4a", "AAC 96k")]
         }
         for spec in specs {
             let filename = "\(spec.prefix)\(songMid)\(songMid)\(spec.ext)"
@@ -3361,6 +3409,20 @@ actor MusicProviderHub {
         let cover = qishuiCoverURL(from: albumObj?["url_cover"] ?? trackDict["url_cover"])
         let rawDur = (trackDict["duration"] as? Double) ?? Double(trackDict["duration"] as? Int ?? 210_000)
         let durSec = rawDur > 1000 ? rawDur / 1000.0 : rawDur
+        let qBadge: String = {
+            if let brs = trackDict["bit_rates"] as? [[String: Any]], !brs.isEmpty {
+                if brs.contains(where: { (($0["quality"] as? String) ?? "").lowercased().contains("lossless") }) {
+                    return "FLAC 无损"
+                }
+                let maxBr = brs.compactMap { ($0["br"] as? Int) ?? Int($0["br"] as? Double ?? 0) }.max() ?? 0
+                let kbps = maxBr > 2000 ? maxBr / 1000 : maxBr
+                if kbps >= 290 { return "AAC 320k" }
+                if kbps >= 200 { return "AAC 256k" }
+                if kbps >= 100 { return "AAC 128k" }
+                if kbps > 0 { return "AAC \(kbps)k" }
+            }
+            return "AAC 256k"
+        }()
         return MusicTrack(
             id: "qishui:\(tid)",
             source: .qishui,
@@ -3370,7 +3432,7 @@ actor MusicProviderHub {
             album: albumName,
             coverURL: cover,
             durationSec: max(20, durSec),
-            qualityLabel: "汽水直连",
+            qualityLabel: qBadge,
             entitlement: .full,
             streamURL: nil,
             streamHeaders: nil,
@@ -3495,7 +3557,98 @@ actor MusicProviderHub {
         }
     }
 
-    private func fetchQishuiSEOTrack(trackId: String, cookie: String?) async -> (audioURL: String?, lyric: String?)? {
+    struct QishuiSEOResult {
+        let audioURL: String?
+        let qualityLabel: String
+        let isPreview: Bool
+        let streamDurationSec: Double
+        let fullDurationSec: Double
+        let lyric: String?
+    }
+
+    static func parseQishuiVideoModel(
+        _ vm: [String: Any],
+        previewVid: String?,
+        fullDurationSec: Double,
+        preferredQuality: MusicAudioQuality
+    ) -> (url: String, qualityLabel: String, isPreview: Bool, streamDurationSec: Double)? {
+        guard let vlist = vm["video_list"] as? [[String: Any]], !vlist.isEmpty else { return nil }
+        struct Candidate {
+            let url: String
+            let qualityKey: String
+            let codec: String
+            let vtype: String
+            let kbps: Int
+            let sampleRate: Int
+        }
+        var candidates: [Candidate] = []
+        for item in vlist {
+            let u = (item["main_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? (item["backup_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let u, !u.isEmpty else { continue }
+            let meta = item["video_meta"] as? [String: Any]
+            let qKey = ((meta?["quality"] as? String) ?? (item["quality"] as? String) ?? "").lowercased()
+            let codec = ((meta?["codec_type"] as? String) ?? "aac").uppercased()
+            let vtype = ((meta?["vtype"] as? String) ?? "m4a").uppercased()
+            let rawBr = (meta?["real_bitrate"] as? Int)
+                ?? (meta?["bitrate"] as? Int)
+                ?? Int(meta?["real_bitrate"] as? Double ?? meta?["bitrate"] as? Double ?? 0)
+            let kbps = rawBr > 2000 ? Int(round(Double(rawBr) / 1000.0)) : rawBr
+            let srStr = (meta?["audio_sample_rate"] as? String) ?? ""
+            let sr = Int(srStr) ?? (meta?["audio_sample_rate"] as? Int) ?? 44_100
+            candidates.append(Candidate(url: u, qualityKey: qKey, codec: codec, vtype: vtype, kbps: kbps, sampleRate: sr))
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        func pickBest(_ order: [String]) -> Candidate? {
+            for key in order {
+                if let hit = candidates.first(where: { $0.qualityKey == key }) { return hit }
+            }
+            return nil
+        }
+
+        let chosen: Candidate = {
+            switch preferredQuality {
+            case .hires, .lossless:
+                return pickBest(["spatial", "lossless", "highest", "higher", "medium"])
+                    ?? candidates.max(by: { $0.kbps < $1.kbps })!
+            case .exhigh:
+                return pickBest(["highest", "higher", "medium"])
+                    ?? candidates.max(by: { $0.kbps < $1.kbps })!
+            case .standard:
+                return pickBest(["higher", "medium", "highest"])
+                    ?? candidates.min(by: { $0.kbps < $1.kbps })!
+            }
+        }()
+
+        let vmVid = (vm["video_id"] as? String) ?? ""
+        let vmDur = (vm["video_duration"] as? Double) ?? Double(vm["video_duration"] as? Int ?? 0)
+        let isPreview = (!(previewVid ?? "").isEmpty && previewVid == vmVid)
+            || (fullDurationSec > 60 && vmDur > 1 && vmDur <= 65 && vmDur < fullDurationSec * 0.65)
+
+        let srLabel = chosen.sampleRate >= 48_000
+            ? (chosen.sampleRate % 1000 == 0 ? " · \(chosen.sampleRate / 1000)kHz" : String(format: " · %.1fkHz", Double(chosen.sampleRate) / 1000.0))
+            : ""
+        let baseLabel: String
+        if chosen.qualityKey.contains("lossless") || chosen.vtype == "FLAC" || chosen.codec == "FLAC" || chosen.kbps >= 700 {
+            baseLabel = chosen.kbps > 0 ? "FLAC 无损 · \(chosen.kbps)k\(srLabel)" : "FLAC 无损\(srLabel)"
+        } else {
+            let codecName = chosen.codec.isEmpty ? chosen.vtype : chosen.codec
+            let brText = chosen.kbps > 0 ? "\(chosen.kbps)k" : (chosen.qualityKey == "highest" ? "256k" : chosen.qualityKey == "higher" ? "128k" : "64k")
+            baseLabel = "\(codecName) \(brText)\(srLabel)"
+        }
+        let finalLabel = isPreview
+            ? "\(baseLabel) · \(max(15, Int(round(vmDur > 1 ? vmDur : 30))))s试听"
+            : baseLabel
+        return (chosen.url, finalLabel, isPreview, vmDur)
+    }
+
+    func fetchQishuiSEOTrack(
+        trackId: String,
+        cookie: String?,
+        preferredQuality: MusicAudioQuality = .hires,
+        expectedDurationSec: Double = 0
+    ) async -> QishuiSEOResult? {
         guard let url = URL(string: "https://beta-luna.douyin.com/luna/h5/seo_track?track_id=\(Self.urlValueEnc(trackId))&device_platform=web") else { return nil }
         var req = URLRequest(url: url)
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
@@ -3504,56 +3657,48 @@ actor MusicProviderHub {
               (resp as? HTTPURLResponse)?.statusCode == 200,
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
         let lyric = (root["lyric"] as? [String: Any])?["content"] as? String
-        var audioStr: String?
+        let trackObj = ((root["seo_track"] as? [String: Any])?["track"] as? [String: Any])
+            ?? (root["track"] as? [String: Any])
+        let rawFullDur = (trackObj?["duration"] as? Double) ?? Double(trackObj?["duration"] as? Int ?? 0)
+        let fullDur = rawFullDur > 1000 ? rawFullDur / 1000.0 : max(rawFullDur, expectedDurationSec)
+        let previewVid = ((trackObj?["preview"] as? [String: Any])?["vid"] as? String)
+            ?? ((trackObj?["audition_info"] as? [String: Any])?["vid"] as? String)
+
         if let vmStr = (root["track_player"] as? [String: Any])?["video_model"] as? String,
            let vm = (try? JSONSerialization.jsonObject(with: Data(vmStr.utf8))) as? [String: Any],
-           let vlist = vm["video_list"] as? [[String: Any]] {
-            for item in vlist {
-                let u = (item["main_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    ?? (item["backup_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let u, !u.isEmpty { audioStr = u; break }
-            }
+           let picked = Self.parseQishuiVideoModel(vm, previewVid: previewVid, fullDurationSec: fullDur, preferredQuality: preferredQuality) {
+            return QishuiSEOResult(
+                audioURL: picked.url,
+                qualityLabel: picked.qualityLabel,
+                isPreview: picked.isPreview,
+                streamDurationSec: picked.streamDurationSec,
+                fullDurationSec: fullDur,
+                lyric: lyric
+            )
         }
-        return (audioStr, lyric)
+        return QishuiSEOResult(audioURL: nil, qualityLabel: "AAC", isPreview: false, streamDurationSec: 0, fullDurationSec: fullDur, lyric: lyric)
     }
 
-    func resolveQishuiStream(trackId: String, cookie: String?) async -> ResolvedAudio? {
+    func resolveQishuiStream(
+        trackId: String,
+        cookie: String?,
+        preferredQuality: MusicAudioQuality = .hires,
+        expectedDurationSec: Double = 0
+    ) async -> ResolvedAudio? {
         guard !trackId.isEmpty else { return nil }
-        if let cookie, !cookie.isEmpty,
-           let mpURL = URL(string: "https://beta-luna.douyin.com/luna/media-player") {
-            var req = URLRequest(url: mpURL)
-            req.httpMethod = "POST"
-            req.httpBody = try? JSONSerialization.data(withJSONObject: [
-                "media_id": trackId, "media_type": "track", "enable_dash": false, "enable_refresh_api": false
-            ])
-            req.setValue("Luna/19.1.0 Android", forHTTPHeaderField: "User-Agent")
-            req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-            req.setValue(cookie, forHTTPHeaderField: "Cookie")
-            if let (data, resp) = try? await session.data(for: req),
-               (resp as? HTTPURLResponse)?.statusCode == 200,
-               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-               let playerInfo = root["url_player_info"] as? [String: Any],
-               let urlStr = (playerInfo["main_url"] as? String ?? playerInfo["url"] as? String),
-               !urlStr.isEmpty,
-               let streamURL = URL(string: Self.httpsURL(urlStr)) {
-                return ResolvedAudio(
-                    url: streamURL,
-                    headers: [:],
-                    qualityLabel: "汽水高音质",
-                    entitlement: .full,
-                    actualSource: .qishui,
-                    isCached: false
-                )
-            }
-        }
-        if let seo = await fetchQishuiSEOTrack(trackId: trackId, cookie: cookie),
+        if let seo = await fetchQishuiSEOTrack(
+            trackId: trackId,
+            cookie: cookie,
+            preferredQuality: preferredQuality,
+            expectedDurationSec: expectedDurationSec
+        ),
            let rawUrl = seo.audioURL, !rawUrl.isEmpty,
            let streamURL = URL(string: Self.httpsURL(rawUrl)) {
             return ResolvedAudio(
                 url: streamURL,
                 headers: [:],
-                qualityLabel: "汽水直连",
-                entitlement: .full,
+                qualityLabel: seo.qualityLabel,
+                entitlement: seo.isPreview ? .preview : .full,
                 actualSource: .qishui,
                 isCached: false
             )
@@ -4005,6 +4150,13 @@ actor MusicProviderHub {
             let hash = track.extraHash?.nilIfEmpty ?? track.sourceId
             let kg = await fetchKugouLyrics(hash: hash, title: track.title, artist: track.primaryArtistName, durationSec: track.durationSec)
             if !kg.isEmpty { return kg }
+        }
+
+        // 4.5) Enabled LX Music custom JS sources (when script declares `lyric` action)
+        let lxSources = await MainActor.run { LXMusicSourceStore.shared.enabledSources }
+        if !lxSources.isEmpty {
+            let lxLyrics = await LXMusicRuntime.resolveLyrics(for: track, sources: lxSources)
+            if !lxLyrics.isEmpty { return lxLyrics }
         }
 
         // 5) Public zero-auth LRCLIB fallback (ported from yimeng).

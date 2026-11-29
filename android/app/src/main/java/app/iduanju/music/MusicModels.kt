@@ -50,9 +50,71 @@ enum class MusicAudioQuality(
     LOSSLESS("lossless", "无损 FLAC", "FLAC", "CD 级无损 FLAC · 会员推荐"),
     HIRES("hires", "Hi-Res 母带", "Hi-Res", "最高解析度母带 · 优先 Hi-Res / FLAC");
 
+    fun platformLabel(source: MusicSourceKind): String = when (source) {
+        MusicSourceKind.NETEASE -> when (this) {
+            HIRES -> "Hi-Res 母带 (网易云)"
+            LOSSLESS -> "FLAC 无损 (网易云)"
+            EXHIGH -> "极高 320k (网易云)"
+            STANDARD -> "标准 128k (网易云)"
+        }
+        MusicSourceKind.QQ -> when (this) {
+            HIRES, LOSSLESS -> "SQ 无损 FLAC (F000)"
+            EXHIGH -> "HQ 320k MP3 (M800)"
+            STANDARD -> "标准 128k / AAC"
+        }
+        MusicSourceKind.KUGOU -> when (this) {
+            HIRES, LOSSLESS -> "FLAC 无损 (酷狗)"
+            EXHIGH -> "高品 320k MP3"
+            STANDARD -> "标准 128k MP3"
+        }
+        MusicSourceKind.QISHUI -> when (this) {
+            HIRES, LOSSLESS -> "优先无损 / 最高 AAC 256k"
+            EXHIGH -> "极高 AAC ~256k (highest)"
+            STANDARD -> "标准 AAC 128k / 64k"
+        }
+        MusicSourceKind.NAVIDROME, MusicSourceKind.EMBY, MusicSourceKind.FNOS -> "原始文件直通（不转码）"
+        MusicSourceKind.PLUGIN -> label
+        MusicSourceKind.ITUNES -> "AAC 256k（30 秒预览）"
+    }
+
+    fun platformDetail(source: MusicSourceKind): String = when (source) {
+        MusicSourceKind.NETEASE -> when (this) {
+            HIRES -> "24-bit / 96–192 kHz FLAC · 需黑胶 SVIP，否则自动降级"
+            LOSSLESS -> "16-bit / 44.1 kHz FLAC · 需黑胶 VIP"
+            EXHIGH -> "MP3 320 kbps · 免费曲目与会员通用"
+            STANDARD -> "MP3 128 kbps · 省流量快速起播"
+        }
+        MusicSourceKind.QQ -> when (this) {
+            HIRES, LOSSLESS -> "16-bit / 44.1 kHz FLAC · 需登录绿钻账号"
+            EXHIGH -> "MP3 320 kbps · 需登录 QQ 音乐"
+            STANDARD -> "MP3 128k / M4A 96k · 自动向下兼容"
+        }
+        MusicSourceKind.KUGOU -> when (this) {
+            HIRES, LOSSLESS -> "FLAC 16-bit 无损 · 需酷狗会员"
+            EXHIGH -> "MP3 320 kbps · 平衡听感与流量"
+            STANDARD -> "MP3 128 kbps · 省流量"
+        }
+        MusicSourceKind.QISHUI -> when (this) {
+            HIRES, LOSSLESS -> "汽水直连最高多为 AAC 256k M4A，仅曲目带无损流时输出 FLAC"
+            EXHIGH -> "M4A AAC ~256 kbps · 44.1 kHz（汽水最高直连档）"
+            STANDARD -> "M4A AAC 128k / 64k · 省流"
+        }
+        MusicSourceKind.NAVIDROME, MusicSourceKind.EMBY, MusicSourceKind.FNOS ->
+            "按个人曲库原始格式（FLAC / ALAC / WAV / MP3）直接解码"
+        MusicSourceKind.PLUGIN -> detail
+        MusicSourceKind.ITUNES -> "Apple 公共预览流（30 秒试听）"
+    }
+
     companion object {
         fun fromId(raw: String?): MusicAudioQuality =
             entries.firstOrNull { it.id == raw } ?: HIRES
+
+        fun supportedQualities(source: MusicSourceKind): List<MusicAudioQuality> = when (source) {
+            MusicSourceKind.NETEASE, MusicSourceKind.PLUGIN -> listOf(HIRES, LOSSLESS, EXHIGH, STANDARD)
+            MusicSourceKind.QQ, MusicSourceKind.KUGOU, MusicSourceKind.QISHUI -> listOf(LOSSLESS, EXHIGH, STANDARD)
+            MusicSourceKind.NAVIDROME, MusicSourceKind.EMBY, MusicSourceKind.FNOS -> listOf(HIRES)
+            MusicSourceKind.ITUNES -> listOf(EXHIGH)
+        }
     }
 }
 
@@ -166,7 +228,9 @@ data class MusicSignalPath(
     val sourceStage: String,
     val streamStage: String,
     val decodeStage: String,
+    val processingStage: String = "无处理 · 原始直通",
     val outputStage: String,
+    val deviceCapabilityNote: String = "",
     val isLossless: Boolean,
     val isCached: Boolean,
 )

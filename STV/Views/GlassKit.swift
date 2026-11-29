@@ -303,16 +303,23 @@ struct LiquidGlassButtonStyle: ButtonStyle {
     }
 }
 
-/// Ground of round icon buttons: glass when floating, a plain fill on a glass surface.
+/// Ground of round icon buttons: crisp Yimeng obsidian/paper ink surface (zero muddy iOS 26 grey fog).
 struct LiquidCircleGround: ViewModifier {
     var onGlass: Bool
     var onMedia = false
     var tone: LiquidGlassTone? = nil
     func body(content: Content) -> some View {
         if onGlass {
-            content.background(Circle().fill(STVTheme.glass))
+            content
+                .background(Circle().fill(STVTheme.glass))
+                .overlay(
+                    Circle().strokeBorder(
+                        STVTheme.hairline,
+                        style: StrokeStyle(lineWidth: 0.9, lineCap: .round, dash: [4.5, 3.5])
+                    )
+                )
         } else {
-            content.liquidGlass(Circle(), tone: tone ?? (onMedia ? .clear : .regular), interactive: true, onMedia: onMedia)
+            content.background(YMControlSurface(shape: Circle(), onMedia: onMedia, floating: true))
         }
     }
 }

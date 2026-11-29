@@ -46,6 +46,8 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DragHandle
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.VerticalAlignTop
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -295,7 +297,8 @@ fun HomeScreen(onOpenDetail: (String) -> Unit, onSearch: () -> Unit = {}, onPlay
             // header: compact single-row bar on Expanded tablets (72dp rail has top search), 2-row bar on compact/medium.
             if (!immersive) Column(Modifier.dsPinned(pinned, haze).padding(top = 6.dp)) {
                 val selectedPage = pager.currentPage.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
-                val channelBtnLabel = if (allManageable.size > 7 || allManageable.size > pages.size) "频道 · ${allManageable.size}" else "频道"
+                val hasCustomChannels = allManageable.size > 7 || allManageable.size > pages.size
+                val channelBtnLabel = if (hasCustomChannels) "频道 · ${allManageable.size}" else "频道"
                 if (metrics.useRail) {
                     Row(
                         Modifier.fillMaxWidth().padding(end = metrics.pagePadding),
@@ -307,34 +310,48 @@ fun HomeScreen(onOpenDetail: (String) -> Unit, onSearch: () -> Unit = {}, onPlay
                         Spacer(Modifier.width(10.dp))
                         Row(
                             Modifier.height(38.dp)
-                                .glassSurface(RoundedCornerShape(50), backdrop = homeBackdrop, shadowRadius = 0.dp, fallbackAlpha = if (c.dark) 0.62f else 0.82f)
+                                .ymControlSurface(CircleShape, floating = true)
                                 .testTag("home.filter").pressClick(label = "筛选与全部频道") { HomeChannelSheetOpen.value = true }
                                 .padding(horizontal = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(Icons.Filled.FilterList, null, tint = c.text, modifier = Modifier.size(15.dp))
+                            Icon(Icons.Filled.FilterList, null, tint = if (hasCustomChannels) c.accent else c.secondary, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(5.dp))
-                            Text(channelBtnLabel, color = c.text, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                            Text(channelBtnLabel, color = c.text, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                         }
                     }
                 } else {
                     Row(
-                        Modifier.padding(horizontal = metrics.pagePadding).fillMaxWidth().height(IntrinsicSize.Min)
-                            // same glass material as the dock / detail chrome (follows 我的 → 玻璃质感)
-                            .glassSurface(RoundedCornerShape(50), backdrop = homeBackdrop, shadowRadius = 0.dp, fallbackAlpha = if (c.dark) 0.60f else 0.80f)
-                            .heightIn(min = 46.dp),
+                        Modifier.padding(horizontal = metrics.pagePadding).fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Row(Modifier.weight(1f).fillMaxHeight().testTag("home.search").pressClick(0.98f, label = "搜索", onClick = onSearch).padding(start = 16.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.Search, null, tint = c.secondary, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(10.dp))
-                            Text("搜索你想看的作品", color = c.secondary, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Row(
+                            Modifier
+                                .weight(1f)
+                                .height(42.dp)
+                                .ymControlSurface(CircleShape, floating = true)
+                                .testTag("home.search")
+                                .pressClick(0.98f, label = "搜索", onClick = onSearch)
+                                .padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Filled.Search, null, tint = c.secondary, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("搜索你想看的作品", color = c.secondary, fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        Row(Modifier.fillMaxHeight().testTag("home.filter").pressClick(label = "筛选与全部频道") { HomeChannelSheetOpen.value = true }.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.FilterList, null, tint = c.text, modifier = Modifier.size(16.dp))
+                        Row(
+                            Modifier
+                                .height(42.dp)
+                                .ymControlSurface(CircleShape, floating = true)
+                                .testTag("home.filter")
+                                .pressClick(label = "筛选与全部频道") { HomeChannelSheetOpen.value = true }
+                                .padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Filled.FilterList, null, tint = if (hasCustomChannels) c.accent else c.secondary, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(5.dp))
-                            Text(channelBtnLabel, color = c.text, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                            Text(channelBtnLabel, color = c.text, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                         }
                     }
                     Spacer(Modifier.height(10.dp))
@@ -555,10 +572,27 @@ private fun ChannelSheet(
                         }
                     }
 
+                    DisposableEffect(Unit) { onDispose { draggingKey = null; dragOffsetY = 0f } }
+                    fun moveBy(itemKey: String, delta: Int) {
+                        val filt = latestFiltered
+                        val curFiltIdx = filt.indexOfFirst { it.key == itemKey }
+                        val targetFiltIdx = curFiltIdx + delta
+                        if (curFiltIdx < 0 || targetFiltIdx !in filt.indices) return
+                        val full = latestVisible
+                        val fromFull = full.indexOfFirst { it.key == itemKey }
+                        val toFull = full.indexOfFirst { it.key == filt[targetFiltIdx].key }
+                        if (fromFull >= 0 && toFull >= 0) {
+                            val next = full.toMutableList()
+                            val tmp = next[fromFull]; next[fromFull] = next[toFull]; next[toFull] = tmp
+                            settings.updateHomeOrder(next.map { it.key })
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                    }
+
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("首页已显示（${filteredVisible.size}）", color = c.secondary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                            Text("长按或拖 ≡ 排序", color = c.tertiary, fontSize = 11.5.sp)
+                            Text("点 ↑↓ 调序，或拖右侧 ≡", color = c.tertiary, fontSize = 11.5.sp)
                         }
                         Column(Modifier.fillMaxWidth().dsCard(16.dp)) {
                             filteredVisible.forEachIndexed { idx, item ->
@@ -582,29 +616,67 @@ private fun ChannelSheet(
                                                     .background(c.card)
                                                     .border(1.2.dp, c.accent.copy(alpha = 0.8f), RoundedCornerShape(14.dp))
                                                 else Modifier
-                                            )
-                                            .pointerInput(item.key) {
-                                                detectDragGesturesAfterLongPress(
-                                                    onDragStart = {
-                                                        draggingKey = item.key
-                                                        dragOffsetY = 0f
-                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    },
-                                                    onDrag = { change, dragAmount ->
-                                                        change.consume()
-                                                        onDragDelta(item.key, dragAmount.y)
-                                                    },
-                                                    onDragEnd = { draggingKey = null; dragOffsetY = 0f },
-                                                    onDragCancel = { draggingKey = null; dragOffsetY = 0f },
-                                                )
-                                            },
+                                            ),
                                     ) {
                                         Row(
                                             Modifier.fillMaxSize().padding(horizontal = 10.dp),
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(2.dp),
                                         ) {
-                                            // Instant drag handle (touch-drag immediately with zero wait)
+                                            Text(
+                                                "${idx + 1}",
+                                                color = if (idx == 0) c.accent else c.tertiary,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.width(22.dp),
+                                                textAlign = TextAlign.Center,
+                                            )
+                                            Text(
+                                                item.label,
+                                                color = c.text,
+                                                fontSize = 14.5.sp,
+                                                fontWeight = if (isDragging) FontWeight.SemiBold else FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+                                            )
+                                            if (item.kind.isImported) DSTag(item.kind.label)
+                                            PlainIconButton(
+                                                Icons.Rounded.KeyboardArrowUp,
+                                                "上移 ${item.label}",
+                                                tint = if (idx > 0) c.secondary else c.tertiary.copy(alpha = 0.3f),
+                                                iconSize = 18.dp,
+                                            ) { if (idx > 0) moveBy(item.key, -1) }
+                                            PlainIconButton(
+                                                Icons.Rounded.KeyboardArrowDown,
+                                                "下移 ${item.label}",
+                                                tint = if (idx < filteredVisible.lastIndex) c.secondary else c.tertiary.copy(alpha = 0.3f),
+                                                iconSize = 18.dp,
+                                            ) { if (idx < filteredVisible.lastIndex) moveBy(item.key, 1) }
+                                            PlainIconButton(
+                                                Icons.Rounded.VerticalAlignTop,
+                                                "置顶 ${item.label}",
+                                                tint = if (fullIdx > 0) c.secondary else c.tertiary.copy(alpha = 0.3f),
+                                                iconSize = 17.dp,
+                                            ) {
+                                                if (fullIdx > 0) {
+                                                    val next = visibleItems.toMutableList()
+                                                    val picked = next.removeAt(fullIdx)
+                                                    next.add(0, picked)
+                                                    settings.updateHomeOrder(next.map { it.key })
+                                                }
+                                            }
+                                            if (item.canHideFromHome) {
+                                                PlainIconButton(
+                                                    Icons.Rounded.VisibilityOff,
+                                                    "从首页收起 ${item.label}",
+                                                    tint = c.secondary,
+                                                    iconSize = 16.dp,
+                                                ) {
+                                                    settings.setHomeHidden(item.key, true)
+                                                }
+                                            }
+                                            // Dedicated trailing drag grip (isolated so row body always scrolls smoothly)
                                             Box(
                                                 Modifier
                                                     .size(30.dp, 48.dp)
@@ -632,50 +704,9 @@ private fun ChannelSheet(
                                                     modifier = Modifier.size(18.dp),
                                                 )
                                             }
-                                            Text(
-                                                "${idx + 1}",
-                                                color = if (idx == 0) c.accent else c.tertiary,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                modifier = Modifier.width(20.dp),
-                                                textAlign = TextAlign.Center,
-                                            )
-                                            Text(
-                                                item.label,
-                                                color = c.text,
-                                                fontSize = 14.5.sp,
-                                                fontWeight = if (isDragging) FontWeight.SemiBold else FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                            if (item.kind.isImported) DSTag(item.kind.label)
-                                            PlainIconButton(
-                                                Icons.Rounded.VerticalAlignTop,
-                                                "置顶 ${item.label}",
-                                                tint = if (fullIdx > 0) c.secondary else c.tertiary.copy(alpha = 0.3f),
-                                                iconSize = 18.dp,
-                                            ) {
-                                                if (fullIdx > 0) {
-                                                    val next = visibleItems.toMutableList()
-                                                    val picked = next.removeAt(fullIdx)
-                                                    next.add(0, picked)
-                                                    settings.updateHomeOrder(next.map { it.key })
-                                                }
-                                            }
-                                            if (item.canHideFromHome) {
-                                                PlainIconButton(
-                                                    Icons.Rounded.VisibilityOff,
-                                                    "从首页收起 ${item.label}",
-                                                    tint = c.secondary,
-                                                    iconSize = 17.dp,
-                                                ) {
-                                                    settings.setHomeHidden(item.key, true)
-                                                }
-                                            }
                                         }
                                         if (!isDragging && idx < filteredVisible.lastIndex) {
-                                            Hairline(Modifier.align(Alignment.BottomCenter).padding(start = 44.dp))
+                                            Hairline(Modifier.align(Alignment.BottomCenter).padding(start = 34.dp))
                                         }
                                     }
                                 }

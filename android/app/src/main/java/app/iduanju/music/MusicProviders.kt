@@ -1174,25 +1174,35 @@ object MusicProviderHub {
             )
         }
 
-        // Direct native resolve for NetEase, logged-in QQ/Kugou, and Qishui
-        if (track.source == MusicSourceKind.NETEASE) {
-            resolveNetEaseStream(track.sourceTrackId, cookies[MusicSourceKind.NETEASE], preferredQuality)?.let { return@withContext it }
-        }
-        if (track.source == MusicSourceKind.QQ) {
-            cookies[MusicSourceKind.QQ]?.takeIf { it.isNotBlank() }?.let { ck ->
-                resolveQQStream(track.sourceTrackId, ck, preferredQuality = preferredQuality)?.let { return@withContext it }
-            }
-        }
-        if (track.source == MusicSourceKind.KUGOU) {
-            cookies[MusicSourceKind.KUGOU]?.takeIf { it.isNotBlank() }?.let { ck ->
-                resolveKugouStream(track.sourceTrackId, ck, preferredQuality = preferredQuality)?.let { return@withContext it }
-            }
-        }
-        if (track.source == MusicSourceKind.QISHUI) {
-            resolveQishuiStream(track.sourceTrackId, cookies[MusicSourceKind.QISHUI])?.let { return@withContext it }
+        // LX Music custom JS sources (priority mode or automatic full-track upgrade when native fails/previews)
+        val (lxSources, preferLX) = runCatching { app.iduanju.IdjApp.instance.lxMusicStore.snapshotForResolver() }
+            .getOrDefault(emptyList<LXMusicSourceConfig>() to false)
+        if (preferLX && lxSources.isNotEmpty()) {
+            LXMusicRuntime.resolveAudio(track, preferredQuality, lxSources)?.let { return@withContext it }
         }
 
-        if (!autoFallback) return@withContext null
+        // Direct native resolve for NetEase, logged-in QQ/Kugou, and Qishui
+        val nativeResult: ResolvedAudio? = when (track.source) {
+            MusicSourceKind.NETEASE -> resolveNetEaseStream(track.sourceTrackId, cookies[MusicSourceKind.NETEASE], preferredQuality)
+            MusicSourceKind.QQ -> cookies[MusicSourceKind.QQ]?.takeIf { it.isNotBlank() }?.let { ck ->
+                resolveQQStream(track.sourceTrackId, ck, preferredQuality = preferredQuality)
+            }
+            MusicSourceKind.KUGOU -> cookies[MusicSourceKind.KUGOU]?.takeIf { it.isNotBlank() }?.let { ck ->
+                resolveKugouStream(track.sourceTrackId, ck, preferredQuality = preferredQuality, expectedDurationSec = track.duration)
+            }
+            MusicSourceKind.QISHUI -> resolveQishuiStream(track.sourceTrackId, cookies[MusicSourceKind.QISHUI], preferredQuality, track.duration)
+            else -> null
+        }
+        if (nativeResult != null && nativeResult.entitlement == MusicEntitlement.FULL) {
+            return@withContext nativeResult
+        }
+
+        // Upgrade preview-only or unavailable native results via enabled LX Music custom sources
+        if (!preferLX && lxSources.isNotEmpty()) {
+            LXMusicRuntime.resolveAudio(track, preferredQuality, lxSources)?.let { return@withContext it }
+        }
+
+        if (!autoFallback) return@withContext nativeResult
 
         // 1. Personal NAS match (always full lossless if user owns it)
         bestMatch(track, nasTracks)?.let { match ->
@@ -1213,9 +1223,13 @@ object MusicProviderHub {
             val hits = runCatching { searchNetEase("${track.title} ${track.artist}", cookies[MusicSourceKind.NETEASE]) }.getOrDefault(emptyList())
             val match = bestMatch(track, hits)
             if (match != null) {
-                resolveNetEaseStream(match.sourceTrackId, cookies[MusicSourceKind.NETEASE], preferredQuality)?.let { return@withContext it }
+                resolveNetEaseStream(match.sourceTrackId, cookies[MusicSourceKind.NETEASE], preferredQuality)?.let { r ->
+                    if (r.entitlement == MusicEntitlement.FULL || nativeResult == null) return@withContext r
+                }
             }
         }
+
+        if (nativeResult != null) return@withContext nativeResult
 
         // 3. Reliable iTunes AAC preview fallback so user always gets audible playback
         val itHits = runCatching { searchITunes("${track.title} ${track.artist}") }.getOrDefault(emptyList())
@@ -1225,7 +1239,7 @@ object MusicProviderHub {
                 url = itMatch.streamURL,
                 headers = emptyMap(),
                 actualSource = MusicSourceKind.ITUNES,
-                qualityLabel = "AAC 256k · 试听",
+                qualityLabel = "AAC 256k · 30s试听",
                 entitlement = MusicEntitlement.PREVIEW,
                 isCached = false,
             )
@@ -1312,16 +1326,22 @@ object MusicProviderHub {
         val firstEapi = eapiRes?.optJSONArray("data")?.optJSONObject(0)
         val eapiUrl = secureHttps(firstEapi?.optString("url").orEmpty())
         if (eapiUrl.isNotBlank() && firstEapi != null) {
-            val br = firstEapi.optInt("br", 0)
+            val br = (firstEapi.optInt("br", 0) / 1000).coerceAtLeast(0)
             val actualLevel = firstEapi.optString("level", level).lowercase(Locale.ROOT)
             val typeStr = firstEapi.optString("type", "mp3").uppercase(Locale.ROOT)
-            val isTrial = firstEapi.optJSONObject("freeTrialInfo") != null
+            val trialObj = firstEapi.optJSONObject("freeTrialInfo")
+            val isTrial = trialObj != null
+            val trialSec = if (trialObj != null) {
+                val diff = kotlin.math.round(trialObj.optDouble("end", 30.0) - trialObj.optDouble("start", 0.0)).toInt()
+                if (diff in 5..90) diff else 30
+            } else 30
+            val brText = if (br > 0) "${br}k" else "128k"
             val q = when {
-                isTrial -> "30秒试听 · ${br / 1000}k"
-                actualLevel == "hires" || actualLevel == "jymaster" || br >= 1_200_000 -> "Hi-Res 母带"
-                actualLevel == "lossless" || typeStr == "FLAC" || br >= 700_000 -> "FLAC 无损"
-                br >= 300_000 -> "HQ 320k"
-                else -> "标准 ${if (br > 0) br / 1000 else 128}k"
+                isTrial -> "$typeStr $brText · ${trialSec}s试听"
+                actualLevel == "hires" || actualLevel == "jymaster" || br >= 1200 -> if (br > 0) "Hi-Res FLAC · ${br}k" else "Hi-Res 母带"
+                actualLevel == "lossless" || typeStr == "FLAC" || br >= 700 -> if (br > 0) "FLAC 无损 · ${br}k" else "FLAC 无损"
+                br >= 300 -> "$typeStr ${br}k"
+                else -> "$typeStr $brText"
             }
             return ResolvedAudio(
                 url = eapiUrl,
@@ -2168,6 +2188,7 @@ object MusicProviderHub {
         cookie: String,
         allowRefresh: Boolean = true,
         preferredQuality: MusicAudioQuality = MusicAudioQuality.HIRES,
+        expectedDurationSec: Double = 0.0,
     ): ResolvedAudio? {
         val cleanHash = hash.trim().lowercase(Locale.ROOT)
         val (token, userid, _, dfid) = parseKugouCookie(cookie)
@@ -2175,9 +2196,9 @@ object MusicProviderHub {
         val ts = (System.currentTimeMillis() / 1000L).toString()
         val skey = md5Hex("${cleanHash}57ae12eb6890223e355ccfcb74edf70d1005${stableDeviceId}$userid")
         val specs = when (preferredQuality) {
-            MusicAudioQuality.HIRES, MusicAudioQuality.LOSSLESS -> listOf("flac" to "FLAC 无损", "320" to "HQ 320k", "128" to "标准 128k")
-            MusicAudioQuality.EXHIGH -> listOf("320" to "HQ 320k", "128" to "标准 128k")
-            MusicAudioQuality.STANDARD -> listOf("128" to "标准 128k")
+            MusicAudioQuality.HIRES, MusicAudioQuality.LOSSLESS -> listOf("flac" to "FLAC 无损", "320" to "MP3 320k", "128" to "MP3 128k")
+            MusicAudioQuality.EXHIGH -> listOf("320" to "MP3 320k", "128" to "MP3 128k")
+            MusicAudioQuality.STANDARD -> listOf("128" to "MP3 128k")
         }
         for ((q, label) in specs) {
             val qp = linkedMapOf(
@@ -2204,19 +2225,32 @@ object MusicProviderHub {
             if (arr != null && arr.length() > 0) {
                 val u = arr.optString(0).trim()
                 if (u.isNotEmpty()) {
+                    val rawBr = json.optInt("bitRate", json.optInt("bitrate", 0))
+                    val kbps = if (rawBr > 2000) rawBr / 1000 else rawBr
+                    val ext = json.optString("extName", json.optString("extname", if (q == "flac") "flac" else "mp3")).uppercase(Locale.ROOT)
+                    val rawTime = json.optDouble("timeLength", json.optDouble("timelength", 0.0))
+                    val durSec = if (rawTime > 1000.0) rawTime / 1000.0 else rawTime
+                    val isPreview = json.optInt("is_free_part", 0) == 1 ||
+                        (expectedDurationSec > 75.0 && durSec > 5.0 && durSec <= 65.0 && durSec < expectedDurationSec * 0.6)
+                    val baseLabel = when {
+                        ext == "FLAC" || kbps >= 700 -> if (kbps > 0) "FLAC 无损 · ${kbps}k" else "FLAC 无损"
+                        kbps > 0 -> "$ext ${kbps}k"
+                        else -> label
+                    }
+                    val realLabel = if (isPreview) "$baseLabel · ${if (durSec > 5) kotlin.math.round(durSec).toInt() else 60}s试听" else baseLabel
                     return ResolvedAudio(
                         url = secureHttps(u),
                         headers = emptyMap(),
                         actualSource = MusicSourceKind.KUGOU,
-                        qualityLabel = label,
-                        entitlement = MusicEntitlement.FULL,
+                        qualityLabel = realLabel,
+                        entitlement = if (isPreview) MusicEntitlement.PREVIEW else MusicEntitlement.FULL,
                         isCached = false,
                     )
                 }
             }
             if (allowRefresh && (json.optInt("errcode") == 20010 || json.optInt("status") == 0)) {
                 val refreshed = refreshKugouCookie(cookie)
-                if (refreshed != null) return resolveKugouStream(cleanHash, refreshed, allowRefresh = false, preferredQuality = preferredQuality)
+                if (refreshed != null) return resolveKugouStream(cleanHash, refreshed, allowRefresh = false, preferredQuality = preferredQuality, expectedDurationSec = expectedDurationSec)
             }
         }
         return null
@@ -2769,17 +2803,17 @@ object MusicProviderHub {
         val specs = when (preferredQuality) {
             MusicAudioQuality.HIRES, MusicAudioQuality.LOSSLESS -> listOf(
                 Triple("F000", ".flac", "FLAC 无损"),
-                Triple("M800", ".mp3", "HQ 320k"),
-                Triple("M500", ".mp3", "标准 128k"),
+                Triple("M800", ".mp3", "MP3 320k"),
+                Triple("M500", ".mp3", "MP3 128k"),
                 Triple("C400", ".m4a", "AAC 96k"),
             )
             MusicAudioQuality.EXHIGH -> listOf(
-                Triple("M800", ".mp3", "HQ 320k"),
-                Triple("M500", ".mp3", "标准 128k"),
+                Triple("M800", ".mp3", "MP3 320k"),
+                Triple("M500", ".mp3", "MP3 128k"),
                 Triple("C400", ".m4a", "AAC 96k"),
             )
             MusicAudioQuality.STANDARD -> listOf(
-                Triple("M500", ".mp3", "标准 128k"),
+                Triple("M500", ".mp3", "MP3 128k"),
                 Triple("C400", ".m4a", "AAC 96k"),
             )
         }
@@ -2881,6 +2915,28 @@ object MusicProviderHub {
         val cover = qishuiCoverUrl(alb?.opt("url_cover") ?: tr.opt("url_cover"))
         val rawDur = tr.optDouble("duration", 210_000.0)
         val durSec = if (rawDur > 1000.0) rawDur / 1000.0 else rawDur
+        val brArr = tr.optJSONArray("bit_rates")
+        val qBadge = run {
+            var hasLossless = false
+            var maxBr = 0
+            if (brArr != null) {
+                for (i in 0 until brArr.length()) {
+                    val b = brArr.optJSONObject(i) ?: continue
+                    if (b.optString("quality").lowercase(Locale.ROOT).contains("lossless")) hasLossless = true
+                    val v = b.optInt("br", 0)
+                    if (v > maxBr) maxBr = v
+                }
+            }
+            val kbps = if (maxBr > 2000) maxBr / 1000 else maxBr
+            when {
+                hasLossless -> "FLAC 无损"
+                kbps >= 290 -> "AAC 320k"
+                kbps >= 200 -> "AAC 256k"
+                kbps >= 100 -> "AAC 128k"
+                kbps > 0 -> "AAC ${kbps}k"
+                else -> "AAC 256k"
+            }
+        }
         return MusicTrack(
             id = "qishui:$tid",
             title = title,
@@ -2890,7 +2946,7 @@ object MusicProviderHub {
             duration = durSec.coerceAtLeast(20.0),
             sourceId = MusicSourceKind.QISHUI.id,
             sourceTrackId = tid,
-            qualityLabel = "汽水直连",
+            qualityLabel = qBadge,
             entitlementName = MusicEntitlement.FULL.name,
         )
     }
@@ -2996,7 +3052,20 @@ object MusicProviderHub {
         }
     }
 
-    private fun fetchQishuiSEOTrack(trackId: String, cookie: String?): Pair<String?, String?>? {
+    private data class QishuiSEOResult(
+        val audioUrl: String?,
+        val qualityLabel: String,
+        val isPreview: Boolean,
+        val streamDurationSec: Double,
+        val lyric: String?,
+    )
+
+    private fun fetchQishuiSEOTrack(
+        trackId: String,
+        cookie: String?,
+        preferredQuality: MusicAudioQuality = MusicAudioQuality.HIRES,
+        expectedDurationSec: Double = 0.0,
+    ): QishuiSEOResult? {
         val hdrs = buildMap {
             put("User-Agent", DESKTOP_UA)
             if (!cookie.isNullOrBlank()) put("Cookie", cookie)
@@ -3004,54 +3073,84 @@ object MusicProviderHub {
         val json = getJson("https://beta-luna.douyin.com/luna/h5/seo_track?track_id=${enc(trackId)}&device_platform=web", hdrs)
             ?: return null
         val lyric = json.optJSONObject("lyric")?.optString("content")?.takeIf { it.isNotBlank() }
-        var audioUrl: String? = null
+        val trackObj = json.optJSONObject("seo_track")?.optJSONObject("track") ?: json.optJSONObject("track")
+        val rawFullDur = trackObj?.optDouble("duration", 0.0) ?: 0.0
+        val fullDur = if (rawFullDur > 1000.0) rawFullDur / 1000.0 else maxOf(rawFullDur, expectedDurationSec)
+        val previewVid = trackObj?.optJSONObject("preview")?.optString("vid")?.takeIf { it.isNotBlank() }
+            ?: trackObj?.optJSONObject("audition_info")?.optString("vid")?.takeIf { it.isNotBlank() }
+            ?: ""
+
         val vmStr = json.optJSONObject("track_player")?.optString("video_model").orEmpty()
         if (vmStr.isNotBlank()) {
-            val vlist = runCatching { JSONObject(vmStr).optJSONArray("video_list") }.getOrNull()
-            if (vlist != null) {
-                for (i in 0 until vlist.length()) {
-                    val item = vlist.optJSONObject(i) ?: continue
-                    val u = item.optString("main_url").trim().ifBlank { item.optString("backup_url").trim() }
-                    if (u.isNotEmpty()) { audioUrl = u; break }
+            val vm = runCatching { JSONObject(vmStr) }.getOrNull()
+            val vlist = vm?.optJSONArray("video_list")
+            if (vm != null && vlist != null && vlist.length() > 0) {
+                data class Cand(val url: String, val qKey: String, val codec: String, val vtype: String, val kbps: Int, val sr: Int)
+                val cands = buildList {
+                    for (i in 0 until vlist.length()) {
+                        val item = vlist.optJSONObject(i) ?: continue
+                        val u = item.optString("main_url").trim().ifBlank { item.optString("backup_url").trim() }
+                        if (u.isEmpty()) continue
+                        val meta = item.optJSONObject("video_meta")
+                        val qKey = meta?.optString("quality").orEmpty().ifBlank { item.optString("quality") }.lowercase(Locale.ROOT)
+                        val codec = meta?.optString("codec_type", "aac").orEmpty().uppercase(Locale.ROOT)
+                        val vtype = meta?.optString("vtype", "m4a").orEmpty().uppercase(Locale.ROOT)
+                        val rawBr = meta?.optInt("real_bitrate", meta.optInt("bitrate", 0)) ?: 0
+                        val kbps = if (rawBr > 2000) kotlin.math.round(rawBr / 1000.0).toInt() else rawBr
+                        val sr = meta?.optString("audio_sample_rate")?.toIntOrNull() ?: meta?.optInt("audio_sample_rate", 44100) ?: 44100
+                        add(Cand(u, qKey, codec, vtype, kbps, sr))
+                    }
+                }
+                if (cands.isNotEmpty()) {
+                    fun pick(order: List<String>) = order.firstNotNullOfOrNull { k -> cands.firstOrNull { it.qKey == k } }
+                    val chosen = when (preferredQuality) {
+                        MusicAudioQuality.HIRES, MusicAudioQuality.LOSSLESS ->
+                            pick(listOf("spatial", "lossless", "highest", "higher", "medium")) ?: cands.maxBy { it.kbps }
+                        MusicAudioQuality.EXHIGH ->
+                            pick(listOf("highest", "higher", "medium")) ?: cands.maxBy { it.kbps }
+                        MusicAudioQuality.STANDARD ->
+                            pick(listOf("higher", "medium", "highest")) ?: cands.minBy { it.kbps }
+                    }
+                    val vmVid = vm.optString("video_id")
+                    val vmDur = vm.optDouble("video_duration", 0.0)
+                    val isPreview = (previewVid.isNotEmpty() && previewVid == vmVid) ||
+                        (fullDur > 60.0 && vmDur > 1.0 && vmDur <= 65.0 && vmDur < fullDur * 0.65)
+                    val srText = if (chosen.sr >= 48000) {
+                        if (chosen.sr % 1000 == 0) " · ${chosen.sr / 1000}kHz" else String.format(Locale.US, " · %.1fkHz", chosen.sr / 1000.0)
+                    } else ""
+                    val base = if (chosen.qKey.contains("lossless") || chosen.vtype == "FLAC" || chosen.codec == "FLAC" || chosen.kbps >= 700) {
+                        if (chosen.kbps > 0) "FLAC 无损 · ${chosen.kbps}k$srText" else "FLAC 无损$srText"
+                    } else {
+                        val cName = chosen.codec.ifBlank { chosen.vtype }
+                        val brText = if (chosen.kbps > 0) "${chosen.kbps}k" else when (chosen.qKey) {
+                            "highest" -> "256k"; "higher" -> "128k"; else -> "64k"
+                        }
+                        "$cName $brText$srText"
+                    }
+                    val finalLabel = if (isPreview) "$base · ${kotlin.math.round(if (vmDur > 1) vmDur else 30.0).toInt().coerceAtLeast(15)}s试听" else base
+                    return QishuiSEOResult(chosen.url, finalLabel, isPreview, vmDur, lyric)
                 }
             }
         }
-        return audioUrl to lyric
+        return QishuiSEOResult(null, "AAC", false, 0.0, lyric)
     }
 
-    private fun resolveQishuiStream(trackId: String, cookie: String?): ResolvedAudio? {
+    private fun resolveQishuiStream(
+        trackId: String,
+        cookie: String?,
+        preferredQuality: MusicAudioQuality = MusicAudioQuality.HIRES,
+        expectedDurationSec: Double = 0.0,
+    ): ResolvedAudio? {
         if (trackId.isBlank()) return null
-        if (!cookie.isNullOrBlank()) {
-            val mp = postJson(
-                "https://beta-luna.douyin.com/luna/media-player",
-                JSONObject().apply {
-                    put("media_id", trackId); put("media_type", "track")
-                    put("enable_dash", false); put("enable_refresh_api", false)
-                }.toString(),
-                mapOf("User-Agent" to "Luna/19.1.0 Android", "Cookie" to cookie),
-            )
-            val info = mp?.optJSONObject("url_player_info")
-            val u = info?.optString("main_url").orEmpty().ifBlank { info?.optString("url").orEmpty() }
-            if (u.isNotBlank()) {
-                return ResolvedAudio(
-                    url = secureHttps(u),
-                    headers = emptyMap(),
-                    actualSource = MusicSourceKind.QISHUI,
-                    qualityLabel = "汽水高音质",
-                    entitlement = MusicEntitlement.FULL,
-                    isCached = false,
-                )
-            }
-        }
-        val seo = fetchQishuiSEOTrack(trackId, cookie)
-        val u = seo?.first
+        val seo = fetchQishuiSEOTrack(trackId, cookie, preferredQuality, expectedDurationSec)
+        val u = seo?.audioUrl
         if (!u.isNullOrBlank()) {
             return ResolvedAudio(
                 url = secureHttps(u),
                 headers = emptyMap(),
                 actualSource = MusicSourceKind.QISHUI,
-                qualityLabel = "汽水直连",
-                entitlement = MusicEntitlement.FULL,
+                qualityLabel = seo.qualityLabel,
+                entitlement = if (seo.isPreview) MusicEntitlement.PREVIEW else MusicEntitlement.FULL,
                 isCached = false,
             )
         }
@@ -3382,7 +3481,7 @@ object MusicProviderHub {
         cookies: Map<MusicSourceKind, String>,
     ): List<MusicLyricLine> = withContext(Dispatchers.IO) {
         if (track.source == MusicSourceKind.QISHUI) {
-            val lrc = fetchQishuiSEOTrack(track.sourceTrackId, cookies[MusicSourceKind.QISHUI])?.second
+            val lrc = fetchQishuiSEOTrack(track.sourceTrackId, cookies[MusicSourceKind.QISHUI])?.lyric
             if (!lrc.isNullOrBlank()) {
                 val parsed = MusicLyricsParser.parse(lrc)
                 if (parsed.isNotEmpty()) return@withContext parsed
@@ -3399,6 +3498,11 @@ object MusicProviderHub {
         if (track.source == MusicSourceKind.KUGOU) {
             val kg = fetchKugouLyrics(track.sourceTrackId, track.title, track.primaryArtistName, track.duration)
             if (kg.isNotEmpty()) return@withContext kg
+        }
+        val lxSources = runCatching { app.iduanju.IdjApp.instance.lxMusicStore.snapshotForResolver().first }.getOrDefault(emptyList())
+        if (lxSources.isNotEmpty()) {
+            val lxLyrics = LXMusicRuntime.resolveLyrics(track, lxSources)
+            if (lxLyrics.isNotEmpty()) return@withContext lxLyrics
         }
         if (lrclibEnabled) {
             val lrc = fetchLRCLib(track.title, track.artist)

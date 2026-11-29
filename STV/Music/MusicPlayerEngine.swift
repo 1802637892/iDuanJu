@@ -499,7 +499,29 @@ final class MusicPlayerEngine: ObservableObject {
                 case .readyToPlay:
                     self.isLoading = false
                     let d = observed.duration.seconds
-                    if d.isFinite && d > 1 { self.duration = d }
+                    if d.isFinite && d > 1 {
+                        self.duration = d
+                        // Universal preview guard: if actual decoded stream is ~15-65s on a full-length song, mark accurately as preview.
+                        if track.durationSec > 75 && d >= 10 && d <= 65 && d < track.durationSec * 0.55 && self.activeEntitlement != .preview {
+                            self.activeEntitlement = .preview
+                            let secInt = Int(round(d))
+                            if !self.activeQualityLabel.contains("试听") {
+                                self.activeQualityLabel = "\(self.activeQualityLabel) · \(secInt)s试听"
+                            }
+                            if var cur = self.currentTrack, cur.id == track.id {
+                                cur.entitlement = .preview
+                                cur.qualityLabel = self.activeQualityLabel
+                                self.currentTrack = cur
+                            }
+                            self.statusMessage = "当前音频仅返回 \(secInt) 秒试听片段，可点「换源」或登录账号听完整版"
+                        }
+                    }
+                    if MusicFXStore.shared.settings.on {
+                        Task { @MainActor in
+                            _ = await MusicFXTap.apply(on: true, item: observed, qualityLabel: self.activeQualityLabel)
+                            self.refreshSignalPathOutput()
+                        }
+                    }
                     if !didInitialSeek && resumeSec > 1.0 {
                         didInitialSeek = true
                         let target = min(resumeSec, max(self.duration - 1, 0))
@@ -535,7 +557,9 @@ final class MusicPlayerEngine: ObservableObject {
             }
         }
 
-        let outputName = AVAudioSession.sharedInstance().currentRoute.outputs.first?.portName ?? "本机扬声器"
+        MusicAudioRoute.shared.refresh()
+        let route = MusicAudioRoute.shared
+        let fx = MusicFXStore.shared.settings
         let isLossless = resolved.qualityLabel.localizedCaseInsensitiveContains("FLAC")
             || resolved.qualityLabel.localizedCaseInsensitiveContains("ALAC")
             || resolved.qualityLabel.localizedCaseInsensitiveContains("Hi-Res")
@@ -546,19 +570,49 @@ final class MusicPlayerEngine: ObservableObject {
             sourceStage: "\(resolved.actualSource.fullName) · 客户端直解",
             streamStage: resolved.isCached ? "本机 LRU 离线缓存" : "直连 CDN / NAS 原流（零中转）",
             decodeStage: "AVPlayer 本机硬解 · \(resolved.qualityLabel)",
-            outputStage: outputName,
-            isLossless: isLossless,
+            processingStage: fx.on ? "均衡器已开启（\(fx.preset) · 12 段实时 DSP · 非直通）" : "无处理 · 原始直通",
+            outputStage: route.formattedOutputStage,
+            deviceCapabilityNote: route.capabilityNote,
+            isLossless: isLossless && !route.isBluetooth,
             isCached: resolved.isCached
         )
 
         if resolved.actualSource != track.source {
             statusMessage = "已自动换源至 \(resolved.actualSource.label)（\(resolved.qualityLabel)）"
         } else if resolved.entitlement == .preview {
-            statusMessage = "当前歌曲仅返回试听片段，可点「换源」切其他平台"
+            statusMessage = "当前歌曲仅返回试听片段，可点「换源」切其他平台或登录账号"
         }
 
         updateLockScreenInfo()
         fetchArtworkForLockScreen(urlString: track.coverURL)
+    }
+
+    /// Live attach/detach of Yimeng 12-biquad MTAudioProcessingTap on the current AVPlayerItem (zero restart).
+    func applyEffectsState() {
+        let on = MusicFXStore.shared.settings.on
+        let item = player.currentItem
+        let q = activeQualityLabel
+        Task { @MainActor in
+            _ = await MusicFXTap.apply(on: on, item: item, qualityLabel: q)
+            refreshSignalPathOutput()
+        }
+    }
+
+    func refreshSignalPathOutput() {
+        guard var sp = signalPath else { return }
+        let route = MusicAudioRoute.shared
+        let fx = MusicFXStore.shared.settings
+        sp.processingStage = fx.on ? "均衡器已开启（\(fx.preset) · 12 段实时 DSP · 非直通）" : "无处理 · 原始直通"
+        sp.outputStage = route.formattedOutputStage
+        sp.deviceCapabilityNote = route.capabilityNote
+        let rawLossless = activeQualityLabel.localizedCaseInsensitiveContains("FLAC")
+            || activeQualityLabel.localizedCaseInsensitiveContains("ALAC")
+            || activeQualityLabel.localizedCaseInsensitiveContains("Hi-Res")
+            || activeQualityLabel.contains("母带")
+            || activeQualityLabel.contains("无损")
+            || activeQualityLabel.contains("SQ")
+        sp.isLossless = rawLossless && !route.isBluetooth && !fx.on
+        signalPath = sp
     }
 
     private func handleItemFailure(for track: MusicTrack, failedURL: URL, error: Error?) {

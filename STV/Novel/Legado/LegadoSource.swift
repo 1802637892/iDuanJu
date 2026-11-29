@@ -244,11 +244,23 @@ final class LegadoSourceStore: ObservableObject {
     @discardableResult
     func add(_ list: [LegadoSource]) -> (added: Int, updated: Int, unsupported: Int) {
         var added = 0, updated = 0, unsupported = 0
+        var indexByURL: [String: Int] = Dictionary(minimumCapacity: sources.count)
+        for (idx, existing) in sources.enumerated() {
+            indexByURL[existing.bookSourceUrl] = idx
+        }
+        var next = sources
         for s in list {
             if !s.supported { unsupported += 1 }
-            if let i = sources.firstIndex(where: { $0.bookSourceUrl == s.bookSourceUrl }) { sources[i] = s; updated += 1 }
-            else { sources.append(s); added += 1 }
+            if let i = indexByURL[s.bookSourceUrl] {
+                next[i] = s
+                updated += 1
+            } else {
+                indexByURL[s.bookSourceUrl] = next.count
+                next.append(s)
+                added += 1
+            }
         }
+        sources = next
         save()
         return (added, updated, unsupported)
     }
@@ -280,8 +292,31 @@ final class LegadoSourceStore: ObservableObject {
         save()
     }
 
+    /// Atomic O(N) batch enable/disable with a single disk write (handles 3,000+ sources without stalling UI).
+    func setEnabledBatch(_ ids: Set<String>, _ on: Bool) {
+        guard !ids.isEmpty else { return }
+        var changed = false
+        var next = sources
+        for i in next.indices where ids.contains(next[i].id) {
+            if next[i].enabled != on {
+                next[i].enabled = on
+                changed = true
+            }
+        }
+        guard changed else { return }
+        sources = next
+        save()
+    }
+
     func remove(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
         sources.removeAll { ids.contains($0.id) }
+        save()
+    }
+
+    func removeAll() {
+        guard !sources.isEmpty else { return }
+        sources = []
         save()
     }
 
@@ -290,7 +325,13 @@ final class LegadoSourceStore: ObservableObject {
     }
 
     private func save() {
-        try? FileManager.default.createDirectory(at: Self.file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? JSONEncoder().encode(sources).write(to: Self.file)
+        let snapshot = sources
+        let target = Self.file
+        DispatchQueue.global(qos: .utility).async {
+            try? FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: target, options: .atomic)
+            }
+        }
     }
 }

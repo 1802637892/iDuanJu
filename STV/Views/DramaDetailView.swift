@@ -269,27 +269,25 @@ struct DramaDetailView: View {
     // MARK: - Nav + Sticky Play Bar
 
     private var navBar: some View {
-        LiquidGlassGroup(spacing: 12) {
-            ZStack {
-                Text(title).dsFont(17, .semibold, relativeTo: .headline).foregroundStyle(STVTheme.text).lineLimit(1)
-                    .padding(.horizontal, 68)
-                    .opacity(pinned ? 1 : 0).offset(y: pinned ? 0 : 6)
-                    .accessibilityHidden(!pinned)
-                HStack(spacing: 0) {
-                    DSBackButton(tone: overArt ? .overlay : .glass) { dismiss() }
-                    Spacer(minLength: 0)
-                    ShareLink(item: shareText) {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 16.5, weight: .semibold))
-                            .foregroundStyle(overArt ? .white : STVTheme.text)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Circle())
-                    }
-                    .liquidGlass(Circle(), tone: overArt ? .clear : .regular, interactive: true, onMedia: overArt)
-                    .buttonStyle(GlassPress())
-                    .accessibilityLabel("分享")
-                    .accessibilityIdentifier("detail.share")
+        ZStack {
+            Text(title).dsFont(17, .semibold, relativeTo: .headline).foregroundStyle(STVTheme.text).lineLimit(1)
+                .padding(.horizontal, 64)
+                .opacity(pinned ? 1 : 0).offset(y: pinned ? 0 : 6)
+                .accessibilityHidden(!pinned)
+            HStack(spacing: 0) {
+                DSBackButton(tone: overArt ? .overlay : .glass) { dismiss() }
+                Spacer(minLength: 0)
+                ShareLink(item: shareText) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(overArt ? .white : STVTheme.text)
+                        .frame(width: 40, height: 40)
+                        .background(YMControlSurface(shape: Circle(), onMedia: overArt, floating: true))
+                        .contentShape(Circle().inset(by: -2))
                 }
+                .buttonStyle(GlassPress())
+                .accessibilityLabel("分享")
+                .accessibilityIdentifier("detail.share")
             }
         }
         .frame(height: 44)
@@ -306,16 +304,14 @@ struct DramaDetailView: View {
         return "《\(title)》 · \(series.source.label)\(page)"
     }
 
-    /// Sticky glass actions: play capsule + coral heart once the inline action row scrolls off-screen.
+    /// Sticky actions: play capsule + coral heart once the inline action row scrolls off-screen.
     private var playBar: some View {
         ZStack(alignment: .bottom) {
             if let d = detail, !d.episodes.isEmpty, actionsOut {
-                LiquidGlassGroup(spacing: 12) {
-                    HStack(spacing: 10) {
-                        DetailPlayButton(series: series, multi: episodes(d).count > 1, height: 50, expand: !barCompact, floating: true, id: "detail.playbar")
-                        DetailHeart(series: series, size: 50, id: "detail.bar.favorite")
-                        if barCompact { Spacer(minLength: 0) }
-                    }
+                HStack(spacing: 10) {
+                    DetailPlayButton(series: series, multi: episodes(d).count > 1, height: 50, expand: !barCompact, floating: true, id: "detail.playbar")
+                    DetailHeart(series: series, size: 50, floating: true, id: "detail.bar.favorite")
+                    if barCompact { Spacer(minLength: 0) }
                 }
                 .padding(.horizontal, 20).padding(.bottom, 4)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -1044,7 +1040,8 @@ private struct DetailPlayButton: View {
 
     private var title: String {
         guard let r = resume else { return "立即播放" }
-        return series.source.isLongVideo && !multi ? "继续 " + Fmt.clock(Int(r.seconds)) : "继续第 \(r.episodeNumber) 集"
+        let safeEp = (series.episodeCount > 0 && r.episodeNumber > series.episodeCount) ? (r.episodeIndex + 1) : r.episodeNumber
+        return series.source.isLongVideo && !multi ? "继续 " + Fmt.clock(Int(r.seconds)) : "继续第 \(safeEp) 集"
     }
 
     private var subLabel: String? {
@@ -1079,8 +1076,8 @@ private struct DetailPlayButton: View {
                 if frac > 0.02 {
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
-                            Color(red: 0.157, green: 0.427, blue: 0.937).opacity(0.20)
-                            Color(red: 0.157, green: 0.427, blue: 0.937)
+                            STVTheme.accent.opacity(0.24)
+                            STVTheme.accent
                                 .frame(width: geo.size.width * min(1, max(0.06, frac)))
                         }
                     }
@@ -1103,6 +1100,7 @@ private struct DetailPlayButton: View {
 private struct DetailHeart: View {
     let series: HGSeries
     var size: CGFloat = 50
+    var floating: Bool = false
     var id = "detail.favorite"
     @ObservedObject private var library = LibraryStore.shared
 
@@ -1120,9 +1118,14 @@ private struct DetailHeart: View {
                 .background {
                     if on {
                         Circle().fill(STVTheme.favoriteSoft)
-                            .overlay(Circle().strokeBorder(STVTheme.favoriteLine, lineWidth: 1))
+                            .overlay(
+                                Circle().strokeBorder(
+                                    STVTheme.favoriteLine,
+                                    style: StrokeStyle(lineWidth: 1.1, lineCap: .round, dash: [5.5, 3.8])
+                                )
+                            )
                     } else {
-                        Circle().fill(Color.clear).liquidGlass(Circle(), interactive: true)
+                        YMControlSurface(shape: Circle(), floating: floating)
                     }
                 }
                 .contentShape(Circle())

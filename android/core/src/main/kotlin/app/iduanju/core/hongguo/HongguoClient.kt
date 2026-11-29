@@ -537,18 +537,19 @@ class HongguoClient(
                     val n = J.int(m.opt("chapter_index"))
                     eps.add(HGEpisode(if (n > 0) n else i + 1, vid, 0, J.str(m.opt("title"))))
                 }
-                if (eps.isEmpty() && webD == null) {
+                val normEps = normalizeSeasonEpisodes(eps)
+                if (normEps.isEmpty() && webD == null) {
                     webD = try { HGDetailExtras.webDetail(seriesId) } catch (_: Exception) { null }
                 }
                 val title = J.firstNonEmpty(J.str(info.opt("book_name")), J.str(info.opt("original_book_name")), webD?.title.orEmpty())
                 val cover = J.firstNonEmpty(J.str(info.opt("thumb_url")), webD?.cover.orEmpty())
-                val total = maxOf(J.int(info.opt("serial_count")), eps.size, webD?.totalEps ?: 0)
-                if (eps.isNotEmpty() || title.isNotEmpty()) {
+                val total = maxOf(J.int(info.opt("serial_count")), normEps.size, webD?.totalEps ?: 0)
+                if (normEps.isNotEmpty() || title.isNotEmpty()) {
                     val related = HGDetailExtras.loadRelatedSeries(seriesId, title, cover, total, JSONObject(), landed)
                     return HGDetailExtras.enrich(HGSeriesDetail(
                         seriesId = seriesId, title = title, cover = cover, desc = J.str(info.opt("abstract")),
                         author = J.str(info.opt("author")), actors = names(info.opt("roles"), info.opt("role")),
-                        onlineTime = J.unix(info.opt("create_time")), totalEps = total, episodes = eps, relatedSeries = related,
+                        onlineTime = J.unix(info.opt("create_time")), totalEps = total, episodes = normEps, relatedSeries = related,
                     ), webD)
                 }
             }
@@ -573,17 +574,56 @@ class HongguoClient(
             val em = J.dict(e); val vid = J.str(em.opt("vid")); if (vid.isEmpty()) continue
             eps.add(HGEpisode(J.int(em.opt("vid_index")), vid, J.int(em.opt("duration")), J.str(em.opt("title"))))
         }
+        val normEps = normalizeSeasonEpisodes(eps)
         var actors = celebrities(vd)
         if (actors.isEmpty()) actors = names(info.opt("roles"), info.opt("role"))
         val title = J.str(vd.opt("series_title")); val cover = J.str(vd.opt("series_cover")); val total = J.int(vd.opt("episode_cnt"))
-        val related = HGDetailExtras.loadRelatedSeries(seriesId, title, cover, maxOf(total, eps.size), vd, landed)
+        val related = HGDetailExtras.loadRelatedSeries(seriesId, title, cover, maxOf(total, normEps.size), vd, landed)
         return HGDetailExtras.enrich(HGSeriesDetail(
             seriesId = seriesId, title = title, cover = cover,
             desc = J.firstNonEmpty(J.str(vd.opt("series_intro")), J.str(info.opt("abstract"))),
             author = J.firstNonEmpty(J.str(info.opt("author")), J.str(info.opt("source"))),
             actors = actors, onlineTime = J.unix(info.opt("create_time")),
-            totalEps = total, episodes = eps, relatedSeries = related,
+            totalEps = total, episodes = normEps, relatedSeries = related,
         ), webD)
+    }
+
+    /**
+     * Normalizes per-season episode indices to 1..size so multi-season Hongguo dramas whose upstream
+     * `vid_index` / `chapter_index` / `title` continue cumulatively from prior seasons (e.g. S3 starting at 161)
+     * display accurate within-season numbers while preserving genuine plot titles.
+     */
+    internal fun normalizeSeasonEpisodes(raw: List<HGEpisode>): List<HGEpisode> {
+        if (raw.isEmpty()) return raw
+        val ordered = if (raw.all { it.ep > 0 } && raw.map { it.ep }.toSet().size == raw.size) {
+            raw.sortedBy { it.ep }
+        } else raw
+        val count = ordered.size
+        val pureNumericRe = Regex("""^第?\s*0*(\d{1,5})\s*[集话話回期章]?$""")
+        val prefixNumericRe = Regex("""^第\s*0*(\d{1,5})\s*集(?:\s*[·:\-\s]\s*(.+))?$""")
+        return ordered.mapIndexed { idx, e ->
+            val localEp = idx + 1
+            val trimmed = e.title.trim()
+            val cleanTitle = when {
+                trimmed.isEmpty() -> "第${localEp}集"
+                else -> {
+                    val pure = pureNumericRe.matchEntire(trimmed)
+                    val pref = if (pure == null) prefixNumericRe.matchEntire(trimmed) else null
+                    when {
+                        pure != null && pure.groupValues[1].toIntOrNull() != localEp -> "第${localEp}集"
+                        pref != null -> {
+                            val parsed = pref.groupValues[1].toIntOrNull() ?: localEp
+                            if (parsed > count && parsed != localEp) {
+                                val sub = pref.groupValues.getOrNull(2)?.trim().orEmpty()
+                                if (sub.isEmpty()) "第${localEp}集" else "第${localEp}集 · $sub"
+                            } else e.title
+                        }
+                        else -> e.title
+                    }
+                }
+            }
+            e.copy(ep = localEp, title = cleanTitle)
+        }
     }
 
     private fun isDirOk(j: JSONObject): Boolean {

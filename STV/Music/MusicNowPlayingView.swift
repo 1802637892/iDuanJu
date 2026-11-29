@@ -149,11 +149,14 @@ struct MusicNowPlayingView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var player = MusicPlayerEngine.shared
     @ObservedObject private var store = MusicStore.shared
+    @ObservedObject private var fxStore = MusicFXStore.shared
+    @ObservedObject private var audioRoute = MusicAudioRoute.shared
 
     @State private var showLyrics = false
     @State private var showTranslation = true
     @State private var showRomaji = false
     @State private var showSignalSheet = false
+    @State private var showEffectsSheet = false
     @State private var showAlternativesSheet = false
     @State private var showQueueSheet = false
     @State private var showSleepSheet = false
@@ -192,6 +195,9 @@ struct MusicNowPlayingView: View {
         }
         .sheet(isPresented: $showSignalSheet) {
             signalPathSheet
+        }
+        .sheet(isPresented: $showEffectsSheet) {
+            MusicEffectsSheet()
         }
         .sheet(isPresented: $showAlternativesSheet) {
             alternativesSheet
@@ -361,13 +367,17 @@ struct MusicNowPlayingView: View {
                 .padding(.horizontal, 24)
                 .padding(.bottom, 14)
 
-            // Action Row (歌词 / 音质 / 换源 / 定时 / 队列)
+            // Action Row (歌词 / 均衡器 / 换源 / 定时 / 队列)
             HStack(spacing: 0) {
                 actionBtn(icon: "quote.bubble", label: "歌词", active: showLyrics) {
                     showLyrics.toggle()
                 }
-                actionBtn(icon: "waveform", label: store.settings.preferredQuality.shortBadge, active: player.signalPath?.isLossless == true) {
-                    showSignalSheet = true
+                actionBtn(
+                    icon: "slider.vertical.3",
+                    label: fxStore.settings.on ? fxStore.settings.preset : "均衡器",
+                    active: fxStore.settings.on
+                ) {
+                    showEffectsSheet = true
                 }
                 actionBtn(icon: "arrow.triangle.2.circlepath", label: "换源", active: false) {
                     openAlternatives(for: track)
@@ -422,10 +432,18 @@ struct MusicNowPlayingView: View {
             HStack(spacing: 40) {
                 VStack(spacing: 20) {
                     YMVinylTurntable(coverURL: track.coverURL, isPlaying: player.isPlaying, seed: track.seed)
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         Button { showSignalSheet = true } label: {
                             let qLabel = player.activeQualityLabel.isEmpty ? track.qualityLabel : player.activeQualityLabel
                             YMQualityBadge(label: "\(qLabel) ▾", lossless: player.signalPath?.isLossless == true)
+                        }.buttonStyle(.plain)
+                        Button { showEffectsSheet = true } label: {
+                            Text(fxStore.settings.on ? "均衡器 · \(fxStore.settings.preset)" : "均衡器")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(fxStore.settings.on ? YMTheme.lime : .white.opacity(0.85))
+                                .padding(.horizontal, 12)
+                                .frame(height: 24)
+                                .overlay(Capsule().stroke((fxStore.settings.on ? YMTheme.lime : .white).opacity(0.65), lineWidth: 1))
                         }.buttonStyle(.plain)
                         Button { openAlternatives(for: track) } label: {
                             Text("跨源换源")
@@ -643,15 +661,48 @@ struct MusicNowPlayingView: View {
     }
 
     private var signalPathSheet: some View {
-        DSSheet("音质切换与信号链路", subtitle: "点击档位实时无感切换 · 零服务端直连") {
+        let activeSource = player.currentTrack?.source ?? .netease
+        let tiers = MusicAudioQuality.supportedQualities(for: activeSource)
+        return DSSheet("音质切换与信号链路", subtitle: "\(activeSource.fullName) · \(audioRoute.shortDeviceBadge)") {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("首选播放音质")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(.secondary)
+                    // Live hardware output device card
+                    HStack(spacing: 10) {
+                        Image(systemName: audioRoute.symbolName)
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(audioRoute.isWiredOrDAC ? YMTheme.lime : .white.opacity(0.82))
+                            .frame(width: 28)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("当前输出设备：\(audioRoute.portName)")
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundStyle(.primary)
+                            Text(audioRoute.capabilityNote)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        MusicRoutePickerButton(tint: .white)
+                            .frame(width: 28, height: 28)
+                    }
+                    .padding(12)
+                    .ymCard(radius: 14)
+
+                    HStack {
+                        Text("\(activeSource.fullName) 可选音质档位")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if !player.activeQualityLabel.isEmpty {
+                            Text("实播：\(player.activeQualityLabel)")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(YMTheme.lime)
+                        }
+                    }
                     VStack(spacing: 8) {
-                        ForEach(MusicAudioQuality.allCases) { q in
+                        ForEach(tiers) { q in
                             let selected = store.settings.preferredQuality == q
+                                || (tiers.count == 1)
+                                || (q == .lossless && store.settings.preferredQuality == .hires && !tiers.contains(.hires))
                             Button {
                                 player.switchQuality(to: q)
                                 showSignalSheet = false
@@ -659,7 +710,7 @@ struct MusicNowPlayingView: View {
                                 HStack(spacing: 12) {
                                     VStack(alignment: .leading, spacing: 2) {
                                         HStack(spacing: 6) {
-                                            Text(q.label)
+                                            Text(q.platformLabel(for: activeSource))
                                                 .font(.system(size: 14.5, weight: .bold))
                                                 .foregroundStyle(selected ? YMTheme.lime : .primary)
                                             if q == .hires || q == .lossless {
@@ -670,8 +721,16 @@ struct MusicNowPlayingView: View {
                                                     .padding(.vertical, 1.5)
                                                     .background(Capsule().fill(YMTheme.lime))
                                             }
+                                            if audioRoute.isBluetooth && (q == .hires || q == .lossless) {
+                                                Text("蓝牙重采样")
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                                    .foregroundStyle(.orange)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1.5)
+                                                    .background(Capsule().fill(Color.orange.opacity(0.16)))
+                                            }
                                         }
-                                        Text(q.detail)
+                                        Text(q.platformDetail(for: activeSource))
                                             .font(.system(size: 11.5))
                                             .foregroundStyle(.secondary)
                                     }
@@ -697,12 +756,23 @@ struct MusicNowPlayingView: View {
                         signalRow("01 音源解析", sp.sourceStage, accent: true)
                         signalRow("02 流媒体传输", sp.streamStage, accent: sp.isCached)
                         signalRow("03 本机解码", sp.decodeStage, accent: sp.isLossless)
-                        signalRow("04 声学输出", sp.outputStage, accent: false)
+                        Button {
+                            showSignalSheet = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { showEffectsSheet = true }
+                        } label: {
+                            signalRow("04 音效处理", sp.processingStage, accent: fxStore.settings.on)
+                        }
+                        .buttonStyle(.plain)
+                        signalRow("05 声学输出", sp.outputStage, accent: audioRoute.isWiredOrDAC)
                     } else {
                         Text("等待音频流初始化…").foregroundStyle(.secondary)
                     }
                 }
                 .padding(20)
+            }
+            .onAppear {
+                audioRoute.refresh()
+                player.refreshSignalPathOutput()
             }
         }
     }

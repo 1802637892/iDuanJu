@@ -115,6 +115,9 @@ class MusicPlayerController(
     var immersiveHolders by mutableStateOf<Set<String>>(emptySet())
         private set
 
+    val fxStore: MusicFXStore = MusicFXStore(appCtx) { refreshSignalPathOutput() }
+    val audioRoute: MusicAudioRouteMonitor = MusicAudioRouteMonitor(appCtx) { refreshSignalPathOutput() }
+
     val hasActiveSession: Boolean get() = currentTrack != null && !miniBarDismissed
     val shouldShowGlobalMiniBar: Boolean get() = hasActiveSession && !showFullPlayer && immersiveHolders.isEmpty()
     val changing: Boolean get() = isLoading || activeLoadJob?.isActive == true
@@ -168,7 +171,23 @@ class MusicPlayerController(
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
-        val p = ExoPlayer.Builder(appCtx, DecoderCaps.renderers(appCtx))
+        val eqProcessor = MusicFXAudioProcessor()
+        val renderersFactory = object : androidx.media3.exoplayer.DefaultRenderersFactory(appCtx) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): androidx.media3.exoplayer.audio.AudioSink {
+                return androidx.media3.exoplayer.audio.DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .setAudioProcessors(arrayOf(eqProcessor))
+                    .build()
+            }
+        }.setEnableDecoderFallback(true)
+            .setExtensionRendererMode(androidx.media3.exoplayer.DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+
+        val p = ExoPlayer.Builder(appCtx, renderersFactory)
             .setAudioAttributes(attrs, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -186,7 +205,20 @@ class MusicPlayerController(
                 if (playbackState == Player.STATE_READY) {
                     isLoading = false
                     val durMs = p.duration
-                    if (durMs > 1000L) duration = durMs / 1000.0
+                    if (durMs > 1000L) {
+                        val d = durMs / 1000.0
+                        duration = d
+                        val cur = currentTrack
+                        if (cur != null && cur.duration > 75.0 && d in 10.0..65.0 && d < cur.duration * 0.55 && activeEntitlement != MusicEntitlement.PREVIEW) {
+                            activeEntitlement = MusicEntitlement.PREVIEW
+                            val secInt = kotlin.math.round(d).toInt()
+                            if (!activeQualityLabel.contains("试听")) {
+                                activeQualityLabel = "$activeQualityLabel · ${secInt}s试听"
+                            }
+                            currentTrack = cur.copy(qualityLabel = activeQualityLabel, entitlementName = MusicEntitlement.PREVIEW.name)
+                            statusMessage = "当前音频仅返回 ${secInt} 秒试听片段，可点「换源」或登录账号听完整版"
+                        }
+                    }
                 } else if (playbackState == Player.STATE_ENDED) {
                     handleTrackEnded()
                 }
@@ -599,7 +631,10 @@ class MusicPlayerController(
         isLoading = false
         isPlaying = autoPlay
 
-        val isLossless = resolved.qualityLabel.contains("FLAC", true) ||
+        audioRoute.refresh()
+        val route = audioRoute.info
+        val fx = fxStore.settings
+        val rawLossless = resolved.qualityLabel.contains("FLAC", true) ||
             resolved.qualityLabel.contains("ALAC", true) ||
             resolved.qualityLabel.contains("Hi-Res", true) ||
             resolved.qualityLabel.contains("母带") ||
@@ -609,16 +644,36 @@ class MusicPlayerController(
             sourceStage = "${resolved.actualSource.fullName} · 客户端直解",
             streamStage = if (resolved.isCached) "本机 LRU 离线缓存" else "直连 CDN / NAS 原流（零中转）",
             decodeStage = "Media3 FFmpeg / 硬解 · ${resolved.qualityLabel}",
-            outputStage = "Android 音频通道",
-            isLossless = isLossless,
+            processingStage = if (fx.on) "均衡器已开启（${fx.preset} · 12 段实时 DSP · 非直通）" else "无处理 · 原始直通",
+            outputStage = route.formattedOutputStage,
+            deviceCapabilityNote = route.capabilityNote,
+            isLossless = rawLossless && !route.isBluetooth && !fx.on,
             isCached = resolved.isCached,
         )
         if (resolved.actualSource != track.source) {
             statusMessage = "已自动换源至 ${resolved.actualSource.label}（${resolved.qualityLabel}）"
         } else if (resolved.entitlement == MusicEntitlement.PREVIEW) {
-            statusMessage = "当前歌曲仅返回试听片段，可点「换源」切其他平台"
+            statusMessage = "当前歌曲仅返回试听片段，可点「换源」切其他平台或登录账号"
         }
         runCatching { appCtx.startService(Intent(appCtx, MusicPlaybackService::class.java)) }
+    }
+
+    fun refreshSignalPathOutput() {
+        val sp = signalPath ?: return
+        val route = audioRoute.info
+        val fx = fxStore.settings
+        val rawLossless = activeQualityLabel.contains("FLAC", true) ||
+            activeQualityLabel.contains("ALAC", true) ||
+            activeQualityLabel.contains("Hi-Res", true) ||
+            activeQualityLabel.contains("母带") ||
+            activeQualityLabel.contains("无损") ||
+            activeQualityLabel.contains("SQ", true)
+        signalPath = sp.copy(
+            processingStage = if (fx.on) "均衡器已开启（${fx.preset} · 12 段实时 DSP · 非直通）" else "无处理 · 原始直通",
+            outputStage = route.formattedOutputStage,
+            deviceCapabilityNote = route.capabilityNote,
+            isLossless = rawLossless && !route.isBluetooth && !fx.on,
+        )
     }
 
     private fun maybePreResolveNext(sec: Double) {

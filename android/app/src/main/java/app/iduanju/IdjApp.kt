@@ -32,6 +32,8 @@ class IdjApp : Application(), coil.ImageLoaderFactory {
         private set
     lateinit var musicStore: app.iduanju.music.MusicStore
         private set
+    lateinit var lxMusicStore: app.iduanju.music.LXMusicSourceStore
+        private set
     lateinit var musicPlayer: app.iduanju.music.MusicPlayerController
         private set
 
@@ -69,6 +71,7 @@ class IdjApp : Application(), coil.ImageLoaderFactory {
         webdav = app.iduanju.data.WebDAVSync(this)
         app.iduanju.music.AppAudioArbiter.init(this)
         musicStore = app.iduanju.music.MusicStore(this)
+        lxMusicStore = app.iduanju.music.LXMusicSourceStore(this)
         musicPlayer = app.iduanju.music.MusicPlayerController(this, musicStore)
         app.iduanju.core.novel.LegadoWebView.backstage = app.iduanju.novel.AndroidBackstageWebView(this)
         app.iduanju.core.novel.LegadoCookies.bridge = object : app.iduanju.core.novel.LegadoCookies.PlatformBridge {

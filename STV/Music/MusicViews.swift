@@ -80,7 +80,7 @@ struct MusicHomeView: View {
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(YMTheme.fg(scheme))
                                 .frame(width: 38, height: 38)
-                                .liquidGlassCapsule(interactive: true)
+                                .background(YMControlSurface(shape: Circle(), floating: true))
                         }
                         .buttonStyle(GlassPress())
                         Text("音乐")
@@ -365,6 +365,12 @@ struct MusicHomeView: View {
                 .padding(.horizontal, 14)
                 .frame(height: 44)
                 .background(Capsule().fill(YMTheme.fill(scheme)))
+                .overlay(
+                    Capsule().strokeBorder(
+                        YMTheme.dashBorder(scheme),
+                        style: StrokeStyle(lineWidth: 1.0, lineCap: .round, dash: [5.5, 3.8])
+                    )
+                )
 
                 if !searchResults.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
@@ -598,118 +604,173 @@ struct MusicHomeView: View {
     }
 
     private func heroCarousel(_ tracks: [MusicTrack]) -> some View {
-        let h: CGFloat = layout.useRail ? 228 : 184
+        let h: CGFloat = layout.useRail ? 216 : 168
+        let corner: CGFloat = layout.useRail ? 24 : 22
         let safeIdx = min(max(0, heroIndex), max(0, tracks.count - 1))
-        return VStack(spacing: 8) {
-            TabView(selection: Binding(
-                get: { safeIdx },
-                set: { heroIndex = $0 }
-            )) {
-                ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
-                    heroCard(track, queue: dailyTracks.isEmpty ? tracks : dailyTracks)
-                        .tag(idx)
-                }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .frame(height: h)
+        let currentCover = tracks.indices.contains(safeIdx) ? tracks[safeIdx].coverURL : ""
 
-            if tracks.count > 1 {
-                HStack(spacing: 6) {
-                    ForEach(0..<tracks.count, id: \.self) { i in
-                        Capsule()
-                            .fill(i == safeIdx ? YMTheme.accent(scheme) : YMTheme.secondary(scheme).opacity(0.32))
-                            .frame(width: i == safeIdx ? 18 : 6, height: 5)
-                            .animation(.easeOut(duration: 0.18), value: safeIdx)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .center)
+        return TabView(selection: Binding(
+            get: { safeIdx },
+            set: { heroIndex = $0 }
+        )) {
+            ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, track in
+                heroCard(track, queue: dailyTracks.isEmpty ? tracks : dailyTracks)
+                    .tag(idx)
             }
         }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+        .frame(height: h)
+        .background {
+            ZStack {
+                Color(red: 0.075, green: 0.078, blue: 0.095)
+                if !currentCover.isEmpty {
+                    YMCoverImage(url: currentCover, corner: 0)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .scaleEffect(1.24)
+                        .blur(radius: 30, opaque: true)
+                        .opacity(0.76)
+                        .animation(.easeInOut(duration: 0.35), value: currentCover)
+                }
+                LinearGradient(
+                    stops: [
+                        .init(color: .black.opacity(0.28), location: 0),
+                        .init(color: .black.opacity(0.56), location: 0.55),
+                        .init(color: .black.opacity(0.80), location: 1),
+                    ],
+                    startPoint: .topTrailing,
+                    endPoint: .bottomLeading
+                )
+            }
+            .allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if tracks.count > 1 {
+                HStack(spacing: 4) {
+                    ForEach(0..<tracks.count, id: \.self) { i in
+                        Capsule()
+                            .fill(i == safeIdx ? YMTheme.lime : Color.white.opacity(0.36))
+                            .frame(width: i == safeIdx ? 16 : 5, height: 5)
+                            .animation(.easeOut(duration: 0.2), value: safeIdx)
+                    }
+                }
+                .padding(.trailing, layout.useRail ? 22 : 14)
+                .padding(.bottom, layout.useRail ? 20 : 25)
+                .allowsHitTesting(false)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.20), style: StrokeStyle(lineWidth: 1.15, lineCap: .round, dash: [7, 5]))
+                .allowsHitTesting(false)
+        )
+        .shadow(color: .black.opacity(scheme == .dark ? 0.36 : 0.16), radius: 14, y: 8)
     }
 
     private func heroCard(_ track: MusicTrack, queue: [MusicTrack]) -> some View {
-        let h: CGFloat = layout.useRail ? 228 : 184
         let isPersonal = dailyIsPersonalized && dailyTracks.contains(where: { $0.id == track.id })
-        return ZStack(alignment: .bottomLeading) {
-            YMCoverImage(url: track.coverURL, corner: 20)
-                .frame(maxWidth: .infinity)
-                .frame(height: h)
-            LinearGradient(
-                colors: [.black.opacity(0.08), .black.opacity(0.28), .black.opacity(0.84)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    HStack(spacing: 4) {
-                        YMDoodleSparkle().fill(YMTheme.lime).frame(width: 9, height: 9)
-                        Text("\(isPersonal ? "为你推荐" : "今日主打") · \(track.source.label)")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.95))
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: 23)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    Spacer()
-                    Image(systemName: "arrow.up.right")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.85))
-                        .frame(width: 26, height: 26)
-                        .background(.ultraThinMaterial, in: Circle())
-                }
-                Spacer()
-                HStack(alignment: .bottom) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(track.title)
-                            .font(.system(size: 21, weight: .heavy))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Button {
-                            Router.push(.musicArtist(MusicArtistRef(
-                                name: track.primaryArtistName,
-                                artistId: track.artistId,
-                                source: track.source,
-                                coverURL: track.coverURL
-                            )))
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text("\(track.artist) · \(track.qualityLabel)")
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 9.5, weight: .bold))
-                            }
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.86))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    Spacer(minLength: 10)
-                    Button {
-                        player.play(track: track, in: queue, openFull: true)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "play.fill").font(.system(size: 11))
-                            Text("播放").font(.system(size: 13, weight: .bold))
-                        }
-                        .foregroundStyle(.black)
-                        .padding(.horizontal, 15)
-                        .frame(height: 32)
-                        .background(Capsule().fill(Color.white))
-                    }
-                    .buttonStyle(.plain)
-                }
+        let artSize: CGFloat = layout.useRail ? 150 : 112
+        let vinylSize: CGFloat = artSize - 8
+        let vinylPeek: CGFloat = layout.useRail ? 24 : 18
+        let padH: CGFloat = layout.useRail ? 20 : 14
+        let seed = UInt64(abs(track.id.hashValue) % 97 + 7)
+
+        return HStack(alignment: .center, spacing: layout.useRail ? 22 : 14) {
+            // Left: intact 1:1 album sleeve + peeking dark vinyl edge (zero cropped heads!)
+            ZStack(alignment: .leading) {
+                Circle()
+                    .fill(
+                        AngularGradient(
+                            colors: [
+                                Color(white: 0.10), Color(white: 0.24), Color(white: 0.08),
+                                Color(white: 0.22), Color(white: 0.09), Color(white: 0.10),
+                            ],
+                            center: .center
+                        )
+                    )
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 1.0))
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7).padding(9))
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.10), lineWidth: 0.7).padding(17))
+                    .overlay(Circle().fill(YMTheme.lime.opacity(0.85)).frame(width: 24, height: 24))
+                    .overlay(Circle().fill(Color.black).frame(width: 7, height: 7))
+                    .frame(width: vinylSize, height: vinylSize)
+                    .shadow(color: .black.opacity(0.45), radius: 8, x: 3, y: 3)
+                    .offset(x: artSize - vinylSize + vinylPeek)
+
+                YMCoverImage(url: track.coverURL, corner: layout.useRail ? 16 : 13)
+                    .frame(width: artSize, height: artSize)
+                    .overlay(
+                        YMWobblyFrame(seed: seed, inset: -1.5)
+                            .stroke(Color.white.opacity(0.42), lineWidth: 1.2)
+                    )
+                    .shadow(color: .black.opacity(0.42), radius: 12, y: 6)
             }
-            .padding(16)
+            .frame(width: artSize + vinylPeek, height: artSize, alignment: .leading)
+
+            // Right: Yimeng editorial metadata stack + pure-white Play CTA
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 5) {
+                    YMDoodleSparkle().fill(YMTheme.lime).frame(width: 9, height: 9)
+                    Text("\(isPersonal ? "为你推荐" : "今日主打") · \(track.source.label)")
+                        .font(.system(size: 11, weight: .heavy))
+                        .tracking(0.4)
+                        .foregroundStyle(YMTheme.lime)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.58))
+                }
+
+                Text(track.title)
+                    .font(.system(size: layout.useRail ? 22 : 18, weight: .heavy))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 6)
+
+                Button {
+                    Router.push(.musicArtist(MusicArtistRef(
+                        name: track.primaryArtistName,
+                        artistId: track.artistId,
+                        source: track.source,
+                        coverURL: track.coverURL
+                    )))
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("\(track.artist) · \(track.qualityLabel)")
+                            .lineLimit(1)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .bold))
+                    }
+                    .font(.system(size: layout.useRail ? 13 : 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.76))
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 5)
+
+                Spacer(minLength: 8)
+
+                Button {
+                    player.play(track: track, in: queue, openFull: true)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "play.fill").font(.system(size: 10.5, weight: .bold))
+                        Text("播放").font(.system(size: 12.5, weight: .bold))
+                    }
+                    .foregroundStyle(Color(red: 0.04, green: 0.04, blue: 0.05))
+                    .padding(.horizontal, 14)
+                    .frame(height: layout.useRail ? 34 : 30)
+                    .background(Capsule().fill(Color.white))
+                }
+                .buttonStyle(PressScale(scale: 0.96))
+            }
+            .padding(.vertical, 2)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         }
-        .frame(height: h)
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.20), style: StrokeStyle(lineWidth: 1.1, lineCap: .round, dash: [7, 5]))
-        )
-        .shadow(color: .black.opacity(0.35), radius: 16, y: 8)
-        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .padding(.horizontal, padH)
+        .padding(.vertical, layout.useRail ? 20 : 14)
+        .contentShape(Rectangle())
         .onTapGesture {
             if !track.album.isEmpty || track.albumId != nil {
                 Router.push(.musicAlbum(MusicAlbumRef(

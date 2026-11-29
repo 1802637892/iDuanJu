@@ -491,7 +491,7 @@ struct PlayerScreen: View {
                 .compatOnChange(of: co.current) { new in
                     if let new {
                         feed.y = CGFloat(new) * pageH
-                        if co.episodes.indices.contains(new), !co.isLive { showOSD("第\(co.episodes[new].ep)集") }
+                        if co.episodes.indices.contains(new), !co.isLive { showOSD("第\(displayEp(new))集") }
                     }
                 }
                 .compatOnChange(of: co.readyIndex) { releaseHeldIfSettled() }
@@ -688,7 +688,8 @@ struct PlayerScreen: View {
             Spacer(minLength: 0)
             if let i = co.current, co.episodes.indices.contains(i) {
                 let e = co.episodes[i]
-                let epBadge = co.episodes.count > 1 ? "第 \(e.ep)/\(co.episodes.count) 集" : "选集"
+                let epNum = displayEp(i)
+                let epBadge = co.episodes.count > 1 ? "第 \(epNum)/\(co.episodes.count) 集" : "选集"
                 VStack(alignment: .leading, spacing: 8) {
                     // Single airy title + inline skip-intro row (no redundant stacked metadata bars crowding the bottom)
                     HStack(alignment: .bottom, spacing: 10) {
@@ -699,13 +700,13 @@ struct PlayerScreen: View {
                                 .lineLimit(1)
                                 .shadow(color: .black.opacity(chrome ? 0.35 : 0.7), radius: 3)
                                 .accessibilityIdentifier("player.title")
-                                .accessibilityValue("第\(e.ep)集")
+                                .accessibilityValue("第\(epNum)集")
                             Text(portraitSubline(i))
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.66))
                                 .lineLimit(1)
                                 .accessibilityIdentifier("player.episodeInfo")
-                                .accessibilityValue("第\(e.ep)集")
+                                .accessibilityValue("第\(epNum)集")
                         }
                         Spacer(minLength: 8)
                         if co.channelList { PlayerLiveBadge(replay: co.replay != nil) }
@@ -765,6 +766,30 @@ struct PlayerScreen: View {
         .modifier(ChromeFade(on: chrome))
     }
 
+    private func displayEp(_ i: Int) -> Int {
+        guard co.episodes.indices.contains(i) else { return i + 1 }
+        if !co.channelList, suppliedDetail == nil,
+           let first = co.episodes.first?.ep, let last = co.episodes.last?.ep,
+           first > 1, last > co.episodes.count {
+            return i + 1
+        }
+        let raw = co.episodes[i].ep
+        return raw > 0 ? raw : i + 1
+    }
+
+    private func displayEpTitle(_ i: Int) -> String {
+        let e = co.episodes[i]
+        let epNum = displayEp(i)
+        let t = e.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return "第 \(epNum) 集 / 共 \(co.episodes.count) 集" }
+        // Guard against cached/upstream cumulative numeric titles like "第161集" in multi-season dramas.
+        let core = t.replacingOccurrences(of: "第", with: "").trimmingCharacters(in: CharacterSet(charactersIn: " 集话話回期章EePp."))
+        if let n = Int(core), n != epNum {
+            return "第\(epNum)集"
+        }
+        return t
+    }
+
     private func portraitSubline(_ i: Int) -> String {
         let e = co.episodes[i]
         if co.channelList {
@@ -776,7 +801,7 @@ struct PlayerScreen: View {
         if !lineName.isEmpty { parts.append(lineName) }
         if let tag = seasonTag { parts.append(tag) }
         if co.episodes.count > 1 {
-            parts.append(e.title.isEmpty ? "第 \(e.ep) 集 / 共 \(co.episodes.count) 集" : e.title)
+            parts.append(displayEpTitle(i))
         } else if let q = qualityTag {
             parts.append(q)
         }
@@ -898,12 +923,13 @@ struct PlayerScreen: View {
 
     private func landSubline(_ i: Int) -> String {
         let e = co.episodes[i]
+        let epNum = displayEp(i)
         if suppliedDetail != nil { return "第 \(e.ep) 章 · " + e.title }
         if series.source.isTVBox { return [lineName, e.title].filter { !$0.isEmpty }.joined(separator: " · ") }
         if longForm {
-            return co.episodes.count > 1 ? "S1:E\(e.ep)" + (e.title.isEmpty ? "" : " · " + e.title) : (series.subtitle ?? Fmt.meta(series))
+            return co.episodes.count > 1 ? "S1:E\(epNum)" + (e.title.isEmpty ? "" : " · " + e.title) : (series.subtitle ?? Fmt.meta(series))
         }
-        return (seasonTag.map { $0 + " · " } ?? "") + "第 \(e.ep) 集 / 共 \(co.episodes.count) 集"
+        return (seasonTag.map { $0 + " · " } ?? "") + "第 \(epNum) 集 / 共 \(co.episodes.count) 集"
     }
 
     private var lineName: String { co.lines.indices.contains(co.lineIndex) && co.lines.count > 1 ? co.lines[co.lineIndex].name : "" }
@@ -1005,6 +1031,7 @@ struct PlayerScreen: View {
 
     private func meta(_ i: Int, skip: Bool) -> some View {
         let e = co.episodes[i]
+        let epNum = displayEp(i)
         let longList = longForm
         var source: String? = shortFixture ? "本地彩条测试" : (longList && co.episodes.count > 1 ? nil : series.source.label)
         let line: String, strong: String, rest: String
@@ -1016,13 +1043,13 @@ struct PlayerScreen: View {
         } else if series.source.isTVBox {
             source = series.source.label
             line = lineName.isEmpty ? "" : lineName + " · "
-            strong = e.title.isEmpty ? "第\(e.ep)集" : e.title
+            strong = e.title.isEmpty ? "第\(epNum)集" : e.title
             rest = co.episodes.count > 1 ? " / 共\(co.episodes.count)集" : ""
         } else if longList {
-            if co.episodes.count > 1 { line = ""; strong = "S1:E\(e.ep)"; rest = e.title.isEmpty ? "" : " · " + e.title }
+            if co.episodes.count > 1 { line = ""; strong = "S1:E\(epNum)"; rest = e.title.isEmpty ? "" : " · " + e.title }
             else { line = series.subtitle ?? Fmt.meta(series); strong = ""; rest = "" }
         } else {
-            line = seasonTag.map { $0 + " · " } ?? ""; strong = "第\(e.ep)集"; rest = " / 共\(co.episodes.count)集"
+            line = seasonTag.map { $0 + " · " } ?? ""; strong = "第\(epNum)集"; rest = " / 共\(co.episodes.count)集"
         }
         return HStack(spacing: 8) {
             if co.channelList { PlayerLiveBadge(replay: co.replay != nil) }
@@ -1032,7 +1059,7 @@ struct PlayerScreen: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("player.episodeInfo")
-        .accessibilityValue("第\(e.ep)集")
+        .accessibilityValue("第\(epNum)集")
     }
 
     private func liveSourceLabel(_ i: Int) -> String {

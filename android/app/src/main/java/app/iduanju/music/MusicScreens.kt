@@ -9,8 +9,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import app.iduanju.ui.components.BlurredCover
 import app.iduanju.ui.components.DoodleCrayonWave
 import app.iduanju.ui.components.DoodleSparkle
+import app.iduanju.ui.components.ymDashedRim
 import app.iduanju.ui.components.ymDockSurface
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -63,6 +65,7 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Person
@@ -582,7 +585,7 @@ private fun DiscoverTab(
                     .height(44.dp)
                     .clip(CircleShape)
                     .background(YMColors.fill)
-                    .border(0.8.dp, YMColors.border, CircleShape)
+                    .ymDashedRim(CircleShape, YMColors.border, strokeWidth = 1.dp, dashOn = 5.5.dp, dashOff = 3.8.dp)
                     .padding(horizontal = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -627,77 +630,162 @@ private fun DiscoverTab(
                 TrackRowItem(rank = idx + 1, track = track, onClick = { onPlayTrack(track, searchResults) })
             }
         } else {
-            // Swipeable Hero Spotlight Carousel
+            // Swipeable Ambient Vinyl Sleeve Hero Carousel (synced 1:1 with iOS & Home PosterHero)
             if (heroTracks.isNotEmpty()) {
                 item("hero_carousel") {
                     val pagerState = rememberPagerState(pageCount = { heroTracks.size })
                     val playQueue = dailyTracks.ifEmpty { heroTracks }
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val currentCover = heroTracks.getOrNull(pagerState.currentPage)?.coverURL.orEmpty()
+                    val heroShape = RoundedCornerShape(22.dp)
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(168.dp)
+                            .clip(heroShape)
+                            .background(Color(0xFF131318))
+                            .ymDashedRim(heroShape, Color.White.copy(alpha = 0.20f), strokeWidth = 1.15.dp, dashOn = 7.dp, dashOff = 5.dp),
+                    ) {
+                        if (currentCover.isNotEmpty()) {
+                            BlurredCover(currentCover, Modifier.fillMaxSize(), alpha = 0.78f)
+                        }
+                        Box(
+                            Modifier.fillMaxSize().background(
+                                Brush.linearGradient(
+                                    colors = listOf(
+                                        Color.Black.copy(alpha = 0.28f),
+                                        Color.Black.copy(alpha = 0.56f),
+                                        Color.Black.copy(alpha = 0.82f),
+                                    ),
+                                ),
+                            ),
+                        )
                         HorizontalPager(
                             state = pagerState,
-                            modifier = Modifier.fillMaxWidth().height(176.dp),
-                            pageSpacing = 12.dp,
+                            modifier = Modifier.fillMaxSize(),
                         ) { page ->
                             val track = heroTracks[page]
                             val isPersonal = dailyIsPersonalized && dailyTracks.any { it.id == track.id }
-                            Box(
+                            Row(
                                 Modifier
                                     .fillMaxSize()
-                                    .clip(RoundedCornerShape(20.dp))
-                                    .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(20.dp))
-                                    .clickable { onPlayTrack(track, playQueue) },
+                                    .clickable { onPlayTrack(track, playQueue) }
+                                    .padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
                             ) {
-                                YMCoverImage(track.coverURL, Modifier.fillMaxSize(), corner = 20.dp)
-                                Box(
-                                    Modifier.fillMaxSize().background(
-                                        Brush.verticalGradient(listOf(Color(0x18000000), Color(0x45000000), Color(0xD8000000))),
-                                    ),
-                                )
-                                Column(Modifier.fillMaxSize().padding(15.dp), verticalArrangement = Arrangement.SpaceBetween) {
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                        Row(
-                                            Modifier.clip(CircleShape).background(Color.Black.copy(alpha = 0.45f)).padding(horizontal = 10.dp, vertical = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                // Left: intact 1:1 album cover + peeking vinyl disc (zero cropped heads!)
+                                Box(Modifier.width(128.dp).height(110.dp), contentAlignment = Alignment.CenterStart) {
+                                    Box(
+                                        Modifier
+                                            .offset(x = 26.dp)
+                                            .size(102.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                Brush.sweepGradient(
+                                                    listOf(Color(0xFF1A1A20), Color(0xFF3A3A44), Color(0xFF141418), Color(0xFF34343E), Color(0xFF1A1A20)),
+                                                ),
+                                            )
+                                            .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Box(
+                                            Modifier
+                                                .size(82.dp)
+                                                .border(0.7.dp, Color.White.copy(alpha = 0.14f), CircleShape),
+                                            contentAlignment = Alignment.Center,
                                         ) {
-                                            DoodleSparkle(YMColors.Lime, size = 9.dp)
-                                            Text("${if (isPersonal) "为你推荐" else "今日主打"} · ${track.source.label}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                            Box(
+                                                Modifier
+                                                    .size(22.dp)
+                                                    .clip(CircleShape)
+                                                    .background(YMColors.Lime.copy(alpha = 0.85f)),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Box(Modifier.size(6.dp).clip(CircleShape).background(Color.Black))
+                                            }
                                         }
-                                        Text("${page + 1}/${heroTracks.size}", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White.copy(alpha = 0.72f))
                                     }
-                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
-                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                            Text(track.title, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            Text("${track.artist} · ${track.qualityLabel}", fontSize = 12.sp, color = Color.White.copy(alpha = 0.84f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Box(
+                                        Modifier
+                                            .size(110.dp)
+                                            .clip(RoundedCornerShape(13.dp))
+                                            .border(1.2.dp, Color.White.copy(alpha = 0.36f), RoundedCornerShape(13.dp)),
+                                    ) {
+                                        YMCoverImage(track.coverURL, Modifier.fillMaxSize(), corner = 13.dp)
+                                    }
+                                }
+                                // Right: editorial lime kicker + 2-line title + pure-white CTA
+                                Column(
+                                    Modifier.weight(1f).fillMaxHeight().padding(vertical = 2.dp),
+                                    verticalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                            DoodleSparkle(YMColors.Lime, size = 9.dp)
+                                            Text(
+                                                "${if (isPersonal) "为你推荐" else "今日主打"} · ${track.source.label}",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = YMColors.Lime,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
                                         }
-                                        Spacer(Modifier.width(10.dp))
+                                        Text(
+                                            track.title,
+                                            fontSize = 18.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = Color.White,
+                                            maxLines = 2,
+                                            lineHeight = 22.sp,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            "${track.artist} · ${track.qualityLabel}",
+                                            fontSize = 12.sp,
+                                            color = Color.White.copy(alpha = 0.76f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
                                         Row(
                                             Modifier
                                                 .clip(CircleShape)
                                                 .background(Color.White)
                                                 .clickable { onPlayTrack(track, playQueue) }
-                                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                                                .padding(horizontal = 14.dp, vertical = 6.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                                         ) {
-                                            Icon(Icons.Filled.PlayArrow, null, tint = Color.Black, modifier = Modifier.size(15.dp))
-                                            Text("播放", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Color.Black)
+                                            Icon(Icons.Filled.PlayArrow, null, tint = Color(0xFF0A0A0C), modifier = Modifier.size(15.dp))
+                                            Text("播放", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFF0A0A0C))
                                         }
+                                        Spacer(Modifier.weight(1f))
                                     }
                                 }
                             }
                         }
                         if (heroTracks.size > 1) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(end = 14.dp, bottom = 23.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 repeat(heroTracks.size) { i ->
                                     val active = pagerState.currentPage == i
                                     Box(
                                         Modifier
-                                            .padding(horizontal = 3.dp)
                                             .height(5.dp)
-                                            .width(if (active) 18.dp else 6.dp)
+                                            .width(if (active) 16.dp else 5.dp)
                                             .clip(CircleShape)
-                                            .background(if (active) YMColors.accent else sec.copy(alpha = 0.32f)),
+                                            .background(if (active) YMColors.Lime else Color.White.copy(alpha = 0.36f)),
                                     )
                                 }
                             }
@@ -1712,6 +1800,7 @@ fun MusicNowPlayingOverlay() {
     var showTrans by remember { mutableStateOf(true) }
     var showRoma by remember { mutableStateOf(false) }
     var showSignal by remember { mutableStateOf(false) }
+    var showEffects by remember { mutableStateOf(false) }
     var showAlts by remember { mutableStateOf(false) }
     var showQueue by remember { mutableStateOf(false) }
     var showSleep by remember { mutableStateOf(false) }
@@ -1750,8 +1839,17 @@ fun MusicNowPlayingOverlay() {
                         val qBadge = player.activeQualityLabel.ifBlank { track.qualityLabel }
                         Text("$qBadge ▾ · 点击切换音质", fontSize = 11.sp, color = Color.White.copy(alpha = 0.72f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    IconButton(onClick = { showSignal = true }) {
-                        Icon(Icons.Filled.GraphicEq, "音质与信号路径", tint = YMColors.Lime)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { showEffects = true }) {
+                            Icon(
+                                Icons.Rounded.Tune,
+                                "译梦均衡器",
+                                tint = if (player.fxStore.settings.on) YMColors.Lime else Color.White.copy(alpha = 0.78f),
+                            )
+                        }
+                        IconButton(onClick = { showSignal = true }) {
+                            Icon(Icons.Filled.GraphicEq, "音质与信号路径", tint = YMColors.Lime)
+                        }
                     }
                 }
 
@@ -1874,18 +1972,38 @@ fun MusicNowPlayingOverlay() {
 
         // Audio Quality Switcher & Signal Path Dialog
         if (showSignal) {
+            player.audioRoute.refresh()
+            player.refreshSignalPathOutput()
             val sp = player.signalPath
+            val routeInfo = player.audioRoute.info
             val currentPref = store.settings.preferredQuality
+            val tiers = MusicAudioQuality.supportedQualities(track.source)
             AlertDialog(
                 onDismissRequest = { showSignal = false },
                 containerColor = Color(0xFF141418),
-                title = { Text("音质切换与信号链路", color = Color.White) },
+                title = {
+                    Column {
+                        Text("音质切换与信号链路", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text("${track.source.fullName} · ${routeInfo.deviceName}", color = Color.White.copy(alpha = 0.65f), fontSize = 11.5.sp)
+                    }
+                },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("首选播放音质（点击实时切换）", fontSize = 11.5.sp, color = YMColors.Lime, fontWeight = FontWeight.Bold)
+                    Column(
+                        Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Color.White.copy(alpha = 0.06f)).padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text("输出设备：${routeInfo.deviceName}", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (routeInfo.isWiredOrDAC) YMColors.Lime else Color.White)
+                            Text(routeInfo.capabilityNote, fontSize = 11.sp, color = Color.White.copy(alpha = 0.68f), lineHeight = 15.sp)
+                        }
+                        Text("${track.source.fullName} 可选音质（实播：${player.activeQualityLabel.ifBlank { track.qualityLabel }}）", fontSize = 11.5.sp, color = YMColors.Lime, fontWeight = FontWeight.Bold)
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            MusicAudioQuality.entries.forEach { q ->
-                                val selected = currentPref == q
+                            tiers.forEach { q ->
+                                val selected = currentPref == q || tiers.size == 1 ||
+                                    (q == MusicAudioQuality.LOSSLESS && currentPref == MusicAudioQuality.HIRES && MusicAudioQuality.HIRES !in tiers)
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
@@ -1899,8 +2017,13 @@ fun MusicNowPlayingOverlay() {
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Column(Modifier.weight(1f)) {
-                                        Text(q.label, fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = if (selected) YMColors.Lime else Color.White)
-                                        Text(q.detail, fontSize = 11.sp, color = Color.White.copy(alpha = 0.65f))
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Text(q.platformLabel(track.source), fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = if (selected) YMColors.Lime else Color.White)
+                                            if (routeInfo.isBluetooth && (q == MusicAudioQuality.HIRES || q == MusicAudioQuality.LOSSLESS)) {
+                                                Text("蓝牙重采样", fontSize = 9.5.sp, color = Color(0xFFFFB74D))
+                                            }
+                                        }
+                                        Text(q.platformDetail(track.source), fontSize = 11.sp, color = Color.White.copy(alpha = 0.65f))
                                     }
                                     if (selected) {
                                         Text("当前", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = YMColors.Lime)
@@ -1913,16 +2036,32 @@ fun MusicNowPlayingOverlay() {
                             "1. 音源" to (sp?.sourceStage ?: track.sourceDisplayLabel),
                             "2. 传输" to (sp?.streamStage ?: "客户端直连"),
                             "3. 解码" to (sp?.decodeStage ?: player.activeQualityLabel.ifBlank { track.qualityLabel }),
-                            "4. 输出" to (sp?.outputStage ?: "本机音频"),
-                        ).forEach { (k, v) ->
-                            Column {
+                            "4. 音效处理" to (sp?.processingStage ?: "无处理 · 原始直通"),
+                            "5. 声学输出" to (sp?.outputStage ?: routeInfo.formattedOutputStage),
+                        ).forEachIndexed { idx, (k, v) ->
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .then(if (idx == 3) Modifier.clickable { showSignal = false; showEffects = true } else Modifier)
+                            ) {
                                 Text(k, fontSize = 11.sp, color = YMColors.Lime, fontWeight = FontWeight.Bold)
                                 Text(v, fontSize = 12.5.sp, color = Color.White)
                             }
                         }
                     }
                 },
+                dismissButton = {
+                    TextButton(onClick = { showSignal = false; showEffects = true }) { Text("打开均衡器", color = Color.White) }
+                },
                 confirmButton = { TextButton(onClick = { showSignal = false }) { Text("关闭", color = YMColors.Lime) } },
+            )
+        }
+
+        if (showEffects) {
+            MusicEffectsDialog(
+                fxStore = player.fxStore,
+                routeInfo = player.audioRoute.info,
+                onDismiss = { showEffects = false },
             )
         }
 
