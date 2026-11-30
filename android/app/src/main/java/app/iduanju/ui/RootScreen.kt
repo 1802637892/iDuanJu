@@ -365,7 +365,17 @@ fun RootScreen(initialRoute: String? = null) {
                                 onBack = { nav.popBackStack() },
                             )
                         }
-                        composable("board/{genre}/{sub}") { e -> app.iduanju.ui.category.BoardScreen(app.iduanju.ui.home.BoardSpec(app.iduanju.core.hongguo.HGRankGenre.valueOf(e.arguments!!.getString("genre")!!), app.iduanju.core.hongguo.HGRankSub.valueOf(e.arguments!!.getString("sub")!!)), onBack = { nav.popBackStack() }, onOpenDetail = { nav.navigate(Routes.detail(it)) }) }
+                        composable("board/{genre}/{sub}") { e -> app.iduanju.ui.category.BoardScreen(app.iduanju.ui.home.BoardSpec.Hongguo(app.iduanju.core.hongguo.HGRankGenre.valueOf(e.arguments!!.getString("genre")!!), app.iduanju.core.hongguo.HGRankSub.valueOf(e.arguments!!.getString("sub")!!)), onBack = { nav.popBackStack() }, onOpenDetail = { nav.navigate(Routes.detail(it)) }) }
+                        composable("plugin-board/{pid}/{cid}/{title}/{isRank}") { e ->
+                            val a = requireNotNull(e.arguments)
+                            val spec = app.iduanju.ui.home.BoardSpec.Plugin(
+                                pluginId = android.net.Uri.decode(a.getString("pid").orEmpty()),
+                                catId = android.net.Uri.decode(a.getString("cid").orEmpty()),
+                                title = android.net.Uri.decode(a.getString("title").orEmpty()),
+                                isRank = a.getString("isRank") == "true",
+                            )
+                            app.iduanju.ui.category.BoardScreen(spec, onBack = { nav.popBackStack() }, onOpenDetail = { nav.navigate(Routes.detail(it)) })
+                        }
                         composable("detail/{sid}", arguments = listOf(navArgument("sid") { type = NavType.StringType })) { e ->
                             val sid = e.arguments!!.getString("sid")!!
                             DetailScreen(

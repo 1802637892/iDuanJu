@@ -111,8 +111,13 @@ fun ActorRankScreen(onBack: () -> Unit) {
 }
 
 @Composable
-fun ActorRankList(bottomPadding: Dp = 24.dp, state: LazyListState = rememberLazyListState(), header: (@Composable () -> Unit)? = null) {
+fun ActorRankList(bottomPadding: Dp = 24.dp, state: LazyListState = rememberLazyListState(), preferredPluginId: String? = null, header: (@Composable () -> Unit)? = null) {
     val store = ActorRanking
+    LaunchedEffect(preferredPluginId) {
+        if (!preferredPluginId.isNullOrEmpty() && store.activePluginId != preferredPluginId) {
+            store.activePluginId = preferredPluginId
+        }
+    }
     var gender by rememberSaveable { mutableStateOf(ActorGender.All) }
     val scope = rememberCoroutineScope()
     val navigate = LocalNavigate.current

@@ -35,6 +35,14 @@ object PluginMedia {
         val input = if (t.optString("encoding") == "base64") PluginHost.dec(String(data), "base64") else data
         return PluginHost.aes(false, t.optString("mode", "cbc"), key, iv, input, t.optString("padding", "pkcs7") != "none")
     }
+    /** XOR transform for obfuscated covers (e.g. first N bytes XOR with repeating key). */
+    fun xor(t: JSONObject, data: ByteArray): ByteArray {
+        val key = t.optString("key").toByteArray()
+        if (key.isEmpty()) return data
+        val cap = if (t.has("maxBytes")) t.optInt("maxBytes", data.size) else data.size
+        val n = minOf(maxOf(0, cap), data.size)
+        return data.copyOf().also { b -> for (i in 0 until n) b[i] = (b[i].toInt() xor key[i % key.size].toInt()).toByte() }
+    }
     /** JMComic stripe plan (hect0x7/JMComic-Crawler-Python decode_and_save): (srcY, dstY, height) per band. */
     fun stripes(h: Int, num: Int): List<Triple<Int, Int, Int>> {
         if (num <= 1 || h < num) return emptyList()

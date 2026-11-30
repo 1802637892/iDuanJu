@@ -20,6 +20,7 @@ struct SearchView: View {
     @State private var editingHistory = false
     @Environment(\.layoutMetrics) private var layout
     @ObservedObject private var gate = SourceGate.shared
+    @ObservedObject private var pluginStore = PluginStore.shared
 
     @MainActor
     init(pushed: Bool = false, initialQuery: String? = nil, initialSource: DramaSource? = nil, startEditingHistory: Bool = false) {
@@ -95,6 +96,10 @@ struct SearchView: View {
         }
         .compatOnChange(of: gate.searchSources) {
             if let first = gate.searchSources.first, !gate.searchSources.contains(source) { source = first }
+        }
+        .compatOnChange(of: pluginStore.revision) {
+            if let first = gate.searchSources.first, !gate.searchSources.contains(source) { source = first }
+            Task { await loadHot() }
         }
         .compatOnChange(of: hot.count) { reshuffle() }
         .compatOnChange(of: discoverSeed) { reshuffle() }
@@ -201,21 +206,60 @@ struct SearchView: View {
     }
     private func run() {
         let q = submitted; guard !q.isEmpty else { return }
-        if let p = Sites.provider(source) {
-            pager.reset { prev, _ in try await p.search(q, page: max(1, prev.nextOffset ?? 1)) }
+        final class PageBox: @unchecked Sendable { var next = 1 }
+        let pageBox = PageBox()
+        let currentSource = source
+        if currentSource.pluginID != nil {
+            let prov = JSVideoProvider(source: currentSource)
+            pager.reset { prev, seen in
+                let p = seen.isEmpty ? 1 : pageBox.next
+                let res = try await prov.search(q, page: p, cursor: seen.isEmpty ? nil : prev.nextCursor)
+                pageBox.next = p + 1
+                return res
+            }
+        } else if let p = Sites.provider(currentSource) {
+            pager.reset { _, seen in
+                let pageNo = seen.isEmpty ? 1 : pageBox.next
+                let res = try await p.search(q, page: pageNo)
+                pageBox.next = pageNo + 1
+                return res
+            }
         }
     }
     private func loadHot() async {
-        guard let firstPlugin = PluginStore.shared.visiblePlugins.first(where: { $0.enabled && [.video, .shortdrama].contains($0.manifest.type) }) else {
+        let candidates = PluginStore.shared.visiblePlugins.filter { $0.enabled && [.video, .shortdrama].contains($0.manifest.type) }
+        let chosen = candidates.first(where: { !$0.manifest.adult && ($0.cachedCategories.contains(where: { $0.id.contains("hot_search") || $0.isRank }) || PluginRuntime.supportsCapability($0.id, "peopleRank")) })
+            ?? candidates.first(where: { !$0.manifest.adult })
+            ?? candidates.first
+        guard let firstPlugin = chosen else {
             hot = []; hotError = nil; return
         }
         let prov = JSVideoProvider(source: .plugin(firstPlugin.id))
         do {
-            let hotCat = firstPlugin.cachedCategories.first(where: { $0.id.contains("hot_search") || $0.isRank })
-            let cat = hotCat.map { SiteCategory(id: $0.id, title: $0.name, path: $0.id, isRank: $0.isRank) }
-                ?? SiteCategory(id: JSVideoProvider.homeID, title: "推荐", path: JSVideoProvider.homeID)
-            let p = try await prov.list(cat, page: 1)
-            hot = Array(p.items.prefix(23)); hotError = nil
+            var cats = PluginStore.shared.plugin(firstPlugin.id)?.cachedCategories ?? []
+            var homePage: HGPage?
+            if cats.isEmpty {
+                homePage = try? await prov.list(SiteCategory(id: JSVideoProvider.homeID, title: "推荐", path: JSVideoProvider.homeID), page: 1)
+                cats = PluginStore.shared.plugin(firstPlugin.id)?.cachedCategories ?? []
+            }
+            let hotCat = cats.first(where: { $0.id.contains("hot_search") })
+                ?? cats.first(where: \.isRank)
+            if let hotCat {
+                let sc = SiteCategory(id: hotCat.id, title: hotCat.name, path: hotCat.id, isRank: hotCat.isRank, group: hotCat.group)
+                let p1 = try await prov.listBoard(sc, prev: HGPage(items: [], hasMore: true, nextOffset: 0), seenIds: [])
+                var all = p1.items
+                if all.count < 23 && p1.hasMore {
+                    if let p2 = try? await prov.listBoard(sc, prev: p1, seenIds: all.map(\.seriesId)) {
+                        var seen = Set(all.map(\.id))
+                        all += p2.items.filter { seen.insert($0.id).inserted }
+                    }
+                }
+                hot = Array(all.prefix(23)); hotError = nil
+            } else {
+                let p = if let homePage, !homePage.items.isEmpty { homePage }
+                        else { try await prov.list(SiteCategory(id: JSVideoProvider.homeID, title: "推荐", path: JSVideoProvider.homeID), page: 1) }
+                hot = Array(p.items.prefix(23)); hotError = nil
+            }
         } catch { hotError = error }
     }
 }

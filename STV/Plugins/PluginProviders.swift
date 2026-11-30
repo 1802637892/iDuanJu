@@ -78,6 +78,11 @@ enum PluginMedia {
         else {
             var req = URLRequest(url: r.url)
             req.setValue(rec.learnedUA ?? PluginHostContext.defaultUA, forHTTPHeaderField: "User-Agent")
+            let ck = CoverCrypto.kind(for: r.url.absoluteString)
+            if ck == .legacyXOR {
+                req.setValue(HuangguoClient.frontendURL + "/", forHTTPHeaderField: "Referer")
+                req.setValue(HuangguoClient.frontendURL, forHTTPHeaderField: "Origin")
+            }
             for (k, v) in r.headers where allowedHeaders.contains(k.lowercased()) { req.setValue(v, forHTTPHeaderField: k) }
             let cs = PluginRuntime.jar(r.plugin).cookies(for: r.url)
             for (k, v) in HTTPCookie.requestHeaderFields(with: cs) { req.setValue(v, forHTTPHeaderField: k) }
@@ -89,7 +94,12 @@ enum PluginMedia {
             guard d.count <= 30 << 20 else { throw ProviderError.upstream("图片太大") }
             data = d
         }
-        if let t = r.transform { data = try apply(t, data) }
+        if let t = r.transform {
+            data = try apply(t, data)
+        } else {
+            let ck = CoverCrypto.kind(for: r.url.absoluteString)
+            if ck != .plain { data = try CoverCrypto.decrypt(data, kind: ck) }
+        }
         return data
     }
 
@@ -109,6 +119,14 @@ enum PluginMedia {
             if (t["encoding"] as? String) == "base64" { input = try PluginCrypto.decode(String(decoding: data, as: UTF8.self), "base64") }
             return try PluginCrypto.aes(encrypt: false, mode: t["mode"] as? String ?? "cbc", key: key, iv: iv, data: input,
                                         padding: (t["padding"] as? String ?? "pkcs7") != "none")
+        case "xor":
+            let key = Array((t["key"] as? String ?? "").utf8)
+            guard !key.isEmpty else { return data }
+            let cap = (t["maxBytes"] as? NSNumber)?.intValue ?? data.count
+            var b = [UInt8](data)
+            let n = min(max(0, cap), b.count)
+            for i in 0..<n { b[i] ^= key[i % key.count] }
+            return Data(b)
         default:
             return data
         }
@@ -189,11 +207,17 @@ enum PluginOut {
         }
         return out
     }
+    static func transform(_ v: Any?) -> [String: Any]? {
+        guard let t = v as? [String: Any], ["stripes", "aes", "xor"].contains(t["type"] as? String ?? "") else { return nil }
+        return t
+    }
+
     static func categories(_ v: Any?) -> [PluginCategory] {
         let all = ((v as? [[String: Any]]) ?? []).prefix(60).compactMap { c -> PluginCategory? in
             let id = s(c["id"]), name = s(c["name"], max: 40)
             guard !id.isEmpty, !name.isEmpty, !ContentFilter.isBlocked([name, id]) else { return nil }
-            return PluginCategory(id: id, name: name, isRank: c["isRank"] as? Bool ?? false)
+            let group = s(c["group"], max: 30).nilIfEmpty
+            return PluginCategory(id: id, name: name, isRank: c["isRank"] as? Bool ?? false, group: group)
         }
         return unique(all) { $0.id }
     }
@@ -291,7 +315,7 @@ struct JSVideoProvider: SiteProvider {
 
     var categories: [SiteCategory] {
         [SiteCategory(id: Self.homeID, title: "推荐", path: Self.homeID)]
-            + (PluginStore.snapshot(pluginID)?.cachedCategories ?? []).map { SiteCategory(id: $0.id, title: $0.name, path: $0.id, isRank: $0.isRank) }
+            + (PluginStore.snapshot(pluginID)?.cachedCategories ?? []).map { SiteCategory(id: $0.id, title: $0.name, path: $0.id, isRank: $0.isRank, group: $0.group) }
     }
 
     private func series(_ o: [String: Any]) -> HGSeries? {
@@ -299,7 +323,7 @@ struct JSVideoProvider: SiteProvider {
         guard !id.isEmpty, !title.isEmpty else { return nil }
         let tags = PluginOut.strings(o["tags"]) + PluginOut.strings(o["badges"])
         guard !ContentFilter.isBlocked([title] + tags) else { return nil }
-        let cover = PluginMedia.ref(plugin: pluginID, url: PluginOut.url(o["cover"]), headers: PluginOut.headers(o["coverHeaders"]))
+        let cover = PluginMedia.ref(plugin: pluginID, url: PluginOut.url(o["cover"]), headers: PluginOut.headers(o["coverHeaders"]), transform: PluginOut.transform(o["coverTransform"]))
         let epCount = (o["episodeCount"] as? NSNumber)?.intValue ?? 0
         let playCount = (o["playCount"] as? NSNumber)?.intValue ?? 0
         let followCount = (o["followCount"] as? NSNumber)?.intValue ?? 0
@@ -337,6 +361,19 @@ struct JSVideoProvider: SiteProvider {
             return page(try await PluginRuntime.call(pluginID, "category", ["id": first.id, "page": 1, "filters": [String: String]()]), 1)
         }
         return page(try await PluginRuntime.call(pluginID, "category", ["id": c.id, "page": p, "filters": [String: String]()]), p)
+    }
+
+    /// Board paging supporting both page-number plugins and offset/sessionId rank plugins (e.g. Hongguo).
+    func listBoard(_ c: SiteCategory, prev: HGPage, seenIds: [String]) async throws -> HGPage {
+        if c.id == Self.homeID || c.id.isEmpty {
+            return try await list(c, page: seenIds.isEmpty ? 1 : 2)
+        }
+        let nextPage = seenIds.isEmpty ? 1 : max(2, seenIds.count / 12 + 1)
+        var arg: [String: Any] = ["id": c.id, "page": nextPage, "filters": [String: String]()]
+        if let off = prev.nextOffset, !seenIds.isEmpty { arg["offset"] = off }
+        if let sess = prev.sessionId, !sess.isEmpty { arg["sessionId"] = sess }
+        if !seenIds.isEmpty { arg["seenIds"] = Array(seenIds.prefix(200)) }
+        return page(try await PluginRuntime.call(pluginID, "category", arg), nextPage)
     }
 
     /// Optional multi-dimensional filter panel (`filterPanel({ genre })`).
@@ -444,7 +481,13 @@ struct JSVideoProvider: SiteProvider {
     }
 
     func search(_ q: String, page p: Int) async throws -> HGPage {
-        page(try await PluginRuntime.call(pluginID, "search", ["keyword": q, "page": p]), p)
+        try await search(q, page: p, cursor: nil)
+    }
+
+    func search(_ q: String, page p: Int, cursor: String?) async throws -> HGPage {
+        var arg: [String: Any] = ["keyword": q, "page": p]
+        if let cursor, !cursor.isEmpty { arg["cursor"] = cursor }
+        return page(try await PluginRuntime.call(pluginID, "search", arg), p)
     }
 
     func detail(_ s: HGSeries) async throws -> HGSeriesDetail {
@@ -488,7 +531,7 @@ struct JSVideoProvider: SiteProvider {
         let totalEps = max((o["totalEps"] as? NSNumber)?.intValue ?? 0, eps.count)
         var det = HGSeriesDetail(
             source: source, seriesId: s.seriesId, title: title,
-            cover: cover.isEmpty ? s.cover : PluginMedia.ref(plugin: pluginID, url: cover, headers: PluginOut.headers(o["coverHeaders"])),
+            cover: cover.isEmpty ? s.cover : PluginMedia.ref(plugin: pluginID, url: cover, headers: PluginOut.headers(o["coverHeaders"]), transform: PluginOut.transform(o["coverTransform"])),
             desc: PluginOut.s(o["desc"], max: 4000),
             author: PluginOut.s(o["director"] ?? o["author"], max: 80).nilIfEmpty,
             actors: actorNames,

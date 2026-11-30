@@ -102,7 +102,8 @@ fun ProfileScreen(onOpenDetail: (String) -> Unit = {}) {
     val loginPlugins by remember {
         derivedStateOf {
             val adult = ia.cms.adultUnlocked
-            ia.plugins.visible(adult).filter { ia.plugins.manifest(it.id)?.login == true }
+            // Music plugin logins live inside 「听歌 / 音乐与音源设置」, not stacked on the Profile header.
+            ia.plugins.visible(adult).filter { it.type != "music" && ia.plugins.manifest(it.id)?.login == true }
         }
     }
     LaunchedEffect(loginPlugins.map { it.id }) {
@@ -399,8 +400,29 @@ private fun PluginAccountsBlock(
 ) {
     val c = IdjThemeColors
     val accounts = IdjApp.instance.pluginAccounts
+    var expanded by remember { mutableStateOf(false) }
+    val showList = plugins.size <= 1 || expanded
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        plugins.forEach { plugin ->
+        if (plugins.size > 1) {
+            val logged = plugins.count { accounts.profile(it.id) != null }
+            Row(
+                Modifier.padding(horizontal = 16.dp).fillMaxWidth().dsCard(18.dp)
+                    .rowClick(onClick = { expanded = !expanded }).padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                IconWell(Icons.Outlined.QrCodeScanner, 44.dp)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text("片源插件账号", color = c.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (logged > 0) "已登录 $logged/${plugins.size} 个，点击${if (expanded) "收起" else "展开管理"}"
+                        else "可登录 ${plugins.size} 个片源插件账号，点击${if (expanded) "收起" else "展开"}",
+                        color = c.secondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                GlassButton(if (expanded) "收起" else "管理", tone = ButtonTone.Glass, size = ButtonSize.Small) { expanded = !expanded }
+            }
+        }
+        if (showList) plugins.forEach { plugin ->
             val pid = plugin.id
             val prof = accounts.profile(pid)
             val syncNote = accounts.lastSyncNote[pid]

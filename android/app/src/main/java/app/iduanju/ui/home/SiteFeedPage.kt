@@ -58,7 +58,7 @@ private object FeedGridCache {
 
 /** iOS HomeFeedPage for `.site(cms)`. */
 @Composable
-fun SiteFeedPage(site: CMSSite, onOpen: (String) -> Unit) {
+fun SiteFeedPage(site: CMSSite, onOpen: (String) -> Unit, isPrimary: Boolean = false) {
     LaunchedEffect(site.key) {
         if (site.categories.isEmpty()) {
             val categories = withContext(Dispatchers.IO) { runCatching { MacCMS.fetchCategories(site.api) }.getOrNull() }
@@ -70,12 +70,12 @@ fun SiteFeedPage(site: CMSSite, onOpen: (String) -> Unit) {
         val o = MacCMS.fetch(site.api, buildMap { put("ac", "detail"); put("pg", page.toString()); if (cat.isNotEmpty()) put("t", cat) })
         if (cat.isEmpty() && page == 1) MacCMS.parseCategories(o).takeIf { it.isNotEmpty() }?.let { IdjApp.instance.cms.cacheCategories(site.key, it) }
         MacCMS.page(o, site.key, page)
-    }, onOpen)
+    }, onOpen, isPrimary = isPrimary, showHero = !site.adult)
 }
 
 /** iOS HomeFeedPage for `.site(plugin)` (JSVideoProvider): 推荐 + the categories `home()` returned. */
 @Composable
-fun PluginFeedPage(p: app.iduanju.plugin.PluginStore.Installed, onOpen: (String) -> Unit) {
+fun PluginFeedPage(p: app.iduanju.plugin.PluginStore.Installed, onOpen: (String) -> Unit, isPrimary: Boolean = false) {
     val cacheKey = "plugin:" + p.id
     var cats by remember(p.id) { mutableStateOf(FeedGridCache.categories[cacheKey] ?: listOf("" to "推荐")) }
     val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
@@ -91,12 +91,12 @@ fun PluginFeedPage(p: app.iduanju.plugin.PluginStore.Installed, onOpen: (String)
             }
             r
         } catch (e: app.iduanju.core.plugin.PluginException) { throw Exception(e.friendly) }
-    }, onOpen)
+    }, onOpen, isPrimary = isPrimary, showHero = !p.adult)
 }
 
 /** 最新/推荐 + category chips, 3-column poster grid with in-memory cache, pull-to-refresh, and paging. */
 @Composable
-fun FeedGrid(key: String, cats: List<Pair<String, String>>, load: (String, Int) -> app.iduanju.core.hongguo.HGPage, onOpen: (String) -> Unit) {
+fun FeedGrid(key: String, cats: List<Pair<String, String>>, load: (String, Int) -> app.iduanju.core.hongguo.HGPage, onOpen: (String) -> Unit, isPrimary: Boolean = false, showHero: Boolean = false) {
     val c = IdjThemeColors
     val scope = rememberCoroutineScope()
     var sel by remember(key) { mutableIntStateOf((FeedGridCache.selectedTab[key] ?: 0).coerceIn(0, (cats.size - 1).coerceAtLeast(0))) }
@@ -181,7 +181,18 @@ fun FeedGrid(key: String, cats: List<Pair<String, String>>, load: (String, Int) 
                         FeedGridCache.selectedTab[key] = i
                     }
                 }
-                items(items, key = { it.seriesId }, contentType = { "poster" }) { HomePosterCard(it, onOpen) }
+                val heroVisible = showHero && safeSel == 0 && items.size >= 5
+                val gridItems = if (heroVisible) items.drop(5) else items
+                if (heroVisible) item("hero", full, "hero") {
+                    PosterHero(cats.getOrNull(safeSel)?.second ?: "", items.take(5), onOpen, horizontalPadding = 0.dp)
+                }
+                if (isPrimary && safeSel == 0) {
+                    val watching = IdjApp.instance.library.continueWatching.take(10)
+                    if (watching.isNotEmpty()) item("watching", full, "watching") {
+                        Box(Modifier.padding(vertical = 6.dp)) { ContinueRow(watching, onOpen) }
+                    }
+                }
+                items(gridItems, key = { it.seriesId }, contentType = { "poster" }) { HomePosterCard(it, onOpen) }
                 if (items.isEmpty()) {
                     val v = verify
                     when {

@@ -152,7 +152,10 @@ final class PluginTests: XCTestCase {
 
     func testForbiddenHeadersAndPerPluginCookies() async throws {
         var seen: [URLRequest] = []
-        PluginFixtures.responder = { r in seen.append(r); return PluginFixtures.Reply(body: Data("x".utf8)) }
+        PluginFixtures.responder = { r in
+            guard let h = r.url?.host, h == "example.com" || h.hasSuffix(".example.com") else { return nil }
+            seen.append(r); return PluginFixtures.Reply(body: Data("x".utf8))
+        }
         let a = try instance(manifest: Self.manifest(id: "com.test.a"))
         let b = try instance(manifest: Self.manifest(id: "com.test.b"))
         defer { a.shutdown(); b.shutdown() }
@@ -387,6 +390,7 @@ final class PluginTests: XCTestCase {
     func testCookieShareForwardingAndSessionCookiePersistence() async throws {
         var seen: [URLRequest] = []
         PluginFixtures.responder = { r in
+            guard let h = r.url?.host, h == "example.com" || h.hasSuffix(".example.com") else { return nil }
             seen.append(r)
             return PluginFixtures.Reply(status: 200, headers: ["content-type": "application/json"], body: Data(#"{"ok":true}"#.utf8))
         }

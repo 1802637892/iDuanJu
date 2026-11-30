@@ -33,7 +33,9 @@ import kotlinx.coroutines.withContext
 /** Survives opening a drama from the board: list, paging cursor and scroll position stay when coming back. */
 class BoardState : ViewModel() {
     val items = mutableStateListOf<HGSeries>()
+    val page = mutableIntStateOf(1)
     val nextOffset = mutableIntStateOf(0)
+    val sessionId = mutableStateOf<String?>(null)
     val hasMore = mutableStateOf(true)
     val loading = mutableStateOf(false)
     val err = mutableStateOf<String?>(null)
@@ -44,9 +46,11 @@ class BoardState : ViewModel() {
 @Composable
 fun BoardScreen(board: BoardSpec, onBack: () -> Unit, onOpenDetail: (String) -> Unit) {
     val c = IdjThemeColors
-    val vm: BoardState = viewModel()
+    val vm: BoardState = viewModel(key = board.id)
     val items = vm.items
+    var page by vm.page
     var nextOffset by vm.nextOffset
+    var sessionId by vm.sessionId
     var hasMore by vm.hasMore
     var loading by vm.loading
     var err by vm.err
@@ -56,15 +60,19 @@ fun BoardScreen(board: BoardSpec, onBack: () -> Unit, onOpenDetail: (String) -> 
         loading = true; err = null
         vm.viewModelScope.launch {
             try {
-                val p = withContext(Dispatchers.IO) { IdjApp.instance.hongguo.rank(board.sub, board.genre, nextOffset, items.map { it.seriesId }) }
+                val p = withContext(Dispatchers.IO) { board.fetch(page = page, offset = nextOffset, sessionId = sessionId, seenIds = items.map { it.seriesId }) }
                 val seen = items.mapTo(HashSet()) { it.seriesId }
-                items.addAll(p.items.filter { seen.add(it.seriesId) })
-                nextOffset = p.nextOffset ?: (nextOffset + p.items.size); hasMore = p.hasMore && p.items.isNotEmpty()
-            } catch (e: Exception) { err = e.message ?: "加载失败" }
+                val fresh = p.items.filter { seen.add(it.seriesId) }
+                items.addAll(fresh)
+                page += 1
+                nextOffset = p.nextOffset ?: (nextOffset + fresh.size)
+                if (!p.sessionId.isNullOrEmpty()) sessionId = p.sessionId
+                hasMore = p.hasMore && fresh.isNotEmpty()
+            } catch (e: Exception) { err = (e as? app.iduanju.core.plugin.PluginException)?.friendly ?: (e.message ?: "加载失败") }
             loading = false
         }
     }
-    LaunchedEffect(Unit) { if (items.isEmpty()) load() }
+    LaunchedEffect(board.id) { if (items.isEmpty()) load() }
     val grid = vm.grid
     LaunchedEffect(grid) {
         snapshotFlow { grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }.collect { last -> if (hasMore && !loading && err == null && last >= items.size - 3) load() }
@@ -77,7 +85,7 @@ fun BoardScreen(board: BoardSpec, onBack: () -> Unit, onOpenDetail: (String) -> 
         LazyVerticalGrid(GridCells.Fixed(cols), Modifier.fillMaxSize(), state = grid,
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = top + 8.dp, bottom = bottom + 24.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
-            itemsIndexed(items, key = { _, s -> s.seriesId }, contentType = { _, _ -> "poster" }) { i, s -> NumberedPosterCell(s, i + 1, onOpenDetail) }
+            itemsIndexed(items, key = { _, s -> s.seriesId }, contentType = { _, _ -> "poster" }) { i, s -> NumberedPosterCell(s, if (board.isRank) i + 1 else null, onOpenDetail) }
             if (items.isEmpty()) {
                 if (err != null) item("error", full, "state") { ErrorState("加载失败", note = err) { load() } }
                 else items(cols * 4, key = { "skeleton$it" }, contentType = { "skeleton" }) { PosterSkeleton(Modifier.padding(bottom = 16.dp)) }

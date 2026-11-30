@@ -118,9 +118,28 @@ fun HomeSource.subs(): List<HomeTab> = when (this) {
     else -> emptyList()
 }
 
-data class BoardSpec(val genre: HGRankGenre, val sub: HGRankSub) {
-    val id get() = "hg-${genre.name}-${sub.name}"
-    val title get() = (if (genre == HGRankGenre.all) "" else genre.label) + sub.label + "榜"
+sealed interface BoardSpec {
+    val id: String
+    val title: String
+    val isRank: Boolean
+    val route: String
+    fun fetch(page: Int = 1, offset: Int = 0, sessionId: String? = null, seenIds: List<String> = emptyList()): app.iduanju.core.hongguo.HGPage
+
+    data class Hongguo(val genre: HGRankGenre, val sub: HGRankSub) : BoardSpec {
+        override val id get() = "hg-${genre.name}-${sub.name}"
+        override val title get() = (if (genre == HGRankGenre.all) "" else genre.label) + sub.label + "榜"
+        override val isRank get() = true
+        override val route get() = "board/${genre.name}/${sub.name}"
+        override fun fetch(page: Int, offset: Int, sessionId: String?, seenIds: List<String>) =
+            IdjApp.instance.hongguo.rank(sub, genre, offset, seenIds)
+    }
+
+    data class Plugin(val pluginId: String, val catId: String, override val title: String, override val isRank: Boolean = false) : BoardSpec {
+        override val id get() = "pl-$pluginId-$catId"
+        override val route get() = "plugin-board/${android.net.Uri.encode(pluginId)}/${android.net.Uri.encode(catId)}/${android.net.Uri.encode(title)}/$isRank"
+        override fun fetch(page: Int, offset: Int, sessionId: String?, seenIds: List<String>) =
+            IdjApp.instance.plugins.video(pluginId).listBoard(catId, page = page, offset = if (seenIds.isEmpty()) null else offset, sessionId = sessionId, seenIds = seenIds)
+    }
 }
 
 /** First-page cache per board (iOS BoardCache). */
@@ -129,6 +148,20 @@ object BoardCache {
     val failed = mutableStateMapOf<String, String>()
     private val loading = HashSet<String>()
     private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Main.immediate)
+
+    fun seed(boardId: String, list: List<HGSeries>) {
+        if (list.isNotEmpty() && !items.containsKey(boardId)) {
+            items[boardId] = list.distinctBy { it.seriesId }
+            failed.remove(boardId)
+        }
+    }
+
+    fun invalidate(pluginId: String) {
+        val prefix = "pl-$pluginId-"
+        items.keys.filter { it.startsWith(prefix) }.forEach { items.remove(it) }
+        failed.keys.filter { it.startsWith(prefix) }.forEach { failed.remove(it) }
+    }
+
     /** The running request (null when there is nothing to load), for callers that show its progress. */
     fun load(b: BoardSpec, force: Boolean = false): kotlinx.coroutines.Job? {
         synchronized(loading) { if (b.id in loading || (!force && items.containsKey(b.id))) return null; loading.add(b.id) }
@@ -136,7 +169,7 @@ object BoardCache {
         return scope.launch {
             try {
                 android.util.Log.i("IDJ", "board fetch ${b.id}")
-                val r = withContext(Dispatchers.IO) { IdjApp.instance.hongguo.rank(b.sub, b.genre).items }
+                val r = withContext(Dispatchers.IO) { b.fetch(page = 1).items }
                 items[b.id] = r.distinctBy { it.seriesId }; failed.remove(b.id)
             } catch (e: kotlinx.coroutines.CancellationException) { throw e
             } catch (e: Exception) { failed[b.id] = e.message ?: "加载失败"; android.util.Log.w("IDJ", "board ${b.id} failed: $e") }
@@ -388,12 +421,14 @@ fun HomeScreen(onOpenDetail: (String) -> Unit, onSearch: () -> Unit = {}, onPlay
                 key = { pages.getOrNull(it)?.key ?: it },
             ) { index ->
                 val page = pages.getOrElse(index) { pages.first() }
+                val primaryKey = pages.firstOrNull { it.kind != HomePageKind.FEATURE }?.key
+                val isPrimary = page.key == primaryKey
                 val report = remember(page.key) { { on: Boolean -> if ((scrolled[page.key] == true) != on) scrolled[page.key] = on } }
                 CompositionLocalProvider(LocalFeedScrolled provides report) {
                     when (val target = page.target) {
                         "empty-plugins" -> HomePluginsEmptyPage()
-                        is CMSSite -> SiteFeedPage(target, onOpenDetail)
-                        is PluginStore.Installed -> PluginFeedPage(target, onOpenDetail)
+                        is CMSSite -> SiteFeedPage(target, onOpenDetail, isPrimary = isPrimary)
+                        is PluginStore.Installed -> PluginEditorialPage(target, isPrimary = isPrimary, onOpen = onOpenDetail)
                         HomeSource.huangguo -> app.iduanju.huangguo.HuangguoFeedPage(onOpenDetail)
                         HomeSource.manga -> app.iduanju.manga.MangaHomePage(onOpenManga)
                         HomeSource.novel -> app.iduanju.novel.NovelScreen(onBack = {}, embedded = true, onFullScreenChange = { novelFullScreen = it })
@@ -981,7 +1016,7 @@ private fun FeedPage(source: HomeSource, onOpen: (String) -> Unit) {
     val subs = remember(source) { source.subs() }
     if (subs.isEmpty()) { EmptyState("「${source.label}」Android 版尚未移植", Modifier.padding(top = 80.dp)); return }
     val tab = subs.getOrNull(HomeSubSel.map[source.label] ?: 0) ?: subs.first()
-    val boards = remember(tab) { (tab as? HomeTab.Hongguo)?.g?.let { g -> g.subs.map { BoardSpec(g, it) } } ?: emptyList() }
+    val boards = remember(tab) { (tab as? HomeTab.Hongguo)?.g?.let { g -> g.subs.map { BoardSpec.Hongguo(g, it) } } ?: emptyList() }
     val list = rememberSaveable(tab.subLabel, saver = LazyListState.Saver) { LazyListState() }
     ReportScrolled(list)
     LaunchedEffect(tab) { boards.firstOrNull()?.let { BoardCache.load(it) } }
@@ -1008,6 +1043,164 @@ private fun FeedPage(source: HomeSource, onOpen: (String) -> Unit) {
             if (subs.size > 1) item("tabs", "tabs") { subTabs(Modifier.padding(horizontal = metrics.pagePadding).padding(bottom = 16.dp)) }
             item("hero", "hero") { FeedHero(boards.firstOrNull(), onOpen) }
             if (source == HomeSource.hongguo && watching.isNotEmpty()) item("watching", "watching") {
+                Box(Modifier.padding(top = 24.dp)) { ContinueRow(watching, onOpen) }
+            }
+            itemsIndexed(boards, key = { _, b -> b.id }, contentType = { _, _ -> "shelf" }) { n, b -> BoardShelf(b, n == 0, onOpen) }
+        }
+    }
+}
+
+private sealed interface PluginSubTab {
+    val id: String
+    val label: String
+    data class Group(override val id: String, override val label: String, val boards: List<BoardSpec.Plugin>) : PluginSubTab
+    data class ActorRank(val pluginId: String) : PluginSubTab {
+        override val id get() = "actor:$pluginId"
+        override val label get() = "剧星榜"
+    }
+}
+
+internal object PluginEditorialCache {
+    val categories = mutableStateMapOf<String, List<app.iduanju.core.cms.CMSCategory>>()
+    val selectedTab = mutableStateMapOf<String, Int>()
+    fun invalidate(pluginId: String) {
+        categories.remove(pluginId)
+        selectedTab.remove(pluginId)
+    }
+}
+
+private fun buildPluginSubTabs(p: PluginStore.Installed, cats: List<app.iduanju.core.cms.CMSCategory>): List<PluginSubTab> {
+    if (cats.isEmpty()) return emptyList()
+    val groups = LinkedHashMap<String, Pair<String, MutableList<BoardSpec.Plugin>>>()
+    fun addBoard(key: String, label: String, b: BoardSpec.Plugin) {
+        groups.getOrPut(key) { label to mutableListOf() }.second.add(b)
+    }
+
+    val hasExplicitGroup = cats.any { !it.group.isNullOrBlank() }
+    val dottedCount = cats.count { it.name.contains('·') }
+    val rankCount = cats.count { it.isRank }
+
+    when {
+        hasExplicitGroup -> cats.forEach { c ->
+            val g = c.group?.trim().orEmpty().ifEmpty { "推荐" }
+            val tabLabel = if (g == "全部") "全部榜单" else g
+            val raw = c.name.trim()
+            val title = if (c.isRank && !raw.endsWith("榜")) "${raw}榜" else raw
+            addBoard(g, tabLabel, BoardSpec.Plugin(p.id, c.id, title, c.isRank))
+        }
+        dottedCount >= 2 -> cats.forEach { c ->
+            val parts = c.name.split('·', limit = 2).map { it.trim() }
+            val g = if (parts.size == 2 && parts[0].isNotEmpty()) parts[0] else "全部"
+            val suffix = if (parts.size == 2 && parts[1].isNotEmpty()) parts[1] else c.name.trim()
+            val tabLabel = if (g == "全部") "全部榜单" else g
+            val prefix = if (g == "全部") "" else g
+            val rankSuffix = if (c.isRank && !suffix.endsWith("榜")) "${suffix}榜" else suffix
+            addBoard(g, tabLabel, BoardSpec.Plugin(p.id, c.id, prefix + rankSuffix, c.isRank))
+        }
+        rankCount >= 2 -> cats.filter { it.isRank }.forEach { c ->
+            val title = if (c.name.endsWith("榜")) c.name else "${c.name}榜"
+            addBoard("榜单", "全部榜单", BoardSpec.Plugin(p.id, c.id, title, true))
+        }
+    }
+    if (groups.isEmpty()) return emptyList()
+    val out = mutableListOf<PluginSubTab>()
+    groups.forEach { (k, pair) -> out += PluginSubTab.Group(k, pair.first, pair.second) }
+    if (IdjApp.instance.plugins.hasCapability(p.id, "peopleRank")) {
+        out += PluginSubTab.ActorRank(p.id)
+    }
+    return out
+}
+
+/** Native editorial home layout for plugins: SegmentedTabs + PosterHero + ContinueRow + BoardShelf + optional 剧星榜. */
+@Composable
+private fun PluginEditorialPage(p: PluginStore.Installed, isPrimary: Boolean, onOpen: (String) -> Unit) {
+    val cats = PluginEditorialCache.categories[p.id]
+    var bootstrapped by remember(p.id) { mutableStateOf(cats != null) }
+    var bootErr by remember(p.id) { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+
+    suspend fun bootstrap(force: Boolean = false) {
+        if (!force && PluginEditorialCache.categories[p.id] != null) {
+            bootstrapped = true
+            return
+        }
+        bootErr = null
+        try {
+            val (loadedCats, homePage) = withContext(Dispatchers.IO) {
+                val v = IdjApp.instance.plugins.video(p.id)
+                val first = v.list("", 1)
+                v.categories to first
+            }
+            PluginEditorialCache.categories[p.id] = loadedCats
+            val built = buildPluginSubTabs(p, loadedCats)
+            val firstBoard = (built.firstOrNull() as? PluginSubTab.Group)?.boards?.firstOrNull()
+            if (firstBoard != null && homePage.items.isNotEmpty()) {
+                BoardCache.seed(firstBoard.id, homePage.items)
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) {
+            if (PluginEditorialCache.categories[p.id] == null) bootErr = (e as? app.iduanju.core.plugin.PluginException)?.friendly ?: (e.message ?: "加载失败")
+        }
+        bootstrapped = true
+    }
+
+    LaunchedEffect(p.id, p.version, cats == null) { bootstrap(cats == null) }
+
+    val tabs = remember(p.id, cats) { buildPluginSubTabs(p, cats.orEmpty()) }
+    if (!bootstrapped && cats == null) {
+        val metrics = LocalLayoutMetrics.current
+        Column(Modifier.fillMaxSize().padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(24.dp)) {
+            SkeletonBlock(Modifier.padding(horizontal = metrics.pagePadding).fillMaxWidth().height(if (metrics.tier == SizeTier.Compact) 178.dp else 204.dp), 22.dp)
+            Row(Modifier.padding(horizontal = metrics.pagePadding), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                repeat(if (metrics.tier == SizeTier.Compact) 3 else 5) { PosterSkeleton(Modifier.weight(1f)) }
+            }
+        }
+        return
+    }
+    if (bootErr != null && cats == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            ErrorState("加载失败", note = bootErr) { scope.launch { bootstrap(true) } }
+        }
+        return
+    }
+    if (tabs.isEmpty()) {
+        PluginFeedPage(p, onOpen, isPrimary = isPrimary)
+        return
+    }
+
+    val selIdx = (PluginEditorialCache.selectedTab[p.id] ?: 0).coerceIn(0, tabs.lastIndex)
+    val active = tabs[selIdx]
+    val list = rememberSaveable("pl:${p.id}:${active.id}", saver = LazyListState.Saver) { LazyListState() }
+    ReportScrolled(list)
+
+    val subTabs: @Composable (Modifier) -> Unit = { m ->
+        SegmentedTabs(tabs, active, { it.label }, { PluginEditorialCache.selectedTab[p.id] = tabs.indexOf(it).coerceAtLeast(0) }, m)
+    }
+
+    if (active is PluginSubTab.ActorRank) {
+        app.iduanju.ui.profile.ActorRankList(rootBottomInset() + 16.dp, list, preferredPluginId = p.id) {
+            if (tabs.size > 1) subTabs(Modifier.padding(bottom = 6.dp))
+        }
+        return
+    }
+
+    val boards = (active as PluginSubTab.Group).boards
+    LaunchedEffect(p.id, active.id) { boards.firstOrNull()?.let { BoardCache.load(it) } }
+    val metrics = LocalLayoutMetrics.current
+    val library = IdjApp.instance.library
+    val watching by remember { derivedStateOf { library.continueWatching.take(10) } }
+    var refreshing by remember(p.id, active.id) { mutableStateOf(false) }
+
+    GlassPullToRefresh(refreshing, {
+        if (!refreshing) scope.launch {
+            refreshing = true
+            try { boards.mapNotNull { BoardCache.load(it, force = true) }.joinAll() } finally { refreshing = false }
+        }
+    }, Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize(), list, PaddingValues(bottom = rootBottomInset() + 16.dp)) {
+            if (tabs.size > 1) item("tabs", "tabs") { subTabs(Modifier.padding(horizontal = metrics.pagePadding).padding(bottom = 16.dp)) }
+            item("hero", "hero") { FeedHero(boards.firstOrNull(), onOpen) }
+            if (isPrimary && watching.isNotEmpty()) item("watching", "watching") {
                 Box(Modifier.padding(top = 24.dp)) { ContinueRow(watching, onOpen) }
             }
             itemsIndexed(boards, key = { _, b -> b.id }, contentType = { _, _ -> "shelf" }) { n, b -> BoardShelf(b, n == 0, onOpen) }
@@ -1058,7 +1251,7 @@ private class HeroMetrics(val poster: Dp, val cardHeight: Dp, val ctaWidth: Dp, 
  * consume the footer's measurement budget (a constrained Column shrank the CTA).
  * Measure all real pager titles first so every page shares one sufficient height. */
 @Composable
-private fun PosterHero(board: String, picks: List<HGSeries>, onOpen: (String) -> Unit) {
+internal fun PosterHero(board: String, picks: List<HGSeries>, onOpen: (String) -> Unit, horizontalPadding: Dp = LocalLayoutMetrics.current.pagePadding) {
     val pager = rememberPagerState { picks.size }
     // Follows settledPage: currentPage flips halfway through the animation, which would restart the wait
     // and cancel the scroll, leaving the hero stuck between two pages.
@@ -1079,7 +1272,7 @@ private fun PosterHero(board: String, picks: List<HGSeries>, onOpen: (String) ->
     // Tablet: the hero card takes ~62 % and a 「热播速览」 stack fills the rest, so a wide window never shows one
     // small poster in front of an empty dark gradient.
     val withSide = metrics.tier != SizeTier.Compact && picks.size > 1
-    BoxWithConstraints(Modifier.padding(horizontal = metrics.pagePadding).fillMaxWidth()) {
+    BoxWithConstraints(Modifier.padding(horizontal = horizontalPadding).fillMaxWidth()) {
         val sideGap = 16.dp
         val heroWidth = if (withSide) (maxWidth - sideGap) * 0.64f else maxWidth
         // Ambient Glass Stage cinema proportions on tablets; exact 112 dp poster preserved on phones.
@@ -1297,7 +1490,7 @@ private fun BoardShelf(b: BoardSpec, first: Boolean, onOpen: (String) -> Unit) {
     val cell = metrics.shelfCardWidth
     val gap = if (metrics.tier == SizeTier.Compact) 10.dp else 14.dp
     Column(Modifier.padding(top = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        SectionHeader2(b.title, if (failed) "加载失败，下拉重试" else null, inset = metrics.pagePadding) { MoreLink { go("board/${b.genre.name}/${b.sub.name}") } }
+        SectionHeader2(b.title, if (failed) "加载失败，下拉重试" else null, inset = metrics.pagePadding) { MoreLink { go(b.route) } }
         if (!failed) {
             if (useTabletMatrix) {
                 val cols = metrics.posterCols

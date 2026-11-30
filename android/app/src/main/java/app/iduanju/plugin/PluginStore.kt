@@ -134,6 +134,9 @@ class PluginStore(private val ctx: Context,
             val i = plugins.indexOfFirst { it.id == m.id }
             if (i >= 0) plugins[i] = r else plugins.add(r)
             save()
+            app.iduanju.ui.home.PluginEditorialCache.invalidate(m.id)
+            app.iduanju.ui.home.BoardCache.invalidate(m.id)
+            app.iduanju.ui.search.clearSearchHotCache()
             rec = r
         }
         log(m.id, "✓ 已安装 ${m.name} ${m.version}")
@@ -146,7 +149,13 @@ class PluginStore(private val ctx: Context,
         manifestCache.remove(id)
         capsCache.remove(id)
         File(root, id).deleteRecursively()
-        onMainSync { plugins.removeAll { it.id == id }; save() }
+        onMainSync {
+            plugins.removeAll { it.id == id }
+            save()
+            app.iduanju.ui.home.PluginEditorialCache.invalidate(id)
+            app.iduanju.ui.home.BoardCache.invalidate(id)
+            app.iduanju.ui.search.clearSearchHotCache()
+        }
         runCatching { app.iduanju.IdjApp.instance.pluginAccounts.onPluginRemoved(id) }
     }
 
@@ -155,6 +164,11 @@ class PluginStore(private val ctx: Context,
         val dir = File(root, id)
         runCatching { File(dir, "cookies.json").delete() }
         runCatching { File(dir, "storage.json").delete() }
+        onMainSync {
+            app.iduanju.ui.home.PluginEditorialCache.invalidate(id)
+            app.iduanju.ui.home.BoardCache.invalidate(id)
+            app.iduanju.ui.search.clearSearchHotCache()
+        }
         runCatching { app.iduanju.IdjApp.instance.pluginAccounts.onPluginDataCleared(id) }
         log(id, "已清除 cookie 与插件存储")
     }
@@ -175,7 +189,9 @@ class PluginStore(private val ctx: Context,
         onMainSync { val i = plugins.indexOfFirst { it.id == id }; if (i >= 0) { plugins[i] = plugins[i].copy(enabled = on); save() } }
     }
 
-    fun visible(adultUnlocked: Boolean) = plugins.filter { it.enabled && (!it.adult || adultUnlocked) }
+    fun visible(adultUnlocked: Boolean) = plugins
+        .filter { it.enabled && (!it.adult || adultUnlocked) }
+        .sortedBy { it.adult }
 
     /** Loaded video/shortdrama provider (lazily creates the QuickJS instance on the caller's IO thread). */
     fun video(id: String): PluginVideo = synchronized(live) {

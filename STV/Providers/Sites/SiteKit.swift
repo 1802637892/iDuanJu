@@ -62,6 +62,7 @@ struct SiteCategory: Hashable, Identifiable {
     /// Path (or full query) relative to the site root, without the paging parameter.
     let path: String
     var isRank = false
+    var group: String? = nil
 }
 
 protocol SiteProvider: Sendable {

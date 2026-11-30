@@ -42,11 +42,18 @@ class PluginImageFetcher(private val ref: String, private val options: Options) 
             if (bytes != null) break
         }
         var data = bytes ?: error("跳转过多")
-        r.transform?.let { t ->
+        val t = r.transform
+        if (t != null) {
             data = when (t.optString("type")) {
                 "aes" -> PluginMedia.aes(t, data)
+                "xor" -> PluginMedia.xor(t, data)
                 "stripes" -> unscramble(data, t.optInt("segments"))
                 else -> data
+            }
+        } else {
+            val ck = app.iduanju.core.huangguo.CoverCrypto.kind(r.url)
+            if (ck != app.iduanju.core.huangguo.CoverCrypto.Kind.plain) {
+                data = app.iduanju.core.huangguo.CoverCrypto.decrypt(data, ck)
             }
         }
         return SourceResult(ImageSource(Buffer().write(data), options.context), null, DataSource.NETWORK)

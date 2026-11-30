@@ -50,6 +50,13 @@ struct BoardSpec: Hashable, Identifiable {
         case .site(_, let c): c.title
         }
     }
+    var isRank: Bool {
+        switch kind {
+        case .hongguo: true
+        case .huangguo: false
+        case .site(_, let c): c.isRank
+        }
+    }
     func fetch(_ prev: HGPage, _ seen: [HGSeries]) async throws -> HGPage {
         switch kind {
         case .hongguo(let g, let s):
@@ -60,6 +67,9 @@ struct BoardSpec: Hashable, Identifiable {
             #if DEBUG
             if let fx = HeroFixtures.page(src, c) { return fx }
             #endif
+            if src.pluginID != nil {
+                return try await JSVideoProvider(source: src).listBoard(c, prev: prev, seenIds: seen.map(\.seriesId))
+            }
             guard let p = Sites.provider(src) else { throw ProviderError.unsupported(src.label) }
             return try await p.list(c, page: max(1, prev.nextOffset ?? 1))
         }

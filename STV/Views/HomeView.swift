@@ -135,6 +135,11 @@ final class BoardFeed: ObservableObject {
     var items: [HGSeries] { if case .loaded(let i) = state { return i }; return [] }
     var error: Error? { if case .failed(let e) = state { return e }; return nil }
 
+    func seed(_ items: [HGSeries]) {
+        guard !items.isEmpty else { return }
+        if case .idle = state { state = .loaded(items) }
+    }
+
     func load(force: Bool = false) {
         guard !loading else { return }
         if case .loaded = state, !force { return }
@@ -160,6 +165,10 @@ final class BoardCache {
         let f = BoardFeed(b)
         feeds[b.id] = f
         return f
+    }
+    func invalidate(pluginID: String) {
+        let prefix = "site-plugin:\(pluginID)-"
+        feeds = feeds.filter { !$0.key.hasPrefix(prefix) }
     }
 }
 
@@ -305,9 +314,13 @@ struct HomeView: View {
     }
 
     private func pageCell(_ s: HomeSource) -> some View {
-        HomePageSlot(
+        let firstMediaSource = sources.first {
+            switch $0 { case .hongguo, .huangguo, .ai, .site: return true; default: return false }
+        }
+        return HomePageSlot(
             source: s,
             mounted: shouldMount(s),
+            isPrimary: s == firstMediaSource,
             tab: Binding(get: { subs[s] ?? s.subs.first ?? .hongguo(.all) }, set: { subs[s] = $0 })
         )
         .environment(\.homeHeader, HomeHeader(active: true, rest: rest, pagerTop: safeSpan?.top ?? 0, tabBar: bottomInset - indicator, onScrolled: { v in
@@ -1043,11 +1056,12 @@ struct HomeSourceOrderRows: View {
 private struct HomePageSlot: View {
     let source: HomeSource
     let mounted: Bool
+    let isPrimary: Bool
     @Binding var tab: HomeTab
     var body: some View {
         ZStack {
             if mounted {
-                HomePage(source: source, tab: $tab)
+                HomePage(source: source, isPrimary: isPrimary, tab: $tab)
             } else {
                 Color.clear
             }
@@ -1060,6 +1074,7 @@ private struct HomePageSlot: View {
 /// views together with the header used to do all of that at launch.
 private struct HomePage: View {
     let source: HomeSource
+    let isPrimary: Bool
     @Binding var tab: HomeTab
     var body: some View {
         switch source {
@@ -1067,7 +1082,7 @@ private struct HomePage: View {
         case .channels: ChannelFeedView(embedded: true)
         case .manga: MangaHomeView(embedded: true)
         case .novel: NovelHomeView(embedded: true)
-        default: HomeFeedPage(source: source, tab: $tab)
+        default: HomeFeedPage(source: source, isPrimary: isPrimary, tab: $tab)
         }
     }
 }
@@ -1099,6 +1114,7 @@ private struct HomePluginsEmptyPage: View {
 /// One source page: secondary board chips → hero → real board sections. Vertical scroll inside a horizontal pager.
 private struct HomeFeedPage: View {
     let source: HomeSource
+    let isPrimary: Bool
     @Binding var tab: HomeTab
     @State private var legacyChannels: [HuangguoChannel] = []
     @State private var legacyError: Error?
@@ -1113,8 +1129,14 @@ private struct HomeFeedPage: View {
     }
 
     var body: some View {
-        if case .site(let source) = tab, source.cmsKey != nil || source.pluginID != nil {
-            DynamicSiteFeed(source: source)
+        if case .site(let src) = tab {
+            if let pid = src.pluginID {
+                PluginEditorialFeed(source: src, pluginID: pid, isPrimary: isPrimary)
+            } else if src.cmsKey != nil {
+                DynamicSiteFeed(source: src, isPrimary: isPrimary)
+            } else {
+                rankFeed
+            }
         } else {
             rankFeed
         }
@@ -1310,15 +1332,236 @@ private struct HomeCardsSkeleton: View {
     }
 }
 
-/// CMS / JS plugin home: every returned category is a selectable module, and the selected one pages its own list.
-private struct DynamicSiteFeed: View {
+/// Protocol-driven editorial sub-tab layout for video/shortdrama plugins (grouped boards + optional 剧星榜).
+private enum PluginSubTab: Hashable, Identifiable {
+    case group(id: String, label: String, boards: [BoardSpec])
+    case actorRank(pluginID: String)
+
+    var id: String {
+        switch self {
+        case .group(let id, _, _): "grp:" + id
+        case .actorRank(let pid): "actor:" + pid
+        }
+    }
+    var label: String {
+        switch self {
+        case .group(_, let label, _): label
+        case .actorRank: "剧星榜"
+        }
+    }
+    var boards: [BoardSpec] {
+        if case .group(_, _, let b) = self { return b }
+        return []
+    }
+
+    static func build(source: DramaSource, pluginID: String, categories: [PluginCategory]) -> [PluginSubTab] {
+        guard !categories.isEmpty else { return [] }
+        var groups: [(key: String, label: String, boards: [BoardSpec])] = []
+        var idxByKey: [String: Int] = [:]
+
+        func appendBoard(groupKey: String, groupLabel: String, board: BoardSpec) {
+            if let idx = idxByKey[groupKey] {
+                groups[idx].boards.append(board)
+            } else {
+                idxByKey[groupKey] = groups.count
+                groups.append((groupKey, groupLabel, [board]))
+            }
+        }
+
+        let hasExplicitGroup = categories.contains { ($0.group ?? "").isEmpty == false }
+        let dottedCount = categories.filter { $0.name.contains("·") }.count
+        let rankCount = categories.filter(\.isRank).count
+
+        if hasExplicitGroup {
+            for c in categories {
+                let g = (c.group ?? "").trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOr("推荐")
+                let tabLabel = g == "全部" ? "全部榜单" : g
+                let rawTitle = c.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let shelfTitle = (c.isRank && !rawTitle.hasSuffix("榜")) ? (rawTitle + "榜") : rawTitle
+                let sc = SiteCategory(id: c.id, title: shelfTitle, path: c.id, isRank: c.isRank, group: g)
+                appendBoard(groupKey: g, groupLabel: tabLabel, board: BoardSpec(kind: .site(source, sc)))
+            }
+        } else if dottedCount >= 2 {
+            for c in categories {
+                let parts = c.name.split(separator: "·", maxSplits: 1).map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                let g = parts.count == 2 && !parts[0].isEmpty ? parts[0] : "全部"
+                let suffix = parts.count == 2 && !parts[1].isEmpty ? parts[1] : c.name
+                let tabLabel = g == "全部" ? "全部榜单" : g
+                let prefix = g == "全部" ? "" : g
+                let rankSuffix = (c.isRank && !suffix.hasSuffix("榜")) ? (suffix + "榜") : suffix
+                let shelfTitle = prefix + rankSuffix
+                let sc = SiteCategory(id: c.id, title: shelfTitle, path: c.id, isRank: c.isRank, group: g)
+                appendBoard(groupKey: g, groupLabel: tabLabel, board: BoardSpec(kind: .site(source, sc)))
+            }
+        } else if rankCount >= 2 {
+            for c in categories where c.isRank {
+                let shelfTitle = c.name.hasSuffix("榜") ? c.name : (c.name + "榜")
+                let sc = SiteCategory(id: c.id, title: shelfTitle, path: c.id, isRank: true, group: "榜单")
+                appendBoard(groupKey: "榜单", groupLabel: "全部榜单", board: BoardSpec(kind: .site(source, sc)))
+            }
+        }
+
+        guard !groups.isEmpty else { return [] }
+        var out: [PluginSubTab] = groups.map { .group(id: $0.key, label: $0.label, boards: $0.boards) }
+        if PluginRuntime.supportsCapability(pluginID, "peopleRank") {
+            out.append(.actorRank(pluginID: pluginID))
+        }
+        return out
+    }
+}
+
+/// Native editorial home layout for plugins: mirrors the built-in segmented tabs + PosterHero + ContinueWatching +
+/// horizontal board shelves + optional 剧星榜 when the plugin exposes grouped/ranked boards, and falls back to the
+/// upgraded DynamicSiteFeed for flat-category plugins.
+private struct PluginEditorialFeed: View {
     let source: DramaSource
-    @State private var categories: [SiteCategory] = []
-    @State private var selected = ""
-    @StateObject private var pager = Pager()
-    @State private var didLoad = false
+    let pluginID: String
+    let isPrimary: Bool
+    @ObservedObject private var pluginStore = PluginStore.shared
+    @State private var selectedTabID = ""
+    @State private var bootstrapped = false
+    @State private var bootstrapError: Error?
+    @Environment(\.layoutMetrics) private var layout
+    private var gutter: CGFloat { layout.pagePadding }
+
+    private var cachedCategories: [PluginCategory] {
+        pluginStore.plugin(pluginID)?.cachedCategories ?? []
+    }
+
+    private var tabs: [PluginSubTab] {
+        PluginSubTab.build(source: source, pluginID: pluginID, categories: cachedCategories)
+    }
+
+    private var activeTab: PluginSubTab? {
+        if let found = tabs.first(where: { $0.id == selectedTabID }) { return found }
+        return tabs.first
+    }
 
     var body: some View {
+        Group {
+            if !tabs.isEmpty, let current = activeTab {
+                editorialScroll(tabs: tabs, current: current)
+            } else if !bootstrapped && cachedCategories.isEmpty {
+                bootstrapSkeleton
+            } else if let err = bootstrapError, cachedCategories.isEmpty {
+                ScrollView {
+                    ErrorStateView(error: err) { Task { await bootstrap(force: true) } }
+                        .padding(.top, 40)
+                }
+                .homePageInset()
+            } else {
+                DynamicSiteFeed(source: source, isPrimary: isPrimary)
+            }
+        }
+        .task(id: "\(pluginID):\(pluginStore.plugin(pluginID)?.manifest.version ?? ""):\(pluginStore.plugin(pluginID)?.updatedAt.timeIntervalSince1970 ?? 0)") {
+            await bootstrap(force: cachedCategories.isEmpty)
+        }
+    }
+
+    private var bootstrapSkeleton: some View {
+        let skelH: CGFloat = layout.tier == .expanded ? 286 : (layout.tier == .medium ? 228 : 177)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                ShimmerBlock(corner: layout.tier == .compact ? 22 : 24)
+                    .frame(height: skelH)
+                    .padding(.horizontal, gutter)
+                    .padding(.top, layout.useRail ? 10 : 16)
+                HomeCardsSkeleton(landscape: source.isLongVideo).padding(.horizontal, gutter)
+                HomeCardsSkeleton(landscape: source.isLongVideo).padding(.horizontal, gutter)
+            }
+            .padding(.bottom, 24)
+        }
+        .scrollIndicators(.hidden)
+        .homePageInset()
+    }
+
+    private func editorialScroll(tabs: [PluginSubTab], current: PluginSubTab) -> some View {
+        let boards = current.boards
+        let selection = Binding<PluginSubTab>(
+            get: { current },
+            set: { selectedTabID = $0.id }
+        )
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                if tabs.count > 1 {
+                    SegmentedTabs(items: tabs, selection: selection, label: \.label, idPrefix: "home.sub")
+                        .padding(.horizontal, gutter)
+                        .padding(.top, 8)
+                }
+                if case .actorRank(let pid) = current {
+                    ActorRankList()
+                        .padding(.vertical, 16)
+                        .task(id: pid) { await ActorRankStore.shared.selectPlugin(pid) }
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        if let first = boards.first {
+                            HomeHeroSection(feed: BoardCache.shared.feed(first), board: first).id(first.id)
+                        }
+                        if isPrimary { HomeContinueSection() }
+                        ForEach(Array(boards.enumerated()), id: \.element.id) { n, b in
+                            HomeBoardSection(
+                                feed: BoardCache.shared.feed(b),
+                                board: b,
+                                skip: n == 0 ? HomeHeroSection.count : 0,
+                                landscape: source.isLongVideo
+                            ) {
+                                boards.forEach { BoardCache.shared.feed($0).load(force: true) }
+                            }
+                            .padding(.top, 24)
+                        }
+                    }
+                }
+            }
+            .padding(.bottom, 24)
+            .compatScrollContent()
+        }
+        .scrollIndicators(.hidden)
+        .accessibilityIdentifier("home.page.\(source.label)")
+        .homePageInset()
+        .refreshable {
+            if case .actorRank(let pid) = current {
+                await ActorRankStore.shared.selectPlugin(pid)
+                await ActorRankStore.shared.reload()
+            } else {
+                boards.forEach { BoardCache.shared.feed($0).load(force: true) }
+            }
+        }
+    }
+
+    private func bootstrap(force: Bool) async {
+        if !force && !cachedCategories.isEmpty {
+            bootstrapped = true
+            return
+        }
+        bootstrapError = nil
+        do {
+            let p = try await JSVideoProvider(source: source).list(SiteCategory(id: JSVideoProvider.homeID, title: "推荐", path: JSVideoProvider.homeID), page: 1)
+            let built = PluginSubTab.build(source: source, pluginID: pluginID, categories: cachedCategories)
+            if let firstBoard = built.first?.boards.first, !p.items.isEmpty {
+                BoardCache.shared.feed(firstBoard).seed(p.items)
+            }
+        } catch {
+            if cachedCategories.isEmpty { bootstrapError = error }
+        }
+        bootstrapped = true
+    }
+}
+
+/// CMS / flat JS plugin home: every returned category is a selectable module, with PosterHero & ContinueWatching on the default portrait tab.
+private struct DynamicSiteFeed: View {
+    let source: DramaSource
+    var isPrimary: Bool = false
+    @State private var categories: [SiteCategory] = []
+    @State private var selected = ""
+    @State private var heroIndex = 0
+    @StateObject private var pager = Pager()
+    @State private var didLoad = false
+    @Environment(\.layoutMetrics) private var layout
+
+    var body: some View {
+        let isDefaultTab = selected == (categories.first?.id ?? "")
+        let showHero = isDefaultTab && !source.isLongVideo && pager.items.count >= HomeHeroSection.count
+        let gridItems = showHero ? Array(pager.items.dropFirst(HomeHeroSection.count)) : pager.items
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -1327,11 +1570,26 @@ private struct DynamicSiteFeed: View {
                     if let e = pager.error, pager.items.isEmpty {
                         ErrorStateView(error: e) { reload(selected) }
                     } else if pager.items.isEmpty && pager.isLoading {
-                        HomeCardsSkeleton(landscape: source.isLongVideo).padding(.horizontal, 16)
+                        HomeCardsSkeleton(landscape: source.isLongVideo).padding(.horizontal, layout.pagePadding)
                     } else if pager.items.isEmpty {
                         DSEmptyState("该分类暂无内容", systemImage: "rectangle.stack", message: "部分采集站的父分类不直接提供资源，请选择动作片、国产剧等具体分类。")
                     } else {
-                        NumberedGrid(items: pager.items, numbered: false, hasMore: pager.hasMore, loading: pager.isLoading) { pager.loadMore() }
+                        if showHero {
+                            PosterHero(
+                                board: categories.first?.title.nonEmptyOr(source.label) ?? source.label,
+                                picks: Array(pager.items.prefix(HomeHeroSection.count)),
+                                index: $heroIndex
+                            )
+                            .padding(.horizontal, layout.pagePadding)
+                            .padding(.top, 4)
+                        }
+                        if isPrimary && isDefaultTab {
+                            HomeContinueSection()
+                        }
+                        if !gridItems.isEmpty {
+                            NumberedGrid(items: gridItems, numbered: false, hasMore: pager.hasMore, loading: pager.isLoading) { pager.loadMore() }
+                                .padding(.top, showHero ? 8 : 0)
+                        }
                     }
                 }
                 .padding(.vertical, 8)
@@ -1398,18 +1656,28 @@ private struct DynamicSiteFeed: View {
 
     private func reload(_ id: String) {
         let source = source
-        pager.reset { prev, _ in
-            guard let provider = Sites.provider(source) else { throw ProviderError.unsupported(source.label) }
+        final class PageBox: @unchecked Sendable { var next = 1 }
+        let pageBox = PageBox()
+        pager.reset { prev, seen in
+            let p = seen.isEmpty ? 1 : pageBox.next
             let category = SiteCategory(id: id, title: "", path: id)
-            let page = try await provider.list(category, page: max(1, prev.nextOffset ?? 1))
-            if (prev.nextOffset ?? 1) <= 1, source.pluginID != nil {
-                let latestCats = provider.categories
-                if !latestCats.isEmpty {
-                    await MainActor.run {
-                        if categories.map(\.id) != latestCats.map(\.id) { categories = latestCats }
+            let page: HGPage
+            if source.pluginID != nil {
+                let prov = JSVideoProvider(source: source)
+                page = try await prov.listBoard(category, prev: prev, seenIds: seen.map(\.seriesId))
+                if p <= 1 {
+                    let latestCats = prov.categories
+                    if !latestCats.isEmpty {
+                        await MainActor.run {
+                            if categories.map(\.id) != latestCats.map(\.id) { categories = latestCats }
+                        }
                     }
                 }
+            } else {
+                guard let provider = Sites.provider(source) else { throw ProviderError.unsupported(source.label) }
+                page = try await provider.list(category, page: p)
             }
+            pageBox.next = p + 1
             return page
         }
     }
@@ -1985,7 +2253,7 @@ struct BoardListView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 if let e = pager.error, pager.items.isEmpty { ErrorStateView(error: e) { reload() } }
-                else { NumberedGrid(items: pager.items, hasMore: pager.hasMore, loading: pager.isLoading) { pager.loadMore() } }
+                else { NumberedGrid(items: pager.items, numbered: board.isRank, hasMore: pager.hasMore, loading: pager.isLoading) { pager.loadMore() } }
             }.padding(.vertical, 8)
         }
         .accessibilityIdentifier("screen.board")

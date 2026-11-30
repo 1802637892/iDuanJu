@@ -158,74 +158,115 @@ struct ProfileView: View {
 private struct PluginAccountsSection: View {
     @Binding var message: String?
     @Binding var loginPluginID: String?
+    @State private var showAllSheet = false
     @ObservedObject private var store = PluginStore.shared
     @ObservedObject private var accounts = PluginAccountManager.shared
 
+    /// Music plugin logins belong in the Music module's own account settings, not on the main Profile header.
     private var loginPlugins: [InstalledPlugin] {
-        store.visiblePlugins.filter { $0.enabled && $0.manifest.allowsLogin }
+        store.visiblePlugins.filter { $0.enabled && $0.manifest.allowsLogin && $0.manifest.type != .music }
     }
 
     var body: some View {
-        if !loginPlugins.isEmpty {
-            VStack(spacing: 12) {
-                ForEach(loginPlugins) { plugin in
-                    let pid = plugin.id
-                    let prof = accounts.profile(for: pid)
-                    HStack(spacing: 12) {
-                        if let prof {
-                            if !prof.avatarUrl.isEmpty {
-                                CoverView(url: prof.avatarUrl, corner: 24, maxPixelSize: CoverPixels.thumb).frame(width: 48, height: 48)
-                            } else {
-                                Circle().fill(STVTheme.accentSoft).frame(width: 48, height: 48)
-                                    .overlay(Text(String(prof.nickname.prefix(1))).font(.headline).foregroundStyle(STVTheme.accent))
-                            }
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(prof.nickname).dsFont(17, .semibold, relativeTo: .headline).foregroundStyle(STVTheme.text).lineLimit(1)
-                                    DSTag(text: plugin.manifest.name)
-                                }
-                                Text(accounts.lastSyncNote[pid] ?? (prof.subtitle.isEmpty ? "已连接，观看进度与收藏自动同步" : prof.subtitle))
-                                    .dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary).lineLimit(1)
-                            }
-                            Spacer(minLength: 0)
-                            Button {
-                                Task {
-                                    await accounts.syncAccount(pid, force: true)
-                                    message = accounts.lastSyncNote[pid] ?? "同步完成"
-                                }
-                            } label: {
-                                MiniButtonLabel(title: accounts.syncing.contains(pid) ? "同步中" : "同步", tint: STVTheme.accent, ground: STVTheme.accentSoft)
-                            }
-                            .buttonStyle(PressScale())
-                            Button {
-                                Task {
-                                    await accounts.logout(pid)
-                                    message = "已退出 \(plugin.manifest.name) 账号"
-                                }
-                            } label: { MiniButtonLabel(title: "退出", tint: STVTheme.secondary, ground: STVTheme.glass) }
-                            .buttonStyle(PressScale())
-                        } else {
-                            IconWell(systemName: accounts.supportsQrLogin(pid) ? "qrcode.viewfinder" : "person.crop.circle", size: 48)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("\(plugin.manifest.name) 登录").dsFont(17, .semibold, relativeTo: .headline).foregroundStyle(STVTheme.text).lineLimit(1)
-                                Text(accounts.supportsQrLogin(pid) ? "扫码连接账号，同步观看进度与收藏" : "登录插件账号，同步云端记录")
-                                    .dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary).lineLimit(1)
-                            }
-                            Spacer(minLength: 0)
-                            Button { loginPluginID = pid } label: {
-                                PillButtonLabel(title: accounts.supportsQrLogin(pid) ? "去扫码" : "去登录", small: true)
-                            }
-                            .buttonStyle(PressScale())
-                        }
+        if loginPlugins.count == 1, let plugin = loginPlugins.first {
+            accountCard(plugin)
+                .padding(.horizontal, 16)
+        } else if loginPlugins.count > 1 {
+            let loggedCount = loginPlugins.filter { accounts.profile(for: $0.id) != nil }.count
+            Button { showAllSheet = true } label: {
+                HStack(spacing: 12) {
+                    IconWell(systemName: "person.2.circle", size: 46)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("片源插件账号").dsFont(16, .semibold, relativeTo: .headline).foregroundStyle(STVTheme.text)
+                        Text(loggedCount > 0 ? "已登录 \(loggedCount)/\(loginPlugins.count) 个，点此管理与同步" : "可登录 \(loginPlugins.count) 个片源插件账号，同步观看进度与收藏")
+                            .dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary).lineLimit(1)
                     }
-                    .padding(14)
-                    .dsCard(20)
-                    .padding(.horizontal, 16)
-                    .task(id: pid) {
-                        if accounts.isLoggedIn(pid) { _ = await accounts.refreshProfile(pid, pullAfter: false) }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(STVTheme.tertiary)
+                }
+                .padding(14)
+                .dsCard(20)
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 16)
+            .sheet(isPresented: $showAllSheet) {
+                NavigationStack {
+                    ScrollView {
+                        VStack(spacing: 12) {
+                            ForEach(loginPlugins) { plugin in
+                                accountCard(plugin)
+                            }
+                        }
+                        .padding(16)
+                    }
+                    .background(STVTheme.bg)
+                    .navigationTitle("片源插件账号")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) { Button("完成") { showAllSheet = false } }
                     }
                 }
             }
+        }
+    }
+
+    private func accountCard(_ plugin: InstalledPlugin) -> some View {
+        let pid = plugin.id
+        let prof = accounts.profile(for: pid)
+        return HStack(spacing: 12) {
+            if let prof {
+                if !prof.avatarUrl.isEmpty {
+                    CoverView(url: prof.avatarUrl, corner: 24, maxPixelSize: CoverPixels.thumb).frame(width: 48, height: 48)
+                } else {
+                    Circle().fill(STVTheme.accentSoft).frame(width: 48, height: 48)
+                        .overlay(Text(String(prof.nickname.prefix(1))).font(.headline).foregroundStyle(STVTheme.accent))
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(prof.nickname).dsFont(17, .semibold, relativeTo: .headline).foregroundStyle(STVTheme.text).lineLimit(1)
+                        DSTag(text: plugin.manifest.name)
+                    }
+                    Text(accounts.lastSyncNote[pid] ?? (prof.subtitle.isEmpty ? "已连接，观看进度与收藏自动同步" : prof.subtitle))
+                        .dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Button {
+                    Task {
+                        await accounts.syncAccount(pid, force: true)
+                        message = accounts.lastSyncNote[pid] ?? "同步完成"
+                    }
+                } label: {
+                    MiniButtonLabel(title: accounts.syncing.contains(pid) ? "同步中" : "同步", tint: STVTheme.accent, ground: STVTheme.accentSoft)
+                }
+                .buttonStyle(PressScale())
+                Button {
+                    Task {
+                        await accounts.logout(pid)
+                        message = "已退出 \(plugin.manifest.name) 账号"
+                    }
+                } label: { MiniButtonLabel(title: "退出", tint: STVTheme.secondary, ground: STVTheme.glass) }
+                .buttonStyle(PressScale())
+            } else {
+                IconWell(systemName: accounts.supportsQrLogin(pid) ? "qrcode.viewfinder" : "person.crop.circle", size: 48)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("\(plugin.manifest.name) 登录").dsFont(17, .semibold, relativeTo: .headline).foregroundStyle(STVTheme.text).lineLimit(1)
+                    Text(accounts.supportsQrLogin(pid) ? "扫码连接账号，同步观看进度与收藏" : "登录插件账号，同步云端记录")
+                        .dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Button {
+                    showAllSheet = false
+                    loginPluginID = pid
+                } label: {
+                    PillButtonLabel(title: accounts.supportsQrLogin(pid) ? "去扫码" : "去登录", small: true)
+                }
+                .buttonStyle(PressScale())
+            }
+        }
+        .padding(14)
+        .dsCard(20)
+        .task(id: pid) {
+            if accounts.isLoggedIn(pid) { _ = await accounts.refreshProfile(pid, pullAfter: false) }
         }
     }
 }

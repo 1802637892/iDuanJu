@@ -25,7 +25,7 @@ struct InstalledPlugin: Codable, Hashable, Identifiable {
     var id: String { manifest.id }
 }
 
-struct PluginCategory: Codable, Hashable { var id: String; var name: String; var isRank: Bool = false }
+struct PluginCategory: Codable, Hashable { var id: String; var name: String; var isRank: Bool = false; var group: String? = nil }
 
 /// `.idjplugin` file = JSON bundle (no zip): `{ "manifest": {...}, "files": { "main.js": "..." } }`.
 struct PluginBundle: Codable { var manifest: PluginManifest; var files: [String: String] }
@@ -87,7 +87,10 @@ final class PluginStore: ObservableObject {
     nonisolated static func snapshot(_ id: String) -> InstalledPlugin? { snapLock.lock(); defer { snapLock.unlock() }; return snap[id] }
     nonisolated static func allSnapshot() -> [InstalledPlugin] {
         snapLock.lock(); defer { snapLock.unlock() }
-        return snap.values.sorted { $0.installedAt < $1.installedAt }
+        return snap.values.sorted {
+            if $0.manifest.adult != $1.manifest.adult { return !$0.manifest.adult }
+            return $0.installedAt < $1.installedAt
+        }
     }
     nonisolated static func videoSources() -> [DramaSource] {
         allSnapshot().filter { $0.enabled && [.video, .shortdrama].contains($0.manifest.type) }.map { DramaSource.plugin($0.id) }
@@ -150,7 +153,15 @@ final class PluginStore: ObservableObject {
     func plugin(_ id: String) -> InstalledPlugin? { plugins.first { $0.id == id } }
 
     /// Installed plugins the current gate lets the user see (adult ones only after the 片源管理 lock is open).
-    var visiblePlugins: [InstalledPlugin] { plugins.filter { !$0.manifest.adult || SourceGate.shared.unlocked } }
+    /// Non-adult plugins always sort before adult plugins while preserving install order within each tier.
+    var visiblePlugins: [InstalledPlugin] {
+        plugins
+            .filter { !$0.manifest.adult || SourceGate.shared.unlocked }
+            .sorted {
+                if $0.manifest.adult != $1.manifest.adult { return !$0.manifest.adult }
+                return $0.installedAt < $1.installedAt
+            }
+    }
 
     // MARK: Install / update
 
@@ -166,6 +177,7 @@ final class PluginStore: ObservableObject {
         rec.updatedAt = Date()
         rec.failures = 0
         rec.disabledReason = nil
+        rec.cachedCategories = []
         if !p.exported.isEmpty { rec.exported = p.exported }
         if p.existing == nil { rec.enabled = true }
         // Settings removed from the manifest are dropped.
@@ -175,6 +187,7 @@ final class PluginStore: ObservableObject {
         plugins.append(rec)
         save()
         PluginRuntime.unload(rec.id)
+        BoardCache.shared.invalidate(pluginID: rec.id)
         PluginLog.add(rec.id, p.existing == nil ? "安装 \(p.manifest.version)（来源 \(p.origin)）" : "更新到 \(p.manifest.version)")
     }
 
@@ -186,6 +199,7 @@ final class PluginStore: ObservableObject {
         Task { await PluginCF.removeStore(id) }
         plugins.removeAll { $0.id == id }
         save()
+        BoardCache.shared.invalidate(pluginID: id)
         PluginAccountManager.shared.onPluginRemoved(id)
     }
 
@@ -219,6 +233,7 @@ final class PluginStore: ObservableObject {
         let dir = PluginPaths.dir(id)
         for f in ["cookies.plist", "storage.json"] { try? FileManager.default.removeItem(at: dir.appendingPathComponent(f)) }
         mutate(id) { $0.learnedUA = nil; $0.cachedCategories = [] }
+        BoardCache.shared.invalidate(pluginID: id)
         Task { await PluginCF.removeStore(id) }
         PluginAccountManager.shared.onPluginDataCleared(id)
         PluginLog.add(id, "已清除 cookie / 存储 / 浏览器数据")

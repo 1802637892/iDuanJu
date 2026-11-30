@@ -20,7 +20,9 @@ object PluginOut {
         val a = v as? JSONArray ?: return emptyList()
         return (0 until minOf(a.length(), 60)).mapNotNull { i -> val c = a.optJSONObject(i) ?: return@mapNotNull null
             val id = s(c.opt("id")); val name = s(c.opt("name"), 40)
-            if (id.isEmpty() || name.isEmpty() || ContentFilter.isBlocked(listOf(name, id))) null else CMSCategory(id, name) }
+            val group = s(c.opt("group"), 30).ifEmpty { null }
+            if (id.isEmpty() || name.isEmpty() || ContentFilter.isBlocked(listOf(name, id))) null
+            else CMSCategory(id, name, isRank = c.optBoolean("isRank", false), group = group) }
     }
     fun objs(v: Any?, max: Int): List<JSONObject> { val a = v as? JSONArray ?: return emptyList(); return (0 until minOf(a.length(), max)).mapNotNull { a.optJSONObject(it) } }
 }
@@ -32,10 +34,15 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
     private val media get() = DomainPolicy(m.mediaDomains + m.httpDomains + extraDomains)
     var categories: List<CMSCategory> = emptyList(); private set
 
-    private fun cover(u: String, headers: Map<String, String> = emptyMap()): String {
+    private fun transformOf(v: Any?): JSONObject? {
+        val o = v as? JSONObject ?: return null
+        return if (o.optString("type") in setOf("stripes", "aes", "xor")) o else null
+    }
+
+    private fun cover(u: String, headers: Map<String, String> = emptyMap(), transform: JSONObject? = null): String {
         val h = runCatching { java.net.URI(u).host }.getOrNull() ?: return ""
         if (!media.allows(h) || NetGuard.isIPLiteral(h)) return ""
-        return if (headers.isNotEmpty()) PluginMedia.ref(pid, u, headers) else u
+        return if (headers.isNotEmpty() || transform != null) PluginMedia.ref(pid, u, headers, transform) else u
     }
 
     private fun series(o: JSONObject): HGSeries? {
@@ -47,7 +54,7 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
         return HGSeries(
             seriesId = sid(pid, id),
             title = title,
-            cover = cover(PluginOut.url(o.opt("cover")), PluginOut.headers(o.opt("coverHeaders"))),
+            cover = cover(PluginOut.url(o.opt("cover")), PluginOut.headers(o.opt("coverHeaders")), transformOf(o.opt("coverTransform"))),
             subtitle = PluginOut.s(o.opt("remarks"), 40).ifEmpty { null },
             author = PluginOut.strings(o.opt("actors")).joinToString(" ").ifEmpty { PluginOut.s(o.opt("author"), 80).ifEmpty { null } },
             episodeCount = o.optInt("episodeCount", 0),
@@ -80,6 +87,16 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
             return page(inst.call("category", JSONObject().put("id", first.id).put("page", 1).put("filters", JSONObject())), 1)
         }
         return page(inst.call("category", JSONObject().put("id", categoryId).put("page", p).put("filters", JSONObject())), p)
+    }
+
+    /** Board paging supporting both page-number plugins and offset/sessionId rank plugins. */
+    fun listBoard(categoryId: String, page: Int = 1, offset: Int? = null, sessionId: String? = null, seenIds: List<String> = emptyList()): HGPage {
+        if (categoryId.isEmpty()) return list("", page)
+        val arg = JSONObject().put("id", categoryId).put("page", page).put("filters", JSONObject())
+        if (offset != null && seenIds.isNotEmpty()) arg.put("offset", offset)
+        if (!sessionId.isNullOrEmpty()) arg.put("sessionId", sessionId)
+        if (seenIds.isNotEmpty()) arg.put("seenIds", JSONArray(seenIds.take(200)))
+        return page(inst.call("category", arg), page)
     }
 
     /** Optional multi-dimensional filter panel (`filterPanel({ genre })`). */
@@ -190,7 +207,11 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
     fun callRaw(fn: String, arg: JSONObject = JSONObject(), timeout: Double = 20.0): JSONObject =
         (inst.call(fn, arg, timeout) as? JSONObject) ?: JSONObject()
 
-    fun search(q: String, p: Int): HGPage = page(inst.call("search", JSONObject().put("keyword", q).put("page", p)), p)
+    fun search(q: String, p: Int, cursor: String? = null): HGPage {
+        val arg = JSONObject().put("keyword", q).put("page", p)
+        if (!cursor.isNullOrEmpty()) arg.put("cursor", cursor)
+        return page(inst.call("search", arg), p)
+    }
 
     fun detail(seriesSid: String): HGSeriesDetail {
         val id = parseSid(seriesSid)?.second ?: throw ProviderException.invalid("插件条目 id 无效")
@@ -228,7 +249,7 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
         return HGSeriesDetail(
             seriesId = seriesSid,
             title = title,
-            cover = cover(PluginOut.url(o.opt("cover")), PluginOut.headers(o.opt("coverHeaders"))),
+            cover = cover(PluginOut.url(o.opt("cover")), PluginOut.headers(o.opt("coverHeaders")), transformOf(o.opt("coverTransform"))),
             desc = org.jsoup.parser.Parser.unescapeEntities(PluginOut.s(o.opt("desc"), 4000), false).replace(Regex("[\\s\\u00a0]+"), " ").trim(),
             author = PluginOut.s(o.opt("director") ?: o.opt("author"), 80),
             actors = actorNames,

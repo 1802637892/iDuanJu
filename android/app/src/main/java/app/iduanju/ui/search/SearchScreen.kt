@@ -76,6 +76,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private object HotCache { var hot: List<HGSeries> = emptyList() }
+internal fun clearSearchHotCache() { HotCache.hot = emptyList() }
 
 /** Kept with the page: opening a drama and coming back shows the same query, source, results and scroll position. */
 class SearchState : ViewModel() {
@@ -163,7 +164,10 @@ fun SearchScreen(
 
     suspend fun loadHot() {
         hotErr = null
-        val firstPlugin = ia.plugins.videoPlugins(ia.cms.adultUnlocked).firstOrNull()
+        val candidates = ia.plugins.videoPlugins(ia.cms.adultUnlocked)
+        val firstPlugin = candidates.firstOrNull { !it.adult && ia.plugins.hasCapability(it.id, "peopleRank") }
+            ?: candidates.firstOrNull { !it.adult }
+            ?: candidates.firstOrNull()
         if (firstPlugin == null) {
             hot = emptyList()
             HotCache.hot = emptyList()
@@ -172,10 +176,24 @@ fun SearchScreen(
         try {
             hot = withContext(Dispatchers.IO) {
                 val prov = ia.plugins.video(firstPlugin.id)
-                val first = prov.list("", 1)
+                val first = if (prov.categories.isEmpty()) prov.list("", 1) else null
                 val hotCat = prov.categories.firstOrNull { it.id.contains("hot_search") }
-                if (hotCat != null) runCatching { prov.list(hotCat.id, 1).items }.getOrDefault(first.items).take(23)
-                else first.items.take(23)
+                    ?: prov.categories.firstOrNull { it.isRank }
+                if (hotCat != null) {
+                    val p1 = prov.listBoard(hotCat.id, page = 1)
+                    val out = p1.items.toMutableList()
+                    if (out.size < 23 && p1.hasMore) {
+                        runCatching {
+                            prov.listBoard(hotCat.id, page = 2, offset = p1.nextOffset, sessionId = p1.sessionId, seenIds = out.map { it.seriesId })
+                        }.getOrNull()?.let { p2 ->
+                            val seen = out.mapTo(HashSet()) { it.seriesId }
+                            out.addAll(p2.items.filter { seen.add(it.seriesId) })
+                        }
+                    }
+                    out.take(23)
+                } else {
+                    (first ?: prov.list("", 1)).items.take(23)
+                }
             }
             HotCache.hot = hot
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -216,7 +234,7 @@ fun SearchScreen(
                             app.iduanju.core.cms.MacCMS.search(it, q, reqPage)
                         } ?: app.iduanju.core.hongguo.HGPage(emptyList(), false)
                         else -> try {
-                            ia.plugins.video(src.removePrefix("plugin:")).search(q, reqPage)
+                            ia.plugins.video(src.removePrefix("plugin:")).search(q, reqPage, if (reset) null else cursor)
                         } catch (e: app.iduanju.core.plugin.PluginException) {
                             throw Exception(e.friendly)
                         }
@@ -248,6 +266,7 @@ fun SearchScreen(
             items.clear()
             if (submitted.isNotEmpty()) loadMore(true)
         }
+        if (hot.isEmpty() && sources.isNotEmpty()) loadHot()
     }
 
     fun submit(q0: String = query) {

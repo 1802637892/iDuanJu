@@ -31,11 +31,24 @@ struct CategoryView: View {
     private var videoPlugins: [InstalledPlugin] {
         pluginStore.visiblePlugins.filter { $0.enabled && [.video, .shortdrama].contains($0.manifest.type) }
     }
+    /// Rank tab prefers plugins that actually expose `isRank` boards (non-adult & peopleRank-capable first).
+    private var rankPlugins: [InstalledPlugin] {
+        let withRanks = videoPlugins.filter { $0.cachedCategories.contains(where: \.isRank) }
+        if !withRanks.isEmpty {
+            return withRanks.sorted { (!$0.manifest.adult && $1.manifest.adult) }
+        }
+        return videoPlugins.sorted { a, b in
+            let sa = (!a.manifest.adult ? 4 : 0) + (PluginRuntime.supportsCapability(a.id, "peopleRank") ? 2 : 0) + (a.manifest.type == .shortdrama ? 1 : 0)
+            let sb = (!b.manifest.adult ? 4 : 0) + (PluginRuntime.supportsCapability(b.id, "peopleRank") ? 2 : 0) + (b.manifest.type == .shortdrama ? 1 : 0)
+            return sa > sb
+        }
+    }
     private var filterPlugins: [InstalledPlugin] {
         videoPlugins.filter { PluginRuntime.supportsCapability($0.id, "filterPanel") }
+            .sorted { (!$0.manifest.adult && $1.manifest.adult) }
     }
     private var activeRankPlugin: InstalledPlugin? {
-        videoPlugins.first { $0.id == selectedRankPluginID } ?? videoPlugins.first
+        rankPlugins.first { $0.id == selectedRankPluginID } ?? rankPlugins.first
     }
     private var activeFilterPlugin: InstalledPlugin? {
         filterPlugins.first { $0.id == selectedFilterPluginID } ?? filterPlugins.first
@@ -45,10 +58,19 @@ struct CategoryView: View {
         let ranked = p.cachedCategories.filter(\.isRank)
         return ranked.isEmpty ? p.cachedCategories : ranked
     }
-    /// Groups derived from categories named `"<组>·<榜>"` (e.g. "全部·热播", "真人剧·热播").
+    /// Groups derived from explicit `category.group` or `"<组>·<榜>"` names (e.g. "全部·热播", "真人剧·热播").
     private var rankGroups: [String] {
+        let cats = activeRankCategories
+        let hasExplicitGroup = cats.contains { ($0.group ?? "").isEmpty == false }
         var out: [String] = []
-        for c in activeRankCategories {
+        if hasExplicitGroup {
+            for c in cats {
+                let g = (c.group ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !g.isEmpty && !out.contains(g) { out.append(g) }
+            }
+            return out
+        }
+        for c in cats {
             guard let dot = c.name.firstIndex(of: "·") else { continue }
             let g = String(c.name[..<dot])
             if !g.isEmpty && !out.contains(g) { out.append(g) }
@@ -60,6 +82,9 @@ struct CategoryView: View {
         let groups = rankGroups
         if groups.isEmpty { return cats }
         let g = groups.contains(selectedGroup) ? selectedGroup : groups[0]
+        if cats.contains(where: { ($0.group ?? "").isEmpty == false }) {
+            return cats.filter { ($0.group ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == g }
+        }
         return cats.filter { $0.name.hasPrefix(g + "·") }
     }
     private var activeRankCategory: PluginCategory? {
@@ -76,9 +101,34 @@ struct CategoryView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    HStack(alignment: .center, spacing: 12) {
+                    HStack(alignment: .center, spacing: 10) {
                         UnderlineTabs(items: Mode.allCases, selection: $mode, label: \.rawValue, idPrefix: "category.mode")
                         Spacer(minLength: 0)
+                        let switcherPlugins = mode == .rank ? rankPlugins : filterPlugins
+                        let currentPlugin = mode == .rank ? activeRankPlugin : activeFilterPlugin
+                        if switcherPlugins.count > 1, let currentPlugin {
+                            Menu {
+                                ForEach(switcherPlugins) { p in
+                                    Button {
+                                        if mode == .rank { selectedRankPluginID = p.id } else { selectedFilterPluginID = p.id }
+                                    } label: {
+                                        if p.id == currentPlugin.id {
+                                            Label(p.manifest.name, systemImage: "checkmark")
+                                        } else {
+                                            Text(p.manifest.name)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(currentPlugin.manifest.name).dsFont(12, .semibold, relativeTo: .caption).lineLimit(1)
+                                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
+                                }
+                                .foregroundStyle(STVTheme.secondary)
+                                .padding(.horizontal, 10).frame(height: 30)
+                                .liquidGlass(Capsule(), interactive: true)
+                            }
+                        }
                         NavigationLink(value: Route.search) { DSBarLabel(systemName: "magnifyingglass") }
                             .buttonStyle(GlassPress())
                             .accessibilityLabel("搜索")
@@ -146,21 +196,12 @@ struct CategoryView: View {
 
     @ViewBuilder private var rankContent: some View {
         let gutter = layout.pagePadding
-        if videoPlugins.isEmpty {
+        if rankPlugins.isEmpty {
             pluginInstallEmpty(
                 title: "暂未安装片源插件",
                 message: "App 不再内置第三方片源。请前往「我的 → 插件」安装视频或短剧插件后查看榜单。"
             )
         } else {
-            if videoPlugins.count > 1 {
-                ChipRow(
-                    items: videoPlugins.map(\.id),
-                    selection: Binding(get: { activeRankPlugin?.id ?? "" }, set: { selectedRankPluginID = $0 }),
-                    label: { id in videoPlugins.first(where: { $0.id == id })?.manifest.name ?? id },
-                    idPrefix: "category.plugin"
-                )
-                .padding(.top, 14)
-            }
             let groups = rankGroups
             if !groups.isEmpty {
                 SegmentedTabs(
@@ -169,7 +210,7 @@ struct CategoryView: View {
                     label: { $0 },
                     idPrefix: "category.genre"
                 )
-                .padding(.horizontal, gutter).padding(.top, videoPlugins.count > 1 ? 12 : 22)
+                .padding(.horizontal, gutter).padding(.top, 22)
             }
             let subs = visibleRankSubs
             if !subs.isEmpty {
@@ -179,7 +220,7 @@ struct CategoryView: View {
                     label: { shortRankLabel($0) },
                     idPrefix: "category.sub"
                 )
-                .padding(.top, 12)
+                .padding(.top, groups.isEmpty ? 18 : 12)
             }
             if let e = pager.error, pager.items.isEmpty {
                 ErrorStateView(error: e) { reload() }.padding(.top, 24)
@@ -232,21 +273,12 @@ struct CategoryView: View {
                 message: "安装支持「筛选找片（filterPanel）」能力的插件后即可在此按题材、年份等维度找剧。"
             )
         } else {
-            if filterPlugins.count > 1 {
-                ChipRow(
-                    items: filterPlugins.map(\.id),
-                    selection: Binding(get: { activeFilterPlugin?.id ?? "" }, set: { selectedFilterPluginID = $0 }),
-                    label: { id in filterPlugins.first(where: { $0.id == id })?.manifest.name ?? id },
-                    idPrefix: "category.filterPlugin"
-                )
-                .padding(.top, 14)
-            }
             Group {
                 if let panel { filterPanel(panel) }
                 else if let panelError { ErrorStateView(error: panelError) { Task { await loadPanel(); reload() } } }
                 else { ShimmerBlock().frame(height: 230).padding(.horizontal, 16) }
             }
-            .padding(.top, filterPlugins.count > 1 ? 12 : 22)
+            .padding(.top, 22)
             .compatOnFrame(in: .named("category")) { f in let v = f.maxY < 40
                 if v != collapsed { collapsed = v }
             }
@@ -485,8 +517,8 @@ struct CategoryView: View {
             guard let p = activeRankPlugin else { return }
             let prov = JSVideoProvider(source: .plugin(p.id))
             if let cat = activeRankCategory {
-                let sc = SiteCategory(id: cat.id, title: cat.name, path: cat.id, isRank: cat.isRank)
-                pager.reset { prev, _ in try await prov.list(sc, page: max(1, prev.nextOffset ?? 1)) }
+                let sc = SiteCategory(id: cat.id, title: cat.name, path: cat.id, isRank: cat.isRank, group: cat.group)
+                pager.reset { prev, seen in try await prov.listBoard(sc, prev: prev, seenIds: seen.map(\.seriesId)) }
             } else {
                 let homeCat = SiteCategory(id: JSVideoProvider.homeID, title: "推荐", path: JSVideoProvider.homeID)
                 pager.reset { prev, _ in try await prov.list(homeCat, page: max(1, prev.nextOffset ?? 1)) }

@@ -359,6 +359,7 @@ class PluginHost(
         val follow = a.optString("redirect", "follow") != "manual"
         val direct = a.optBoolean("direct", false)
         val respType = a.optString("responseType", "text")
+        val cfMode = a.optString("cloudflare", "auto")
         val client = (if (direct) directHttp else baseHttp).newBuilder().callTimeout(timeout, TimeUnit.SECONDS).build()
         var hops = 0; var m = method; var bd = body; var retriedCf = false
         while (true) {
@@ -388,7 +389,7 @@ class PluginHost(
                 continue
             }
             val text = if (respType != "base64") decodeText(data, hdrs["content-type"]) else null
-            if (!retriedCf && isCloudflareChallenge(status, hdrs, text)) {
+            if (!retriedCf && cfMode != "off" && isCloudflareChallenge(status, hdrs, text)) {
                 val handler = onVerifyRequired
                 if (manifest.cloudflare && handler != null) {
                     log("⚠ ${url.host} 触发站点验证，等待用户完成验证")

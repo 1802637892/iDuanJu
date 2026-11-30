@@ -86,19 +86,51 @@ fun CategoryScreen(onOpenDetail: (String) -> Unit, onSearch: (() -> Unit)? = nul
     var panelGen by vm.panelGen
 
     val adult = ia.cms.adultUnlocked
-    val videoPlugins by remember(adult) { derivedStateOf { ia.plugins.videoPlugins(adult) } }
-    val filterPlugins by remember(adult) { derivedStateOf { ia.plugins.videoPlugins(adult, "filterPanel") } }
-    val activeRankPlugin = videoPlugins.firstOrNull { it.id == selectedRankPluginId } ?: videoPlugins.firstOrNull()
+    val videoPlugins by remember(adult) {
+        derivedStateOf {
+            ia.plugins.videoPlugins(adult).sortedByDescending { p ->
+                (if (!p.adult) 4 else 0) + (if (ia.plugins.hasCapability(p.id, "peopleRank")) 2 else 0) + (if (p.type == "shortdrama") 1 else 0)
+            }
+        }
+    }
+    val rankPlugins by remember(adult) {
+        derivedStateOf {
+            val ranked = videoPlugins.filter { p ->
+                val cats = app.iduanju.ui.home.PluginEditorialCache.categories[p.id].orEmpty()
+                cats.any { it.isRank }
+            }
+            if (ranked.isNotEmpty()) ranked else videoPlugins
+        }
+    }
+    val filterPlugins by remember(adult) {
+        derivedStateOf { ia.plugins.videoPlugins(adult, "filterPanel").sortedBy { it.adult } }
+    }
+    val activeRankPlugin = rankPlugins.firstOrNull { it.id == selectedRankPluginId } ?: rankPlugins.firstOrNull()
     val activeFilterPlugin = filterPlugins.firstOrNull { it.id == selectedFilterPluginId } ?: filterPlugins.firstOrNull()
 
+    val effectiveRankCats by remember {
+        derivedStateOf {
+            val ranked = rankCats.filter { it.isRank }
+            if (ranked.isNotEmpty()) ranked else rankCats.toList()
+        }
+    }
     val rankGroups by remember {
         derivedStateOf {
+            val cats = effectiveRankCats
+            val hasExplicit = cats.any { !it.group.isNullOrBlank() }
             val out = ArrayList<String>()
-            for (cat in rankCats) {
-                val dot = cat.name.indexOf('·')
-                if (dot > 0) {
-                    val g = cat.name.substring(0, dot)
-                    if (g !in out) out.add(g)
+            if (hasExplicit) {
+                for (cat in cats) {
+                    val g = cat.group?.trim().orEmpty()
+                    if (g.isNotEmpty() && g !in out) out.add(g)
+                }
+            } else {
+                for (cat in cats) {
+                    val dot = cat.name.indexOf('·')
+                    if (dot > 0) {
+                        val g = cat.name.substring(0, dot)
+                        if (g !in out) out.add(g)
+                    }
                 }
             }
             out
@@ -106,10 +138,12 @@ fun CategoryScreen(onOpenDetail: (String) -> Unit, onSearch: (() -> Unit)? = nul
     }
     val visibleRankSubs by remember {
         derivedStateOf {
-            if (rankGroups.isEmpty()) rankCats.toList()
+            val cats = effectiveRankCats
+            if (rankGroups.isEmpty()) cats
             else {
                 val g = if (selectedGroup in rankGroups) selectedGroup else rankGroups.first()
-                rankCats.filter { it.name.startsWith("$g·") }
+                if (cats.any { !it.group.isNullOrBlank() }) cats.filter { it.group?.trim() == g }
+                else cats.filter { it.name.startsWith("$g·") }
             }
         }
     }
@@ -137,8 +171,8 @@ fun CategoryScreen(onOpenDetail: (String) -> Unit, onSearch: (() -> Unit)? = nul
                 val p = withContext(Dispatchers.IO) {
                     if (!isFilter) {
                         val prov = ia.plugins.video(rPid!!)
-                        val pageNo = if (reset) 1 else maxOf(1, requestOffset)
-                        val res = prov.list(catId, pageNo)
+                        val pageNo = if (reset) 1 else maxOf(2, seenIds.size / 12 + 1)
+                        val res = prov.listBoard(catId, page = pageNo, offset = if (reset) null else requestOffset, sessionId = requestSession, seenIds = seenIds)
                         if (rankCats.isEmpty() && prov.categories.isNotEmpty()) {
                             withContext(Dispatchers.Main) {
                                 rankCats.clear()
@@ -152,10 +186,11 @@ fun CategoryScreen(onOpenDetail: (String) -> Unit, onSearch: (() -> Unit)? = nul
                 }
                 if (myGen != gen) return@launch
                 val seen = items.mapTo(HashSet()) { it.seriesId }
-                items.addAll(p.items.filter { seen.add(it.seriesId) })
-                nextOffset = p.nextOffset ?: (if (isFilter) nextOffset + p.items.size else maxOf(1, nextOffset) + 1)
+                val fresh = p.items.filter { seen.add(it.seriesId) }
+                items.addAll(fresh)
+                nextOffset = p.nextOffset ?: (nextOffset + fresh.size)
                 session = p.sessionId
-                hasMore = p.hasMore && p.items.isNotEmpty()
+                hasMore = p.hasMore && fresh.isNotEmpty()
             } catch (e: Exception) { if (myGen == gen) err = e.message ?: "加载失败" }
             if (myGen == gen) loading = false
         }
@@ -169,16 +204,26 @@ fun CategoryScreen(onOpenDetail: (String) -> Unit, onSearch: (() -> Unit)? = nul
         }
         rankCats.clear()
         rankCats.addAll(loaded)
+        if (loaded.isNotEmpty()) app.iduanju.ui.home.PluginEditorialCache.categories[pid] = loaded
+        val eff = loaded.filter { it.isRank }.ifEmpty { loaded }
+        val hasExplicit = eff.any { !it.group.isNullOrBlank() }
         val groups = ArrayList<String>()
-        for (cat in loaded) {
-            val dot = cat.name.indexOf('·')
-            if (dot > 0) {
-                val g = cat.name.substring(0, dot)
-                if (g !in groups) groups.add(g)
+        if (hasExplicit) {
+            for (cat in eff) {
+                val g = cat.group?.trim().orEmpty()
+                if (g.isNotEmpty() && g !in groups) groups.add(g)
+            }
+        } else {
+            for (cat in eff) {
+                val dot = cat.name.indexOf('·')
+                if (dot > 0) {
+                    val g = cat.name.substring(0, dot)
+                    if (g !in groups) groups.add(g)
+                }
             }
         }
         if (groups.isNotEmpty() && selectedGroup !in groups) selectedGroup = groups.first()
-        val subs = if (groups.isEmpty()) loaded else loaded.filter { it.name.startsWith("${selectedGroup}·") }
+        val subs = if (groups.isEmpty()) eff else if (hasExplicit) eff.filter { it.group?.trim() == selectedGroup } else eff.filter { it.name.startsWith("${selectedGroup}·") }
         if (subs.isNotEmpty() && subs.none { it.id == selectedCatId }) selectedCatId = subs.first().id
     }
 
@@ -264,15 +309,34 @@ fun CategoryScreen(onOpenDetail: (String) -> Unit, onSearch: (() -> Unit)? = nul
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = rootBottomInset() + 12.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(0.dp)) {
             item("tabs", full, "tabs") {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                val switcherPlugins = if (filterMode) filterPlugins else rankPlugins
+                val currentPlugin = if (filterMode) activeFilterPlugin else activeRankPlugin
+                var menuOpen by remember { mutableStateOf(false) }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     UnderlineTabs(listOf(false, true), filterMode, { if (it) "筛选找片" else "榜单" }, onSelect = { if (it != filterMode) filterMode = it },
                         modifier = Modifier.padding(start = 4.dp).weight(1f))
+                    if (switcherPlugins.size > 1 && currentPlugin != null) {
+                        Box {
+                            GlassButton(currentPlugin.name + " ▾", tone = ButtonTone.Glass, size = ButtonSize.Small) { menuOpen = true }
+                            androidx.compose.material3.DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                                switcherPlugins.forEach { p ->
+                                    androidx.compose.material3.DropdownMenuItem(
+                                        text = { Text(if (p.id == currentPlugin.id) "✓ ${p.name}" else p.name) },
+                                        onClick = {
+                                            menuOpen = false
+                                            if (filterMode) selectedFilterPluginId = p.id else { selectedRankPluginId = p.id; rankCats.clear() }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
                     if (onSearch != null) RoundIconButton(Icons.Rounded.Search, "搜索", size = 40.dp, onClick = onSearch)
                 }
             }
             val count = items.size
             if (!filterMode) {
-                if (videoPlugins.isEmpty()) {
+                if (rankPlugins.isEmpty()) {
                     item("emptyPlugins", full, "empty") {
                         Column(Modifier.fillMaxWidth().padding(top = 56.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
                             EmptyState("暂未安装片源插件", note = "App 不再内置第三方片源，请先到「我的 → 插件」安装视频或短剧插件。", icon = Icons.Rounded.FilterList)
@@ -282,18 +346,16 @@ fun CategoryScreen(onOpenDetail: (String) -> Unit, onSearch: (() -> Unit)? = nul
                 } else {
                     item("rankhead", full, "rankhead") {
                         Column {
-                            if (videoPlugins.size > 1) {
-                                ChipRow(videoPlugins, activeRankPlugin ?: videoPlugins.first(), { it.name }, { selectedRankPluginId = it.id; rankCats.clear() }, start = 0.dp, modifier = Modifier.padding(top = 14.dp))
-                            }
                             if (rankGroups.isNotEmpty()) {
-                                SegmentedTabs(rankGroups, if (selectedGroup in rankGroups) selectedGroup else rankGroups.first(), { it }, {
-                                    selectedGroup = it
-                                    val subs = rankCats.filter { cat -> cat.name.startsWith("$it·") }
+                                SegmentedTabs(rankGroups, if (selectedGroup in rankGroups) selectedGroup else rankGroups.first(), { it }, { g ->
+                                    selectedGroup = g
+                                    val eff = effectiveRankCats
+                                    val subs = if (eff.any { !it.group.isNullOrBlank() }) eff.filter { it.group?.trim() == g } else eff.filter { it.name.startsWith("$g·") }
                                     if (subs.isNotEmpty()) selectedCatId = subs.first().id
-                                }, Modifier.padding(top = if (videoPlugins.size > 1) 12.dp else 22.dp))
+                                }, Modifier.padding(top = 22.dp))
                             }
                             if (visibleRankSubs.isNotEmpty()) {
-                                ChipRow(visibleRankSubs, activeRankCat ?: visibleRankSubs.first(), { shortLabel(it) }, { selectedCatId = it.id }, start = 0.dp, modifier = Modifier.padding(top = 12.dp))
+                                ChipRow(visibleRankSubs, activeRankCat ?: visibleRankSubs.first(), { shortLabel(it) }, { selectedCatId = it.id }, start = 0.dp, modifier = Modifier.padding(top = if (rankGroups.isEmpty()) 18.dp else 12.dp))
                             }
                             Spacer(Modifier.height(18.dp))
                         }
@@ -330,10 +392,7 @@ fun CategoryScreen(onOpenDetail: (String) -> Unit, onSearch: (() -> Unit)? = nul
                     }
                 } else {
                     item("panel", full, "panel") {
-                        Column(Modifier.padding(top = 14.dp, bottom = 16.dp)) {
-                            if (filterPlugins.size > 1) {
-                                ChipRow(filterPlugins, activeFilterPlugin ?: filterPlugins.first(), { it.name }, { selectedFilterPluginId = it.id }, start = 0.dp, modifier = Modifier.padding(bottom = 12.dp))
-                            }
+                        Column(Modifier.padding(top = 22.dp, bottom = 16.dp)) {
                             val p = panel
                             when {
                                 p != null -> FilterPanel(p, selected, picks, ::selectOption, onRemove = { t -> p.rows.firstOrNull { it.type == t }?.let { selectOption(it, "") } }, onReset = ::resetAll)
