@@ -280,7 +280,7 @@ final class PluginStore: ObservableObject {
             let d = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
             guard !d.isEmpty else { return false }
             if policy.allows(d) { return true }
-            return c.domain.hasPrefix(".") && allowedHosts.contains { $0 == d || $0.hasSuffix(".\(d)") }
+            return allowedHosts.contains { $0 == d || $0.hasSuffix(".\(d)") }
         }
         PluginRuntime.jar(id).add(cookies)
         PluginLog.add(id, "从验证页同步 \(cookies.count) 个 cookie")

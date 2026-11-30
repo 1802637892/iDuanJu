@@ -101,6 +101,143 @@ pub fn clear_plugin_cookies(dir: &Path) {
     let _ = std::fs::remove_file(dir.join("cookies.json"));
 }
 
+/// Derives parent registrable domain (e.g. `y.qq.com` -> `.qq.com`) so imported login cookies
+/// work seamlessly across sibling API subdomains (e.g. `u.y.qq.com`, `c.y.qq.com`).
+fn parent_cookie_domain(host: &str) -> Option<String> {
+    let h = host.trim().trim_start_matches('.').to_ascii_lowercase();
+    let parts: Vec<&str> = h.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let last2 = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+    let root = if matches!(last2.as_str(), "com.cn" | "net.cn" | "org.cn" | "co.kr" | "co.jp" | "co.uk")
+        && parts.len() >= 4
+    {
+        format!("{}.{}", parts[parts.len() - 3], last2)
+    } else {
+        last2
+    };
+    Some(format!(".{}", root))
+}
+
+/// Imports cookies pasted by the user (either raw `Cookie:` header / `k=v; k2=v2` lines,
+/// or a JSON array exported by browser Cookie-Editor/EditThisCookie) into this plugin's jar.
+pub fn import_raw_cookies(
+    dir: &Path,
+    target_url: &str,
+    raw: &str,
+    extra_domains: &[String],
+) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请粘贴有效的 Cookie 内容".into());
+    }
+    let default_host = Url::parse(target_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .or_else(|| {
+            extra_domains
+                .iter()
+                .map(|d| d.trim_start_matches("*.").to_ascii_lowercase())
+                .find(|d| !d.is_empty())
+        })
+        .ok_or_else(|| "无法确定目标域名".to_string())?;
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let default_exp = now + 30 * 24 * 3600 * 1000;
+    let mut jar = load_plugin_cookies(dir);
+    let mut added = 0usize;
+
+    fn upsert(jar: &mut Vec<StoredCookie>, added: &mut usize, c: StoredCookie) {
+        jar.retain(|x| !(x.name == c.name && x.domain.eq_ignore_ascii_case(&c.domain) && x.path == c.path));
+        jar.push(c);
+        *added += 1;
+    }
+
+    // 1) Support JSON array export (Cookie-Editor / EditThisCookie)
+    if trimmed.starts_with('[') {
+        if let Ok(arr) = serde_json::from_str::<Vec<Value>>(trimmed) {
+            for item in arr {
+                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let value = item.get("value").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if !is_valid_cookie_name(name) {
+                    continue;
+                }
+                let dom = item
+                    .get("domain")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| default_host.clone());
+                let path = item
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("/")
+                    .to_string();
+                let secure = item.get("secure").and_then(|v| v.as_bool()).unwrap_or(false);
+                let exp = item
+                    .get("expirationDate")
+                    .or_else(|| item.get("expires"))
+                    .and_then(|v| v.as_f64())
+                    .map(|sec| if sec > 1e12 { sec as i64 } else { (sec * 1000.0) as i64 })
+                    .filter(|&ms| ms > now)
+                    .or(Some(default_exp));
+                upsert(&mut jar, &mut added, StoredCookie {
+                    name: name.to_string(),
+                    value: value.to_string(),
+                    domain: dom,
+                    path,
+                    secure,
+                    expires_ms: exp,
+                });
+            }
+            if added > 0 {
+                save_plugin_cookies(dir, &jar, true);
+                return Ok(added);
+            }
+        }
+    }
+
+    // 2) Raw Cookie header (`Cookie: a=1; b=2` or newline-separated `k=v`)
+    let cleaned = trimmed
+        .strip_prefix("Cookie:")
+        .or_else(|| trimmed.strip_prefix("cookie:"))
+        .unwrap_or(trimmed);
+    let parent_dom = parent_cookie_domain(&default_host);
+    for seg in cleaned.split(|c| c == ';' || c == '\n' || c == '\r') {
+        let part = seg.trim();
+        let Some((k, v)) = part.split_once('=') else { continue };
+        let name = k.trim();
+        let val = v.trim();
+        if !is_valid_cookie_name(name) || val.is_empty() {
+            continue;
+        }
+        // Skip common Set-Cookie attribute tokens if user pasted a raw Set-Cookie line
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "path" | "domain" | "expires" | "max-age" | "samesite" | "priority"
+        ) {
+            continue;
+        }
+        let target_dom = parent_dom.clone().unwrap_or_else(|| default_host.clone());
+        upsert(&mut jar, &mut added, StoredCookie {
+            name: name.to_string(),
+            value: val.to_string(),
+            domain: target_dom,
+            path: "/".into(),
+            secure: false,
+            expires_ms: Some(default_exp),
+        });
+    }
+
+    if added == 0 {
+        return Err("未能从粘贴内容中识别到有效的 key=value Cookie".into());
+    }
+    save_plugin_cookies(dir, &jar, true);
+    Ok(added)
+}
+
 pub fn cookie_header_for_url(
     cookies: &[StoredCookie],
     url: &Url,
@@ -242,8 +379,16 @@ fn parse_and_store_set_cookies(
                     }
                     "expires" => {
                         if expires_ms.is_none() {
-                            if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(avt) {
-                                let ms = dt.timestamp_millis();
+                            let parsed_ms = chrono::DateTime::parse_from_rfc2822(avt)
+                                .map(|dt| dt.timestamp_millis())
+                                .ok()
+                                .or_else(|| {
+                                    chrono::NaiveDateTime::parse_from_str(avt, "%a, %d-%b-%Y %H:%M:%S GMT")
+                                        .or_else(|_| chrono::NaiveDateTime::parse_from_str(avt, "%a, %d %b %Y %H:%M:%S GMT"))
+                                        .ok()
+                                        .map(|ndt| ndt.and_utc().timestamp_millis())
+                                });
+                            if let Some(ms) = parsed_ms {
                                 if ms <= now {
                                     expired = true;
                                 } else {

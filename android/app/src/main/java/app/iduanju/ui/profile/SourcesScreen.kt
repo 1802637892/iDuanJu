@@ -5,7 +5,11 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.MusicNote
@@ -16,6 +20,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.iduanju.IdjApp
@@ -25,7 +32,10 @@ import app.iduanju.ui.components.GlassConfirm
 import app.iduanju.ui.components.GlassSlider
 import app.iduanju.ui.components.GlassTextField
 import app.iduanju.ui.components.Motion
+import app.iduanju.ui.player.DanmakuPrefs
+import app.iduanju.ui.player.PlayerPrefs
 import app.iduanju.ui.theme.IdjThemeColors
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -36,11 +46,20 @@ import kotlin.math.roundToInt
 fun SourcesScreen(onBack: () -> Unit) {
     val c = IdjThemeColors
     val ia = IdjApp.instance
+    val ctx = LocalContext.current
     val go = LocalNavigate.current
     var confirmAdult by remember { mutableStateOf(false) }
     var adStrip by remember { mutableStateOf(app.iduanju.core.hls.HLSAdFilter.enabled) }
     var prefetch by remember { mutableStateOf(ia.settings.prefetchEnabled) }
     var cacheMB by remember { mutableIntStateOf(ia.settings.playbackCacheMB) }
+    val speedOptions = remember { listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f) }
+    var defaultSpeed by remember {
+        val saved = PlayerPrefs.getSpeed(ctx)
+        mutableFloatStateOf(speedOptions.minByOrNull { abs(it - saved) } ?: 1.0f)
+    }
+    var autoNext by remember { mutableStateOf(PlayerPrefs.getAutoNext(ctx)) }
+    var autoContinueNextDrama by remember { mutableStateOf(PlayerPrefs.getAutoContinueNextDrama(ctx)) }
+    var danmakuOn by remember { mutableStateOf(PlayerPrefs.getDanmaku(ctx)) }
     var message by remember { mutableStateOf<String?>(null) }
     var tvboxResidueBytes by remember { mutableLongStateOf(0L) }
     val scope = rememberCoroutineScope()
@@ -99,6 +118,38 @@ fun SourcesScreen(onBack: () -> Unit) {
             }
         }
         Group("播放设置") {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("默认播放倍速", color = c.text, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                    Text(
+                        String.format(Locale.US, if (defaultSpeed % 1f == 0f) "%.1f×" else "%.2f×", defaultSpeed),
+                        color = c.accent,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                PreferencePillRow(
+                    labels = listOf("0.75×", "1.0×", "1.25×", "1.5×", "2.0×"),
+                    selectedIndex = speedOptions.indexOf(defaultSpeed).coerceAtLeast(0),
+                    onSelect = { idx ->
+                        val v = speedOptions[idx]
+                        defaultSpeed = v
+                        PlayerPrefs.setSpeed(ctx, v)
+                    },
+                )
+            }
+            RowDivider()
+            SwitchRow("自动连播下一集", ProfileIcons.play, "当前剧集播完后自动切至下一集", autoNext) {
+                autoNext = it
+                PlayerPrefs.setAutoNext(ctx, it)
+            }
+            RowDivider()
+            SwitchRow("播完连刷推荐", ProfileIcons.film, "追完最后一集后自动衔接推荐短剧", autoContinueNextDrama) {
+                autoContinueNextDrama = it
+                PlayerPrefs.setAutoContinueNextDrama(ctx, it)
+            }
+            RowDivider()
             SwitchRow("去广告", ProfileIcons.adblock, "去掉 HLS 片源里插播的广告片段（adjump、异域名短片段、重复片段）", adStrip) {
                 adStrip = it; app.iduanju.core.hls.HLSAdFilter.enabled = it
                 ia.settings.adStripEnabled = it
@@ -117,6 +168,72 @@ fun SourcesScreen(onBack: () -> Unit) {
                     onValueChangeFinished = { ia.settings.playbackCacheMB = cacheMB }, label = "播放缓存上限", valueText = { "${it.roundToInt()} MB" })
             }
         }
+        Group("全局弹幕偏好") {
+            SwitchRow("默认开启弹幕", ProfileIcons.telegram, "进入播放器时默认展示弹幕流", danmakuOn) {
+                danmakuOn = it
+                PlayerPrefs.setDanmaku(ctx, it)
+            }
+            RowDivider()
+            Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("弹幕显示区域", color = c.text, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                    Text(DanmakuPrefs.areaLabel, color = c.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Spacer(Modifier.height(8.dp))
+                PreferencePillRow(
+                    labels = DanmakuPrefs.AREA_STEPS,
+                    selectedIndex = DanmakuPrefs.areaLevel,
+                    onSelect = { DanmakuPrefs.areaLevel = it },
+                )
+            }
+            RowDivider()
+            Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("弹幕滚动速度", color = c.text, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                    Text(DanmakuPrefs.speedLabel, color = c.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Spacer(Modifier.height(8.dp))
+                PreferencePillRow(
+                    labels = DanmakuPrefs.SPEED_LABELS,
+                    selectedIndex = DanmakuPrefs.speedLevel,
+                    onSelect = { DanmakuPrefs.speedLevel = it },
+                )
+            }
+            RowDivider()
+            Column(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("弹幕不透明度", color = c.text, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                    Text("${(DanmakuPrefs.opacity * 100f).roundToInt()}%", color = c.secondary, fontSize = 14.sp)
+                }
+                GlassSlider(
+                    value = DanmakuPrefs.opacity,
+                    onValueChange = { DanmakuPrefs.opacity = it },
+                    valueRange = 0.20f..1.0f,
+                    steps = 15,
+                    label = "弹幕不透明度",
+                    valueText = { "${(it * 100f).roundToInt()}%" },
+                )
+            }
+            RowDivider()
+            Column(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("弹幕字号缩放", color = c.text, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                    Text("${DanmakuPrefs.fontSp.roundToInt()} sp", color = c.secondary, fontSize = 14.sp)
+                }
+                GlassSlider(
+                    value = DanmakuPrefs.fontScale,
+                    onValueChange = { DanmakuPrefs.fontScale = it },
+                    valueRange = 0.65f..1.40f,
+                    steps = 14,
+                    label = "弹幕字号缩放",
+                    valueText = { "${(DanmakuPrefs.BASE_FONT_SP * it).roundToInt()} sp" },
+                )
+            }
+            RowDivider()
+            SwitchRow("防挡字幕", ProfileIcons.sources, "自动避开画面底部字幕显示区", DanmakuPrefs.avoidSubtitle) {
+                DanmakuPrefs.avoidSubtitle = it
+            }
+        }
         Note(message)
     }
     if (confirmAdult) GlassConfirm(
@@ -126,4 +243,40 @@ fun SourcesScreen(onBack: () -> Unit) {
         confirmText = "我已年满 18 周岁",
         onConfirm = { ia.cms.adultUnlocked = true; confirmAdult = false; message = "已显示成人片源" },
     )
+}
+
+@Composable
+private fun PreferencePillRow(
+    labels: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+) {
+    val c = IdjThemeColors
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        labels.forEachIndexed { idx, label ->
+            val on = idx == selectedIndex
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (on) c.accentSoft else c.glass)
+                    .border(
+                        width = if (on) 1.dp else 0.6.dp,
+                        color = if (on) c.accent.copy(alpha = 0.65f) else c.hairline,
+                        shape = RoundedCornerShape(10.dp),
+                    )
+                    .clickable { if (!on) onSelect(idx) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    label,
+                    color = if (on) c.accent else c.secondary,
+                    fontSize = 12.sp,
+                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
 }

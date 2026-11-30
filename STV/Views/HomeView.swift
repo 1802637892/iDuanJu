@@ -277,6 +277,10 @@ struct HomeView: View {
     @State private var draggingSourceRow = false
     @State private var channelQuery = ""
     @State private var channelFilter = "全部"
+    @AppStorage("stv.onboarding.done") private var onboardingDone = false
+    @State private var showOnboarding = false
+    @State private var pushOnboardingPlugins = false
+    @State private var pushOnboardingWebDAV = false
     @Environment(\.layoutMetrics) private var layout
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.railLeadingInset) private var railInset
@@ -408,6 +412,9 @@ struct HomeView: View {
         .dsAmbient(visible: !pinned)
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showChannels, onDismiss: { reorderingSources = false; draggingSourceRow = false }) { channelPanel }
+        .sheet(isPresented: $showOnboarding, onDismiss: { onboardingDone = true }) { onboardingSheet }
+        .navigationDestination(isPresented: $pushOnboardingPlugins) { PluginsView() }
+        .navigationDestination(isPresented: $pushOnboardingWebDAV) { WebDAVSyncView() }
         .compatOnChange(of: sourceRevisionToken) { _ in refreshSources() }
         .compatOnChange(of: scrollSourceKey) { nextKey in
             guard let nextKey, nextKey != source.key, let next = sources.first(where: { $0.key == nextKey }) else { return }
@@ -419,7 +426,16 @@ struct HomeView: View {
             await NovelStore.prewarm()
             await LegadoSourceStore.prewarm()
         }
-        .onAppear { refreshSources() }
+        .onAppear {
+            refreshSources()
+            if !onboardingDone {
+                if pluginStore.plugins.isEmpty && cmsStore.sites.isEmpty {
+                    showOnboarding = true
+                } else {
+                    onboardingDone = true
+                }
+            }
+        }
     }
 
     private func refreshSources() {
@@ -674,7 +690,7 @@ struct HomeView: View {
                                 HStack {
                                     Text("首页已显示（\(filteredVisible.count)）").dsFont(13, .semibold, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
                                     Spacer()
-                                    Text("点 ↑↓ 调序，或拖右侧 ≡").dsFont(11.5, relativeTo: .caption).foregroundStyle(STVTheme.tertiary)
+                                    Text("按住右侧 ≡ 直接拖动排序").dsFont(11.5, relativeTo: .caption).foregroundStyle(STVTheme.tertiary)
                                 }
                                 HomeSourceOrderRows(
                                     sources: filteredVisible,
@@ -862,6 +878,115 @@ struct HomeView: View {
         .dsSheetChrome([.medium, .large])
     }
 
+    private var onboardingSheet: some View {
+        let features: [(icon: String, title: String, detail: String)] = [
+            ("puzzlepiece.extension", "零内置纯净空壳", "不内置任何第三方源，支持导入 .idjplugin 沙箱插件、订阅链接与苹果 CMS 采集站。"),
+            ("arrow.triangle.2.circlepath", "与 PC / 手机 100% 备份互通", "支持导出或导入 .idjbackup 备份与 WebDAV 双向同步，一键迁移片源、观看进度与音乐库。"),
+            ("line.3.horizontal", "顶部频道拖动排序与收起", "点击首页右上角「频道」，按住右侧 ≡ 即可直接拖动顺序或隐藏不常用片源。"),
+            ("slider.horizontal.3", "全局播放偏好与影音体验", "可在设置中固定默认倍速与弹幕外观，同时畅享漫画、小说与译梦聚合音乐。"),
+        ]
+        return VStack(spacing: 0) {
+            HStack {
+                Text("快速上手").dsFont(17, .semibold)
+                Spacer()
+                Button("跳过") {
+                    DS.tick()
+                    onboardingDone = true
+                    showOnboarding = false
+                }
+                .dsFont(15, .medium).foregroundStyle(STVTheme.secondary)
+            }
+            .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 12)
+
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("欢迎使用 i短剧")
+                            .dsFont(26, .bold)
+                            .foregroundStyle(STVTheme.text)
+                        Text("几步接入你的插件订阅，或直接导入 PC / 手机备份即可开始追剧听歌。")
+                            .dsFont(14, relativeTo: .subheadline)
+                            .foregroundStyle(STVTheme.secondary)
+                    }
+
+                    VStack(spacing: 10) {
+                        ForEach(features, id: \.title) { f in
+                            HStack(alignment: .top, spacing: 12) {
+                                Image(systemName: f.icon)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(STVTheme.accent)
+                                    .frame(width: 34, height: 34)
+                                    .background(STVTheme.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(f.title)
+                                        .dsFont(14.5, .semibold)
+                                        .foregroundStyle(STVTheme.text)
+                                    Text(f.detail)
+                                        .dsFont(12.5, relativeTo: .footnote)
+                                        .foregroundStyle(STVTheme.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(12)
+                            .background(STVTheme.glass, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                    }
+
+                    VStack(spacing: 10) {
+                        Button {
+                            DS.tick()
+                            onboardingDone = true
+                            showOnboarding = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                                pushOnboardingPlugins = true
+                            }
+                        } label: {
+                            PillButtonLabel(title: "去导入插件 / 订阅")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(PressScale())
+
+                        Button {
+                            DS.tick()
+                            onboardingDone = true
+                            showOnboarding = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                                pushOnboardingWebDAV = true
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.down.doc")
+                                    .font(.system(size: 14, weight: .semibold))
+                                Text("从 PC / 手机备份还原 (.idjbackup)")
+                                    .dsFont(14.5, .semibold)
+                            }
+                            .foregroundStyle(STVTheme.text)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(STVTheme.glass, in: Capsule())
+                        }
+                        .buttonStyle(PressScale())
+
+                        Button {
+                            DS.tick()
+                            onboardingDone = true
+                            showOnboarding = false
+                        } label: {
+                            Text("先自己逛逛")
+                                .dsFont(13.5, .medium)
+                                .foregroundStyle(STVTheme.secondary)
+                                .padding(.vertical, 6)
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                .padding(.horizontal, 20).padding(.bottom, 28)
+            }
+        }
+        .dsSheetChrome([.large])
+    }
+
     private func homeFeatureChip(_ label: String, on: Bool, action: @escaping () -> Void) -> some View {
         Button {
             DS.tick()
@@ -904,63 +1029,43 @@ struct HomeSourceOrderRows: View {
             ForEach(sources, id: \.id) { item in
                 let idx = sources.firstIndex(where: { $0.id == item.id }) ?? 0
                 let isDragging = draggingKey == item.key
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Text("\(idx + 1)")
                         .dsFont(12, .bold, relativeTo: .caption)
-                        .foregroundStyle(idx == 0 ? STVTheme.accent : STVTheme.tertiary)
-                        .frame(width: 22, alignment: .center)
+                        .foregroundStyle(isDragging || idx == 0 ? STVTheme.accent : STVTheme.tertiary)
+                        .frame(width: 24, alignment: .center)
                     Text(item.label)
-                        .dsFont(15, isDragging ? .semibold : .medium, relativeTo: .body)
-                        .foregroundStyle(STVTheme.text)
+                        .dsFont(15, isDragging ? .bold : .medium, relativeTo: .body)
+                        .foregroundStyle(isDragging ? STVTheme.accent : STVTheme.text)
                         .lineLimit(1)
+                        .layoutPriority(1)
                     if case .site(let s) = item {
                         DSTag(text: s.pluginID != nil ? "插件" : (s.cmsKey != nil ? "采集站" : "内置"))
                     }
-                    Spacer(minLength: 0)
-                    Button { move(item, by: -1) } label: {
-                        Image(systemName: "chevron.up")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(idx > 0 ? STVTheme.secondary : STVTheme.tertiary.opacity(0.32))
-                            .frame(width: 26, height: 34).contentShape(Rectangle())
-                    }
-                    .buttonStyle(PressScale()).disabled(idx == 0).accessibilityLabel("上移 \(item.label)")
-                    Button { move(item, by: 1) } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(idx + 1 < sources.count ? STVTheme.secondary : STVTheme.tertiary.opacity(0.32))
-                            .frame(width: 26, height: 34).contentShape(Rectangle())
-                    }
-                    .buttonStyle(PressScale()).disabled(idx + 1 >= sources.count).accessibilityLabel("下移 \(item.label)")
-                    Button { moveTop(item) } label: {
-                        Image(systemName: "arrow.up.to.line")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(idx > 0 ? STVTheme.secondary : STVTheme.tertiary.opacity(0.32))
-                            .frame(width: 26, height: 34).contentShape(Rectangle())
-                    }
-                    .buttonStyle(PressScale()).disabled(idx == 0 && onPinToTop == nil).accessibilityLabel("置顶 \(item.label)")
+                    Spacer(minLength: 4)
                     if let onHide = onHideFromHome, item.canHideFromHome {
                         Button { onHide(item) } label: {
                             Image(systemName: "eye.slash")
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(.system(size: 13.5, weight: .medium))
                                 .foregroundStyle(STVTheme.secondary)
-                                .frame(width: 26, height: 34).contentShape(Rectangle())
+                                .frame(width: 32, height: 38).contentShape(Rectangle())
                         }
                         .buttonStyle(PressScale()).accessibilityLabel("从首页收起 \(item.label)")
                     }
-                    // Dedicated trailing drag grip (isolated from row body so normal vertical scrolling never stalls)
+                    // Dedicated trailing drag grip (clean direct drag without cluttered ↑/↓/置顶 buttons)
                     Image(systemName: "line.3.horizontal")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(isDragging ? STVTheme.accent : STVTheme.tertiary)
-                        .frame(width: 30, height: rowHeight)
+                        .frame(width: 40, height: rowHeight)
                         .contentShape(Rectangle())
                         .highPriorityGesture(
-                            DragGesture(minimumDistance: 6, coordinateSpace: .named("homeOrderList"))
+                            DragGesture(minimumDistance: 4, coordinateSpace: .named("homeOrderList"))
                                 .onChanged { v in handleDragChanged(item: item, locationY: v.location.y) }
                                 .onEnded { _ in finishDrag() }
                         )
                         .accessibilityLabel("拖动排序 \(item.label)")
                 }
-                .padding(.horizontal, 10)
+                .padding(.leading, 12).padding(.trailing, 6)
                 .frame(height: rowHeight)
                 .background(
                     RoundedRectangle(cornerRadius: isDragging ? 14 : 0, style: .continuous)
@@ -968,15 +1073,16 @@ struct HomeSourceOrderRows: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(isDragging ? STVTheme.accent.opacity(0.75) : Color.clear, lineWidth: 1.2)
+                        .strokeBorder(isDragging ? STVTheme.accent.opacity(0.85) : Color.clear, lineWidth: 1.5)
                 )
                 .overlay(alignment: .bottom) {
-                    if !isDragging && idx < sources.count - 1 { Hairline().padding(.leading, 38) }
+                    if !isDragging && idx < sources.count - 1 { Hairline().padding(.leading, 40) }
                 }
                 .shadow(color: isDragging ? Color.black.opacity(0.24) : .clear, radius: 10, y: 4)
                 .scaleEffect(isDragging ? 1.02 : 1.0)
                 .offset(y: isDragging ? dragOffsetY : 0)
                 .zIndex(isDragging ? 10 : 0)
+                .accessibilityAction(named: "置顶") { moveTop(item) }
                 .accessibilityAction(named: "上移") { move(item, by: -1) }
                 .accessibilityAction(named: "下移") { move(item, by: 1) }
             }
@@ -1102,6 +1208,14 @@ private struct HomePluginsEmptyPage: View {
                 )
                 NavigationLink(value: Route.plugins) {
                     PillButtonLabel(title: "前往安装插件")
+                }
+                .buttonStyle(PressScale())
+                NavigationLink(value: Route.webdav) {
+                    Text("从 PC / 手机备份还原 (.idjbackup)")
+                        .dsFont(14, .semibold)
+                        .foregroundStyle(STVTheme.accent)
+                        .padding(.horizontal, 18).padding(.vertical, 10)
+                        .background(STVTheme.accentSoft, in: Capsule())
                 }
                 .buttonStyle(PressScale())
             }

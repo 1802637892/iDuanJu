@@ -5,12 +5,12 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit_video/media_kit_video.dart';
-import 'package:window_manager/window_manager.dart';
 import '../core/app_controller.dart';
-import '../core/models.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
 import '../theme/skeleton_kit.dart';
+import '../widgets/danmaku_overlay.dart';
+import '../widgets/desktop_chrome.dart';
 
 enum _MiniSheet { none, episodes, rates }
 
@@ -282,13 +282,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final epName = eps.elementAtOrNull(ctrl.activeEpisodeIndex)?.name ?? '';
     final isFav = detail != null && ctrl.isFavorited(detail.sid);
 
-    return DragToMoveArea(
-      child: Container(
-        height: 40,
-        padding: EdgeInsets.only(left: Platform.isMacOS ? 62 : 0),
-        alignment: Alignment.center,
-        child: Row(
-          children: [
+    return SizedBox(
+      height: 40,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          WindowDragSurface(ctrl: ctrl),
+          Padding(
+            padding: EdgeInsets.only(left: Platform.isMacOS ? 62 : 0),
+            child: Row(
+              children: [
             YMControlSurface(
               radius: 999,
               height: 34,
@@ -319,7 +322,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     const SizedBox(width: 8),
                     Text(
                       '${ctrl.activeEpisodeIndex + 1}/${eps.length}',
-                      style: TextStyle(color: c.secondary, fontSize: 12, fontFamily: 'Menlo'),
+                      style: TextStyle(color: c.secondary, fontSize: 12, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback),
                     ),
                   ],
                   const SizedBox(width: 10),
@@ -331,7 +334,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       border: Border.all(color: c.accentWarm.withValues(alpha: 0.35)),
                     ),
                     child: Text(
-                      'libmpv 硬解',
+                      (ctrl.usingSoftwareFallback || !ctrl.settings.hardwareDecode)
+                          ? 'libmpv 软解'
+                          : 'libmpv 硬解',
                       style: TextStyle(color: c.accentWarm, fontSize: 11, fontWeight: FontWeight.w700),
                     ),
                   ),
@@ -387,8 +392,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 ),
               ),
             ),
+            if (!Platform.isMacOS) ...[
+              const SizedBox(width: 10),
+              WindowCaptionButtons(ctrl: ctrl, onMedia: true),
+            ],
           ],
         ),
+      ),
+        ],
       ),
     );
   }
@@ -453,29 +464,85 @@ class _PlayerScreenState extends State<PlayerScreen> {
                             aspectRatio: 9 / 16,
                             child: ClipRRect(
                               borderRadius: BorderRadius.circular(14),
-                              child: Video(controller: ctrl.videoController, controls: NoVideoControls),
+                              child: Video(
+                                key: const ValueKey('idj_video_surface'),
+                                controller: ctrl.videoController,
+                                controls: NoVideoControls,
+                              ),
                             ),
                           )
-                        : Video(controller: ctrl.videoController, controls: NoVideoControls),
+                        : Video(
+                            key: const ValueKey('idj_video_surface'),
+                            controller: ctrl.videoController,
+                            controls: NoVideoControls,
+                          ),
                   ),
                 ),
 
-                // Top-16% Safe-Zone Danmaku Layer
-                if (ctrl.settings.danmakuEnabled && (ctrl.activePlayResult?.danmaku.isNotEmpty ?? false))
-                  Positioned(
-                    top: 16,
-                    left: 28,
-                    right: 28,
-                    height: 96,
-                    child: IgnorePointer(
-                      child: StreamBuilder<Duration>(
-                        stream: ctrl.videoPlayer.stream.position,
-                        builder: (_, snap) => _DanmakuSafeLayer(
-                          items: ctrl.activePlayResult!.danmaku,
-                          position: snap.data ?? Duration.zero,
-                          opacity: ctrl.settings.danmakuOpacity,
+                // Opaque First-Frame Anti-Residue Curtain: completely masks any retained GPU frame
+                // from the previous drama/episode until the new stream decodes its first real frame!
+                Positioned.fill(
+                  child: IgnorePointer(
+                    ignoring: ctrl.videoFirstFrameReady && !ctrl.loadingPlayer,
+                    child: AnimatedOpacity(
+                      opacity: (!ctrl.videoFirstFrameReady || ctrl.loadingPlayer) && ctrl.playerError == null
+                          ? 1.0
+                          : 0.0,
+                      duration: ctrl.videoFirstFrameReady
+                          ? const Duration(milliseconds: 220)
+                          : Duration.zero,
+                      child: Container(
+                        color: const Color(0xFF0A0A0C),
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            if (ctrl.activeDetail?.cover.isNotEmpty ?? false)
+                              Opacity(
+                                opacity: 0.30,
+                                child: ImageFiltered(
+                                  imageFilter: ImageFilter.blur(sigmaX: 36, sigmaY: 36),
+                                  child: Image.network(
+                                    ctrl.activeDetail!.cover,
+                                    fit: BoxFit.cover,
+                                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                                  ),
+                                ),
+                              ),
+                            const Center(child: YMVideoBufferingBadge()),
+                          ],
                         ),
                       ),
+                    ),
+                  ),
+                ),
+
+                // Smooth 120fps Collision-Free Danmaku Layer (full stage width, zero edge clamping!)
+                if (ctrl.settings.danmakuEnabled &&
+                    ctrl.videoFirstFrameReady &&
+                    (ctrl.activePlayResult?.danmaku.isNotEmpty ?? false))
+                  Positioned.fill(
+                    child: LayoutBuilder(
+                      builder: (_, stageBox) {
+                        final areaH = (stageBox.maxHeight * ctrl.settings.danmakuTopRatio).clamp(96.0, 280.0);
+                        return Align(
+                          alignment: Alignment.topCenter,
+                          child: Padding(
+                            padding: const EdgeInsets.only(top: 12),
+                            child: SizedBox(
+                              width: stageBox.maxWidth,
+                              height: areaH,
+                              child: DanmakuOverlay(
+                                items: ctrl.activePlayResult!.danmaku,
+                                player: ctrl.videoPlayer,
+                                opacity: ctrl.settings.danmakuOpacity,
+                                fontSize: ctrl.settings.danmakuFontSize,
+                                topAreaRatio: ctrl.settings.danmakuTopRatio,
+                                fontPreset: ctrl.settings.fontPreset,
+                              ),
+                            ),
+                          ),
+                        );
+                      },
                     ),
                   ),
 
@@ -513,7 +580,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   ),
 
                 // Mobile-style Center Controls (`⟲10 · ▶/⏸ · ⟳10`)
-                if (!ctrl.loadingPlayer && ctrl.playerError == null)
+                if (ctrl.videoFirstFrameReady && !ctrl.loadingPlayer && ctrl.playerError == null)
                   Positioned.fill(
                     child: IgnorePointer(
                       ignoring: !_chromeVisible,
@@ -527,9 +594,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     ),
                   ),
 
-                // Loading / Error states
-                if (ctrl.loadingPlayer)
-                  const Center(child: YMVideoBufferingBadge()),
+                // Mid-playback network rebuffering pill (after first frame is already shown)
+                if (ctrl.videoFirstFrameReady && ctrl.playerBuffering && !ctrl.loadingPlayer && ctrl.playerError == null)
+                  const Center(child: YMVideoBufferingBadge(compact: true)),
                 if (ctrl.playerError != null)
                   Center(
                     child: YMDockSurface(
@@ -540,14 +607,33 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         children: [
                           Icon(Icons.error_outline_rounded, color: c.danger, size: 28),
                           const SizedBox(height: 8),
-                          Text(ctrl.playerError!, style: TextStyle(color: c.text, fontSize: 13.5)),
-                          const SizedBox(height: 12),
-                          YMControlSurface(
-                            radius: 999,
-                            focused: true,
-                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
-                            onTap: () => ctrl.playEpisode(ctrl.activeLineIndex, ctrl.activeEpisodeIndex),
-                            child: Text('重试播放', style: TextStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700)),
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 420),
+                            child: Text(
+                              ctrl.playerError!,
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: c.text, fontSize: 13.5),
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              YMControlSurface(
+                                radius: 999,
+                                focused: true,
+                                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
+                                onTap: () => ctrl.retryPlayback(),
+                                child: Text('重试播放', style: TextStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700)),
+                              ),
+                              const SizedBox(width: 8),
+                              YMControlSurface(
+                                radius: 999,
+                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                                onTap: () => ctrl.retryPlayback(forceSoftware: true),
+                                child: Text('切软解重试', style: TextStyle(color: c.text, fontSize: 12.5, fontWeight: FontWeight.w600)),
+                              ),
+                            ],
                           ),
                         ],
                       ),
@@ -583,7 +669,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                   color: on ? c.accent : c.text,
                                   fontSize: 12.5,
                                   fontWeight: on ? FontWeight.w800 : FontWeight.w500,
-                                  fontFamily: 'Menlo',
+                                  fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback,
                                 ),
                               ),
                             ),
@@ -747,35 +833,59 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 },
                 onLongPressStart: (_) => _startHold2x(),
                 onLongPressEnd: (_) => _endHold2x(),
-                child: Video(controller: ctrl.videoController, controls: NoVideoControls),
+                child: Video(
+                  key: const ValueKey('idj_video_surface'),
+                  controller: ctrl.videoController,
+                  controls: NoVideoControls,
+                ),
               ),
 
-              // 2) Top-16% Safe-Zone Danmaku inside Mini Window too
-              if (ctrl.settings.danmakuEnabled && (ctrl.activePlayResult?.danmaku.isNotEmpty ?? false))
-                Positioned(
-                  top: Platform.isMacOS ? 36 : 16,
-                  left: 10,
-                  right: 10,
-                  height: 84,
-                  child: IgnorePointer(
-                    child: StreamBuilder<Duration>(
-                      stream: ctrl.videoPlayer.stream.position,
-                      builder: (_, snap) => _DanmakuSafeLayer(
-                        items: ctrl.activePlayResult!.danmaku,
-                        position: snap.data ?? Duration.zero,
-                        opacity: ctrl.settings.danmakuOpacity,
-                      ),
+              // 1b) Anti-Residue First-Frame Curtain in Mini Window too
+              Positioned.fill(
+                child: IgnorePointer(
+                  ignoring: ctrl.videoFirstFrameReady && !ctrl.loadingPlayer,
+                  child: AnimatedOpacity(
+                    opacity: (!ctrl.videoFirstFrameReady || ctrl.loadingPlayer) && ctrl.playerError == null
+                        ? 1.0
+                        : 0.0,
+                    duration: ctrl.videoFirstFrameReady
+                        ? const Duration(milliseconds: 200)
+                        : Duration.zero,
+                    child: Container(
+                      color: const Color(0xFF0A0A0C),
+                      child: const Center(child: YMVideoBufferingBadge(compact: true)),
                     ),
                   ),
                 ),
+              ),
 
-              // 2b) Permanent invisible top drag strip so the mini window can ALWAYS be dragged even when HUD hides
+              // 2) Full-Width Collision-Free Danmaku in Mini Window (ZERO left/right edge stalling!)
+              if (ctrl.settings.danmakuEnabled &&
+                  ctrl.videoFirstFrameReady &&
+                  (ctrl.activePlayResult?.danmaku.isNotEmpty ?? false))
+                Positioned(
+                  top: Platform.isMacOS ? 36 : 42,
+                  left: 0,
+                  right: 0,
+                  height: 112,
+                  child: DanmakuOverlay(
+                    items: ctrl.activePlayResult!.danmaku,
+                    player: ctrl.videoPlayer,
+                    opacity: ctrl.settings.danmakuOpacity,
+                    fontSize: ctrl.settings.danmakuFontSize,
+                    topAreaRatio: ctrl.settings.danmakuTopRatio,
+                    compact: true,
+                    fontPreset: ctrl.settings.fontPreset,
+                  ),
+                ),
+
+              // 2b) Permanent opaque top drag strip so the mini window can ALWAYS be dragged even after playback starts & HUD hides!
               Positioned(
                 top: 0,
                 left: Platform.isMacOS ? 74 : 0,
-                right: 0,
-                height: 32,
-                child: const DragToMoveArea(child: SizedBox.expand()),
+                right: Platform.isMacOS ? 0 : 72,
+                height: 40,
+                child: WindowDragSurface(ctrl: ctrl, allowDoubleClickMaximize: false),
               ),
 
               // 3) Top Drag-to-Move Zone + Mobile Top Bar (SAFELY BELOW macOS Traffic Lights — ZERO OVERLAP!)
@@ -788,23 +898,26 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   child: AnimatedOpacity(
                     opacity: chrome ? 1.0 : 0.0,
                     duration: const Duration(milliseconds: 180),
-                    child: DragToMoveArea(
-                      child: Container(
-                        padding: EdgeInsets.fromLTRB(12, Platform.isMacOS ? 34 : 12, 12, 16),
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            colors: [Colors.black.withValues(alpha: 0.78), Colors.transparent],
-                          ),
+                    child: Container(
+                      padding: EdgeInsets.fromLTRB(12, Platform.isMacOS ? 34 : 12, 12, 16),
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [Colors.black.withValues(alpha: 0.78), Colors.transparent],
                         ),
-                        child: SizedBox(
-                          height: 36,
-                          child: Stack(
-                            alignment: Alignment.center,
-                            children: [
-                              // Dead-center drag handle pill
-                              Container(
+                      ),
+                      child: SizedBox(
+                        height: 36,
+                        child: Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            Positioned.fill(
+                              child: WindowDragSurface(ctrl: ctrl, allowDoubleClickMaximize: false),
+                            ),
+                            // Dead-center drag handle pill
+                            IgnorePointer(
+                              child: Container(
                                 width: 34,
                                 height: 4,
                                 decoration: BoxDecoration(
@@ -812,7 +925,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                   borderRadius: BorderRadius.circular(999),
                                 ),
                               ),
-                              Row(
+                            ),
+                            Row(
                                 children: [
                                   // Mobile top-left back button (safely below traffic lights!)
                                   _CircleGlassIcon(
@@ -860,6 +974,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                       ],
                                     ),
                                   ),
+                                  if (!Platform.isMacOS) ...[
+                                    const SizedBox(width: 4),
+                                    WindowCaptionButtons(ctrl: ctrl, onMedia: true, compact: true),
+                                  ],
                                 ],
                               ),
                             ],
@@ -869,7 +987,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     ),
                   ),
                 ),
-              ),
 
               // 4) Long-press 2.0x / OSD pill
               if (_longPressSpeedActive || _osdText != null)
@@ -896,7 +1013,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 ),
 
               // 5) Mobile Center Controls (`⟲10 · ▶/⏸ · ⟳10`) — hidden while sheet is open
-              if (_miniSheet == _MiniSheet.none && !ctrl.loadingPlayer && ctrl.playerError == null)
+              if (_miniSheet == _MiniSheet.none && ctrl.videoFirstFrameReady && !ctrl.loadingPlayer && ctrl.playerError == null)
                 Positioned.fill(
                   child: IgnorePointer(
                     ignoring: !chrome,
@@ -910,7 +1027,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   ),
                 ),
 
-              if (ctrl.loadingPlayer)
+              if (ctrl.videoFirstFrameReady && ctrl.playerBuffering && !ctrl.loadingPlayer && ctrl.playerError == null)
                 const Center(child: YMVideoBufferingBadge(compact: true)),
 
               // 6) Mobile `portraitControls` Bottom Stack: Title + Subline + Timeline + `PlayerPortraitDock`!
@@ -1146,7 +1263,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                     color: on ? c.accent : Colors.white70,
                                     fontSize: 12,
                                     fontWeight: on ? FontWeight.w700 : FontWeight.w500,
-                                    fontFamily: 'Menlo',
+                                    fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback,
                                   ),
                                 ),
                               ),
@@ -1189,7 +1306,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                     color: on ? c.accent : Colors.white,
                                     fontSize: 13,
                                     fontWeight: on ? FontWeight.w800 : FontWeight.w500,
-                                    fontFamily: 'Menlo',
+                                    fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback,
                                   ),
                                 ),
                               ),
@@ -1243,7 +1360,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                   color: on ? c.accent : Colors.white,
                                   fontSize: 13.5,
                                   fontWeight: on ? FontWeight.w800 : FontWeight.w600,
-                                  fontFamily: 'Menlo',
+                                  fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback,
                                 ),
                               ),
                             ),
@@ -1353,9 +1470,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     Text(_fmtDur(shownPos),
-                        style: const TextStyle(color: Colors.white70, fontSize: 10.5, fontFamily: 'Menlo')),
+                        style: const TextStyle(color: Colors.white70, fontSize: 10.5, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback)),
                     Text(_fmtDur(dur),
-                        style: const TextStyle(color: Colors.white54, fontSize: 10.5, fontFamily: 'Menlo')),
+                        style: const TextStyle(color: Colors.white54, fontSize: 10.5, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback)),
                   ],
                 ),
               ),
@@ -1374,7 +1491,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
         final dur = ctrl.videoPlayer.state.duration;
         return Text(
           '${_fmtDur(pos)} / ${_fmtDur(dur)}',
-          style: const TextStyle(color: Colors.white70, fontSize: 12, fontFamily: 'Menlo'),
+          style: const TextStyle(color: Colors.white70, fontSize: 12, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback),
         );
       },
     );
@@ -1444,7 +1561,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
             Text('共 ${eps.length} 集', style: TextStyle(color: c.secondary, fontSize: 12.5)),
             const Spacer(),
             Text('第 ${ctrl.activeEpisodeIndex + 1} 集',
-                style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700, fontFamily: 'Menlo')),
+                style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback)),
           ],
         ),
         if (groupCount > 1) ...[
@@ -1469,7 +1586,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     style: TextStyle(
                       color: on ? c.accent : c.secondary,
                       fontSize: 11.5,
-                      fontFamily: 'Menlo',
+                      fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback,
                       fontWeight: on ? FontWeight.w700 : FontWeight.w500,
                     ),
                   ),
@@ -1492,25 +1609,46 @@ class _PlayerScreenState extends State<PlayerScreen> {
           itemBuilder: (_, offset) {
             final idx = startIdx + offset;
             final on = idx == ctrl.activeEpisodeIndex;
+            final prebuffered = ctrl.prebufferedEpisodeKeys
+                .contains('${detail.sid}:${ctrl.activeLineIndex}:$idx');
             return MouseRegion(
               cursor: SystemMouseCursors.click,
               child: GestureDetector(
                 onTap: () => ctrl.playEpisode(ctrl.activeLineIndex, idx),
-                child: Container(
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: on ? c.accent : Colors.white.withValues(alpha: 0.06),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Text(
-                    '${idx + 1}',
-                    style: TextStyle(
-                      color: on ? c.onAccent : c.text,
-                      fontSize: 13,
-                      fontWeight: on ? FontWeight.w800 : FontWeight.w500,
-                      fontFamily: 'Menlo',
+                child: Stack(
+                  children: [
+                    Container(
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: on ? c.accent : Colors.white.withValues(alpha: 0.06),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        '${idx + 1}',
+                        style: IdjFonts.monoStyle(
+                          color: on ? c.onAccent : c.text,
+                          fontSize: 13,
+                          fontWeight: on ? FontWeight.w800 : FontWeight.w500,
+                        ),
+                      ),
                     ),
-                  ),
+                    if (prebuffered && !on)
+                      Positioned(
+                        top: 4,
+                        right: 4,
+                        child: Tooltip(
+                          message: '已预缓冲，秒开切换',
+                          child: Container(
+                            width: 5,
+                            height: 5,
+                            decoration: BoxDecoration(
+                              color: c.accent.withValues(alpha: 0.8),
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
               ),
             );
@@ -1519,11 +1657,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
         const SizedBox(height: 18),
         Divider(color: c.hairline, height: 1),
         const SizedBox(height: 12),
-        Text('当前解码摘要', style: TextStyle(color: c.secondary, fontSize: 12)),
+        Text('当前解码与预缓冲', style: TextStyle(color: c.secondary, fontSize: 12)),
         const SizedBox(height: 6),
         Text(
-          'libmpv 硬件解码 · 零拷贝纹理\n本地代理端口 127.0.0.1:${ctrl.core?.proxyPort ?? 0}',
-          style: TextStyle(color: c.text, fontSize: 12, height: 1.6, fontFamily: 'Menlo'),
+          '${(ctrl.usingSoftwareFallback || !ctrl.settings.hardwareDecode) ? "libmpv 软件解码" : "libmpv 硬件解码 (auto-copy)"}\n'
+          '切集预缓冲：${ctrl.settings.prebufferEpisodes > 0 ? "提前预载后 ${ctrl.settings.prebufferEpisodes} 集" : "已关闭"}\n'
+          '本地代理端口 127.0.0.1:${ctrl.core?.proxyPort ?? 0}',
+          style: IdjFonts.monoStyle(color: c.text, fontSize: 11.8, height: 1.65),
         ),
       ],
     );
@@ -1555,7 +1695,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   children: [
                     Text(s.name, style: TextStyle(color: on ? c.accent : c.text, fontSize: 13.5, fontWeight: FontWeight.w600)),
                     const Spacer(),
-                    Text(s.format.toUpperCase(), style: TextStyle(color: c.secondary, fontSize: 11.5, fontFamily: 'Menlo')),
+                    Text(s.format.toUpperCase(), style: TextStyle(color: c.secondary, fontSize: 11.5, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback)),
                   ],
                 ),
               ),
@@ -1572,7 +1712,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Text('开启弹幕（顶部安全区）', style: TextStyle(color: c.text, fontSize: 13.5)),
+            Text('开启弹幕（防碰撞固定轨道）', style: TextStyle(color: c.text, fontSize: 13.5)),
             YMToggleSwitch(
               value: ctrl.settings.danmakuEnabled,
               onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuEnabled: v)),
@@ -1584,17 +1724,61 @@ class _PlayerScreenState extends State<PlayerScreen> {
           dmCount > 0 ? '当前分集已载入 $dmCount 条弹幕' : '当前分集暂无弹幕数据',
           style: TextStyle(color: c.tertiary, fontSize: 12),
         ),
-        const SizedBox(height: 16),
-        Text(
-          '不透明度 ${(ctrl.settings.danmakuOpacity * 100).round()}%',
-          style: TextStyle(color: c.secondary, fontSize: 12.5),
+        const SizedBox(height: 18),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text('PC 弹幕字号', style: TextStyle(color: c.secondary, fontSize: 12.5)),
+            Text(
+              '${ctrl.settings.danmakuFontSize.round()} px',
+              style: IdjFonts.monoStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700),
+            ),
+          ],
         ),
         Slider(
-          value: ctrl.settings.danmakuOpacity,
+          value: ctrl.settings.danmakuFontSize.clamp(14.0, 30.0),
+          min: 14.0,
+          max: 30.0,
+          divisions: 16,
+          activeColor: c.accent,
+          onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuFontSize: v)),
+        ),
+        const SizedBox(height: 10),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text('不透明度', style: TextStyle(color: c.secondary, fontSize: 12.5)),
+            Text(
+              '${(ctrl.settings.danmakuOpacity * 100).round()}%',
+              style: IdjFonts.monoStyle(color: c.text, fontSize: 12),
+            ),
+          ],
+        ),
+        Slider(
+          value: ctrl.settings.danmakuOpacity.clamp(0.25, 1.0),
           min: 0.25,
           max: 1.0,
           activeColor: c.accent,
           onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuOpacity: v)),
+        ),
+        const SizedBox(height: 10),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text('显示区域（顶部占比）', style: TextStyle(color: c.secondary, fontSize: 12.5)),
+            Text(
+              '${(ctrl.settings.danmakuTopRatio * 100).round()}%',
+              style: IdjFonts.monoStyle(color: c.text, fontSize: 12),
+            ),
+          ],
+        ),
+        Slider(
+          value: ctrl.settings.danmakuTopRatio.clamp(0.15, 0.45),
+          min: 0.15,
+          max: 0.45,
+          divisions: 6,
+          activeColor: c.accent,
+          onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuTopRatio: v)),
         ),
       ],
     );
@@ -1611,7 +1795,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 borderRadius: BorderRadius.circular(5),
                 border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
               ),
-              child: Text(k, style: TextStyle(color: c.text, fontSize: 11, fontFamily: 'Menlo')),
+              child: Text(k, style: TextStyle(color: c.text, fontSize: 11, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback)),
             ),
             const SizedBox(width: 5),
             Text(label, style: TextStyle(color: c.secondary, fontSize: 12)),
@@ -1775,56 +1959,13 @@ class _DockPill extends StatelessWidget {
                     color: active ? c.accent : Colors.white,
                     fontSize: 12.2,
                     fontWeight: FontWeight.w700,
-                    fontFamily: icon == null ? 'Menlo' : null,
+                    fontFamily: icon == null ? IdjFonts.mono : null,
+                    fontFamilyFallback: icon == null ? IdjFonts.monoFallback : null,
                   ),
                 ),
               ),
             ],
           ),
-        ),
-      ),
-    );
-  }
-}
-
-class _DanmakuSafeLayer extends StatelessWidget {
-  final List<DanmakuItem> items;
-  final Duration position;
-  final double opacity;
-
-  const _DanmakuSafeLayer({
-    required this.items,
-    required this.position,
-    required this.opacity,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final sec = position.inMilliseconds / 1000.0;
-    final active = items.where((d) => sec >= d.time && sec <= d.time + 7.0).take(12).toList();
-    return Opacity(
-      opacity: opacity,
-      child: LayoutBuilder(
-        builder: (_, box) => Stack(
-          children: List.generate(active.length, (i) {
-            final dm = active[i];
-            final progress = ((sec - dm.time) / 7.0).clamp(0.0, 1.0);
-            final lane = i % 3;
-            final left = (box.maxWidth * (1.0 - progress) - 160).clamp(0.0, box.maxWidth - 80);
-            return Positioned(
-              top: lane * 26.0,
-              left: left,
-              child: Text(
-                dm.text,
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 13.5,
-                  fontWeight: dm.likes >= 50 ? FontWeight.w700 : FontWeight.w500,
-                  shadows: const [Shadow(color: Colors.black, blurRadius: 4)],
-                ),
-              ),
-            );
-          }),
         ),
       ),
     );

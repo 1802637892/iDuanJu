@@ -2,9 +2,11 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:iduanju_desktop/core/ffi_bridge.dart';
+import 'package:iduanju_desktop/core/models.dart';
 import 'package:iduanju_desktop/theme/doodle_kit.dart';
 import 'package:iduanju_desktop/theme/idj_theme.dart';
 import 'package:iduanju_desktop/theme/skeleton_kit.dart';
+import 'package:iduanju_desktop/widgets/desktop_chrome.dart';
 
 void main() {
   testWidgets('Obsidian Doodle controls render cleanly in dark and light themes', (tester) async {
@@ -76,13 +78,58 @@ void main() {
     }
   });
 
+  testWidgets('HorizontalWheelScrollView and AppSettings defaults work cleanly', (tester) async {
+    const defaults = AppSettings();
+    expect(defaults.danmakuFontSize, 20.0);
+    expect(defaults.prebufferEpisodes, 2);
+    expect(defaults.fontPreset, 'bundled');
+    expect(defaults.onboardingCompleted, isFalse);
+
+    final rt = AppSettings.fromJson(defaults.copyWith(
+      homeSourceOrder: ['src.a', 'src.b'],
+      hiddenHomeSources: ['src.b'],
+      closeToTray: true,
+    ).toJson());
+    expect(rt.homeSourceOrder, ['src.a', 'src.b']);
+    expect(rt.hiddenHomeSources, ['src.b']);
+    expect(rt.closeToTray, isTrue);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: IdjThemeScope(
+          colors: IdjColors.darkPalette,
+          child: Scaffold(
+            body: SizedBox(
+              width: 240,
+              child: HorizontalWheelScrollView(
+                height: 36,
+                child: Row(
+                  children: List.generate(
+                    12,
+                    (i) => Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: YMDoodleTab(label: '片源频道 $i', active: i == 0, onTap: () {}),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('片源频道 0'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   test('Dart FFI -> Rust libidj_core end-to-end RPC works cleanly', () async {
     final tmp = Directory.systemTemp.createTempSync('idj_dart_ffi_');
     try {
       final core = await IdjCoreBridge.initialize(tmp.path);
       expect(core.proxyPort, greaterThan(0));
       final status = await core.invoke('core.status') as Map<String, dynamic>;
-      expect(status['appVersion'], '1.0.3');
+      expect(status['appVersion'], '1.0.4');
       expect(status['pluginCount'], 0); // Clean zero-builtin shell!
     } finally {
       tmp.deleteSync(recursive: true);

@@ -733,13 +733,15 @@ struct PluginDetailView: View {
             }
         }
         .sheet(item: Binding(get: { verify.map(VerifyTarget.init) }, set: { verify = $0?.url })) { t in
-            PluginVerifySheet(pluginID: id, url: t.url) {
+            PluginVerifySheet(pluginID: id, url: t.url, allowOAuthRedirects: p.manifest.allowsLogin) {
                 verify = nil
                 Task {
                     await store.importWebCookies(id)
                     if p.manifest.allowsLogin {
                         if let prof = await accounts.refreshProfile(id, pullAfter: true) {
                             message = "已登录：\(prof.nickname)"
+                        } else {
+                            message = "已同步网页 Cookie，未检测到账号资料（若未登录请重新打开完成登录）"
                         }
                     }
                 }
@@ -819,12 +821,20 @@ struct PluginLoginSheet: View {
     var body: some View {
         Group {
             if useWebView || !supportsQr, let url = webURL {
-                PluginVerifySheet(pluginID: pluginID, url: url) {
+                PluginVerifySheet(pluginID: pluginID, url: url, allowOAuthRedirects: true) {
                     Task {
                         await PluginStore.shared.importWebCookies(pluginID)
-                        _ = await accounts.refreshProfile(pluginID, pullAfter: true)
-                        onLoggedIn()
-                        dismiss()
+                        let prof = await accounts.refreshProfile(pluginID, pullAfter: true)
+                        if prof != nil {
+                            onLoggedIn()
+                            dismiss()
+                        } else if supportsQr {
+                            useWebView = false
+                            toast = "未检测到有效登录态，请确认网页已完成登录或改用扫码"
+                        } else {
+                            toast = "已保存网页 Cookie，但未识别到账号资料"
+                            dismiss()
+                        }
                     }
                 }
             } else {

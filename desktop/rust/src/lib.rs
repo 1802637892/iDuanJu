@@ -251,15 +251,42 @@ mod tests {
 
         let play = eng.invoke("plugin.play", json!({ "pluginId": "com.test.demo", "id": "42", "episodeId": "ep1", "line": "线路1" }));
         assert!(play.ok, "play failed: {:?}", play.error);
-        assert_eq!(play.data.unwrap()["streams"][0]["url"], "https://example.com/v.mp4");
+        let play_data = play.data.unwrap();
+        assert_eq!(play_data["streams"][0]["url"], "https://example.com/v.mp4");
+        let proxied = play_data["streams"][0]["proxiedUrl"].as_str().unwrap_or("");
+        assert!(proxied.starts_with("http://127.0.0.1:"), "expected local proxy URL for prebuffering, got {}", proxied);
 
-        // Verify .idjbackup round-trip
+        // Verify new AppSettings fields & homePrefs backup round-trip
+        let upd = eng.invoke("settings.update", json!({
+            "darkMode": true,
+            "danmakuFontSize": 22.0,
+            "prebufferEpisodes": 3,
+            "fontPreset": "bundled",
+            "closeToTray": true,
+            "onboardingCompleted": true,
+            "homeSourceOrder": ["com.test.demo", "site.b"],
+            "hiddenHomeSources": ["site.b"]
+        }));
+        assert!(upd.ok, "settings.update failed: {:?}", upd.error);
+
+        // Verify .idjbackup round-trip preserves homeOrder + hiddenHomeSources
         let bpath = tmp.join("test.idjbackup");
         let exp = eng.invoke("backup.export_file", json!({ "path": bpath.to_string_lossy() }));
         assert!(exp.ok);
-        let imp = eng.invoke("backup.import_file", json!({ "path": bpath.to_string_lossy() }));
+
+        let tmp2 = std::env::temp_dir().join(format!("idj_test2_{}", uuid::Uuid::new_v4().simple()));
+        let eng2 = CoreEngine::init(tmp2.clone()).unwrap();
+        let imp = eng2.invoke("backup.import_file", json!({ "path": bpath.to_string_lossy() }));
         assert!(imp.ok);
+        let s2 = eng2.invoke("settings.get", json!({})).data.unwrap();
+        assert_eq!(s2["homeSourceOrder"], json!(["com.test.demo", "site.b"]));
+        assert_eq!(s2["hiddenHomeSources"], json!(["site.b"]));
+
+        // Verify proxy.clear_cache RPC responds cleanly
+        assert!(eng.invoke("proxy.clear_cache", json!({})).ok);
+
         let _ = std::fs::remove_dir_all(tmp);
+        let _ = std::fs::remove_dir_all(tmp2);
     }
 
     #[test]
@@ -292,6 +319,112 @@ mod tests {
         let tracks = search.data.unwrap()["tracks"].as_array().unwrap().clone();
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0]["title"], "富士山下 - Live");
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn test_cookie_import_parent_domain_and_json() {
+        let tmp = std::env::temp_dir().join(format!("idj_ck_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Raw Cookie header on y.qq.com must promote to .qq.com so u.y.qq.com receives it
+        let n = plugin_runtime::import_raw_cookies(
+            &tmp,
+            "https://y.qq.com/portal/profile.html",
+            "Cookie: uin=12345; qm_keyst=Q_H_L_abc",
+            &["y.qq.com".into(), "u.y.qq.com".into()],
+        )
+        .unwrap();
+        assert_eq!(n, 2);
+        let jar = plugin_runtime::load_plugin_cookies(&tmp);
+        let api_url = url::Url::parse("https://u.y.qq.com/cgi-bin/musicu.fcg").unwrap();
+        let hdr = plugin_runtime::cookie_header_for_url(&jar, &api_url, &[]).unwrap();
+        assert!(hdr.contains("qm_keyst=Q_H_L_abc"), "expected sibling domain match: {hdr}");
+
+        // JSON array export from Cookie-Editor
+        let json_ck = r#"[{"name":"MUSIC_U","value":"token_163","domain":".music.163.com","path":"/","secure":true}]"#;
+        let n2 = plugin_runtime::import_raw_cookies(&tmp, "https://music.163.com/", json_ck, &[]).unwrap();
+        assert_eq!(n2, 1);
+        let jar2 = plugin_runtime::load_plugin_cookies(&tmp);
+        let wy_url = url::Url::parse("https://interface.music.163.com/api/v1").unwrap();
+        let hdr2 = plugin_runtime::cookie_header_for_url(&jar2, &wy_url, &[]).unwrap();
+        assert!(hdr2.contains("MUSIC_U=token_163"), "expected 163 cookie match: {hdr2}");
+
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn test_mobile_idjbackup_raw_deflate_and_legacy_zlib_interop() {
+        use flate2::{write::{DeflateEncoder, ZlibEncoder}, Compression};
+        use std::io::{Read, Write};
+
+        let tmp = std::env::temp_dir().join(format!("idj_bk_mob_{}", uuid::Uuid::new_v4().simple()));
+        let eng = CoreEngine::init(tmp.clone()).unwrap();
+
+        // Construct an EXACT iOS/Android `.idjbackup` (IDJB\x01 + RFC 1951 raw deflate, Double createdAt,
+        // `pluginSubscriptions`, `homeHidden`, `nasConfigs` with Emby + fnOS, mobile `MusicTrackItem` favorites)
+        let mobile_archive = json!({
+            "magic": "idjbackup-v1",
+            "version": 1,
+            "createdAt": 786240000.0,
+            "appVersion": "1.0.3",
+            "defaultsPlistBase64": "YnBsaXN0MDA=",
+            "portable": {
+                "pluginSubscriptions": [{ "url": "https://example.com/sub.json", "name": "精选订阅" }],
+                "homePrefs": {
+                    "homeOrder": ["com.a", "com.b"],
+                    "homeHidden": ["com.b"],
+                    "enableCMS": true
+                },
+                "music": {
+                    "nasConfigs": [
+                        { "id": "n1", "kind": "emby", "name": "客厅 Emby", "serverURL": "https://emby.home.local:8096", "username": "u", "password": "p", "enabled": true },
+                        { "id": "n2", "kind": "fnos", "name": "飞牛 NAS", "serverURL": "http://192.168.1.9:5666", "username": "admin", "password": "pw", "enabled": true }
+                    ],
+                    "favorites": [
+                        { "id": "netease:1001", "source": "netease", "sourceId": "1001", "title": "夜曲", "artist": "周杰伦", "album": "十一月的萧邦", "coverURL": "https://img.example.com/1.jpg", "durationSec": 226.0, "qualityLabel": "FLAC" }
+                    ]
+                }
+            }
+        });
+        let raw_json = serde_json::to_vec(&mobile_archive).unwrap();
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw_json).unwrap();
+        let mut raw_deflate_blob = b"IDJB\x01".to_vec();
+        raw_deflate_blob.extend_from_slice(&enc.finish().unwrap());
+
+        let bk_file = tmp.join("mobile_raw_deflate.idjbackup");
+        std::fs::write(&bk_file, &raw_deflate_blob).unwrap();
+        let imp = eng.invoke("backup.import_file", json!({ "path": bk_file.to_string_lossy() }));
+        assert!(imp.ok, "mobile raw-deflate .idjbackup must import cleanly: {:?}", imp.error);
+        let snap = eng.invoke("library.snapshot", json!({})).data.unwrap();
+        assert_eq!(snap["subscriptions"].as_array().unwrap().len(), 1);
+        assert_eq!(snap["musicPlugins"].as_array().unwrap().len(), 2);
+        assert_eq!(snap["musicFavorites"].as_array().unwrap().len(), 1);
+        assert_eq!(snap["musicFavorites"][0]["title"], "夜曲");
+        assert_eq!(snap["settings"]["hiddenHomeSources"], json!(["com.b"]));
+
+        // Verify PC export uses RFC 1951 raw deflate + Double `createdAt` (iOS JSONDecoder compatible!)
+        let exp_file = tmp.join("pc_export.idjbackup");
+        assert!(eng.invoke("backup.export_file", json!({ "path": exp_file.to_string_lossy() })).ok);
+        let exported = std::fs::read(&exp_file).unwrap();
+        assert!(exported.starts_with(b"IDJB\x01"));
+        let mut dec_buf = Vec::new();
+        flate2::read::DeflateDecoder::new(&exported[5..]).read_to_end(&mut dec_buf).unwrap();
+        let exported_json: serde_json::Value = serde_json::from_slice(&dec_buf).unwrap();
+        assert!(exported_json["createdAt"].is_f64(), "createdAt must be Apple reference Double");
+        assert_eq!(exported_json["defaultsPlistBase64"], "YnBsaXN0MDA=");
+        assert_eq!(exported_json["portable"]["music"]["nasConfigs"].as_array().unwrap().len(), 2);
+
+        // Also verify legacy v1.0.3 Zlib-framed PC backup still imports cleanly via fallback!
+        let mut zenc = ZlibEncoder::new(Vec::new(), Compression::default());
+        zenc.write_all(&raw_json).unwrap();
+        let mut zlib_blob = b"IDJB\x01".to_vec();
+        zlib_blob.extend_from_slice(&zenc.finish().unwrap());
+        let legacy_file = tmp.join("legacy_zlib.idjbackup");
+        std::fs::write(&legacy_file, &zlib_blob).unwrap();
+        assert!(eng.invoke("backup.import_file", json!({ "path": legacy_file.to_string_lossy() })).ok);
+
         let _ = std::fs::remove_dir_all(tmp);
     }
 }

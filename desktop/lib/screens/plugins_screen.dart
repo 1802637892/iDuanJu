@@ -1,10 +1,14 @@
+import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import '../core/app_controller.dart';
 import '../core/models.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
+import '../widgets/desktop_chrome.dart';
+import '../widgets/pc_management_dialogs.dart';
 import 'detail_actor_screens.dart';
+import 'music_now_playing_overlay.dart';
 
 /// Complete Mobile-Parity Profile + Plugin Workbench (`我的 / 片源`):
 /// 4 sub-tabs: 片库与账号 (QR Login + History + Favorites) / 插件与订阅 / 运行日志 / 设置与同步.
@@ -17,7 +21,6 @@ class PluginsScreen extends StatefulWidget {
 }
 
 class _PluginsScreenState extends State<PluginsScreen> {
-  final _urlCtrl = TextEditingController();
   final _wdUrlCtrl = TextEditingController();
   final _wdUserCtrl = TextEditingController();
   final _wdPassCtrl = TextEditingController();
@@ -37,7 +40,6 @@ class _PluginsScreenState extends State<PluginsScreen> {
 
   @override
   void dispose() {
-    _urlCtrl.dispose();
     _wdUrlCtrl.dispose();
     _wdUserCtrl.dispose();
     _wdPassCtrl.dispose();
@@ -46,8 +48,8 @@ class _PluginsScreenState extends State<PluginsScreen> {
 
   Future<void> _pickPluginFile() async {
     final res = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: ['idjplugin', 'json', 'js', 'm3u', 'm3u8'],
+      type: Platform.isMacOS ? FileType.any : FileType.custom,
+      allowedExtensions: Platform.isMacOS ? null : ['idjplugin', 'idjbackup', 'json', 'js', 'm3u', 'm3u8'],
     );
     final path = res?.files.single.path;
     if (path != null) await widget.ctrl.handleDroppedFile(path);
@@ -70,11 +72,18 @@ class _PluginsScreenState extends State<PluginsScreen> {
 
   Future<void> _importBackup() async {
     final res = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: ['idjbackup'],
+      type: Platform.isMacOS ? FileType.any : FileType.custom,
+      allowedExtensions: Platform.isMacOS ? null : ['idjbackup'],
     );
     final path = res?.files.single.path;
     if (path != null) await widget.ctrl.handleDroppedFile(path);
+  }
+
+  Future<void> _openAddPluginModal({int initialTab = 0}) async {
+    await showDialog<bool>(
+      context: context,
+      builder: (_) => AddPluginOrCmsDialog(ctrl: widget.ctrl, initialTab: initialTab),
+    );
   }
 
   @override
@@ -108,19 +117,20 @@ class _PluginsScreenState extends State<PluginsScreen> {
               const SizedBox(width: 8),
               YMDoodleTab(label: '设置与同步', active: _subTab == 3, onTap: () => setState(() => _subTab = 3)),
               const Spacer(),
-              YMControlSurface(
-                radius: 999,
+              YMAsyncButton(
+                label: '导入本地文件 / 备份',
+                loadingLabel: '导入中…',
+                icon: Icons.folder_open_rounded,
                 height: 34,
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                onTap: _pickPluginFile,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.add_box_outlined, size: 15, color: c.accent),
-                    const SizedBox(width: 6),
-                    Text('导入本地插件包', style: TextStyle(color: c.text, fontSize: 12.5, fontWeight: FontWeight.w600)),
-                  ],
-                ),
+                onPressed: _pickPluginFile,
+              ),
+              const SizedBox(width: 8),
+              YMAsyncButton(
+                label: '添加插件 / 订阅',
+                icon: Icons.add_rounded,
+                filled: true,
+                height: 34,
+                onPressed: () => _openAddPluginModal(initialTab: 0),
               ),
             ],
           ),
@@ -156,7 +166,7 @@ class _PluginsScreenState extends State<PluginsScreen> {
               crossAxisCount: 2,
               crossAxisSpacing: 14,
               mainAxisSpacing: 12,
-              mainAxisExtent: 82,
+              mainAxisExtent: 96,
             ),
             itemBuilder: (_, i) {
               final pl = loginPlugins[i];
@@ -170,6 +180,7 @@ class _PluginsScreenState extends State<PluginsScreen> {
                       ClipOval(
                         child: prof.avatarUrl.isNotEmpty
                             ? Image.network(prof.avatarUrl, width: 44, height: 44, fit: BoxFit.cover,
+                                gaplessPlayback: true,
                                 errorBuilder: (_, _, _) => _CircleBadge(prof.nickname.isNotEmpty ? prof.nickname[0] : 'U'))
                             : _CircleBadge(prof.nickname.isNotEmpty ? prof.nickname[0] : 'U'),
                       ),
@@ -189,30 +200,52 @@ class _PluginsScreenState extends State<PluginsScreen> {
                                 ),
                                 const SizedBox(width: 6),
                                 Text(pl.name, style: TextStyle(color: c.accent, fontSize: 11.5, fontWeight: FontWeight.w700)),
+                                if (prof.vipLabel.isNotEmpty) ...[
+                                  const SizedBox(width: 6),
+                                  Text(prof.vipLabel,
+                                      style: TextStyle(color: c.accentWarm, fontSize: 11, fontWeight: FontWeight.w800)),
+                                ],
                               ],
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              prof.subtitle.isNotEmpty ? prof.subtitle : '已连接，观看进度与收藏自动同步',
-                              maxLines: 1,
+                              [
+                                if (prof.id.isNotEmpty) 'ID:${prof.id}',
+                                if (prof.subtitle.isNotEmpty) prof.subtitle,
+                                if (prof.lastSyncNote.isNotEmpty) prof.lastSyncNote,
+                                if (prof.cookieCount > 0) '会话 ${prof.cookieCount} 项',
+                              ].isNotEmpty
+                                  ? [
+                                      if (prof.id.isNotEmpty) 'ID:${prof.id}',
+                                      if (prof.subtitle.isNotEmpty) prof.subtitle,
+                                      if (prof.lastSyncNote.isNotEmpty) prof.lastSyncNote,
+                                      if (prof.cookieCount > 0) '会话 ${prof.cookieCount} 项',
+                                    ].join(' · ')
+                                  : '已连接，观看进度与收藏自动同步',
+                              maxLines: 2,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(color: c.secondary, fontSize: 12),
+                              style: TextStyle(color: c.secondary, fontSize: 11.5),
                             ),
                           ],
                         ),
                       ),
-                      YMControlSurface(
-                        radius: 999,
-                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-                        onTap: () => ctrl.syncAccount(pl.id),
-                        child: Text('同步', style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700)),
+                      const SizedBox(width: 8),
+                      YMAsyncButton(
+                        label: '同步',
+                        loadingLabel: '同步中',
+                        focused: true,
+                        height: 30,
+                        padding: const EdgeInsets.symmetric(horizontal: 11),
+                        onPressed: () => ctrl.syncAccount(pl.id),
                       ),
                       const SizedBox(width: 6),
-                      YMControlSurface(
-                        radius: 999,
-                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-                        onTap: () => ctrl.logoutAccount(pl.id),
-                        child: Text('退出', style: TextStyle(color: c.secondary, fontSize: 12)),
+                      YMAsyncButton(
+                        label: '退出',
+                        loadingLabel: '退出中',
+                        danger: true,
+                        height: 30,
+                        padding: const EdgeInsets.symmetric(horizontal: 11),
+                        onPressed: () => ctrl.logoutAccount(pl.id),
                       ),
                     ] else ...[
                       Container(
@@ -220,7 +253,7 @@ class _PluginsScreenState extends State<PluginsScreen> {
                         height: 44,
                         decoration: BoxDecoration(color: c.accentSoft, shape: BoxShape.circle),
                         child: Icon(
-                          pl.supportsQrLogin ? Icons.qr_code_scanner_rounded : Icons.person_outline_rounded,
+                          pl.supportsQrLogin ? Icons.qr_code_scanner_rounded : Icons.login_rounded,
                           color: c.accent,
                           size: 22,
                         ),
@@ -235,29 +268,33 @@ class _PluginsScreenState extends State<PluginsScreen> {
                                 style: TextStyle(color: c.text, fontSize: 14.5, fontWeight: FontWeight.w700)),
                             const SizedBox(height: 2),
                             Text(
-                              pl.supportsQrLogin ? '扫码连接账号，同步观看进度、收藏与云歌单' : '该插件支持账号会话同步',
-                              maxLines: 1,
+                              pl.supportsQrLogin ? '支持扫码与浏览器 Cookie 登录，同步进度与收藏' : '支持浏览器打开官网并导入 Cookie 登录同步',
+                              maxLines: 2,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(color: c.secondary, fontSize: 12),
+                              style: TextStyle(color: c.secondary, fontSize: 11.5),
                             ),
                           ],
                         ),
                       ),
-                      if (pl.supportsQrLogin)
-                        MouseRegion(
-                          cursor: SystemMouseCursors.click,
-                          child: GestureDetector(
-                            onTap: () => showDialog(
-                              context: context,
-                              builder: (_) => QrLoginDialog(ctrl: ctrl, pluginId: pl.id, pluginName: pl.name),
+                      const SizedBox(width: 8),
+                      YMAsyncButton(
+                        label: pl.supportsQrLogin ? '去扫码' : '去登录',
+                        filled: true,
+                        height: 32,
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        onPressed: () async {
+                          await showDialog(
+                            context: context,
+                            builder: (_) => QrLoginDialog(
+                              ctrl: ctrl,
+                              pluginId: pl.id,
+                              pluginName: pl.name,
+                              supportsQr: pl.supportsQrLogin,
+                              loginUrl: pl.resolvedLoginUrl,
                             ),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                              decoration: BoxDecoration(color: c.accent, borderRadius: BorderRadius.circular(999)),
-                              child: Text('去扫码', style: TextStyle(color: c.onAccent, fontSize: 12.5, fontWeight: FontWeight.w800)),
-                            ),
-                          ),
-                        ),
+                          );
+                        },
+                      ),
                     ],
                   ],
                 ),
@@ -272,12 +309,11 @@ class _PluginsScreenState extends State<PluginsScreen> {
           title: '观看历史',
           note: '${ctrl.history.length} 条',
           trailing: ctrl.history.isNotEmpty
-              ? YMControlSurface(
-                  radius: 999,
+              ? YMAsyncButton(
+                  label: '清空历史',
+                  loadingLabel: '清空中…',
                   height: 30,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  onTap: ctrl.clearHistory,
-                  child: Center(child: Text('清空历史', style: TextStyle(color: c.secondary, fontSize: 12))),
+                  onPressed: ctrl.clearHistory,
                 )
               : null,
         ),
@@ -411,59 +447,107 @@ class _PluginsScreenState extends State<PluginsScreen> {
     return ListView(
       padding: const EdgeInsets.only(bottom: 92),
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: YMTextField(
-                controller: _urlCtrl,
-                placeholder: '粘贴订阅地址 (subscription.json) / .idjplugin / MusicFree / M3U 链接',
-                leadingIcon: Icons.link_rounded,
-                onSubmitted: (v) async {
-                  await ctrl.importUrlSmart(v);
-                  _urlCtrl.clear();
-                },
+        YMDockSurface(
+          radius: 18,
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+          child: Row(
+            children: [
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(color: c.accentSoft, borderRadius: BorderRadius.circular(12)),
+                child: Icon(Icons.extension_rounded, color: c.accent, size: 22),
               ),
-            ),
-            const SizedBox(width: 10),
-            MouseRegion(
-              cursor: SystemMouseCursors.click,
-              child: GestureDetector(
-                onTap: () async {
-                  await ctrl.importUrlSmart(_urlCtrl.text);
-                  _urlCtrl.clear();
-                },
-                child: Container(
-                  height: 42,
-                  padding: const EdgeInsets.symmetric(horizontal: 18),
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(color: c.accent, borderRadius: BorderRadius.circular(14)),
-                  child: Text('导入 / 订阅', style: TextStyle(color: c.onAccent, fontSize: 13.5, fontWeight: FontWeight.w800)),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('插件、订阅源与采集站中心',
+                        style: TextStyle(color: c.text, fontSize: 15, fontWeight: FontWeight.w800)),
+                    const SizedBox(height: 2),
+                    Text(
+                      '支持在线订阅 (subscription.json)、本地 .idjplugin / 手机 .idjbackup 备份、粘贴文本与苹果 CMS 采集站',
+                      style: TextStyle(color: c.secondary, fontSize: 12),
+                    ),
+                  ],
                 ),
               ),
-            ),
-          ],
+              const SizedBox(width: 12),
+              YMAsyncButton(
+                label: '粘贴安装',
+                icon: Icons.content_paste_rounded,
+                height: 34,
+                onPressed: () => _openAddPluginModal(initialTab: 1),
+              ),
+              if (ctrl.settings.enableMaccms) ...[
+                const SizedBox(width: 8),
+                YMAsyncButton(
+                  label: '添加采集站',
+                  icon: Icons.cloud_queue_rounded,
+                  height: 34,
+                  onPressed: () => _openAddPluginModal(initialTab: 2),
+                ),
+              ],
+              const SizedBox(width: 8),
+              YMAsyncButton(
+                label: '添加链接 / 订阅',
+                icon: Icons.add_rounded,
+                filled: true,
+                height: 34,
+                loading: ctrl.importingSource,
+                onPressed: () => _openAddPluginModal(initialTab: 0),
+              ),
+            ],
+          ),
         ),
+        if (ctrl.importingSource) ...[
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Icon(Icons.hourglass_top_rounded, size: 14, color: c.accent),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  ctrl.importingElapsedSec >= 8
+                      ? '${ctrl.importingStatusText}（${ctrl.importingElapsedSec}s · 当前网络较慢，正在等待远端响应）'
+                      : '${ctrl.importingStatusText}（${ctrl.importingElapsedSec}s）',
+                  style: TextStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w600),
+                ),
+              ),
+            ],
+          ),
+        ],
         if (ctrl.subscriptions.isNotEmpty) ...[
           const SizedBox(height: 22),
           YMDoodleSectionHeader(
             title: '插件订阅源',
             note: '${ctrl.subscriptions.length} 个',
             trailing: MouseRegion(
-              cursor: SystemMouseCursors.click,
+              cursor: ctrl.importingSource ? SystemMouseCursors.progress : SystemMouseCursors.click,
               child: GestureDetector(
-                onTap: ctrl.refreshAllSubscriptions,
+                onTap: ctrl.importingSource ? null : ctrl.refreshAllSubscriptions,
                 child: Container(
                   height: 32,
                   padding: const EdgeInsets.symmetric(horizontal: 14),
                   alignment: Alignment.center,
-                  decoration: BoxDecoration(color: c.accent, borderRadius: BorderRadius.circular(999)),
+                  decoration: BoxDecoration(
+                    color: ctrl.importingSource ? c.accent.withValues(alpha: 0.25) : c.accent,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(Icons.refresh_rounded, color: c.onAccent, size: 15),
+                      Icon(Icons.refresh_rounded, color: ctrl.importingSource ? c.accent : c.onAccent, size: 15),
                       const SizedBox(width: 5),
-                      Text('刷新全部订阅 / 检查更新',
-                          style: TextStyle(color: c.onAccent, fontSize: 12.5, fontWeight: FontWeight.w800)),
+                      Text(
+                        ctrl.importingSource ? '刷新中 ${ctrl.importingElapsedSec}s…' : '刷新全部订阅 / 检查更新',
+                        style: TextStyle(
+                          color: ctrl.importingSource ? c.accent : c.onAccent,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
                     ],
                   ),
                 ),
@@ -487,18 +571,17 @@ class _PluginsScreenState extends State<PluginsScreen> {
                           Text('${sub.url}  ·  ${sub.pluginCount} 插件',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(color: c.secondary, fontSize: 12, fontFamily: 'Menlo')),
+                              style: TextStyle(color: c.secondary, fontSize: 12, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback)),
                         ],
                       ),
                     ),
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
+                    YMAsyncIconButton(
+                      icon: Icons.delete_outline_rounded,
                       tooltip: '移除订阅记录',
                       onPressed: () async {
                         await ctrl.core?.invoke('plugin.remove_subscription', {'url': sub.url});
                         await ctrl.refreshSnapshot();
                       },
-                      icon: Icon(Icons.delete_outline_rounded, color: c.secondary, size: 18),
                     ),
                   ],
                 ),
@@ -510,7 +593,7 @@ class _PluginsScreenState extends State<PluginsScreen> {
         if (ctrl.plugins.isEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 28),
-            child: Text('当前为零内置空壳状态。在上方粘贴订阅链接或直接将 .idjplugin 拖进窗口即可安装。',
+            child: Text('当前为零内置空壳状态。点击上方「添加链接 / 订阅」，或直接将 .idjplugin / .idjbackup 文件拖进窗口即可安装。',
                 style: TextStyle(color: c.secondary, fontSize: 13.5)),
           )
         else
@@ -562,7 +645,7 @@ class _PluginsScreenState extends State<PluginsScreen> {
                         const SizedBox(height: 3),
                         Text(
                           'v${pl.version}  ·  ${pl.id}${pl.lastLatencyMs != null ? "  ·  ${pl.lastLatencyMs}ms" : ""}',
-                          style: TextStyle(color: c.secondary, fontSize: 11.5, fontFamily: 'Menlo'),
+                          style: TextStyle(color: c.secondary, fontSize: 11.5, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback),
                         ),
                         if (pl.description.isNotEmpty)
                           Padding(
@@ -573,31 +656,137 @@ class _PluginsScreenState extends State<PluginsScreen> {
                       ],
                     ),
                   ),
-                  YMControlSurface(
-                    radius: 999,
-                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
-                    onTap: () => ctrl.testPlugin(pl.id),
-                    child: Text('测试', style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700)),
+                  YMAsyncButton(
+                    label: '配置',
+                    icon: Icons.tune_rounded,
+                    height: 30,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    onPressed: () async {
+                      await showDialog(
+                        context: context,
+                        builder: (_) => PluginConfigDialog(ctrl: ctrl, pluginId: pl.id),
+                      );
+                    },
                   ),
                   const SizedBox(width: 8),
-                  YMControlSurface(
-                    radius: 999,
-                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
-                    onTap: () => ctrl.clearPluginData(pl.id),
-                    child: Text('清数据', style: TextStyle(color: c.secondary, fontSize: 12)),
+                  YMAsyncButton(
+                    label: '测试',
+                    loadingLabel: '测试中',
+                    focused: true,
+                    height: 30,
+                    padding: const EdgeInsets.symmetric(horizontal: 11),
+                    onPressed: () => ctrl.testPlugin(pl.id),
+                  ),
+                  const SizedBox(width: 8),
+                  YMAsyncButton(
+                    label: '清数据',
+                    loadingLabel: '清理中',
+                    height: 30,
+                    padding: const EdgeInsets.symmetric(horizontal: 11),
+                    onPressed: () => ctrl.clearPluginData(pl.id),
                   ),
                   const SizedBox(width: 10),
                   YMToggleSwitch(value: pl.enabled, onChanged: (v) => ctrl.togglePlugin(pl.id, v)),
                   const SizedBox(width: 6),
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
+                  YMAsyncIconButton(
+                    icon: Icons.delete_outline_rounded,
+                    tooltip: '卸载插件',
                     onPressed: () => ctrl.removePlugin(pl.id),
-                    icon: Icon(Icons.delete_outline_rounded, size: 18, color: c.secondary),
                   ),
                 ],
               ),
             );
           }),
+        if (ctrl.settings.enableMaccms || ctrl.maccmsSites.isNotEmpty) ...[
+          const SizedBox(height: 26),
+          YMDoodleSectionHeader(
+            title: '苹果 CMS 采集站',
+            note: '${ctrl.maccmsSites.length} 个',
+            trailing: YMAsyncButton(
+              label: '添加采集站',
+              icon: Icons.add_rounded,
+              focused: true,
+              height: 30,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              onPressed: () => _openAddPluginModal(initialTab: 2),
+            ),
+          ),
+          const SizedBox(height: 10),
+          if (ctrl.maccmsSites.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 14),
+              child: Text('暂未添加苹果 CMS v10 接口，点击右侧「添加采集站」填入公开 HTTPS 采集地址即可聚合检索。',
+                  style: TextStyle(color: c.secondary, fontSize: 13)),
+            )
+          else
+            ...ctrl.maccmsSites.map((site) => Container(
+                  padding: const EdgeInsets.symmetric(vertical: 11),
+                  decoration: BoxDecoration(border: Border(bottom: BorderSide(color: c.hairline))),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 8,
+                        height: 8,
+                        decoration: BoxDecoration(
+                          color: site.enabled ? c.accent : c.tertiary,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Text(site.name,
+                                    style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w700)),
+                                const SizedBox(width: 8),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                  decoration: BoxDecoration(color: c.surface, borderRadius: BorderRadius.circular(6)),
+                                  child: Text('MacCMS',
+                                      style: TextStyle(color: c.secondary, fontSize: 11, fontWeight: FontWeight.w600)),
+                                ),
+                                if (site.adult) ...[
+                                  const SizedBox(width: 6),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: c.danger.withValues(alpha: 0.18),
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text('18+',
+                                        style: TextStyle(color: c.danger, fontSize: 10.5, fontWeight: FontWeight.w700)),
+                                  ),
+                                ],
+                              ],
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              site.api,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: IdjFonts.monoStyle(color: c.secondary, fontSize: 11.5),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      YMToggleSwitch(
+                        value: site.enabled,
+                        onChanged: (v) => ctrl.toggleMacCmsSite(site.key, v),
+                      ),
+                      const SizedBox(width: 6),
+                      YMAsyncIconButton(
+                        icon: Icons.delete_outline_rounded,
+                        tooltip: '移除采集站',
+                        onPressed: () => ctrl.removeMacCmsSite(site.key),
+                      ),
+                    ],
+                  ),
+                )),
+        ],
       ],
     );
   }
@@ -615,38 +804,30 @@ class _PluginsScreenState extends State<PluginsScreen> {
           trailing: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              YMControlSurface(
-                radius: 999,
+              YMAsyncButton(
+                label: '刷新',
+                loadingLabel: '刷新中…',
                 height: 32,
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                onTap: () => ctrl.refreshLogs(),
-                child: Center(child: Text('刷新', style: TextStyle(color: c.secondary, fontSize: 12.5))),
+                onPressed: () => ctrl.refreshLogs(),
               ),
               const SizedBox(width: 8),
-              YMControlSurface(
-                radius: 999,
+              YMAsyncButton(
+                label: '清空',
+                loadingLabel: '清空中…',
                 height: 32,
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                onTap: () async {
+                onPressed: () async {
                   await ctrl.core?.invoke('logs.clear');
                   await ctrl.refreshLogs();
                 },
-                child: Center(child: Text('清空', style: TextStyle(color: c.secondary, fontSize: 12.5))),
               ),
               if (selectedId != null) ...[
                 const SizedBox(width: 8),
-                MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: GestureDetector(
-                    onTap: () => ctrl.testPlugin(selectedId),
-                    child: Container(
-                      height: 32,
-                      padding: const EdgeInsets.symmetric(horizontal: 14),
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(color: c.accent, borderRadius: BorderRadius.circular(999)),
-                      child: Text('测试解析', style: TextStyle(color: c.onAccent, fontSize: 12.5, fontWeight: FontWeight.w800)),
-                    ),
-                  ),
+                YMAsyncButton(
+                  label: '测试解析',
+                  loadingLabel: '测试中…',
+                  filled: true,
+                  height: 32,
+                  onPressed: () => ctrl.testPlugin(selectedId),
                 ),
               ],
             ],
@@ -676,7 +857,7 @@ class _PluginsScreenState extends State<PluginsScreen> {
                         padding: const EdgeInsets.only(bottom: 6),
                         child: SelectableText.rich(
                           TextSpan(
-                            style: TextStyle(color: c.text, fontSize: 12.2, fontFamily: 'Menlo', height: 1.45),
+                            style: TextStyle(color: c.text, fontSize: 12.2, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback, height: 1.45),
                             children: [
                               TextSpan(text: '$ts ', style: TextStyle(color: c.tertiary)),
                               TextSpan(text: '[${entry.level}] ', style: TextStyle(color: lvlColor, fontWeight: FontWeight.w700)),
@@ -725,8 +906,54 @@ class _PluginsScreenState extends State<PluginsScreen> {
                 onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(enableMaccms: v)),
               ),
               const SizedBox(height: 24),
-              const YMDoodleSectionHeader(title: '桌面播放内核与弹幕'),
+              const YMDoodleSectionHeader(title: '全局播放偏好与弹幕默认设置'),
               const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                decoration: BoxDecoration(border: Border(bottom: BorderSide(color: c.hairline))),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text('默认视频播放倍速', style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600)),
+                        Text(
+                          '${ctrl.settings.defaultPlaybackSpeed.toStringAsFixed(ctrl.settings.defaultPlaybackSpeed % 1 == 0 ? 1 : 2)}×',
+                          style: IdjFonts.monoStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text('打开任意剧集或短剧时自动生效，不再需要每次手动调倍速',
+                        style: TextStyle(color: c.secondary, fontSize: 12)),
+                    const SizedBox(height: 10),
+                    Builder(builder: (_) {
+                      const speeds = [0.75, 1.0, 1.25, 1.5, 2.0];
+                      int bestIdx = 1;
+                      double bestDiff = 99;
+                      for (int i = 0; i < speeds.length; i++) {
+                        final diff = (speeds[i] - ctrl.settings.defaultPlaybackSpeed).abs();
+                        if (diff < bestDiff) {
+                          bestDiff = diff;
+                          bestIdx = i;
+                        }
+                      }
+                      return YMSegmentedTabs(
+                        labels: const ['0.75×', '1.0×', '1.25×', '1.5×', '2.0×'],
+                        selectedIndex: bestIdx,
+                        onChanged: (i) => ctrl.setPlaybackSpeed(speeds[i], persistDefault: true),
+                      );
+                    }),
+                  ],
+                ),
+              ),
+              _SettingSwitchRow(
+                title: '自动连播下一集',
+                subtitle: '当前剧集播放完成后自动无缝切换至下一集',
+                value: ctrl.settings.autoNextEpisode,
+                onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(autoNextEpisode: v)),
+              ),
               _SettingSwitchRow(
                 title: '硬件加速解码',
                 subtitle: 'libmpv GPU 零拷贝纹理直出（macOS VideoToolbox / Windows D3D11）',
@@ -741,9 +968,260 @@ class _PluginsScreenState extends State<PluginsScreen> {
               ),
               _SettingSwitchRow(
                 title: '默认开启弹幕',
-                subtitle: '顶部 18% 安全区无遮挡弹幕渲染，支持红果官方弹幕流',
+                subtitle: '顶部防碰撞固定轨道渲染，支持红果官方弹幕流与小窗自适应',
                 value: ctrl.settings.danmakuEnabled,
                 onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuEnabled: v)),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                decoration: BoxDecoration(border: Border(bottom: BorderSide(color: c.hairline))),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text('默认弹幕显示区域', style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600)),
+                        Text(
+                          '${(ctrl.settings.danmakuTopRatio * 100).round()}% 屏幕顶部',
+                          style: IdjFonts.monoStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Builder(builder: (_) {
+                      const ratios = [0.24, 0.34, 0.50, 0.72];
+                      int bestIdx = 0;
+                      double bestDiff = 99;
+                      for (int i = 0; i < ratios.length; i++) {
+                        final d = (ratios[i] - ctrl.settings.danmakuTopRatio).abs();
+                        if (d < bestDiff) {
+                          bestDiff = d;
+                          bestIdx = i;
+                        }
+                      }
+                      return YMSegmentedTabs(
+                        labels: const ['1/4 屏', '1/3 屏', '半屏', '3/4 屏'],
+                        selectedIndex: bestIdx,
+                        onChanged: (i) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuTopRatio: ratios[i])),
+                      );
+                    }),
+                    const SizedBox(height: 12),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text('默认弹幕不透明度', style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600)),
+                        Text(
+                          '${(ctrl.settings.danmakuOpacity * 100).round()}%',
+                          style: IdjFonts.monoStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700),
+                        ),
+                      ],
+                    ),
+                    Slider(
+                      value: ctrl.settings.danmakuOpacity.clamp(0.25, 1.0),
+                      min: 0.25,
+                      max: 1.0,
+                      divisions: 15,
+                      activeColor: c.accent,
+                      onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuOpacity: v)),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                decoration: BoxDecoration(border: Border(bottom: BorderSide(color: c.hairline))),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text('默认音乐音效 (EQ)', style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600)),
+                        Text(
+                          musicEqLabel(ctrl.settings.musicEqPreset),
+                          style: IdjFonts.monoStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: kMusicEqPresets.map((p) {
+                        final on = ctrl.settings.musicEqPreset == p.id;
+                        return YMControlSurface(
+                          radius: 999,
+                          height: 30,
+                          focused: on,
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          tooltip: p.desc,
+                          onTap: () => ctrl.setMusicEqPreset(p.id),
+                          child: Center(
+                            child: Text(
+                              p.label,
+                              style: TextStyle(
+                                color: on ? c.accent : c.secondary,
+                                fontSize: 12,
+                                fontWeight: on ? FontWeight.w800 : FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                decoration: BoxDecoration(border: Border(bottom: BorderSide(color: c.hairline))),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text('短剧切集预缓冲（Win / Mac 通用）',
+                                  style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600)),
+                              const SizedBox(height: 2),
+                              Text('后台提前解析并预载后续剧集视频流，切集时秒开不转圈',
+                                  style: TextStyle(color: c.secondary, fontSize: 12)),
+                            ],
+                          ),
+                        ),
+                        YMAsyncButton(
+                          label: '清缓存',
+                          loadingLabel: '清理中…',
+                          height: 28,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          onPressed: () async {
+                            await ctrl.core?.invoke('proxy.clear_cache');
+                            ctrl.prebufferedEpisodeKeys.clear();
+                            ctrl.showToast('已清空内存预缓冲缓存');
+                          },
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    YMSegmentedTabs(
+                      labels: const ['关闭', '预载 1 集', '预载 2 集', '预载 3 集'],
+                      selectedIndex: ctrl.settings.prebufferEpisodes.clamp(0, 3),
+                      onChanged: (i) => ctrl.updateSettings(ctrl.settings.copyWith(prebufferEpisodes: i)),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                decoration: BoxDecoration(border: Border(bottom: BorderSide(color: c.hairline))),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text('PC 默认弹幕字号', style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600)),
+                        Text(
+                          '${ctrl.settings.danmakuFontSize.round()} px',
+                          style: IdjFonts.monoStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700),
+                        ),
+                      ],
+                    ),
+                    Slider(
+                      value: ctrl.settings.danmakuFontSize.clamp(14.0, 30.0),
+                      min: 14.0,
+                      max: 30.0,
+                      divisions: 16,
+                      activeColor: c.accent,
+                      onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuFontSize: v)),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 24),
+              const YMDoodleSectionHeader(title: '字体、窗口托盘与引导'),
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                decoration: BoxDecoration(border: Border(bottom: BorderSide(color: c.hairline))),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('界面固定字体', style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 2),
+                    Text('内置开源思源黑体 + JetBrains Mono，彻底替代 Windows 默认丑字体',
+                        style: TextStyle(color: c.secondary, fontSize: 12)),
+                    const SizedBox(height: 10),
+                    YMSegmentedTabs(
+                      labels: const ['内置思源黑体（推荐）', '系统原生字体'],
+                      selectedIndex: ctrl.settings.fontPreset == 'system' ? 1 : 0,
+                      onChanged: (i) => ctrl.updateSettings(
+                        ctrl.settings.copyWith(fontPreset: i == 1 ? 'system' : 'bundled'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              _SettingSwitchRow(
+                title: '点击关闭按钮时最小化到系统托盘',
+                subtitle: '开启后点右上角 × 将隐藏到托盘后台运行；关闭时点 × 直接彻底退出',
+                value: ctrl.settings.closeToTray,
+                onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(closeToTray: v)),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                decoration: BoxDecoration(border: Border(bottom: BorderSide(color: c.hairline))),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('顶部片源栏排序与隐藏', style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600)),
+                          const SizedBox(height: 2),
+                          Text(
+                            '当前首页显示 ${ctrl.videoSources.length} 个 · 已收起 ${(ctrl.allVideoSources.length - ctrl.videoSources.length).clamp(0, 999)} 个',
+                            style: TextStyle(color: c.secondary, fontSize: 12),
+                          ),
+                        ],
+                      ),
+                    ),
+                    YMControlSurface(
+                      radius: 999,
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                      onTap: () => ctrl.setSourceManageOpen(true),
+                      child: Text('去管理', style: TextStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700)),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('初次使用新手引导', style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600)),
+                          const SizedBox(height: 2),
+                          Text('随时重新查看导入教程、滚轮横滑、小窗置顶与托盘操作提示',
+                              style: TextStyle(color: c.secondary, fontSize: 12)),
+                        ],
+                      ),
+                    ),
+                    YMControlSurface(
+                      radius: 999,
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                      onTap: ctrl.reopenOnboarding,
+                      child: Text('重新查看', style: TextStyle(color: c.text, fontSize: 12.5, fontWeight: FontWeight.w600)),
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
@@ -761,18 +1239,24 @@ class _PluginsScreenState extends State<PluginsScreen> {
               const SizedBox(height: 14),
               Row(
                 children: [
-                  YMControlSurface(
+                  YMAsyncButton(
+                    label: '导入 .idjbackup',
+                    loadingLabel: '导入中…',
+                    icon: Icons.file_download_outlined,
                     radius: 12,
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                    onTap: _importBackup,
-                    child: Text('导入 .idjbackup', style: TextStyle(color: c.text, fontSize: 13, fontWeight: FontWeight.w600)),
+                    height: 38,
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    onPressed: _importBackup,
                   ),
                   const SizedBox(width: 10),
-                  YMControlSurface(
+                  YMAsyncButton(
+                    label: '导出 .idjbackup',
+                    loadingLabel: '导出中…',
+                    icon: Icons.file_upload_outlined,
                     radius: 12,
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                    onTap: _exportBackup,
-                    child: Text('导出 .idjbackup', style: TextStyle(color: c.text, fontSize: 13, fontWeight: FontWeight.w600)),
+                    height: 38,
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    onPressed: _exportBackup,
                   ),
                 ],
               ),
@@ -791,17 +1275,19 @@ class _PluginsScreenState extends State<PluginsScreen> {
               const SizedBox(height: 12),
               Align(
                 alignment: Alignment.centerRight,
-                child: YMControlSurface(
-                  radius: 999,
+                child: YMAsyncButton(
+                  label: '立即双向同步',
+                  loadingLabel: '正在同步…',
+                  icon: Icons.cloud_sync_rounded,
                   focused: true,
-                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-                  onTap: () => ctrl.syncWebDav({
+                  height: 38,
+                  padding: const EdgeInsets.symmetric(horizontal: 18),
+                  onPressed: () => ctrl.syncWebDav({
                     'url': _wdUrlCtrl.text.trim(),
                     'username': _wdUserCtrl.text.trim(),
                     'password': _wdPassCtrl.text,
                     'remotePath': 'iDuanJu/sync.idjbackup',
                   }),
-                  child: Text('立即双向同步', style: TextStyle(color: c.accent, fontSize: 13, fontWeight: FontWeight.w700)),
                 ),
               ),
             ],

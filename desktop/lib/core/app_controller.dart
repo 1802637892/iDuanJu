@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
@@ -114,8 +115,28 @@ class AppController extends ChangeNotifier {
   bool playerDrawerOpen = true;
   double playbackSpeed = 1.0;
   bool loadingPlayer = false;
+  bool playerBuffering = false;
+  bool videoFirstFrameReady = false;
+  bool usingSoftwareFallback = false;
   String? playerError;
   String? activeLiveChannelTitle;
+  int _playGen = 0;
+  bool _openingVideo = false;
+  Timer? _blackScreenWatchdog;
+  final Map<String, _CachedEpisodePlay> _episodePlayCache = {};
+  final Set<String> prebufferedEpisodeKeys = {};
+
+  // Interactive import / subscription loading state (prevents silent UI freeze on slow networks)
+  bool importingSource = false;
+  String importingStatusText = '';
+  int importingElapsedSec = 0;
+  Timer? _importTimer;
+
+  // First-launch onboarding guide state
+  bool showOnboarding = false;
+  bool sourceManageOpen = false;
+  // Window & tray state
+  bool windowMaximized = false;
 
   // Comic Reader state
   MediaDetail? activeComic;
@@ -123,7 +144,12 @@ class AppController extends ChangeNotifier {
   List<ComicImageItem> comicImages = [];
   bool comicDualPage = true;
   bool comicRtl = true;
+  bool comicImmersive = false;
   bool loadingComic = false;
+  final Map<String, List<ComicImageItem>> _comicChapterCache = {};
+
+  // TVBox Immersive Theater state
+  bool tvImmersive = false;
 
   // Yimeng Music (`media_kit` audio engine + Unified 5-source Music Hub)
   late final Player musicPlayer;
@@ -148,6 +174,10 @@ class AppController extends ChangeNotifier {
   String currentLyricsTrans = '';
   String currentLyricsSource = '';
   bool searchingMusic = false;
+  String musicSearchQuery = '';
+  int musicSearchTrigger = 0;
+  double musicVolume = 1.0;
+  bool musicMuted = false;
   DateTime? _musicInterruptedAt;
   bool _musicWasPlayingBeforeVideo = false;
   DateTime? _lastCloudReportAt;
@@ -178,10 +208,16 @@ class AppController extends ChangeNotifier {
     videoPlayer = Player(
       configuration: const PlayerConfiguration(
         title: 'iDuanJu Video',
-        bufferSize: 32 * 1024 * 1024,
+        bufferSize: 64 * 1024 * 1024,
       ),
     );
-    videoController = VideoController(videoPlayer);
+    videoController = VideoController(
+      videoPlayer,
+      configuration: const VideoControllerConfiguration(
+        enableHardwareAcceleration: true,
+      ),
+    );
+    unawaited(_configureMpvProperties(useHardware: true));
     musicPlayer = Player(
       configuration: const PlayerConfiguration(title: 'iDuanJu Music'),
     );
@@ -204,7 +240,12 @@ class AppController extends ChangeNotifier {
     _subs.add(musicPlayer.stream.completed.listen((done) {
       if (_disposed) return;
       if (done && musicQueue.isNotEmpty) {
-        playNextMusic();
+        if (settings.musicPlayMode == 'single' && currentTrack != null) {
+          musicPlayer.seek(Duration.zero);
+          musicPlayer.play();
+        } else {
+          playNextMusic();
+        }
       }
     }));
     _subs.add(videoPlayer.stream.playing.listen((playing) {
@@ -212,11 +253,45 @@ class AppController extends ChangeNotifier {
       if (playing && musicPlaying) {
         _interruptMusicForVideo();
       }
+      if (playing) {
+        _checkMarkFirstFrameReady();
+      }
       notifyListeners();
+    }));
+    _subs.add(videoPlayer.stream.buffering.listen((buf) {
+      if (_disposed) return;
+      if (playerBuffering != buf) {
+        playerBuffering = buf;
+        notifyListeners();
+      }
+    }));
+    _subs.add(videoPlayer.stream.width.listen((w) {
+      if (_disposed) return;
+      if (w != null && w > 0) {
+        _checkMarkFirstFrameReady();
+      }
+    }));
+    _subs.add(videoPlayer.stream.videoParams.listen((vp) {
+      if (_disposed) return;
+      if ((vp.w ?? 0) > 0 && (vp.h ?? 0) > 0) {
+        _checkMarkFirstFrameReady();
+      }
+    }));
+    _subs.add(videoPlayer.stream.error.listen((err) {
+      if (_disposed) return;
+      final trimmed = err.trim();
+      if (trimmed.isEmpty) return;
+      // Ignore benign decoder probe messages once video is actively playing past 1s
+      if (videoFirstFrameReady && videoPlayer.state.position.inMilliseconds > 1000) {
+        return;
+      }
+      if (!_openingVideo && hasActiveVideo && !floatingVideoActive) {
+        unawaited(_handlePlaybackFailure(trimmed, _playGen));
+      }
     }));
     _subs.add(videoPlayer.stream.completed.listen((done) {
       if (_disposed) return;
-      if (done && activeDetail != null && activeLiveChannelTitle == null) {
+      if (done && !_openingVideo && settings.autoNextEpisode && activeDetail != null && activeLiveChannelTitle == null) {
         final eps = activeDetail!.lines.elementAtOrNull(activeLineIndex)?.episodes ?? const [];
         if (activeEpisodeIndex + 1 < eps.length) {
           playEpisode(activeLineIndex, activeEpisodeIndex + 1);
@@ -225,6 +300,9 @@ class AppController extends ChangeNotifier {
     }));
     _subs.add(videoPlayer.stream.position.listen((pos) {
       if (_disposed) return;
+      if (pos.inMilliseconds > 80) {
+        _checkMarkFirstFrameReady();
+      }
       if (activeDetail != null && pos.inSeconds > 0 && pos.inSeconds % 10 == 0) {
         _saveCurrentProgress(pos);
       }
@@ -233,6 +311,151 @@ class AppController extends ChangeNotifier {
     if (Platform.isMacOS) {
       _floatingChannel.setMethodCallHandler(_handleFloatingMethodCall);
     }
+  }
+
+  Future<void> _configureMpvProperties({required bool useHardware}) async {
+    try {
+      final platform = videoPlayer.platform;
+      if (platform is NativePlayer) {
+        // `auto-copy` keeps GPU hardware decode active while safely copying decoded frames
+        // to Flutter's ANGLE/OpenGL surface — eliminating intermittent D3D11/VideoToolbox black screens.
+        await platform.setProperty('hwdec', useHardware ? 'auto-copy' : 'no');
+        await platform.setProperty('keep-open', 'no');
+        await platform.setProperty('cache', 'yes');
+        await platform.setProperty('demuxer-max-bytes', '67108864');
+        await platform.setProperty('demuxer-max-back-bytes', '33554432');
+        await platform.setProperty('demuxer-readahead-secs', '30');
+        await platform.setProperty('network-timeout', '15');
+        await platform.setProperty(
+          'demuxer-lavf-o',
+          'reconnect=1,reconnect_streamed=1,reconnect_delay_max=3',
+        );
+      }
+    } catch (_) {}
+  }
+
+  void _checkMarkFirstFrameReady() {
+    if (_disposed || _openingVideo || videoFirstFrameReady || loadingPlayer || !hasActiveVideo) {
+      return;
+    }
+    final w = videoPlayer.state.width ?? videoPlayer.state.videoParams.w ?? 0;
+    final h = videoPlayer.state.height ?? videoPlayer.state.videoParams.h ?? 0;
+    final pos = videoPlayer.state.position;
+    final dur = videoPlayer.state.duration;
+    // Require real decoded video dimensions (or confirmed audio/video timeline advance) before lifting curtain
+    if ((w > 0 && h > 0) && (pos > Duration.zero || dur > Duration.zero || videoPlayer.state.playing)) {
+      videoFirstFrameReady = true;
+      playerBuffering = false;
+      _blackScreenWatchdog?.cancel();
+      notifyListeners();
+      _schedulePrebufferNextEpisodes(_playGen);
+    }
+  }
+
+  void _armBlackScreenWatchdog(int gen) {
+    _blackScreenWatchdog?.cancel();
+    _blackScreenWatchdog = Timer(const Duration(milliseconds: 6500), () {
+      if (_disposed || gen != _playGen || videoFirstFrameReady || loadingPlayer || floatingVideoActive) {
+        return;
+      }
+      if (!hasActiveVideo || _activeStreamUrl == null || _activeStreamUrl!.isEmpty) return;
+      if (!usingSoftwareFallback) {
+        unawaited(_fallbackToSoftwareDecode(gen));
+      } else if (videoPlayer.state.position == Duration.zero &&
+          videoPlayer.state.duration == Duration.zero &&
+          (videoPlayer.state.width ?? 0) == 0) {
+        playerBuffering = false;
+        playerError = '视频加载超时或出现黑屏，请点击重试或切换清晰度/线路';
+        notifyListeners();
+      }
+    });
+  }
+
+  /// Avoid forwarding plugin upstream `httpHeaders` (especially `Host`) to our own 127.0.0.1 loopback proxy,
+  /// since Rust `ProxyServer` already injects all upstream headers & cookies cleanly.
+  Media _buildVideoMedia(String url, Map<String, String> headers) {
+    final isLocalProxy = url.startsWith('http://127.0.0.1:') || url.startsWith('http://localhost:');
+    if (isLocalProxy || headers.isEmpty) {
+      return Media(url);
+    }
+    return Media(url, httpHeaders: headers);
+  }
+
+  Future<void> _applyMusicEqPreset(String preset) async {
+    try {
+      final platform = musicPlayer.platform;
+      if (platform is NativePlayer) {
+        final filter = switch (preset) {
+          'bass' => 'lavfi=[equalizer=f=60:width_type=o:w=1.5:g=6,equalizer=f=150:width_type=o:w=1.5:g=4]',
+          'pop' => 'lavfi=[equalizer=f=120:width_type=o:w=1.5:g=2,equalizer=f=1000:width_type=o:w=1.5:g=3,equalizer=f=4000:width_type=o:w=1.5:g=3]',
+          'rock' => 'lavfi=[equalizer=f=80:width_type=o:w=1.5:g=5,equalizer=f=2500:width_type=o:w=1.5:g=4,equalizer=f=8000:width_type=o:w=1.5:g=4]',
+          'jazz' => 'lavfi=[equalizer=f=100:width_type=o:w=1.5:g=3,equalizer=f=600:width_type=o:w=1.5:g=2,equalizer=f=5000:width_type=o:w=1.5:g=-2]',
+          'surround' => 'lavfi=[extrastereo=m=1.65]',
+          'vocal' => 'lavfi=[equalizer=f=300:width_type=o:w=1.5:g=-2,equalizer=f=1800:width_type=o:w=1.5:g=4,equalizer=f=3500:width_type=o:w=1.5:g=3]',
+          _ => '',
+        };
+        await platform.setProperty('af', filter);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _fallbackToSoftwareDecode(int gen) async {
+    if (_disposed || gen != _playGen || _activeStreamUrl == null || _activeStreamUrl!.isEmpty) return;
+    usingSoftwareFallback = true;
+    playerBuffering = true;
+    notifyListeners();
+    await _configureMpvProperties(useHardware: false);
+    if (_disposed || gen != _playGen) return;
+    _openingVideo = true;
+    try {
+      await videoPlayer.stop();
+      await videoPlayer.open(_buildVideoMedia(_activeStreamUrl!, _activeStreamHeaders));
+      await videoPlayer.setRate(playbackSpeed);
+    } catch (_) {}
+    _openingVideo = false;
+    if (_disposed || gen != _playGen) return;
+    showToast('检测到画面异常，已自动切换软解重试');
+    _armBlackScreenWatchdog(gen);
+  }
+
+  Future<void> _handlePlaybackFailure(String err, int gen) async {
+    if (_disposed || gen != _playGen) return;
+    if (!usingSoftwareFallback && _activeStreamUrl != null && _activeStreamUrl!.isNotEmpty) {
+      await _fallbackToSoftwareDecode(gen);
+      return;
+    }
+    // If multiple streams exist, auto-try next fallback stream once
+    final streams = activePlayResult?.streams ?? const [];
+    if (activeStreamIndex + 1 < streams.length) {
+      showToast('当前清晰度不可用，已自动切换备用流');
+      await selectStream(activeStreamIndex + 1);
+      return;
+    }
+    _blackScreenWatchdog?.cancel();
+    playerBuffering = false;
+    playerError = '播放失败：$err';
+    notifyListeners();
+  }
+
+  Future<void> _resetVideoStageForNewPlayback({bool clearPlayCache = false}) async {
+    _playGen++;
+    _blackScreenWatchdog?.cancel();
+    _openingVideo = true;
+    videoFirstFrameReady = false;
+    playerBuffering = true;
+    usingSoftwareFallback = false;
+    activePlayResult = null;
+    playerError = null;
+    if (clearPlayCache) {
+      _episodePlayCache.clear();
+      prebufferedEpisodeKeys.clear();
+    }
+    notifyListeners();
+    try {
+      await videoPlayer.stop();
+    } catch (_) {}
+    // Restore preferred hardware decode for the fresh stream
+    await _configureMpvProperties(useHardware: settings.hardwareDecode);
   }
 
   Future<dynamic> _handleFloatingMethodCall(MethodCall call) async {
@@ -261,6 +484,11 @@ class AppController extends ChangeNotifier {
         final posMs = (args['positionMs'] as num?)?.toInt() ?? 0;
         final playing = (args['playing'] as bool?) ?? true;
         final rate = (args['rate'] as num?)?.toDouble() ?? playbackSpeed;
+        final gen = ++_playGen;
+        _blackScreenWatchdog?.cancel();
+        _openingVideo = true;
+        videoFirstFrameReady = false;
+        playerBuffering = true;
         floatingVideoActive = false;
         playbackSpeed = rate;
         musicNowPlayingOpen = false;
@@ -270,6 +498,7 @@ class AppController extends ChangeNotifier {
         notifyListeners();
         if (_activeStreamUrl != null && _activeStreamUrl!.isNotEmpty) {
           _interruptMusicForVideo();
+          await videoPlayer.stop();
           await videoPlayer.open(
             Media(_activeStreamUrl!, httpHeaders: _activeStreamHeaders),
             play: playing,
@@ -279,6 +508,13 @@ class AppController extends ChangeNotifier {
             await Future<void>.delayed(const Duration(milliseconds: 220));
             await videoPlayer.seek(Duration(milliseconds: posMs));
           }
+          _openingVideo = false;
+          _checkMarkFirstFrameReady();
+          _armBlackScreenWatchdog(gen);
+        } else {
+          _openingVideo = false;
+          playerBuffering = false;
+          notifyListeners();
         }
         return true;
       case 'onClosed':
@@ -292,14 +528,25 @@ class AppController extends ChangeNotifier {
         return true;
       case 'onPlaybackError':
         final err = args['error']?.toString() ?? '未知错误';
+        final gen = ++_playGen;
+        _openingVideo = true;
+        videoFirstFrameReady = false;
+        playerBuffering = true;
         floatingVideoActive = false;
         notifyListeners();
         showToast('独立悬浮窗暂不支持该流格式（$err），已切换为小窗模式');
         activeTab = NavTab.player;
         notifyListeners();
         if (_activeStreamUrl != null && _activeStreamUrl!.isNotEmpty) {
+          await videoPlayer.stop();
           await videoPlayer.open(Media(_activeStreamUrl!, httpHeaders: _activeStreamHeaders));
           await videoPlayer.setRate(playbackSpeed);
+          _openingVideo = false;
+          _checkMarkFirstFrameReady();
+          _armBlackScreenWatchdog(gen);
+        } else {
+          _openingVideo = false;
+          playerBuffering = false;
         }
         await toggleMiniDramaWindow();
         return true;
@@ -314,6 +561,17 @@ class AppController extends ChangeNotifier {
       core = await IdjCoreBridge.initialize(dataDir);
       await refreshSnapshot();
       await refreshLogs();
+      playbackSpeed = settings.defaultPlaybackSpeed.clamp(0.5, 3.0);
+      await _configureMpvProperties(useHardware: settings.hardwareDecode);
+      await _applyMusicEqPreset(settings.musicEqPreset);
+      if (!settings.onboardingCompleted) {
+        if (plugins.isNotEmpty || maccmsSites.isNotEmpty || musicPlugins.isNotEmpty) {
+          // Existing users who already configured sources skip first-launch guide silently
+          unawaited(updateSettings(settings.copyWith(onboardingCompleted: true)));
+        } else {
+          showOnboarding = true;
+        }
+      }
       initialized = true;
       notifyListeners();
       final first = videoSources.firstOrNull;
@@ -352,7 +610,8 @@ class AppController extends ChangeNotifier {
     return list;
   }
 
-  List<(String, String, String)> get videoSources {
+  /// All enabled visible video/shortdrama/comic/MacCMS sources sorted by user custom `homeSourceOrder`.
+  List<(String, String, String)> get allVideoSources {
     final out = <(String, String, String)>[];
     for (final p in visiblePlugins) {
       if (!p.enabled) continue;
@@ -367,7 +626,117 @@ class AppController extends ChangeNotifier {
         }
       }
     }
+    final order = settings.homeSourceOrder;
+    if (order.isNotEmpty) {
+      final rank = <String, int>{};
+      for (int i = 0; i < order.length; i++) {
+        rank[order[i]] = i;
+      }
+      out.sort((a, b) {
+        final ra = rank[a.$1] ?? 100000;
+        final rb = rank[b.$1] ?? 100000;
+        return ra.compareTo(rb);
+      });
+    }
     return out;
+  }
+
+  /// Sources displayed on the Home top bar (excludes sources folded into `hiddenHomeSources`; search still uses all).
+  List<(String, String, String)> get videoSources {
+    final all = allVideoSources;
+    if (settings.hiddenHomeSources.isEmpty) return all;
+    final hidden = settings.hiddenHomeSources.toSet();
+    return all.where((s) => !hidden.contains(s.$1)).toList();
+  }
+
+  Future<void> setHomeSourceOrder(List<String> orderedIds) async {
+    await updateSettings(settings.copyWith(homeSourceOrder: orderedIds));
+  }
+
+  Future<void> pinHomeSourceToTop(String id) async {
+    final ids = allVideoSources.map((s) => s.$1).where((k) => k != id).toList();
+    ids.insert(0, id);
+    final nextHidden = settings.hiddenHomeSources.where((k) => k != id).toList();
+    await updateSettings(settings.copyWith(
+      homeSourceOrder: ids,
+      hiddenHomeSources: nextHidden,
+    ));
+  }
+
+  Future<void> setHomeSourceHidden(String id, bool hidden) async {
+    final next = List<String>.from(settings.hiddenHomeSources);
+    if (hidden) {
+      if (!next.contains(id)) next.add(id);
+    } else {
+      next.remove(id);
+    }
+    await updateSettings(settings.copyWith(hiddenHomeSources: next));
+    if (hidden && activeSourceId == id) {
+      final first = videoSources.firstOrNull;
+      if (first != null) {
+        await selectHomeSource(first.$1);
+      }
+    }
+  }
+
+  Future<void> showAllHomeSources() async {
+    await updateSettings(settings.copyWith(hiddenHomeSources: const []));
+    if (activeSourceId == null && videoSources.isNotEmpty) {
+      await selectHomeSource(videoSources.first.$1);
+    }
+  }
+
+  Future<void> resetHomeSourceOrder() async {
+    await updateSettings(settings.copyWith(homeSourceOrder: const []));
+  }
+
+  Future<void> completeOnboarding() async {
+    showOnboarding = false;
+    notifyListeners();
+    if (!settings.onboardingCompleted) {
+      await updateSettings(settings.copyWith(onboardingCompleted: true));
+    }
+  }
+
+  void reopenOnboarding() {
+    showOnboarding = true;
+    notifyListeners();
+  }
+
+  void setSourceManageOpen(bool open) {
+    if (sourceManageOpen == open) return;
+    sourceManageOpen = open;
+    notifyListeners();
+  }
+
+  Future<void> hideToTray() async {
+    try {
+      await windowManager.hide();
+      showToast('已最小化到系统托盘，点击托盘图标可随时恢复');
+    } catch (_) {
+      await windowManager.minimize();
+    }
+  }
+
+  Future<void> restoreFromTray() async {
+    try {
+      await windowManager.show();
+      await windowManager.focus();
+    } catch (_) {}
+  }
+
+  Future<void> quitApp() async {
+    try {
+      await videoPlayer.stop();
+      await musicPlayer.stop();
+    } catch (_) {}
+    exit(0);
+  }
+
+  void setWindowMaximized(bool v) {
+    if (windowMaximized == v) return;
+    windowMaximized = v;
+    notifyListeners();
   }
 
   List<InstalledPlugin> get videoOnlyPlugins => visiblePlugins
@@ -398,6 +767,7 @@ class AppController extends ChangeNotifier {
         protocol: 'idj1',
         version: p.version,
         author: p.author,
+        loginUrl: p.resolvedLoginUrl,
         enabled: p.enabled,
         capabilities: p.capabilities,
         allowsLogin: p.allowsLogin,
@@ -412,6 +782,8 @@ class AppController extends ChangeNotifier {
         protocol: m.protocol,
         version: m.version,
         author: m.author,
+        sourceUrl: m.sourceUrl,
+        nasKind: m.nasKind,
         enabled: m.enabled,
         capabilities: m.capabilities,
       ));
@@ -568,8 +940,21 @@ class AppController extends ChangeNotifier {
 
   Future<void> updateSettings(AppSettings next) async {
     final adultChanged = next.showAdult != settings.showAdult;
+    final hwChanged = next.hardwareDecode != settings.hardwareDecode;
+    final eqChanged = next.musicEqPreset != settings.musicEqPreset;
+    final speedChanged = (next.defaultPlaybackSpeed - settings.defaultPlaybackSpeed).abs() > 0.01;
     settings = next;
+    if (speedChanged) {
+      playbackSpeed = next.defaultPlaybackSpeed.clamp(0.5, 3.0);
+      unawaited(videoPlayer.setRate(playbackSpeed).catchError((_) {}));
+    }
     notifyListeners();
+    if (hwChanged) {
+      unawaited(_configureMpvProperties(useHardware: next.hardwareDecode));
+    }
+    if (eqChanged) {
+      unawaited(_applyMusicEqPreset(next.musicEqPreset));
+    }
     if (core == null) return;
     try {
       await core!.invoke('settings.update', next.toJson());
@@ -1124,6 +1509,8 @@ class AppController extends ChangeNotifier {
     }
     if (activeTab != NavTab.player) _returnTab = activeTab;
     musicNowPlayingOpen = false;
+    final isNewDrama = activeDetail?.sid != detail.sid;
+    await _resetVideoStageForNewPlayback(clearPlayCache: isNewDrama);
     final isShort = plugins.any((p) => p.id == detail.pluginId && p.type == 'shortdrama');
     verticalDramaMode = isShort;
     activeLiveChannelTitle = null;
@@ -1139,6 +1526,8 @@ class AppController extends ChangeNotifier {
     if (eps.isNotEmpty) {
       await playEpisode(lineIndex, safeEp);
     } else {
+      _openingVideo = false;
+      playerBuffering = false;
       playerError = '未找到可播放分集';
       notifyListeners();
     }
@@ -1157,12 +1546,29 @@ class AppController extends ChangeNotifier {
     }
     if (activeTab != NavTab.player) _returnTab = activeTab;
     musicNowPlayingOpen = false;
+    final incomingSid = '${item.pluginId}:${item.id}';
+    final isNewDrama = activeDetail?.sid != incomingSid;
+    await _resetVideoStageForNewPlayback(clearPlayCache: isNewDrama);
+    final gen = _playGen;
     final isShort = item.kind == 'shortdrama' ||
         plugins.any((p) => p.id == item.pluginId && p.type == 'shortdrama');
     verticalDramaMode = isShort;
     activeLiveChannelTitle = null;
     inspectingDetail = null;
     inspectingActor = null;
+    // Immediately replace activeDetail with a lightweight shell for the new item so the stage
+    // shows Drama B's title & cover curtain instead of Drama A's title/frame while fetching detail!
+    activeDetail = MediaDetail(
+      id: item.id,
+      pluginId: item.pluginId,
+      title: item.title,
+      cover: item.cover,
+      desc: '',
+      tags: item.tags,
+      actors: item.actors,
+      lines: const [],
+      chapters: const [],
+    );
     activeTab = NavTab.player;
     loadingPlayer = true;
     playerError = null;
@@ -1172,6 +1578,7 @@ class AppController extends ChangeNotifier {
         'pluginId': item.pluginId,
         'id': item.id,
       }) as Map<String, dynamic>;
+      if (_disposed || gen != _playGen) return;
       activeDetail = MediaDetail.fromJson(detailJson);
       activeLineIndex = 0;
       final prev = history.where((h) => h.sid == activeDetail!.sid).firstOrNull;
@@ -1181,39 +1588,84 @@ class AppController extends ChangeNotifier {
         if (activeEpisodeIndex >= eps.length) activeEpisodeIndex = 0;
         await playEpisode(0, activeEpisodeIndex);
       } else {
+        _openingVideo = false;
+        playerBuffering = false;
         playerError = '未找到可播放分集';
       }
     } catch (e) {
+      if (_disposed || gen != _playGen) return;
+      _openingVideo = false;
+      playerBuffering = false;
       playerError = e.toString();
     } finally {
-      loadingPlayer = false;
-      notifyListeners();
+      if (!_disposed && gen == _playGen) {
+        loadingPlayer = false;
+        notifyListeners();
+      }
     }
   }
 
-  Future<void> playEpisode(int lineIdx, int epIdx) async {
+  Future<void> playEpisode(int lineIdx, int epIdx, {bool bypassCache = false, bool forceSoftware = false}) async {
     if (core == null || activeDetail == null) return;
     if (lineIdx >= activeDetail!.lines.length) return;
-    final line = activeDetail!.lines[lineIdx];
+    final detail = activeDetail!;
+    final line = detail.lines[lineIdx];
     if (epIdx < 0 || epIdx >= line.episodes.length) return;
 
+    _playGen++;
+    final gen = _playGen;
+    _blackScreenWatchdog?.cancel();
+    _openingVideo = true;
     activeLineIndex = lineIdx;
     activeEpisodeIndex = epIdx;
-    loadingPlayer = true;
+    videoFirstFrameReady = false;
+    playerBuffering = true;
+    usingSoftwareFallback = forceSoftware;
     playerError = null;
+
+    final cacheKey = '${detail.sid}:$lineIdx:$epIdx';
+    final cached = bypassCache ? null : _episodePlayCache[cacheKey];
+    final cacheValid = cached != null &&
+        DateTime.now().difference(cached.fetchedAt).inMinutes < 8 &&
+        cached.result.streams.isNotEmpty;
+
+    loadingPlayer = !cacheValid;
     notifyListeners();
+
+    if (!floatingVideoActive) {
+      try {
+        await videoPlayer.stop();
+      } catch (_) {}
+      await _configureMpvProperties(useHardware: forceSoftware ? false : settings.hardwareDecode);
+      if (_disposed || gen != _playGen) return;
+    }
 
     final ep = line.episodes[epIdx];
     try {
-      final resJson = await core!.invoke('plugin.play', {
-        'pluginId': activeDetail!.pluginId,
-        'id': activeDetail!.id,
-        'episodeId': ep.id,
-        'line': line.name,
-      }) as Map<String, dynamic>;
-      activePlayResult = PlayResult.fromJson(resJson);
+      final PlayResult playRes;
+      if (cacheValid) {
+        playRes = cached.result;
+      } else {
+        final resJson = await core!.invoke('plugin.play', {
+          'pluginId': detail.pluginId,
+          'id': detail.id,
+          'episodeId': ep.id,
+          'line': line.name,
+        }) as Map<String, dynamic>;
+        if (_disposed || gen != _playGen) return;
+        playRes = PlayResult.fromJson(resJson);
+        if (playRes.streams.isNotEmpty) {
+          _episodePlayCache[cacheKey] = _CachedEpisodePlay(playRes, DateTime.now());
+          prebufferedEpisodeKeys.add(cacheKey);
+        }
+      }
+
+      activePlayResult = playRes;
       activeStreamIndex = 0;
+      loadingPlayer = false;
       if (activePlayResult!.streams.isEmpty) {
+        _openingVideo = false;
+        playerBuffering = false;
         playerError = '插件未返回有效播放流';
       } else {
         final stream = activePlayResult!.streams.first;
@@ -1221,42 +1673,154 @@ class AppController extends ChangeNotifier {
         _activeStreamHeaders = stream.headers;
         _interruptMusicForVideo();
         if (floatingVideoActive && Platform.isMacOS) {
+          _openingVideo = false;
+          videoFirstFrameReady = true;
+          playerBuffering = false;
           await _floatingChannel.invokeMethod('loadEpisode', {
             'url': stream.playableUrl,
             'headers': stream.headers,
-            'title': activeDetail!.title,
+            'title': detail.title,
             'episodeTitle': ep.name,
             'episodeIndex': epIdx,
             'episodeCount': line.episodes.length,
             'episodeNames': line.episodes.map((e) => e.name).toList(),
-            'isFavorited': isFavorited(activeDetail!.sid),
+            'isFavorited': isFavorited(detail.sid),
             'positionMs': 0,
             'rate': playbackSpeed,
             'isVertical': verticalDramaMode,
           });
+          _schedulePrebufferNextEpisodes(gen);
         } else {
-          await videoPlayer.open(Media(stream.playableUrl, httpHeaders: stream.headers));
+          await videoPlayer.open(_buildVideoMedia(stream.playableUrl, stream.headers));
+          if (_disposed || gen != _playGen) return;
           await videoPlayer.setRate(playbackSpeed);
+          _openingVideo = false;
+          _checkMarkFirstFrameReady();
+          _armBlackScreenWatchdog(gen);
+          // Start warming upcoming episodes in parallel once current stream is opened
+          _schedulePrebufferNextEpisodes(gen);
         }
         await _saveCurrentProgress(Duration.zero);
       }
     } catch (e) {
+      if (_disposed || gen != _playGen) return;
+      _openingVideo = false;
+      playerBuffering = false;
       playerError = e.toString();
     } finally {
-      loadingPlayer = false;
-      notifyListeners();
+      if (!_disposed && gen == _playGen) {
+        loadingPlayer = false;
+        notifyListeners();
+      }
     }
+  }
+
+  Future<void> retryPlayback({bool forceSoftware = false}) async {
+    if (activeDetail != null && activeDetail!.pluginId != 'local') {
+      await playEpisode(
+        activeLineIndex,
+        activeEpisodeIndex,
+        bypassCache: true,
+        forceSoftware: forceSoftware,
+      );
+    } else if (_activeStreamUrl != null && _activeStreamUrl!.isNotEmpty) {
+      final gen = ++_playGen;
+      _openingVideo = true;
+      videoFirstFrameReady = false;
+      playerBuffering = true;
+      playerError = null;
+      usingSoftwareFallback = forceSoftware;
+      notifyListeners();
+      await videoPlayer.stop();
+      await _configureMpvProperties(useHardware: forceSoftware ? false : settings.hardwareDecode);
+      await videoPlayer.open(Media(_activeStreamUrl!, httpHeaders: _activeStreamHeaders));
+      await videoPlayer.setRate(playbackSpeed);
+      _openingVideo = false;
+      _armBlackScreenWatchdog(gen);
+    }
+  }
+
+  void _schedulePrebufferNextEpisodes(int gen) {
+    final count = settings.prebufferEpisodes.clamp(0, 3);
+    if (count <= 0 || core == null || activeDetail == null || activeDetail!.pluginId == 'local') {
+      return;
+    }
+    final detail = activeDetail!;
+    final lineIdx = activeLineIndex;
+    final curEp = activeEpisodeIndex;
+    final line = detail.lines.elementAtOrNull(lineIdx);
+    if (line == null || line.episodes.length <= 1) return;
+
+    unawaited(() async {
+      // Short grace delay so current episode gets full bandwidth for its first second
+      await Future<void>.delayed(const Duration(milliseconds: 900));
+      for (int delta = 1; delta <= count; delta++) {
+        if (_disposed || gen != _playGen || activeDetail?.sid != detail.sid) return;
+        final nextIdx = curEp + delta;
+        if (nextIdx >= line.episodes.length) break;
+        final key = '${detail.sid}:$lineIdx:$nextIdx';
+        PlayResult? playRes;
+        final existing = _episodePlayCache[key];
+        if (existing != null && DateTime.now().difference(existing.fetchedAt).inMinutes < 8) {
+          playRes = existing.result;
+        } else {
+          try {
+            final ep = line.episodes[nextIdx];
+            final resJson = await core!.invoke('plugin.play', {
+              'pluginId': detail.pluginId,
+              'id': detail.id,
+              'episodeId': ep.id,
+              'line': line.name,
+            }) as Map<String, dynamic>;
+            if (_disposed || gen != _playGen || activeDetail?.sid != detail.sid) return;
+            final parsed = PlayResult.fromJson(resJson);
+            if (parsed.streams.isNotEmpty) {
+              _episodePlayCache[key] = _CachedEpisodePlay(parsed, DateTime.now());
+              prebufferedEpisodeKeys.add(key);
+              playRes = parsed;
+              notifyListeners();
+            }
+          } catch (_) {
+            continue;
+          }
+        }
+        final firstUrl = playRes?.streams.firstOrNull?.playableUrl;
+        if (firstUrl != null && firstUrl.isNotEmpty) {
+          try {
+            await core!.invoke('proxy.prefetch', {'url': firstUrl});
+          } catch (_) {}
+        }
+      }
+    }());
   }
 
   Future<void> selectStream(int index) async {
     final streams = activePlayResult?.streams ?? const [];
     if (index < 0 || index >= streams.length) return;
+    final gen = ++_playGen;
+    _blackScreenWatchdog?.cancel();
+    _openingVideo = true;
+    videoFirstFrameReady = false;
+    playerBuffering = true;
+    playerError = null;
     activeStreamIndex = index;
     final s = streams[index];
     _activeStreamUrl = s.playableUrl;
     _activeStreamHeaders = s.headers;
-    await videoPlayer.open(Media(s.playableUrl, httpHeaders: s.headers));
-    await videoPlayer.setRate(playbackSpeed);
+    notifyListeners();
+    try {
+      await videoPlayer.stop();
+      await videoPlayer.open(_buildVideoMedia(s.playableUrl, s.headers));
+      if (_disposed || gen != _playGen) return;
+      await videoPlayer.setRate(playbackSpeed);
+      _openingVideo = false;
+      _checkMarkFirstFrameReady();
+      _armBlackScreenWatchdog(gen);
+    } catch (e) {
+      _openingVideo = false;
+      playerBuffering = false;
+      playerError = '切换清晰度失败：$e';
+    }
     notifyListeners();
   }
 
@@ -1266,6 +1830,8 @@ class AppController extends ChangeNotifier {
     }
     if (activeTab != NavTab.player) _returnTab = activeTab;
     musicNowPlayingOpen = false;
+    await _resetVideoStageForNewPlayback(clearPlayCache: true);
+    final gen = _playGen;
     activeDetail = MediaDetail(
       id: path,
       pluginId: 'local',
@@ -1287,6 +1853,9 @@ class AppController extends ChangeNotifier {
     _interruptMusicForVideo();
     await videoPlayer.open(Media(path));
     await videoPlayer.setRate(playbackSpeed);
+    _openingVideo = false;
+    _checkMarkFirstFrameReady();
+    _armBlackScreenWatchdog(gen);
     showToast('正在播放本地文件');
     notifyListeners();
   }
@@ -1296,18 +1865,27 @@ class AppController extends ChangeNotifier {
       await closeFloatingVideo();
     }
     musicNowPlayingOpen = false;
+    await _resetVideoStageForNewPlayback(clearPlayCache: true);
+    final gen = _playGen;
     activeLiveChannelTitle = ch.name;
     _activeStreamUrl = ch.url;
     _activeStreamHeaders = const {};
     _interruptMusicForVideo();
     await videoPlayer.open(Media(ch.url));
+    _openingVideo = false;
+    _checkMarkFirstFrameReady();
+    _armBlackScreenWatchdog(gen);
     notifyListeners();
   }
 
-  Future<void> setPlaybackSpeed(double speed) async {
+  Future<void> setPlaybackSpeed(double speed, {bool persistDefault = true}) async {
     playbackSpeed = speed;
     await videoPlayer.setRate(speed);
-    notifyListeners();
+    if (persistDefault && (settings.defaultPlaybackSpeed - speed).abs() > 0.01) {
+      await updateSettings(settings.copyWith(defaultPlaybackSpeed: speed));
+    } else {
+      notifyListeners();
+    }
   }
 
   void toggleVerticalDramaMode(bool vertical) {
@@ -1322,6 +1900,29 @@ class AppController extends ChangeNotifier {
 
   void setComicDualPage(bool dual) {
     comicDualPage = dual;
+    notifyListeners();
+  }
+
+  void setComicRtl(bool rtl) {
+    comicRtl = rtl;
+    notifyListeners();
+  }
+
+  void setComicImmersive(bool on) {
+    if (comicImmersive == on) return;
+    comicImmersive = on;
+    notifyListeners();
+  }
+
+  void closeComic() {
+    comicImmersive = false;
+    activeTab = _returnTab == NavTab.comic ? NavTab.home : _returnTab;
+    notifyListeners();
+  }
+
+  void setTvImmersive(bool on) {
+    if (tvImmersive == on) return;
+    tvImmersive = on;
     notifyListeners();
   }
 
@@ -1433,8 +2034,15 @@ class AppController extends ChangeNotifier {
 
   Future<void> openComic(MediaItem item) async {
     if (core == null) return;
+    if (activeTab != NavTab.comic) _returnTab = activeTab;
     inspectingDetail = null;
+    comicImmersive = false;
     activeTab = NavTab.comic;
+    // Reuse already-loaded comic instantly when clicking back into the same book
+    if (activeComic != null && activeComic!.id == item.id && activeComic!.pluginId == item.pluginId && comicImages.isNotEmpty) {
+      notifyListeners();
+      return;
+    }
     loadingComic = true;
     notifyListeners();
     try {
@@ -1455,20 +2063,35 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> loadComicChapter(int idx) async {
+  Future<void> loadComicChapter(int idx, {bool forceRefresh = false}) async {
     if (core == null || activeComic == null) return;
     if (idx < 0 || idx >= activeComic!.chapters.length) return;
     activeComicChapterIndex = idx;
+    final chapterId = activeComic!.chapters[idx].id;
+    final cacheKey = '${activeComic!.sid}:$chapterId';
+    if (!forceRefresh && _comicChapterCache.containsKey(cacheKey)) {
+      comicImages = _comicChapterCache[cacheKey]!;
+      loadingComic = false;
+      notifyListeners();
+      return;
+    }
     loadingComic = true;
     notifyListeners();
     try {
       final res = await core!.invoke('plugin.pages', {
         'pluginId': activeComic!.pluginId,
-        'chapterId': activeComic!.chapters[idx].id,
+        'chapterId': chapterId,
       }) as Map<String, dynamic>;
-      comicImages = ((res['images'] as List?) ?? const [])
+      final imgs = ((res['images'] as List?) ?? const [])
           .map((e) => ComicImageItem.fromJson(Map<String, dynamic>.from(e as Map)))
           .toList();
+      comicImages = imgs;
+      if (imgs.isNotEmpty) {
+        if (_comicChapterCache.length > 24) {
+          _comicChapterCache.remove(_comicChapterCache.keys.first);
+        }
+        _comicChapterCache[cacheKey] = imgs;
+      }
     } catch (e) {
       showToast('加载章节失败：$e');
     } finally {
@@ -1544,12 +2167,14 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> searchMusic(String query, {String pluginId = ''}) async {
-    if (core == null || query.trim().isEmpty) return;
+    final q = query.trim();
+    if (core == null || q.isEmpty) return;
+    musicSearchQuery = q;
     searchingMusic = true;
     notifyListeners();
     try {
       final res = await core!.invoke('music.search', {
-        'query': query.trim(),
+        'query': q,
         if (pluginId.isNotEmpty) 'pluginId': pluginId,
       }) as Map<String, dynamic>;
       musicResults = ((res['tracks'] as List?) ?? const [])
@@ -1602,7 +2227,25 @@ class AppController extends ChangeNotifier {
       if (url.isEmpty) throw const RpcException('E_PLAY', '未能解析歌曲直链');
       currentAudioQuality = (res['quality'] ?? '').toString();
       currentAudioSource = (res['actualSource'] ?? track.platform).toString();
+
+      // Backfill missing cover / album from resolve payload or cached hub playlists
+      final resolvedCover = (res['cover'] ?? '').toString();
+      final resolvedAlbum = (res['album'] ?? '').toString();
+      String finalCover = track.cover.isNotEmpty ? track.cover : resolvedCover;
+      if (finalCover.isEmpty) {
+        finalCover = _findFallbackCoverForTrack(track);
+      }
+      final finalAlbum = track.album.isNotEmpty ? track.album : resolvedAlbum;
+      if (finalCover != track.cover || finalAlbum != track.album) {
+        final enriched = track.copyWith(cover: finalCover, album: finalAlbum);
+        currentTrack = enriched;
+        if (musicQueueIndex >= 0 && musicQueueIndex < musicQueue.length && musicQueue[musicQueueIndex].uid == track.uid) {
+          musicQueue[musicQueueIndex] = enriched;
+        }
+      }
+
       await videoPlayer.pause();
+      await _applyMusicEqPreset(settings.musicEqPreset);
       await musicPlayer.open(Media(url));
       notifyListeners();
 
@@ -1626,9 +2269,146 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  String _findFallbackCoverForTrack(MusicTrack target) {
+    for (final list in [
+      musicFavorites,
+      musicResults,
+      musicDailyTracks,
+      musicFmTracks,
+      ...musicCharts.map((c) => c.tracks),
+      ...musicPlaylists.map((p) => p.tracks),
+      ...musicCloudPlaylists.map((p) => p.tracks),
+    ]) {
+      for (final t in list) {
+        if ((t.uid == target.uid || (t.title == target.title && t.artist == target.artist)) &&
+            t.cover.isNotEmpty) {
+          return t.cover;
+        }
+      }
+    }
+    return '';
+  }
+
+  Future<void> setMusicEqPreset(String preset) async {
+    await updateSettings(settings.copyWith(musicEqPreset: preset));
+    final label = switch (preset) {
+      'bass' => '重低音 Bass',
+      'pop' => '流行人声 Pop',
+      'rock' => '摇滚现场 Rock',
+      'jazz' => '爵士暖调 Jazz',
+      'surround' => '3D 环绕空间',
+      'vocal' => '清澈人声 Vocal',
+      _ => '原声纯净',
+    };
+    showToast('已切换音效：$label');
+  }
+
+  Future<void> cycleMusicPlayMode() async {
+    final next = switch (settings.musicPlayMode) {
+      'loop' => 'single',
+      'single' => 'shuffle',
+      _ => 'loop',
+    };
+    await updateSettings(settings.copyWith(musicPlayMode: next));
+    final label = switch (next) {
+      'single' => '单曲循环',
+      'shuffle' => '随机播放',
+      _ => '列表循环',
+    };
+    showToast('播放模式：$label');
+  }
+
+  void removeFromMusicQueue(int index) {
+    if (index < 0 || index >= musicQueue.length) return;
+    final removingCurrent = index == musicQueueIndex;
+    musicQueue.removeAt(index);
+    if (musicQueue.isEmpty) {
+      musicQueueIndex = -1;
+      currentTrack = null;
+      musicPlayer.stop();
+    } else if (removingCurrent) {
+      final nextIdx = index.clamp(0, musicQueue.length - 1);
+      playMusicTrack(musicQueue[nextIdx]);
+    } else if (index < musicQueueIndex) {
+      musicQueueIndex--;
+    }
+    notifyListeners();
+  }
+
+  void reorderMusicQueue(int oldIndex, int newIndex) {
+    if (oldIndex < 0 || oldIndex >= musicQueue.length) return;
+    if (newIndex < 0 || newIndex >= musicQueue.length) return;
+    if (oldIndex == newIndex) return;
+    final activeUid = currentTrack?.uid;
+    final moved = musicQueue.removeAt(oldIndex);
+    musicQueue.insert(newIndex, moved);
+    if (activeUid != null) {
+      musicQueueIndex = musicQueue.indexWhere((t) => t.uid == activeUid);
+    }
+    notifyListeners();
+  }
+
+  void clearMusicQueue() {
+    musicQueue.clear();
+    musicQueueIndex = -1;
+    currentTrack = null;
+    musicNowPlayingOpen = false;
+    musicPlayer.stop();
+    notifyListeners();
+  }
+
+  void playTrackNextInQueue(MusicTrack track) {
+    final existingIdx = musicQueue.indexWhere((t) => t.uid == track.uid);
+    if (existingIdx == musicQueueIndex) return;
+    if (existingIdx >= 0) {
+      musicQueue.removeAt(existingIdx);
+      if (existingIdx < musicQueueIndex) musicQueueIndex--;
+    }
+    final insertAt = (musicQueueIndex + 1).clamp(0, musicQueue.length);
+    musicQueue.insert(insertAt, track);
+    notifyListeners();
+    showToast('已将「${track.title}」设为下一首播放');
+  }
+
+  void setMusicVolume(double v) {
+    final clamped = v.clamp(0.0, 1.0);
+    musicVolume = clamped;
+    if (clamped > 0 && musicMuted) {
+      musicMuted = false;
+    }
+    musicPlayer.setVolume(musicMuted ? 0.0 : clamped * 100.0);
+    notifyListeners();
+  }
+
+  void toggleMusicMute() {
+    musicMuted = !musicMuted;
+    musicPlayer.setVolume(musicMuted ? 0.0 : musicVolume * 100.0);
+    notifyListeners();
+  }
+
+  void jumpToMusicSearch(String keyword) {
+    final q = keyword.trim();
+    if (q.isEmpty) return;
+    musicSearchQuery = q;
+    musicSearchTrigger++;
+    musicNowPlayingOpen = false;
+    activeTab = NavTab.music;
+    musicSubTab = 0;
+    notifyListeners();
+    unawaited(searchMusic(q));
+  }
+
   Future<void> playNextMusic() async {
     if (musicQueue.isEmpty) return;
-    final nextIdx = (musicQueueIndex + 1) % musicQueue.length;
+    int nextIdx;
+    if (settings.musicPlayMode == 'shuffle' && musicQueue.length > 1) {
+      final rng = math.Random();
+      do {
+        nextIdx = rng.nextInt(musicQueue.length);
+      } while (nextIdx == musicQueueIndex);
+    } else {
+      nextIdx = (musicQueueIndex + 1) % musicQueue.length;
+    }
     await playMusicTrack(musicQueue[nextIdx]);
   }
 
@@ -1653,25 +2433,103 @@ class AppController extends ChangeNotifier {
     required String username,
     required String password,
   }) async {
-    if (core == null) return;
+    await addPersonalNas(
+      kind: 'navidrome',
+      name: name,
+      serverUrl: serverUrl,
+      username: username,
+      password: password,
+    );
+  }
+
+  Future<bool> addPersonalNas({
+    required String kind,
+    required String name,
+    required String serverUrl,
+    required String username,
+    required String password,
+  }) async {
+    if (core == null) return false;
+    final kindLabel = switch (kind) {
+      'emby' => 'Emby',
+      'jellyfin' => 'Jellyfin',
+      'fnos' => '飞牛音乐 fnOS',
+      _ => 'Navidrome',
+    };
     try {
       await core!.invoke('music.add_nas', {
-        'name': name.trim(),
+        'name': name.trim().isEmpty ? kindLabel : name.trim(),
         'config': {
-          'kind': 'navidrome',
+          'kind': kind,
           'serverUrl': serverUrl.trim(),
           'username': username.trim(),
           'password': password,
         },
       });
       await refreshSnapshot();
-      showToast('已添加 Navidrome NAS 音源');
+      musicHubLoaded = false;
+      showToast('已添加 $kindLabel 个人曲库');
+      return true;
     } catch (e) {
       showToast('添加 NAS 失败：$e');
+      return false;
     }
   }
 
-  // ==================== Generic Plugin QR Login & Accounts ====================
+  Future<Map<String, dynamic>?> testPersonalNas({
+    required String kind,
+    required String serverUrl,
+    required String username,
+    required String password,
+  }) async {
+    if (core == null) return null;
+    try {
+      final res = await core!.invoke('music.test_nas', {
+        'config': {
+          'kind': kind,
+          'serverUrl': serverUrl.trim(),
+          'username': username.trim(),
+          'password': password,
+        },
+      }) as Map<String, dynamic>;
+      return res;
+    } catch (e) {
+      showToast('连接测试失败：$e');
+      return null;
+    }
+  }
+
+  Future<List<MusicTrack>> fetchNasTracks(String sourceId) async {
+    if (core == null) return const [];
+    try {
+      final res = await core!.invoke('music.nas_tracks', {'id': sourceId}) as Map<String, dynamic>;
+      return ((res['tracks'] as List?) ?? const [])
+          .map((e) => MusicTrack.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+    } catch (e) {
+      showToast('拉取 NAS 曲库失败：$e');
+      return const [];
+    }
+  }
+
+  Future<bool> importMusicScript(String script, {String protocol = 'auto'}) async {
+    if (core == null || script.trim().isEmpty) return false;
+    final proto = protocol == 'auto'
+        ? ((script.contains('globalThis.lx') || script.contains('lx.on')) ? 'lx' : 'musicfree')
+        : protocol;
+    try {
+      await core!.invoke('music.import_script', {'script': script, 'protocol': proto});
+      await refreshSnapshot();
+      musicHubLoaded = false;
+      showToast('已导入 ${proto == "lx" ? "洛雪" : "MusicFree"} 音乐脚本');
+      return true;
+    } catch (e) {
+      showToast('导入脚本失败：$e');
+      return false;
+    }
+  }
+
+  // ==================== Generic Plugin QR & Cookie Login ====================
 
   Future<QrLoginSession> startQrLogin(String pluginId) async {
     final res = await core!.invoke('plugin.auth_qr_start', {'pluginId': pluginId}) as Map<String, dynamic>;
@@ -1692,12 +2550,48 @@ class AppController extends ChangeNotifier {
     return res;
   }
 
+  Future<Map<String, dynamic>> importPluginCookies(
+    String pluginId, {
+    String url = '',
+    required String cookies,
+  }) async {
+    if (core == null) throw const RpcException('E_INTERNAL', '核心引擎未就绪');
+    final res = await core!.invoke('plugin.import_cookies', {
+      'pluginId': pluginId,
+      'url': url,
+      'cookies': cookies,
+    }) as Map<String, dynamic>;
+    await refreshSnapshot();
+    if (res['loggedIn'] == true) {
+      musicHubLoaded = false;
+      unawaited(syncAccount(pluginId));
+    }
+    return res;
+  }
+
+  Future<void> refreshAccountProfile(String pluginId) async {
+    if (core == null) return;
+    try {
+      await core!.invoke('plugin.account_profile', {'pluginId': pluginId});
+      await refreshSnapshot();
+    } catch (e) {
+      showToast('刷新账号资料失败：$e');
+    }
+  }
+
   Future<void> syncAccount(String pluginId) async {
     if (core == null) return;
     try {
       final res = await core!.invoke('plugin.account_sync', {'pluginId': pluginId}) as Map<String, dynamic>;
       await refreshSnapshot();
-      showToast('云端同步完成：历史 ${res['historySynced']} 条 · 收藏 ${res['favoritesSynced']} 条');
+      if (plugins.any((p) => p.id == pluginId && p.type == 'music')) {
+        musicHubLoaded = false;
+        unawaited(ensureMusicHubLoaded(force: true));
+      }
+      final note = (res['note'] ?? '').toString();
+      showToast(note.isNotEmpty
+          ? note
+          : '云端同步完成：历史 ${res['historySynced'] ?? 0} 条 · 收藏 ${res['favoritesSynced'] ?? 0} 条');
     } catch (e) {
       showToast('账号同步失败：$e');
     }
@@ -1705,111 +2599,348 @@ class AppController extends ChangeNotifier {
 
   Future<void> logoutAccount(String pluginId) async {
     if (core == null) return;
-    await core!.invoke('plugin.account_logout', {'pluginId': pluginId});
-    await refreshSnapshot();
-    showToast('已退出账号');
+    try {
+      await core!.invoke('plugin.account_logout', {'pluginId': pluginId});
+      await refreshSnapshot();
+      if (plugins.any((p) => p.id == pluginId && p.type == 'music')) {
+        musicHubLoaded = false;
+        musicCloudPlaylists = [];
+      }
+      showToast('已退出账号');
+    } catch (e) {
+      showToast('退出账号失败：$e');
+    }
   }
 
   // ==================== Plugins, Subscriptions, Search & Library ====================
 
-  Future<void> importUrlSmart(String rawUrl) async {
-    final url = rawUrl.trim();
-    if (url.isEmpty || core == null) return;
-    try {
-      if (url.toLowerCase().endsWith('.m3u') || url.toLowerCase().endsWith('.m3u8')) {
-        await core!.invoke('tvbox.import_m3u', {'url': url, 'name': '订阅直播源'});
-        showToast('已导入 M3U 直播列表');
-      } else if (url.toLowerCase().endsWith('.js') || url.contains('plugins.json')) {
-        await core!.invoke('music.import_url', {'url': url});
-        showToast('已导入音乐插件源');
-      } else {
-        final res = await core!.invoke('plugin.install_url', {'url': url}) as Map<String, dynamic>;
-        final cnt = (res['installed'] as List?)?.length ?? 0;
-        showToast('已安装 $cnt 个插件');
-      }
-      await refreshSnapshot();
-      await refreshLogs();
-      musicHubLoaded = false;
-      if (activeSourceId == null && videoSources.isNotEmpty) {
-        await selectHomeSource(videoSources.first.$1);
-      }
-    } catch (e) {
-      showToast('导入失败：$e');
+  Future<bool> _runImportTask(String initialStatus, Future<void> Function() task) async {
+    if (importingSource) {
+      showToast('正在导入其他片源，请稍候…');
+      return false;
     }
+    importingSource = true;
+    importingStatusText = initialStatus;
+    importingElapsedSec = 0;
+    _importTimer?.cancel();
+    _importTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (_disposed || !importingSource) return;
+      importingElapsedSec++;
+      notifyListeners();
+    });
+    notifyListeners();
+    try {
+      await task();
+      return true;
+    } finally {
+      _importTimer?.cancel();
+      importingSource = false;
+      importingStatusText = '';
+      importingElapsedSec = 0;
+      notifyListeners();
+    }
+  }
+
+  Future<bool> importUrlSmart(String rawUrl) async {
+    final url = rawUrl.trim();
+    if (url.isEmpty || core == null) return false;
+    bool ok = false;
+    await _runImportTask('正在连接并解析订阅地址…', () async {
+      try {
+        if (url.toLowerCase().endsWith('.m3u') || url.toLowerCase().endsWith('.m3u8')) {
+          importingStatusText = '正在拉取 M3U 直播列表…';
+          notifyListeners();
+          await core!.invoke('tvbox.import_m3u', {'url': url, 'name': '订阅直播源'});
+          showToast('已导入 M3U 直播列表');
+        } else if (url.toLowerCase().endsWith('.js') || url.contains('plugins.json')) {
+          importingStatusText = '正在下载并校验音乐音源脚本…';
+          notifyListeners();
+          await core!.invoke('music.import_url', {'url': url});
+          showToast('已导入音乐插件源');
+        } else {
+          importingStatusText = '正在拉取插件订阅与脚本包…';
+          notifyListeners();
+          final res = await core!.invoke('plugin.install_url', {'url': url}) as Map<String, dynamic>;
+          final cnt = (res['installed'] as List?)?.length ?? 0;
+          showToast('已安装 $cnt 个插件');
+        }
+        importingStatusText = '正在刷新片库快照…';
+        notifyListeners();
+        await refreshSnapshot();
+        await refreshLogs();
+        musicHubLoaded = false;
+        if (activeSourceId == null && videoSources.isNotEmpty) {
+          await selectHomeSource(videoSources.first.$1);
+        }
+        ok = true;
+      } catch (e) {
+        showToast('导入失败：$e');
+      }
+    });
+    return ok;
   }
 
   Future<void> refreshAllSubscriptions() async {
     if (core == null) return;
-    try {
-      showToast('正在刷新订阅并检查插件更新…');
-      final res = await core!.invoke('plugin.refresh_subscriptions') as Map<String, dynamic>;
-      await refreshSnapshot();
-      await refreshLogs();
-      musicHubLoaded = false;
-      showToast('订阅已刷新，已更新 ${res['refreshed'] ?? 0} 个插件');
-      if (activeSourceId != null) {
-        await selectHomeSource(activeSourceId!);
+    await _runImportTask('正在刷新订阅并检查插件更新…', () async {
+      try {
+        final res = await core!.invoke('plugin.refresh_subscriptions') as Map<String, dynamic>;
+        await refreshSnapshot();
+        await refreshLogs();
+        musicHubLoaded = false;
+        showToast('订阅已刷新，已更新 ${res['refreshed'] ?? 0} 个插件');
+        if (activeSourceId != null) {
+          await selectHomeSource(activeSourceId!);
+        }
+      } catch (e) {
+        showToast('刷新订阅失败：$e');
       }
-    } catch (e) {
-      showToast('刷新订阅失败：$e');
+    });
+  }
+
+  String _formatBackupSummary(dynamic res) {
+    if (res is! Map) return '备份导入完成';
+    final parts = <String>[];
+    final p = (res['plugins'] as num?)?.toInt() ?? 0;
+    final sub = (res['subscriptions'] as num?)?.toInt() ?? 0;
+    final h = (res['history'] as num?)?.toInt() ?? 0;
+    final f = (res['favorites'] as num?)?.toInt() ?? 0;
+    final c = (res['cmsSites'] as num?)?.toInt() ?? 0;
+    final m = (res['musicPlugins'] as num?)?.toInt() ?? 0;
+    if (p > 0) parts.add('插件 $p 个');
+    if (sub > 0) parts.add('订阅 $sub 个');
+    if (h > 0) parts.add('历史 $h 条');
+    if (f > 0) parts.add('收藏 $f 部');
+    if (c > 0) parts.add('采集站 $c 个');
+    if (m > 0) parts.add('音乐/NAS $m 个');
+    return parts.isEmpty ? '已恢复备份配置与偏好' : '备份恢复成功：${parts.join(" · ")}';
+  }
+
+  Future<bool> _looksLikeBackupFile(String filePath) async {
+    try {
+      final f = File(filePath);
+      final raf = await f.open();
+      try {
+        final head = await raf.read(256);
+        if (head.length >= 5 &&
+            head[0] == 0x49 &&
+            head[1] == 0x44 &&
+            head[2] == 0x4A &&
+            head[3] == 0x42 &&
+            head[4] == 0x01) {
+          return true;
+        }
+        final headText = String.fromCharCodes(head.where((b) => b >= 9 && b < 127));
+        return headText.contains('idjbackup-v1');
+      } finally {
+        await raf.close();
+      }
+    } catch (_) {
+      return false;
     }
   }
 
   Future<void> handleDroppedFile(String filePath) async {
     if (core == null) return;
     final lower = filePath.toLowerCase();
-    try {
-      if (lower.endsWith('.idjplugin')) {
-        await core!.invoke('plugin.install_file', {'path': filePath});
+    if (lower.endsWith('.mp4') ||
+        lower.endsWith('.mkv') ||
+        lower.endsWith('.mov') ||
+        lower.endsWith('.ts') ||
+        lower.endsWith('.flv')) {
+      await playLocalFile(filePath);
+      return;
+    }
+    final isBackup = lower.endsWith('.idjbackup') || await _looksLikeBackupFile(filePath);
+    final fileName = filePath.split(Platform.pathSeparator).last;
+    await _runImportTask('正在导入本地文件 $fileName…', () async {
+      try {
+        if (isBackup) {
+          final res = await core!.invoke('backup.import_file', {'path': filePath});
+          invalidateDiscoverCaches();
+          musicHubLoaded = false;
+          await refreshSnapshot();
+          await refreshLogs();
+          if (activeSourceId == null && videoSources.isNotEmpty) {
+            await selectHomeSource(videoSources.first.$1);
+          }
+          showToast(_formatBackupSummary(res));
+        } else if (lower.endsWith('.idjplugin')) {
+          await core!.invoke('plugin.install_file', {'path': filePath});
+          await refreshSnapshot();
+          await refreshLogs();
+          musicHubLoaded = false;
+          showToast('已安装插件包');
+          if (activeSourceId == null && videoSources.isNotEmpty) {
+            await selectHomeSource(videoSources.first.$1);
+          }
+        } else if (lower.endsWith('.js')) {
+          final script = await File(filePath).readAsString();
+          final proto = script.contains('globalThis.lx') || script.contains('lx.on') ? 'lx' : 'musicfree';
+          await core!.invoke('music.import_script', {'script': script, 'protocol': proto});
+          await refreshSnapshot();
+          showToast('已导入音乐脚本 ($proto)');
+        } else if (lower.endsWith('.m3u') || lower.endsWith('.m3u8')) {
+          final content = await File(filePath).readAsString();
+          await core!.invoke('tvbox.import_m3u', {
+            'content': content,
+            'name': fileName,
+          });
+          await refreshSnapshot();
+          showToast('已导入本地 M3U 直播源');
+        } else if (lower.endsWith('.json')) {
+          final content = await File(filePath).readAsString();
+          if (content.contains('"sites"')) {
+            await core!.invoke('tvbox.import_json', {'content': content});
+            await refreshSnapshot();
+            showToast('已导入 TVBox 配置');
+          } else {
+            await core!.invoke('plugin.install_text', {'text': content, 'originUrl': filePath});
+            await refreshSnapshot();
+            musicHubLoaded = false;
+            if (activeSourceId == null && videoSources.isNotEmpty) {
+              await selectHomeSource(videoSources.first.$1);
+            }
+            showToast('已安装插件 JSON');
+          }
+        } else {
+          showToast('不支持的文件类型：$fileName');
+        }
+      } catch (e) {
+        showToast('处理文件失败：$e');
+      }
+    });
+  }
+
+  Future<bool> installPluginText(String text) async {
+    if (core == null || text.trim().isEmpty) return false;
+    bool ok = false;
+    await _runImportTask('正在解析并安装粘贴内容…', () async {
+      try {
+        final trimmed = text.trim();
+        if (trimmed.contains('#EXTM3U')) {
+          await core!.invoke('tvbox.import_m3u', {'content': trimmed, 'name': '粘贴直播列表'});
+          showToast('已导入 M3U 直播列表');
+        } else if (trimmed.contains('"sites"') && !trimmed.contains('"manifest"')) {
+          await core!.invoke('tvbox.import_json', {'content': trimmed});
+          showToast('已导入 TVBox 配置');
+        } else {
+          await core!.invoke('plugin.install_text', {'text': trimmed, 'originUrl': 'paste'});
+          showToast('已安装插件');
+        }
+        invalidateDiscoverCaches();
+        musicHubLoaded = false;
         await refreshSnapshot();
         await refreshLogs();
-        musicHubLoaded = false;
-        showToast('已安装插件包');
         if (activeSourceId == null && videoSources.isNotEmpty) {
           await selectHomeSource(videoSources.first.$1);
         }
-      } else if (lower.endsWith('.idjbackup')) {
-        final res = await core!.invoke('backup.import_file', {'path': filePath});
-        invalidateDiscoverCaches();
-        await refreshSnapshot();
-        showToast('备份导入完成：$res');
-      } else if (lower.endsWith('.js')) {
-        final script = await File(filePath).readAsString();
-        final proto = script.contains('globalThis.lx') || script.contains('lx.on') ? 'lx' : 'musicfree';
-        await core!.invoke('music.import_script', {'script': script, 'protocol': proto});
-        await refreshSnapshot();
-        showToast('已导入音乐脚本 ($proto)');
-      } else if (lower.endsWith('.m3u') || lower.endsWith('.m3u8')) {
-        final content = await File(filePath).readAsString();
-        await core!.invoke('tvbox.import_m3u', {
-          'content': content,
-          'name': filePath.split(Platform.pathSeparator).last,
-        });
-        await refreshSnapshot();
-        showToast('已导入本地 M3U 直播源');
-      } else if (lower.endsWith('.json')) {
-        final content = await File(filePath).readAsString();
-        if (content.contains('"sites"')) {
-          await core!.invoke('tvbox.import_json', {'content': content});
-          await refreshSnapshot();
-          showToast('已导入 TVBox 配置');
-        } else {
-          await core!.invoke('plugin.install_text', {'text': content, 'originUrl': filePath});
-          await refreshSnapshot();
-          musicHubLoaded = false;
-          showToast('已安装插件 JSON');
-        }
-      } else if (lower.endsWith('.mp4') ||
-          lower.endsWith('.mkv') ||
-          lower.endsWith('.mov') ||
-          lower.endsWith('.ts') ||
-          lower.endsWith('.flv')) {
-        await playLocalFile(filePath);
-      } else {
-        showToast('不支持的文件类型：${filePath.split(Platform.pathSeparator).last}');
+        ok = true;
+      } catch (e) {
+        showToast('解析失败：$e');
       }
+    });
+    return ok;
+  }
+
+  Future<bool> importLiveText(String content, {String name = ''}) async {
+    if (core == null || content.trim().isEmpty) return false;
+    try {
+      final trimmed = content.trim();
+      if (trimmed.startsWith('{') && trimmed.contains('"sites"')) {
+        await core!.invoke('tvbox.import_json', {'content': trimmed});
+        showToast('已导入 TVBox 配置');
+      } else {
+        await core!.invoke('tvbox.import_m3u', {
+          'content': trimmed,
+          'name': name.trim().isEmpty ? '自定义直播列表' : name.trim(),
+        });
+        showToast('已导入直播源');
+      }
+      await refreshSnapshot();
+      return true;
     } catch (e) {
-      showToast('处理文件失败：$e');
+      showToast('导入直播源失败：$e');
+      return false;
+    }
+  }
+
+  Future<void> removeLiveSource(String id) async {
+    if (core == null) return;
+    try {
+      await core!.invoke('tvbox.remove_live', {'id': id});
+      await refreshSnapshot();
+      showToast('已移除直播源');
+    } catch (e) {
+      showToast('移除失败：$e');
+    }
+  }
+
+  Future<bool> addMacCmsSite({required String name, required String api, bool adult = false}) async {
+    if (core == null) return false;
+    try {
+      await core!.invoke('maccms.add', {
+        'name': name.trim(),
+        'api': api.trim(),
+        'adult': adult,
+      });
+      if (!settings.enableMaccms) {
+        await updateSettings(settings.copyWith(enableMaccms: true));
+      }
+      await refreshSnapshot();
+      showToast('已添加采集站');
+      return true;
+    } catch (e) {
+      showToast('添加采集站失败：$e');
+      return false;
+    }
+  }
+
+  Future<void> toggleMacCmsSite(String key, bool enabled) async {
+    if (core == null) return;
+    await core!.invoke('maccms.toggle', {'key': key, 'enabled': enabled});
+    await refreshSnapshot();
+  }
+
+  Future<void> removeMacCmsSite(String key) async {
+    if (core == null) return;
+    await core!.invoke('maccms.remove', {'key': key});
+    await refreshSnapshot();
+    showToast('已移除采集站');
+  }
+
+  Future<void> updatePluginSettings(String id, Map<String, String> values) async {
+    if (core == null) return;
+    try {
+      await core!.invoke('plugin.update_settings', {'id': id, 'settings': values});
+      await refreshSnapshot();
+      showToast('插件参数已保存');
+    } catch (e) {
+      showToast('保存参数失败：$e');
+    }
+  }
+
+  Future<bool> addPluginExtraDomain(String id, String domain) async {
+    if (core == null || domain.trim().isEmpty) return false;
+    try {
+      await core!.invoke('plugin.add_domain', {'id': id, 'domain': domain.trim()});
+      await refreshSnapshot();
+      showToast('已授权域名：${domain.trim()}');
+      return true;
+    } catch (e) {
+      showToast('添加域名失败：$e');
+      return false;
+    }
+  }
+
+  Future<void> removePluginExtraDomain(String id, String domain) async {
+    if (core == null) return;
+    try {
+      await core!.invoke('plugin.remove_domain', {'id': id, 'domain': domain});
+      await refreshSnapshot();
+      showToast('已移除域名：$domain');
+    } catch (e) {
+      showToast('移除域名失败：$e');
     }
   }
 
@@ -2099,6 +3230,8 @@ class AppController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _toastTimer?.cancel();
+    _blackScreenWatchdog?.cancel();
+    _importTimer?.cancel();
     if (floatingVideoActive && Platform.isMacOS) {
       unawaited(_floatingChannel.invokeMethod('close').catchError((_) {}));
     }
@@ -2110,4 +3243,10 @@ class AppController extends ChangeNotifier {
     musicPlayer.dispose();
     super.dispose();
   }
+}
+
+class _CachedEpisodePlay {
+  final PlayResult result;
+  final DateTime fetchedAt;
+  const _CachedEpisodePlay(this.result, this.fetchedAt);
 }

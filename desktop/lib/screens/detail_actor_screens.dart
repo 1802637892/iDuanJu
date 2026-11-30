@@ -8,6 +8,7 @@ import '../core/models.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
 import '../theme/skeleton_kit.dart';
+import '../widgets/desktop_chrome.dart';
 
 /// Shared frameless 2:3 Obsidian Doodle Poster Card (zero box borders, optional top-left rank badge).
 class MediaPosterCard extends StatefulWidget {
@@ -125,7 +126,7 @@ class _MediaPosterCardState extends State<MediaPosterCard> {
                                 color: _rankColor(widget.rank!, c),
                                 fontSize: 11.5,
                                 fontWeight: FontWeight.w800,
-                                fontFamily: 'Menlo',
+                                fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback,
                               ),
                             ),
                           ),
@@ -177,7 +178,7 @@ class _MediaPosterCardState extends State<MediaPosterCard> {
                                     color: c.accentWarm,
                                     fontSize: 11.5,
                                     fontWeight: FontWeight.w800,
-                                    fontFamily: 'Menlo',
+                                    fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback,
                                   ),
                                 ),
                               ],
@@ -323,7 +324,7 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
                     if (detail.episodeLabel.isNotEmpty)
                       Text(
                         detail.episodeLabel,
-                        style: TextStyle(color: c.secondary, fontSize: 12.5, fontFamily: 'Menlo'),
+                        style: TextStyle(color: c.secondary, fontSize: 12.5, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback),
                       ),
                   ],
                 ),
@@ -723,7 +724,7 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
                                           style: TextStyle(
                                             color: on ? c.accent : c.secondary,
                                             fontSize: 12,
-                                            fontFamily: 'Menlo',
+                                            fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback,
                                             fontWeight: on ? FontWeight.w700 : FontWeight.w500,
                                           ),
                                         ),
@@ -794,7 +795,7 @@ class _StatBadge extends StatelessWidget {
         const SizedBox(height: 2),
         Text(
           value,
-          style: TextStyle(color: valueColor, fontSize: 14.5, fontWeight: FontWeight.w800, fontFamily: 'Menlo'),
+          style: TextStyle(color: valueColor, fontSize: 14.5, fontWeight: FontWeight.w800, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback),
         ),
       ],
     );
@@ -1073,17 +1074,23 @@ class ActorProfileScreen extends StatelessWidget {
   }
 }
 
-/// Generic Plugin QR Login Modal (works for Hongguo `qrImageBase64` & NetEase `qrUrl` alike!).
+/// Universal Plugin Login Modal supporting BOTH QR Login (`authQrStart`/`authQrPoll`)
+/// AND Browser + Cookie Import Login for ANY plugin declaring `permissions.login: true`
+/// (QQ Music, Kugou, NetEase, Qishui, Hongguo, Bilibili, etc.).
 class QrLoginDialog extends StatefulWidget {
   final AppController ctrl;
   final String pluginId;
   final String pluginName;
+  final bool? supportsQr;
+  final String? loginUrl;
 
   const QrLoginDialog({
     super.key,
     required this.ctrl,
     required this.pluginId,
     required this.pluginName,
+    this.supportsQr,
+    this.loginUrl,
   });
 
   @override
@@ -1091,21 +1098,36 @@ class QrLoginDialog extends StatefulWidget {
 }
 
 class _QrLoginDialogState extends State<QrLoginDialog> {
+  late bool _supportsQr;
+  String? _loginUrl;
+  int _mode = 0; // 0: 扫码登录, 1: 浏览器 + Cookie 登录
   QrLoginSession? _session;
   String _statusText = '正在生成登录二维码…';
+  bool _loadingQr = false;
   bool _expired = false;
   String? _error;
   Timer? _pollTimer;
 
+  final _cookieCtrl = TextEditingController();
+  String? _cookieStatus;
+  bool _cookieError = false;
+
   @override
   void initState() {
     super.initState();
-    _start();
+    final pl = widget.ctrl.plugins.where((p) => p.id == widget.pluginId).firstOrNull;
+    _supportsQr = widget.supportsQr ?? (pl?.supportsQrLogin ?? false);
+    _loginUrl = widget.loginUrl ?? pl?.resolvedLoginUrl;
+    _mode = _supportsQr ? 0 : 1;
+    if (_supportsQr) {
+      _start();
+    }
   }
 
   Future<void> _start() async {
     _pollTimer?.cancel();
     setState(() {
+      _loadingQr = true;
       _session = null;
       _error = null;
       _expired = false;
@@ -1115,19 +1137,23 @@ class _QrLoginDialogState extends State<QrLoginDialog> {
       final sess = await widget.ctrl.startQrLogin(widget.pluginId);
       if (!mounted) return;
       setState(() {
+        _loadingQr = false;
         _session = sess;
         _statusText = '请使用「${widget.pluginName}」手机 App 扫一扫';
       });
       _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) => _poll());
     } catch (e) {
       if (!mounted) return;
-      setState(() => _error = e.toString());
+      setState(() {
+        _loadingQr = false;
+        _error = e.toString();
+      });
     }
   }
 
   Future<void> _poll() async {
     final s = _session;
-    if (s == null || !mounted) return;
+    if (s == null || !mounted || _mode != 0) return;
     try {
       final res = await widget.ctrl.pollQrLogin(s);
       if (!mounted) return;
@@ -1148,9 +1174,51 @@ class _QrLoginDialogState extends State<QrLoginDialog> {
     } catch (_) {}
   }
 
+  Future<void> _importCookies() async {
+    final raw = _cookieCtrl.text.trim();
+    if (raw.isEmpty) {
+      setState(() {
+        _cookieError = true;
+        _cookieStatus = '请先粘贴从浏览器复制的 Cookie 内容';
+      });
+      return;
+    }
+    setState(() {
+      _cookieError = false;
+      _cookieStatus = null;
+    });
+    try {
+      final res = await widget.ctrl.importPluginCookies(
+        widget.pluginId,
+        url: _loginUrl ?? '',
+        cookies: raw,
+      );
+      if (!mounted) return;
+      if (res['loggedIn'] == true) {
+        final nick = (res['profile'] is Map ? res['profile']['nickname'] : null)?.toString() ?? '';
+        widget.ctrl.showToast(
+          nick.isNotEmpty ? '${widget.pluginName} 登录成功：$nick' : '${widget.pluginName} Cookie 已导入并登录',
+        );
+        Navigator.of(context).pop(true);
+      } else {
+        setState(() {
+          _cookieError = true;
+          _cookieStatus = (res['message'] ?? '未识别到有效登录状态，请确认粘贴了登录后的完整 Cookie').toString();
+        });
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _cookieError = true;
+        _cookieStatus = '导入失败：$e';
+      });
+    }
+  }
+
   @override
   void dispose() {
     _pollTimer?.cancel();
+    _cookieCtrl.dispose();
     super.dispose();
   }
 
@@ -1161,63 +1229,179 @@ class _QrLoginDialogState extends State<QrLoginDialog> {
       backgroundColor: Colors.transparent,
       child: YMDockSurface(
         radius: 22,
-        padding: const EdgeInsets.all(26),
+        padding: const EdgeInsets.all(24),
         child: SizedBox(
-          width: 340,
+          width: _mode == 1 ? 480 : 380,
           child: Column(
             mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Row(
                 children: [
-                  Text(
-                    '${widget.pluginName} 扫码登录',
-                    style: TextStyle(color: c.text, fontSize: 17, fontWeight: FontWeight.w800),
+                  Icon(
+                    _mode == 0 ? Icons.qr_code_scanner_rounded : Icons.cookie_outlined,
+                    color: c.accent,
+                    size: 20,
                   ),
-                  const Spacer(),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '${widget.pluginName} 账号登录',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: c.text, fontSize: 17, fontWeight: FontWeight.w800),
+                    ),
+                  ),
                   IconButton(
+                    visualDensity: VisualDensity.compact,
                     onPressed: () => Navigator.of(context).pop(false),
                     icon: Icon(Icons.close_rounded, color: c.secondary, size: 20),
                   ),
                 ],
               ),
-              const SizedBox(height: 16),
-              Container(
-                width: 220,
-                height: 220,
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(16),
+              if (_supportsQr) ...[
+                const SizedBox(height: 12),
+                YMSegmentedTabs(
+                  labels: const ['App 扫码登录', '浏览器 / Cookie 登录'],
+                  selectedIndex: _mode,
+                  onChanged: (i) {
+                    setState(() => _mode = i);
+                    if (i == 0 && _session == null && !_loadingQr) _start();
+                  },
                 ),
-                alignment: Alignment.center,
-                child: _error != null
-                    ? Text(_error!, textAlign: TextAlign.center, style: TextStyle(color: c.danger, fontSize: 12.5))
-                    : _session == null
-                        ? const YMQrCodeSkeleton()
-                        : _buildQrWidget(_session!),
-              ),
+              ],
               const SizedBox(height: 16),
-              Text(
-                _statusText,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  color: _expired ? c.accentWarm : c.secondary,
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w600,
+              if (_mode == 0) ...[
+                Center(
+                  child: Container(
+                    width: 220,
+                    height: 220,
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    alignment: Alignment.center,
+                    child: _error != null
+                        ? Text(_error!, textAlign: TextAlign.center, style: TextStyle(color: c.danger, fontSize: 12.5))
+                        : (_session == null || _loadingQr)
+                            ? const YMQrCodeSkeleton()
+                            : Opacity(
+                                opacity: _expired ? 0.25 : 1.0,
+                                child: _buildQrWidget(_session!),
+                              ),
+                  ),
                 ),
-              ),
-              if (_expired || _error != null || _session != null) ...[
                 const SizedBox(height: 14),
-                YMControlSurface(
-                  radius: 999,
-                  focused: _expired || _error != null,
-                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
-                  onTap: _start,
-                  child: Text('刷新二维码',
-                      style: TextStyle(
-                          color: (_expired || _error != null) ? c.accent : c.secondary,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w700)),
+                Text(
+                  _statusText,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: _expired ? c.accentWarm : c.secondary,
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    YMAsyncButton(
+                      label: '刷新二维码',
+                      loadingLabel: '获取中…',
+                      icon: Icons.refresh_rounded,
+                      focused: _expired || _error != null,
+                      loading: _loadingQr,
+                      onPressed: _start,
+                    ),
+                  ],
+                ),
+              ] else ...[
+                Text(
+                  _supportsQr
+                      ? '如果扫码受限或更习惯网页登录，可直接在系统浏览器登录后复制 Cookie 粘贴到下方：'
+                      : '该插件使用网页会话鉴权（如 QQ / 酷狗 / 网页账号）：先在系统浏览器完成登录，再复制 Cookie 粘贴到下方即可同步账号与云歌单。',
+                  style: TextStyle(color: c.secondary, fontSize: 12.5, height: 1.55),
+                ),
+                if (_loginUrl != null && _loginUrl!.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      YMAsyncButton(
+                        label: '在浏览器打开登录页',
+                        loadingLabel: '正在打开…',
+                        icon: Icons.open_in_new_rounded,
+                        focused: true,
+                        onPressed: () async {
+                          final ok = await openExternalUrl(_loginUrl!);
+                          if (!ok) {
+                            widget.ctrl.showToast('无法自动拉起浏览器，请手动访问：$_loginUrl');
+                          }
+                        },
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          _loginUrl!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: IdjFonts.monoStyle(color: c.tertiary, fontSize: 11),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 12),
+                Container(
+                  height: 118,
+                  decoration: BoxDecoration(
+                    color: c.surface,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: c.hairline),
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  child: TextField(
+                    controller: _cookieCtrl,
+                    maxLines: null,
+                    expands: true,
+                    style: IdjFonts.monoStyle(color: c.text, fontSize: 12, height: 1.4),
+                    decoration: InputDecoration(
+                      border: InputBorder.none,
+                      hintText: '粘贴 Cookie（支持 F12 请求头 key1=val1; key2=val2 或 Cookie-Editor 导出的 JSON 数组）…',
+                      hintStyle: TextStyle(color: c.tertiary, fontSize: 12),
+                    ),
+                  ),
+                ),
+                if (_cookieStatus != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    _cookieStatus!,
+                    style: TextStyle(
+                      color: _cookieError ? c.danger : c.accent,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '提示：移动端已登录也可通过 WebDAV / .idjbackup 备份直接同步到电脑端免登。',
+                        style: TextStyle(color: c.tertiary, fontSize: 11),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    YMAsyncButton(
+                      label: '验证并登录',
+                      loadingLabel: '正在校验…',
+                      icon: Icons.verified_user_outlined,
+                      filled: true,
+                      height: 36,
+                      onPressed: _importCookies,
+                    ),
+                  ],
                 ),
               ],
             ],

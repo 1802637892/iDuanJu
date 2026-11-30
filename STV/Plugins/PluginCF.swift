@@ -157,12 +157,13 @@ import SwiftUI
 struct PluginVerifySheet: View {
     let pluginID: String
     let url: URL
+    var allowOAuthRedirects: Bool = false
     var onDone: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
-            PluginWebView(pluginID: pluginID, url: url)
+            PluginWebView(pluginID: pluginID, url: url, allowOAuthRedirects: allowOAuthRedirects)
                 .ignoresSafeArea(edges: .bottom)
                 .navigationTitle(url.host ?? "验证")
                 .navigationBarTitleDisplayMode(.inline)
@@ -184,21 +185,67 @@ struct PluginVerifySheet: View {
 struct PluginWebView: UIViewRepresentable {
     let pluginID: String
     let url: URL
-    func makeCoordinator() -> Coordinator { Coordinator(policy: DomainPolicy((PluginStore.snapshot(pluginID)?.manifest.httpDomains ?? []) + (PluginStore.snapshot(pluginID)?.extraDomains ?? []))) }
+    var allowOAuthRedirects: Bool = false
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            policy: DomainPolicy((PluginStore.snapshot(pluginID)?.manifest.httpDomains ?? []) + (PluginStore.snapshot(pluginID)?.extraDomains ?? [])),
+            allowOAuthRedirects: allowOAuthRedirects
+        )
+    }
     func makeUIView(context: Context) -> WKWebView {
         let w = WKWebView(frame: .zero, configuration: PluginCF.configuration(pluginID))
         w.navigationDelegate = context.coordinator
+        w.uiDelegate = context.coordinator
         w.load(URLRequest(url: url))
         return w
     }
     func updateUIView(_ uiView: WKWebView, context: Context) {}
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         let policy: DomainPolicy
-        init(policy: DomainPolicy) { self.policy = policy }
+        let allowOAuthRedirects: Bool
+        private static let oauthSuffixes = [
+            "qq.com", "weixin.qq.com", "wechat.com", "163.com", "126.net",
+            "douyin.com", "bytedance.com", "snssdk.com", "kugou.com", "kuwo.cn",
+            "bilibili.com", "weibo.com", "alipay.com", "geetest.com", "captcha.gtimg.com"
+        ]
+        private static let oauthPrefixes = ["passport.", "login.", "oauth.", "sso.", "graph.", "open.", "xui.", "ssl."]
+        private static let appSchemes: Set<String> = ["weixin", "wtloginmqq", "mqq", "mqqapi", "qqmusic", "orpheus", "snssdk1128", "bilibili"]
+
+        init(policy: DomainPolicy, allowOAuthRedirects: Bool) {
+            self.policy = policy
+            self.allowOAuthRedirects = allowOAuthRedirects
+        }
+
+        private func isOAuthHost(_ host: String) -> Bool {
+            let h = host.lowercased()
+            if Self.oauthSuffixes.contains(where: { h == $0 || h.hasSuffix(".\($0)") }) { return true }
+            return Self.oauthPrefixes.contains(where: { h.hasPrefix($0) })
+        }
+
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
-            guard let u = action.request.url, let host = u.host else { return .allow }
+            guard let u = action.request.url else { return .allow }
+            let scheme = (u.scheme ?? "").lowercased()
+            if scheme != "http" && scheme != "https" {
+                if allowOAuthRedirects && Self.appSchemes.contains(scheme) {
+                    await MainActor.run { UIApplication.shared.open(u) }
+                }
+                return scheme == "about" ? .allow : .cancel
+            }
+            guard let host = u.host else { return .allow }
             if action.targetFrame?.isMainFrame == false { return .allow }
-            return policy.allows(host) ? .allow : .cancel
+            if policy.allows(host) { return .allow }
+            if allowOAuthRedirects && isOAuthHost(host) { return .allow }
+            return .cancel
+        }
+
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if navigationAction.targetFrame == nil, let req = navigationAction.request.url {
+                let scheme = (req.scheme ?? "").lowercased()
+                if scheme == "http" || scheme == "https" {
+                    webView.load(navigationAction.request)
+                }
+            }
+            return nil
         }
     }
 }

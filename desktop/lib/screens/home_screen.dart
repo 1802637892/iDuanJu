@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:ui';
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
@@ -6,6 +7,7 @@ import '../core/models.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
 import '../theme/skeleton_kit.dart';
+import '../widgets/desktop_chrome.dart';
 import 'detail_actor_screens.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -42,8 +44,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _pickLocalPluginOrBackup() async {
     final res = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: ['idjplugin', 'idjbackup', 'json', 'js', 'm3u', 'm3u8', 'mp4', 'mkv'],
+      type: Platform.isMacOS ? FileType.any : FileType.custom,
+      allowedExtensions: Platform.isMacOS ? null : ['idjplugin', 'idjbackup', 'json', 'js', 'm3u', 'm3u8', 'mp4', 'mkv'],
     );
     final path = res?.files.single.path;
     if (path != null) {
@@ -61,6 +63,9 @@ class _HomeScreenState extends State<HomeScreen> {
     final sources = ctrl.videoSources;
 
     if (sources.isEmpty) {
+      if (ctrl.allVideoSources.isNotEmpty) {
+        return _buildAllSourcesFoldedState(c, ctrl);
+      }
       return _buildCleanEmptyShell(context, c, ctrl);
     }
 
@@ -91,8 +96,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     children: [
                       if (groups.isNotEmpty)
                         Expanded(
-                          child: SingleChildScrollView(
-                            scrollDirection: Axis.horizontal,
+                          child: HorizontalWheelScrollView(
+                            height: 36,
                             child: Row(
                               children: groups.map((g) {
                                 final on = (ctrl.activeHomeGroup ?? groups.first) == g;
@@ -163,33 +168,33 @@ class _HomeScreenState extends State<HomeScreen> {
               SliverToBoxAdapter(
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(92, 10, 32, 4),
-                  child: SizedBox(
+                  child: HorizontalWheelScrollView(
                     height: 36,
-                    child: ListView.separated(
-                      scrollDirection: Axis.horizontal,
-                      itemCount: subCats.length,
-                      separatorBuilder: (_, _) => const SizedBox(width: 8),
-                      itemBuilder: (_, i) {
+                    child: Row(
+                      children: List.generate(subCats.length, (i) {
                         final cat = subCats[i];
                         final active = activeCat?.id == cat.id;
-                        return YMControlSurface(
-                          radius: 999,
-                          focused: active,
-                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                          onTap: () {
-                            setState(() => _heroIdx = 0);
-                            ctrl.selectHomeCategory(cat.id);
-                          },
-                          child: Text(
-                            _shortCatLabel(cat, groups.isNotEmpty),
-                            style: TextStyle(
-                              color: active ? c.accent : c.secondary,
-                              fontSize: 13,
-                              fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                        return Padding(
+                          padding: EdgeInsets.only(right: i < subCats.length - 1 ? 8 : 0),
+                          child: YMControlSurface(
+                            radius: 999,
+                            focused: active,
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                            onTap: () {
+                              setState(() => _heroIdx = 0);
+                              ctrl.selectHomeCategory(cat.id);
+                            },
+                            child: Text(
+                              _shortCatLabel(cat, groups.isNotEmpty),
+                              style: TextStyle(
+                                color: active ? c.accent : c.secondary,
+                                fontSize: 13,
+                                fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                              ),
                             ),
                           ),
                         );
-                      },
+                      }),
                     ),
                   ),
                 ),
@@ -277,15 +282,17 @@ class _HomeScreenState extends State<HomeScreen> {
                         Expanded(
                           child: Text(ctrl.homeError!, style: TextStyle(color: c.text, fontSize: 13.5)),
                         ),
-                        YMControlSurface(
-                          radius: 999,
-                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                          onTap: () {
+                        YMAsyncButton(
+                          label: '重试',
+                          loadingLabel: '加载中…',
+                          focused: true,
+                          height: 34,
+                          loading: ctrl.loadingHome,
+                          onPressed: () async {
                             if (ctrl.activeSourceId != null) {
-                              ctrl.selectHomeSource(ctrl.activeSourceId!);
+                              await ctrl.selectHomeSource(ctrl.activeSourceId!);
                             }
                           },
-                          child: Text('重试', style: TextStyle(color: c.accent, fontSize: 13, fontWeight: FontWeight.w700)),
                         ),
                       ],
                     ),
@@ -462,7 +469,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                       color: c.accent,
                                       fontSize: 11.5,
                                       fontWeight: FontWeight.w800,
-                                      fontFamily: 'Menlo',
+                                      fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback,
                                     ),
                                   ),
                                 ],
@@ -706,6 +713,53 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Widget _buildAllSourcesFoldedState(IdjColors c, AppController ctrl) {
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 460),
+        child: YMDockSurface(
+          radius: 20,
+          padding: const EdgeInsets.all(26),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.visibility_off_outlined, color: c.accent, size: 34),
+              const SizedBox(height: 12),
+              Text('已收起全部首页顶栏片源',
+                  style: TextStyle(color: c.text, fontSize: 17, fontWeight: FontWeight.w800)),
+              const SizedBox(height: 6),
+              Text(
+                '当前共安装 ${ctrl.allVideoSources.length} 个片源，全局搜索仍可正常使用；你可以随时恢复或挑选常驻片源。',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: c.secondary, fontSize: 13, height: 1.5),
+              ),
+              const SizedBox(height: 18),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  YMControlSurface(
+                    radius: 999,
+                    focused: true,
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+                    onTap: ctrl.showAllHomeSources,
+                    child: Text('恢复全部显示', style: TextStyle(color: c.accent, fontSize: 13, fontWeight: FontWeight.w700)),
+                  ),
+                  const SizedBox(width: 10),
+                  YMControlSurface(
+                    radius: 999,
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+                    onTap: () => ctrl.setSourceManageOpen(true),
+                    child: Text('打开顶部管理', style: TextStyle(color: c.text, fontSize: 13, fontWeight: FontWeight.w600)),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildCleanEmptyShell(BuildContext context, IdjColors c, AppController ctrl) {
     return Stack(
       children: [
@@ -770,47 +824,45 @@ class _HomeScreenState extends State<HomeScreen> {
                           placeholder: '粘贴订阅地址 / .idjplugin / MusicFree / M3U 链接',
                           leadingIcon: Icons.link_rounded,
                           onSubmitted: (v) async {
-                            await ctrl.importUrlSmart(v);
-                            _quickUrlCtrl.clear();
+                            final ok = await ctrl.importUrlSmart(v);
+                            if (ok) _quickUrlCtrl.clear();
                           },
                         ),
                       ),
                       const SizedBox(width: 10),
-                      MouseRegion(
-                        cursor: SystemMouseCursors.click,
-                        child: GestureDetector(
-                          onTap: () async {
-                            await ctrl.importUrlSmart(_quickUrlCtrl.text);
-                            _quickUrlCtrl.clear();
-                          },
-                          child: Container(
-                            height: 42,
-                            padding: const EdgeInsets.symmetric(horizontal: 20),
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(color: c.accent, borderRadius: BorderRadius.circular(14)),
-                            child: Text('立即导入', style: TextStyle(color: c.onAccent, fontSize: 13.5, fontWeight: FontWeight.w800)),
-                          ),
-                        ),
+                      ImportActionButton(
+                        ctrl: ctrl,
+                        label: '立即导入',
+                        onTap: () async {
+                          final ok = await ctrl.importUrlSmart(_quickUrlCtrl.text);
+                          if (ok) _quickUrlCtrl.clear();
+                        },
                       ),
                     ],
                   ),
+                  if (ctrl.importingSource) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      ctrl.importingElapsedSec >= 8
+                          ? '${ctrl.importingStatusText}（${ctrl.importingElapsedSec}s · 当前网络较慢，正在等待响应…）'
+                          : '${ctrl.importingStatusText}（${ctrl.importingElapsedSec}s）',
+                      style: TextStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w600),
+                    ),
+                  ],
                   const SizedBox(height: 16),
                   Wrap(
                     spacing: 10,
                     runSpacing: 10,
                     children: [
-                      YMControlSurface(
+                      YMAsyncButton(
+                        label: '选择本地插件 / 备份 / 视频',
+                        loadingLabel: '正在解析导入…',
+                        icon: Icons.folder_open_rounded,
                         radius: 12,
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                        onTap: _pickLocalPluginOrBackup,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(Icons.folder_open_rounded, size: 16, color: c.accent),
-                            const SizedBox(width: 7),
-                            Text('选择本地插件 / 备份 / 视频', style: TextStyle(color: c.text, fontSize: 13, fontWeight: FontWeight.w600)),
-                          ],
-                        ),
+                        height: 40,
+                        loading: ctrl.importingSource,
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        onPressed: _pickLocalPluginOrBackup,
                       ),
                       YMControlSurface(
                         radius: 12,
@@ -1003,7 +1055,7 @@ class _HeroPosterCardState extends State<_HeroPosterCard> {
                             color: widget.active ? c.onAccent : Colors.white,
                             fontSize: 10.5,
                             fontWeight: FontWeight.w800,
-                            fontFamily: 'Menlo',
+                            fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback,
                           ),
                         ),
                       ),

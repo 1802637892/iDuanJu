@@ -1,10 +1,15 @@
 use crate::models::{
     AppSettings, FavoriteMedia, InstalledPlugin, LivePlaylistSource, MacCmsSite, MusicPluginConfig,
-    MusicTrack, PluginAccountProfile, PluginSubscription, WatchProgress, WebDavConfig, APP_VERSION,
+    MusicTrack, NasMusicConfig, PluginAccountProfile, PluginSubscription, WatchProgress,
+    WebDavConfig, APP_VERSION,
 };
 use crate::plugin_runtime::{load_plugin_cookies, save_plugin_cookies, StoredCookie};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+use flate2::{
+    read::{DeflateDecoder, GzDecoder, ZlibDecoder},
+    write::DeflateEncoder,
+    Compression,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -224,6 +229,24 @@ impl LibraryStore {
                 })
             })
             .collect();
+        let portable_nas_configs: Vec<Value> = self
+            .state
+            .music_plugins
+            .iter()
+            .filter(|m| m.protocol == "nas")
+            .filter_map(|m| {
+                let n = m.nas_config.as_ref()?;
+                Some(json!({
+                    "id": m.id,
+                    "kind": n.kind,
+                    "name": m.name,
+                    "serverURL": n.server_url,
+                    "username": n.username,
+                    "password": n.password,
+                    "enabled": m.enabled
+                }))
+            })
+            .collect();
         let portable_progress: Vec<Value> = self
             .state
             .history
@@ -287,7 +310,9 @@ impl LibraryStore {
         if let Some(obj) = archive.as_object_mut() {
             obj.insert("magic".into(), json!("idjbackup-v1"));
             obj.insert("version".into(), json!(1));
-            obj.insert("createdAt".into(), json!(chrono::Utc::now().to_rfc3339()));
+            // Match iOS Swift JSONDecoder Date & Android AppBackup.kt (seconds since 2001-01-01 Apple reference date)
+            let apple_ref_sec = (chrono::Utc::now().timestamp_millis() as f64 / 1000.0) - 978_307_200.0;
+            obj.insert("createdAt".into(), json!(apple_ref_sec));
             obj.insert("appVersion".into(), json!(format!("{}-desktop", APP_VERSION)));
             let mut portable = obj
                 .get("portable")
@@ -298,6 +323,7 @@ impl LibraryStore {
                 pobj.insert("progress".into(), json!(portable_progress));
                 pobj.insert("favorites".into(), json!(portable_favs));
                 pobj.insert("cmsSites".into(), json!(portable_cms));
+                pobj.insert("pluginSubscriptions".into(), json!(portable_subs));
                 pobj.insert("pluginSubs".into(), json!(portable_subs));
                 pobj.insert("pluginBundles".into(), json!(plugin_bundles));
                 if !portable_accounts.is_empty() {
@@ -309,7 +335,10 @@ impl LibraryStore {
                         "showTVBoxTab": self.state.settings.enable_tvbox,
                         "enableCMS": self.state.settings.enable_maccms,
                         "adultChannels": self.state.settings.show_adult,
-                        "adultManga": self.state.settings.show_adult
+                        "adultManga": self.state.settings.show_adult,
+                        "homeOrder": self.state.settings.home_source_order,
+                        "homeHidden": self.state.settings.hidden_home_sources,
+                        "hiddenHomeSources": self.state.settings.hidden_home_sources
                     }),
                 );
                 if self.state.settings.show_adult {
@@ -327,6 +356,9 @@ impl LibraryStore {
                     if !portable_lx_sources.is_empty() {
                         mobj.insert("lxSources".into(), json!(portable_lx_sources));
                     }
+                    if !portable_nas_configs.is_empty() {
+                        mobj.insert("nasConfigs".into(), json!(portable_nas_configs));
+                    }
                     if !self.state.music_favorites.is_empty() {
                         mobj.insert("favorites".into(), json!(self.state.music_favorites));
                     }
@@ -339,7 +371,8 @@ impl LibraryStore {
         }
 
         let json_bytes = serde_json::to_vec(&archive).map_err(|e| e.to_string())?;
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        // RFC 1951 raw deflate — byte-for-byte compatible with iOS `NSData.compressed(using: .zlib)` & Android `Deflater(nowrap = true)`
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(&json_bytes).map_err(|e| e.to_string())?;
         let compressed = encoder.finish().map_err(|e| e.to_string())?;
         let mut out = Vec::with_capacity(IDJB_HEADER.len() + compressed.len());
@@ -348,16 +381,39 @@ impl LibraryStore {
         Ok(out)
     }
 
-    /// Smart-merges an `.idjbackup` binary or JSON payload while preserving peer-platform carryover blobs.
+    /// Smart-merges an `.idjbackup` binary (iOS/Android raw-deflate or legacy PC zlib) or plain JSON payload
+    /// while preserving peer-platform carryover blobs (iOS plist, Android prefs, novel shelves, etc.).
     pub fn import_idjbackup(&mut self, raw: &[u8]) -> Result<Value, String> {
         let json_bytes = if raw.starts_with(IDJB_HEADER) {
-            let mut dec = ZlibDecoder::new(&raw[IDJB_HEADER.len()..]);
+            let payload = &raw[IDJB_HEADER.len()..];
+            // 1) Try RFC 1951 raw deflate first (iOS AppBackup.swift + Android AppBackup.kt + PC v1.0.4+)
             let mut buf = Vec::new();
-            dec.read_to_end(&mut buf)
-                .map_err(|e| format!("备份文件解压失败：{}", e))?;
-            buf
+            let raw_ok = DeflateDecoder::new(payload).read_to_end(&mut buf).is_ok() && !buf.is_empty();
+            if raw_ok {
+                buf
+            } else {
+                // 2) Fallback: zlib-wrapped deflate (PC v1.0.3 legacy backups)
+                let mut zbuf = Vec::new();
+                if ZlibDecoder::new(payload).read_to_end(&mut zbuf).is_ok() && !zbuf.is_empty() {
+                    zbuf
+                } else {
+                    // 3) Fallback: gzip
+                    let mut gbuf = Vec::new();
+                    GzDecoder::new(payload)
+                        .read_to_end(&mut gbuf)
+                        .map_err(|e| format!("备份文件解压失败（已尝试 raw-deflate / zlib / gzip）：{}", e))?;
+                    gbuf
+                }
+            }
+        } else if raw.starts_with(&[0x1f, 0x8b]) {
+            let mut gbuf = Vec::new();
+            GzDecoder::new(raw)
+                .read_to_end(&mut gbuf)
+                .map_err(|e| format!("Gzip 备份解压失败：{}", e))?;
+            gbuf
         } else {
-            raw.to_vec()
+            // Strip optional UTF-8 BOM from plain JSON backups
+            raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw).to_vec()
         };
         let archive: Value =
             serde_json::from_slice(&json_bytes).map_err(|e| format!("备份 JSON 解析失败：{}", e))?;
@@ -472,22 +528,25 @@ impl LibraryStore {
                     }
                 }
             }
-            if let Some(arr) = portable.get("pluginSubs").and_then(|v| v.as_array()) {
-                for item in arr {
-                    let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                    if url.is_empty() {
-                        continue;
-                    }
-                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or(&url).to_string();
-                    if !self.state.subscriptions.iter().any(|s| s.url == url) {
-                        self.state.subscriptions.push(PluginSubscription {
-                            url,
-                            name,
-                            updated_at_ms: chrono::Utc::now().timestamp_millis(),
-                            plugin_count: 0,
-                            cms_count: 0,
-                        });
-                        merged_subs += 1;
+            // Support BOTH canonical mobile key `pluginSubscriptions` AND legacy PC key `pluginSubs`
+            for sub_key in ["pluginSubscriptions", "pluginSubs"] {
+                if let Some(arr) = portable.get(sub_key).and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                        if url.is_empty() {
+                            continue;
+                        }
+                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or(&url).to_string();
+                        if !self.state.subscriptions.iter().any(|s| s.url == url) {
+                            self.state.subscriptions.push(PluginSubscription {
+                                url,
+                                name,
+                                updated_at_ms: chrono::Utc::now().timestamp_millis(),
+                                plugin_count: 0,
+                                cms_count: 0,
+                            });
+                            merged_subs += 1;
+                        }
                     }
                 }
             }
@@ -507,6 +566,7 @@ impl LibraryStore {
                             .unwrap_or("")
                             .to_string(),
                         subtitle: val.get("subtitle").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        ..Default::default()
                     };
                     self.state.account_profiles.entry(pid.clone()).or_insert(prof);
                 }
@@ -644,9 +704,135 @@ impl LibraryStore {
                         }
                     }
                 }
+                if let Some(nas_arr) = music.get("nasConfigs").and_then(|v| v.as_array()) {
+                    for item in nas_arr {
+                        let server_url = item
+                            .get("serverURL")
+                            .or_else(|| item.get("serverUrl"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if server_url.is_empty() {
+                            continue;
+                        }
+                        let kind = item
+                            .get("kind")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("navidrome")
+                            .to_ascii_lowercase();
+                        let name = item
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&kind)
+                            .to_string();
+                        let username = item.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let password = item.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let enabled = item.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                        let id = item
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| format!("nas_{}", uuid::Uuid::new_v4().simple()));
+                        let dup = self.state.music_plugins.iter().any(|m| {
+                            m.protocol == "nas"
+                                && (m.id == id
+                                    || m.nas_config.as_ref().is_some_and(|n| {
+                                        n.kind.eq_ignore_ascii_case(&kind)
+                                            && n.server_url.trim_end_matches('/')
+                                                == server_url.trim_end_matches('/')
+                                    }))
+                        });
+                        if !dup {
+                            self.state.music_plugins.push(MusicPluginConfig {
+                                id,
+                                protocol: "nas".into(),
+                                name,
+                                version: "1.0.0".into(),
+                                author: format!("个人 NAS · {}", kind),
+                                source_url: Some(server_url.clone()),
+                                script: String::new(),
+                                enabled,
+                                capabilities: vec!["search".into(), "mediaSource".into(), kind.clone()],
+                                nas_config: Some(NasMusicConfig {
+                                    kind,
+                                    server_url,
+                                    username,
+                                    password,
+                                }),
+                                added_at_ms: chrono::Utc::now().timestamp_millis(),
+                                last_error: None,
+                            });
+                            merged_music += 1;
+                        }
+                    }
+                }
                 if let Some(fav_arr) = music.get("favorites").and_then(|v| v.as_array()) {
                     for item in fav_arr {
-                        if let Ok(tr) = serde_json::from_value::<MusicTrack>(item.clone()) {
+                        let parsed_track = serde_json::from_value::<MusicTrack>(item.clone()).ok().or_else(|| {
+                            // Mobile `MusicTrackItem` schema compatibility (`sourceId`, `source`, `coverURL`, `durationSec`)
+                            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let id = item
+                                .get("sourceId")
+                                .or_else(|| item.get("id"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if id.is_empty() || title.is_empty() {
+                                return None;
+                            }
+                            let platform = item
+                                .get("source")
+                                .or_else(|| item.get("platform"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("music")
+                                .to_string();
+                            let plugin_id = item
+                                .get("pluginId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(&platform)
+                                .to_string();
+                            let cover = item
+                                .get("coverURL")
+                                .or_else(|| item.get("cover"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let dur_ms = item
+                                .get("durationMs")
+                                .and_then(|v| v.as_i64())
+                                .or_else(|| {
+                                    item.get("durationSec")
+                                        .and_then(|v| v.as_f64())
+                                        .map(|sec| (sec * 1000.0) as i64)
+                                })
+                                .unwrap_or(0);
+                            Some(MusicTrack {
+                                id,
+                                plugin_id,
+                                platform,
+                                title,
+                                artist: item.get("artist").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                album: item.get("album").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                cover,
+                                duration_ms: dur_ms,
+                                quality_label: item
+                                    .get("qualityLabel")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                entitlement: item
+                                    .get("entitlement")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("full")
+                                    .to_string(),
+                                extra_hash: item.get("extraHash").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                                ..Default::default()
+                            })
+                        });
+                        if let Some(tr) = parsed_track {
                             if !tr.id.is_empty()
                                 && !self
                                     .state
@@ -688,6 +874,28 @@ impl LibraryStore {
                 }
                 if hp.get("showTVBoxTab").and_then(|v| v.as_bool()) == Some(true) {
                     self.state.settings.enable_tvbox = true;
+                }
+                if let Some(arr) = hp.get("homeOrder").and_then(|v| v.as_array()) {
+                    let order: Vec<String> = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect();
+                    if !order.is_empty() {
+                        self.state.settings.home_source_order = order;
+                    }
+                }
+                if let Some(arr) = hp
+                    .get("homeHidden")
+                    .or_else(|| hp.get("hiddenHomeSources"))
+                    .and_then(|v| v.as_array())
+                {
+                    let hidden: Vec<String> = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect();
+                    if !hidden.is_empty() {
+                        self.state.settings.hidden_home_sources = hidden;
+                    }
                 }
             }
         }

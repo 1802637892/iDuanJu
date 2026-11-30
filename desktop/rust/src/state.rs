@@ -15,11 +15,12 @@ use crate::models::{
     APP_VERSION, PLUGIN_COMPAT_VERSION,
 };
 use crate::music_runtime::{
-    fetch_lrclib_lyrics, invoke_lx_source, invoke_musicfree, navidrome_search,
-    navidrome_stream_url, parse_lx_header,
+    fetch_lrclib_lyrics, invoke_lx_source, invoke_musicfree, nas_fetch_tracks, nas_resolve_stream,
+    parse_lx_header,
 };
 use crate::plugin_runtime::{
-    clear_plugin_cookies, cookie_header_for_url, invoke_idj1, load_plugin_cookies, LogSink,
+    clear_plugin_cookies, cookie_header_for_url, import_raw_cookies, invoke_idj1,
+    load_plugin_cookies, LogSink,
 };
 use crate::proxy::{ProxyServer, ProxyTicket};
 use crate::security::{is_blocked_private_host, is_safe_playback_url, validate_manifest};
@@ -147,6 +148,20 @@ impl CoreEngine {
             }
             "logs.clear" => {
                 self.logs.write().clear();
+                Ok(json!(true))
+            }
+            "proxy.prefetch" => {
+                let target = str_p("url");
+                if !target.is_empty() {
+                    let proxy = self.proxy.clone();
+                    tokio::spawn(async move {
+                        proxy.prefetch_stream(&target).await;
+                    });
+                }
+                Ok(json!(true))
+            }
+            "proxy.clear_cache" => {
+                self.proxy.clear_prefetch_caches();
                 Ok(json!(true))
             }
 
@@ -302,6 +317,51 @@ impl CoreEngine {
                 s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
                 Ok(json!(true))
             }
+            "plugin.update_settings" => {
+                let id = str_p("id");
+                let map = p.get("settings").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                let mut s = self.store.write();
+                let Some(pl) = s.state.plugins.iter_mut().find(|x| x.id == id) else {
+                    return Err(("E_NOT_FOUND".into(), "插件不存在".into()));
+                };
+                for (k, v) in map {
+                    if let Some(sv) = v.as_str() {
+                        pl.settings.insert(k, sv.to_string());
+                    }
+                }
+                let cloned = pl.clone();
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(cloned))
+            }
+            "plugin.add_domain" => {
+                let id = str_p("id");
+                let dom = str_p("domain").trim().to_ascii_lowercase();
+                if dom.is_empty() || dom.contains('/') || dom.contains(' ') || !dom.contains('.') {
+                    return Err(("E_PARSE".into(), "域名格式无效（示例：example.com 或 *.example.com）".into()));
+                }
+                let mut s = self.store.write();
+                let Some(pl) = s.state.plugins.iter_mut().find(|x| x.id == id) else {
+                    return Err(("E_NOT_FOUND".into(), "插件不存在".into()));
+                };
+                if !pl.extra_domains.iter().any(|d| d.eq_ignore_ascii_case(&dom)) {
+                    pl.extra_domains.push(dom);
+                }
+                let cloned = pl.clone();
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(cloned))
+            }
+            "plugin.remove_domain" => {
+                let id = str_p("id");
+                let dom = str_p("domain").trim().to_ascii_lowercase();
+                let mut s = self.store.write();
+                let Some(pl) = s.state.plugins.iter_mut().find(|x| x.id == id) else {
+                    return Err(("E_NOT_FOUND".into(), "插件不存在".into()));
+                };
+                pl.extra_domains.retain(|d| !d.eq_ignore_ascii_case(&dom));
+                let cloned = pl.clone();
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(cloned))
+            }
             "plugin.home" => {
                 let pid = str_p("pluginId");
                 self.run_plugin_home(&pid).await
@@ -444,6 +504,12 @@ impl CoreEngine {
                 let pid = str_p("pluginId");
                 self.run_account_logout(&pid).await
             }
+            "plugin.import_cookies" => {
+                let pid = str_p("pluginId");
+                let url = str_p("url");
+                let cookies = str_p("cookies");
+                self.run_import_cookies(&pid, &url, &cookies).await
+            }
 
             // -------- Unified Music Hub (idj1 Music + MusicFree + LX + NAS + LRCLIB) --------
             "music.sources" => Ok(self.list_music_sources()),
@@ -462,16 +528,22 @@ impl CoreEngine {
                     p.get("config").cloned().unwrap_or(Value::Null),
                 )
                 .map_err(|e| ("E_PARSE".into(), e.to_string()))?;
+                let kind_label = match cfg.kind.to_ascii_lowercase().as_str() {
+                    "emby" => "Emby",
+                    "jellyfin" => "Jellyfin",
+                    "fnos" => "飞牛音乐 fnOS",
+                    _ => "Navidrome",
+                };
                 let item = MusicPluginConfig {
                     id: format!("nas_{}", uuid::Uuid::new_v4().simple()),
                     protocol: "nas".to_string(),
-                    name: if name.is_empty() { cfg.kind.clone() } else { name },
+                    name: if name.is_empty() { kind_label.to_string() } else { name },
                     version: "1.0.0".to_string(),
-                    author: "个人 NAS".to_string(),
+                    author: format!("个人 NAS · {}", kind_label),
                     source_url: Some(cfg.server_url.clone()),
                     script: String::new(),
                     enabled: true,
-                    capabilities: vec!["search".into(), "mediaSource".into()],
+                    capabilities: vec!["search".into(), "mediaSource".into(), cfg.kind.to_ascii_lowercase()],
                     nas_config: Some(cfg),
                     added_at_ms: chrono::Utc::now().timestamp_millis(),
                     last_error: None,
@@ -480,6 +552,44 @@ impl CoreEngine {
                 s.state.music_plugins.push(item.clone());
                 s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
                 Ok(json!(item))
+            }
+            "music.test_nas" => {
+                let cfg: NasMusicConfig = serde_json::from_value(
+                    p.get("config").cloned().unwrap_or(Value::Null),
+                )
+                .map_err(|e| ("E_PARSE".into(), e.to_string()))?;
+                let started = std::time::Instant::now();
+                let tracks = nas_fetch_tracks(&cfg, None, "test")
+                    .await
+                    .map_err(|e| ("E_NET".into(), e))?;
+                let sample: Vec<String> = tracks.iter().take(3).map(|t| t.title.clone()).collect();
+                Ok(json!({
+                    "ok": true,
+                    "trackCount": tracks.len(),
+                    "latencyMs": started.elapsed().as_millis() as u64,
+                    "sampleTitles": sample
+                }))
+            }
+            "music.nas_tracks" => {
+                let id = str_p("id");
+                let src = self
+                    .store
+                    .read()
+                    .state
+                    .music_plugins
+                    .iter()
+                    .find(|m| m.id == id && m.protocol == "nas")
+                    .cloned()
+                    .ok_or(("E_NOT_FOUND".into(), "NAS 音源不存在".into()))?;
+                let ncfg = src
+                    .nas_config
+                    .as_ref()
+                    .ok_or(("E_CONFIG".into(), "缺少 NAS 配置".into()))?;
+                let mut tracks = nas_fetch_tracks(ncfg, None, &src.id)
+                    .await
+                    .map_err(|e| ("E_NET".into(), e))?;
+                self.proxy_nas_track_covers(&mut tracks);
+                Ok(json!({ "tracks": tracks }))
             }
             "music.toggle" => {
                 let id = str_p("id");
@@ -624,6 +734,32 @@ impl CoreEngine {
                 s.state.maccms_sites.push(site.clone());
                 s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
                 Ok(json!(site))
+            }
+            "maccms.toggle" => {
+                let key = str_p("key");
+                let enabled = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let mut s = self.store.write();
+                let Some(site) = s.state.maccms_sites.iter_mut().find(|x| x.key == key) else {
+                    return Err(("E_NOT_FOUND".into(), "采集站不存在".into()));
+                };
+                site.enabled = enabled;
+                let cloned = site.clone();
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(cloned))
+            }
+            "maccms.remove" => {
+                let key = str_p("key");
+                let mut s = self.store.write();
+                s.state.maccms_sites.retain(|x| x.key != key);
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(true))
+            }
+            "tvbox.remove_live" => {
+                let id = str_p("id");
+                let mut s = self.store.write();
+                s.state.live_sources.retain(|x| x.id != id);
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(true))
             }
             "tvbox.import_m3u" => {
                 let name = str_p("name");
@@ -977,7 +1113,8 @@ impl CoreEngine {
             return Err(("E_PERMISSION".into(), "禁止从本机或内网地址导入插件".into()));
         }
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(25))
             .build()
             .map_err(|e| ("E_INTERNAL".into(), e.to_string()))?;
         let text = client
@@ -1784,7 +1921,7 @@ impl CoreEngine {
         let raw = invoke_idj1(
             plugin.clone(),
             script,
-            dir,
+            dir.clone(),
             "play".into(),
             json!({ "id": id, "episodeId": ep_id, "line": line }),
             self.log_sink(),
@@ -1815,6 +1952,24 @@ impl CoreEngine {
                     for (k, v) in hobj {
                         if let Some(vs) = v.as_str() {
                             headers.insert(k.clone(), vs.to_string());
+                        }
+                    }
+                }
+                // Forward matching plugin cookie jar cookies onto playback stream if plugin didn't pass Cookie explicitly
+                let has_cookie_hdr = headers.keys().any(|k| k.eq_ignore_ascii_case("cookie"));
+                if !has_cookie_hdr {
+                    let cookies = load_plugin_cookies(&dir);
+                    if !cookies.is_empty() {
+                        if let Ok(parsed_u) = Url::parse(&url) {
+                            let share = plugin
+                                .manifest
+                                .permissions
+                                .cookie_share
+                                .as_deref()
+                                .unwrap_or(&[]);
+                            if let Some(ck) = cookie_header_for_url(&cookies, &parsed_u, share) {
+                                headers.insert("Cookie".to_string(), ck);
+                            }
                         }
                     }
                 }
@@ -1885,15 +2040,9 @@ impl CoreEngine {
                     .and_then(|v| v.as_str())
                     .map(|k| k.to_string());
 
-                let needs_proxy = is_hls
-                    || cenc_key.is_some()
-                    || strip_fake
-                    || hls_key_override.is_some()
-                    || hls_key_bytes.is_some()
-                    || inline_manifest.is_some()
-                    || !headers.is_empty()
-                    || lower_u.contains(".png");
-                let proxied_url = if needs_proxy {
+                let is_remote_http = lower_u.starts_with("http://") || lower_u.starts_with("https://");
+                let already_local = lower_u.starts_with("http://127.0.0.1:") || lower_u.starts_with("http://localhost:");
+                let proxied_url = if is_remote_http && !already_local {
                     Some(self.proxy.register_stream(ProxyTicket {
                         url: url.clone(),
                         headers: headers.clone(),
@@ -2124,6 +2273,8 @@ impl CoreEngine {
 
     async fn run_account_profile(&self, pid: &str) -> Result<Value, (String, String)> {
         let (plugin, script, dir) = self.load_plugin_bundle(pid)?;
+        let cookie_count = load_plugin_cookies(&dir).len();
+        let existing = self.store.read().state.account_profiles.get(pid).cloned();
         let raw = invoke_idj1(
             plugin.clone(),
             script,
@@ -2134,15 +2285,48 @@ impl CoreEngine {
         )
         .await?;
         let logged_in = raw.get("loggedIn").and_then(|v| v.as_bool()).unwrap_or(false);
-        let nick = str_field(raw.get("nickname").or_else(|| raw.get("name")));
+        let nick_raw = str_field(raw.get("nickname").or_else(|| raw.get("name")));
+        let nick = if nick_raw.is_empty() && logged_in {
+            format!("{} 用户", plugin.manifest.name)
+        } else {
+            nick_raw
+        };
         if logged_in && !nick.is_empty() {
-            let av_raw = str_field(raw.get("avatar").or_else(|| raw.get("avatarUrl")));
+            let av_raw = str_field(
+                raw.get("avatar")
+                    .or_else(|| raw.get("avatarUrl"))
+                    .or_else(|| raw.get("avatarURL"))
+                    .or_else(|| raw.get("pic")),
+            );
             let avatar_url = self.proxy_image_if_needed(&plugin, &av_raw, None, None);
+            let subtitle = str_field(
+                raw.get("subtitle")
+                    .or_else(|| raw.get("signature"))
+                    .or_else(|| raw.get("bio"))
+                    .or_else(|| raw.get("desc")),
+            );
+            let vip_label = str_field(
+                raw.get("vipLabel")
+                    .or_else(|| raw.get("badge"))
+                    .or_else(|| raw.get("vip")),
+            );
+            let level = raw.get("level").and_then(|v| v.as_i64()).map(|n| n as i32);
+            let playlist_count = raw
+                .get("playlistCount")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .or_else(|| existing.as_ref().and_then(|e| e.playlist_count));
             let prof = PluginAccountProfile {
-                id: str_field(raw.get("id")),
+                id: str_field(raw.get("id").or_else(|| raw.get("uid")).or_else(|| raw.get("userId"))),
                 nickname: nick,
                 avatar_url,
-                subtitle: str_field(raw.get("subtitle")),
+                subtitle,
+                vip_label,
+                level,
+                playlist_count,
+                cookie_count,
+                last_synced_at_ms: existing.as_ref().and_then(|e| e.last_synced_at_ms),
+                last_sync_note: existing.as_ref().map(|e| e.last_sync_note.clone()).unwrap_or_default(),
             };
             {
                 let mut s = self.store.write();
@@ -2157,6 +2341,74 @@ impl CoreEngine {
             let _ = s.save();
         }
         Ok(json!({ "loggedIn": false, "profile": Value::Null }))
+    }
+
+    async fn run_import_cookies(
+        &self,
+        pid: &str,
+        url: &str,
+        cookies: &str,
+    ) -> Result<Value, (String, String)> {
+        let (plugin, _script, dir) = self.load_plugin_bundle(pid)?;
+        let target_url = if !url.trim().is_empty() {
+            url.trim().to_string()
+        } else if let Some(ref lu) = plugin.manifest.login_url {
+            lu.clone()
+        } else if let Some(dom) = plugin.manifest.permissions.http.first() {
+            format!("https://{}/", dom.trim_start_matches("*."))
+        } else {
+            String::new()
+        };
+        let imported = import_raw_cookies(
+            &dir,
+            &target_url,
+            cookies,
+            &plugin.manifest.permissions.http,
+        )
+        .map_err(|e| ("E_PARSE".into(), e))?;
+        self.push_log(pid, "OK", &format!("已手动导入 {} 条登录 Cookie", imported));
+
+        // Verify login status via plugin's `accountProfile` if supported
+        if plugin.manifest.capabilities.iter().any(|c| c == "accountProfile") {
+            let prof_res = self.run_account_profile(pid).await?;
+            if prof_res.get("loggedIn").and_then(|v| v.as_bool()) == Some(true) {
+                return Ok(json!({
+                    "ok": true,
+                    "imported": imported,
+                    "loggedIn": true,
+                    "profile": prof_res.get("profile").cloned().unwrap_or(Value::Null)
+                }));
+            }
+            return Ok(json!({
+                "ok": true,
+                "imported": imported,
+                "loggedIn": false,
+                "message": "Cookie 已写入，但插件未检测到登录态；请确认复制了完整登录后的 Cookie（含核心会话字段）"
+            }));
+        }
+
+        // Plugin declares permissions.login without accountProfile: create cookie-session profile
+        let prof = PluginAccountProfile {
+            id: String::new(),
+            nickname: format!("{}（已导入会话）", plugin.manifest.name),
+            avatar_url: String::new(),
+            subtitle: format!("已导入 {} 条 Cookie", imported),
+            cookie_count: imported,
+            last_synced_at_ms: Some(chrono::Utc::now().timestamp_millis()),
+            last_sync_note: format!("已导入 {} 条 Cookie", imported),
+            ..Default::default()
+        };
+        {
+            let mut s = self.store.write();
+            s.state.account_profiles.insert(pid.to_string(), prof.clone());
+            let _ = s.save();
+        }
+        Ok(json!({
+            "ok": true,
+            "imported": imported,
+            "loggedIn": true,
+            "profile": prof
+        }))
     }
 
     async fn run_account_sync(&self, pid: &str) -> Result<Value, (String, String)> {
@@ -2264,7 +2516,62 @@ impl CoreEngine {
                 }
             }
         }
-        Ok(json!({ "historySynced": synced_hist, "favoritesSynced": synced_fav }))
+        let mut synced_playlists = 0usize;
+        if plugin.manifest.capabilities.iter().any(|c| c == "accountPlaylists") {
+            if let Ok((_, script_p, dir_p)) = self.load_plugin_bundle(pid) {
+                if let Ok(raw) = invoke_idj1(
+                    plugin.clone(),
+                    script_p,
+                    dir_p,
+                    "accountPlaylists".into(),
+                    json!({}),
+                    self.log_sink(),
+                )
+                .await
+                {
+                    let arr = raw
+                        .get("items")
+                        .and_then(|v| v.as_array())
+                        .or_else(|| raw.as_array());
+                    if let Some(list) = arr {
+                        synced_playlists = list.len();
+                    }
+                }
+            }
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut note_parts: Vec<String> = Vec::new();
+        if synced_hist > 0 {
+            note_parts.push(format!("历史 {} 条", synced_hist));
+        }
+        if synced_fav > 0 {
+            note_parts.push(format!("收藏 {} 条", synced_fav));
+        }
+        if synced_playlists > 0 {
+            note_parts.push(format!("云歌单 {} 个", synced_playlists));
+        }
+        let note = if note_parts.is_empty() {
+            "云端数据已是最新".to_string()
+        } else {
+            format!("已同步 {}", note_parts.join(" · "))
+        };
+        {
+            let mut s = self.store.write();
+            if let Some(prof) = s.state.account_profiles.get_mut(pid) {
+                prof.last_synced_at_ms = Some(now_ms);
+                prof.last_sync_note = note.clone();
+                if synced_playlists > 0 {
+                    prof.playlist_count = Some(synced_playlists);
+                }
+            }
+            let _ = s.save();
+        }
+        Ok(json!({
+            "historySynced": synced_hist,
+            "favoritesSynced": synced_fav,
+            "playlistsSynced": synced_playlists,
+            "note": note
+        }))
     }
 
     async fn run_account_report_progress(
@@ -2420,9 +2727,19 @@ impl CoreEngine {
             if sid.is_empty() || title.is_empty() || !seen.insert(sid.clone()) {
                 continue;
             }
-            let artist = opt_str_field(o.get("artist")).unwrap_or_else(|| "未知歌手".to_string());
-            let album = str_field(o.get("album"));
-            let cover = self.proxy_image_if_needed(&plugin, &str_field(o.get("cover")), None, None);
+            let artist = opt_str_field(o.get("artist").or_else(|| o.get("singer")))
+                .unwrap_or_else(|| "未知歌手".to_string());
+            let album = str_field(o.get("album").or_else(|| o.get("albumName")));
+            let raw_cover = str_field(
+                o.get("cover")
+                    .or_else(|| o.get("artwork"))
+                    .or_else(|| o.get("picUrl"))
+                    .or_else(|| o.get("pic"))
+                    .or_else(|| o.get("img"))
+                    .or_else(|| o.get("coverUrl"))
+                    .or_else(|| o.get("albumPic")),
+            );
+            let cover = self.proxy_image_if_needed(&plugin, &raw_cover, None, None);
             let dur_raw = o.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let duration_ms = if dur_raw > 10_000.0 {
                 dur_raw as i64
@@ -2815,7 +3132,8 @@ impl CoreEngine {
             return Err(("E_PERMISSION".into(), "禁止内网地址".into()));
         }
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(25))
             .build()
             .map_err(|e| ("E_INTERNAL".into(), e.to_string()))?;
         let text = client
@@ -2985,10 +3303,9 @@ impl CoreEngine {
                 let mut tracks = Vec::new();
                 if src.protocol == "nas" {
                     if let Some(ref ncfg) = src.nas_config {
-                        if ncfg.kind == "navidrome" {
-                            if let Ok(list) = navidrome_search(ncfg, &q, &src.id).await {
-                                tracks.extend(list);
-                            }
+                        if let Ok(mut list) = nas_fetch_tracks(ncfg, Some(&q), &src.id).await {
+                            self.proxy_nas_track_covers(&mut list);
+                            tracks.extend(list);
                         }
                     }
                 } else if src.protocol == "musicfree"
@@ -3015,7 +3332,26 @@ impl CoreEngine {
                                     title,
                                     artist: str_field(t.get("artist")),
                                     album: str_field(t.get("album")),
-                                    cover: str_field(t.get("artwork")),
+                                    cover: {
+                                        let raw_c = str_field(
+                                            t.get("artwork")
+                                                .or_else(|| t.get("cover"))
+                                                .or_else(|| t.get("picUrl"))
+                                                .or_else(|| t.get("pic"))
+                                                .or_else(|| t.get("img")),
+                                        );
+                                        if raw_c.starts_with("http://") || raw_c.starts_with("https://") {
+                                            let mut hdrs = HashMap::new();
+                                            hdrs.insert("User-Agent".into(), "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".into());
+                                            self.proxy.register_image(ProxyTicket {
+                                                url: raw_c,
+                                                headers: hdrs,
+                                                ..Default::default()
+                                            })
+                                        } else {
+                                            raw_c
+                                        }
+                                    },
                                     duration_ms: t
                                         .get("duration")
                                         .and_then(|v| v.as_i64())
@@ -3043,6 +3379,20 @@ impl CoreEngine {
             tracks.extend(batch);
         }
         Ok(json!({ "tracks": tracks }))
+    }
+
+    fn proxy_nas_track_covers(&self, tracks: &mut [MusicTrack]) {
+        for t in tracks.iter_mut() {
+            if !t.stream_headers.is_empty()
+                && (t.cover.starts_with("http://") || t.cover.starts_with("https://"))
+            {
+                t.cover = self.proxy.register_image(ProxyTicket {
+                    url: t.cover.clone(),
+                    headers: t.stream_headers.clone(),
+                    ..Default::default()
+                });
+            }
+        }
     }
 
     async fn resolve_idj1_music_once(
@@ -3119,6 +3469,14 @@ impl CoreEngine {
             } else {
                 format!("{} · {}", q, plugin.manifest.name)
             };
+            let resolved_cover = opt_str_field(
+                raw.get("cover")
+                    .or_else(|| raw.get("artwork"))
+                    .or_else(|| raw.get("picUrl"))
+                    .or_else(|| raw.get("pic")),
+            )
+            .map(|c| self.proxy_image_if_needed(plugin, &c, None, None));
+            let resolved_album = opt_str_field(raw.get("album").or_else(|| raw.get("albumName")));
             return Some(MusicResolveResult {
                 url,
                 proxied_url,
@@ -3126,6 +3484,8 @@ impl CoreEngine {
                 quality: q_label,
                 entitlement,
                 actual_source: plugin.manifest.name.clone(),
+                cover: resolved_cover,
+                album: resolved_album,
             });
         }
         None
@@ -3164,6 +3524,8 @@ impl CoreEngine {
                 quality: opt_str_field(track.get("qualityLabel")).unwrap_or(quality),
                 entitlement: opt_str_field(track.get("entitlement")).unwrap_or_else(|| "full".into()),
                 actual_source: str_field(track.get("platform")),
+                cover: opt_str_field(track.get("cover")),
+                album: opt_str_field(track.get("album")),
             }));
         }
 
@@ -3205,8 +3567,17 @@ impl CoreEngine {
                     .nas_config
                     .as_ref()
                     .ok_or(("E_CONFIG".into(), "缺少 NAS 配置".into()))?;
-                let res = navidrome_stream_url(ncfg, &song_id)
+                let mut res = nas_resolve_stream(ncfg, &song_id)
+                    .await
                     .map_err(|e| ("E_INTERNAL".into(), e))?;
+                if !res.headers.is_empty() {
+                    res.proxied_url = Some(self.proxy.register_stream(ProxyTicket {
+                        url: res.url.clone(),
+                        headers: res.headers.clone(),
+                        format: "audio".into(),
+                        ..Default::default()
+                    }));
+                }
                 return Ok(json!(res));
             } else if src.protocol == "musicfree" {
                 let raw_track = track.get("raw").cloned().unwrap_or(track.clone());
@@ -3237,6 +3608,8 @@ impl CoreEngine {
                             quality: format!("{} · {}", quality, src.name),
                             entitlement: "full".into(),
                             actual_source: src.name,
+                            cover: opt_str_field(res.get("artwork").or_else(|| res.get("cover"))),
+                            album: opt_str_field(res.get("album")),
                         }));
                     }
                 }
@@ -3293,6 +3666,8 @@ impl CoreEngine {
                         quality: format!("{} · {}", lx_quality, lx.name),
                         entitlement: "full".into(),
                         actual_source: lx.name,
+                        cover: None,
+                        album: None,
                     }));
                 }
             }

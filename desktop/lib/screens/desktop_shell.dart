@@ -3,16 +3,18 @@ import 'dart:io';
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
-import 'package:window_manager/window_manager.dart';
 import '../core/app_controller.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
 import '../theme/skeleton_kit.dart';
+import '../widgets/desktop_chrome.dart';
+import '../widgets/source_manage_modal.dart';
 import 'detail_actor_screens.dart';
 import 'discover_screen.dart';
 import 'home_screen.dart';
 import 'music_now_playing_overlay.dart';
 import 'music_screen.dart';
+import 'onboarding_overlay.dart';
 import 'player_screen.dart';
 import 'plugins_screen.dart';
 import 'tvbox_comic_screens.dart';
@@ -31,6 +33,9 @@ class _DesktopShellState extends State<DesktopShell> {
   final _cmdSearchCtrl = TextEditingController();
   Timer? _suggestTimer;
   String _lastSyncedSearchQuery = '';
+  final Set<NavTab> _visitedTabs = {NavTab.home};
+  bool _miniBarManualCollapsed = false;
+  Offset? _miniBarOffset;
 
   @override
   void dispose() {
@@ -50,12 +55,20 @@ class _DesktopShellState extends State<DesktopShell> {
         builder: (context) {
           final c = context.idj;
           final inPlayer = ctrl.activeTab == NavTab.player || ctrl.miniDramaWindowMode;
+          final inImmersive = inPlayer ||
+              (ctrl.activeTab == NavTab.comic && ctrl.comicImmersive) ||
+              (ctrl.activeTab == NavTab.tvbox && ctrl.tvImmersive);
           final viewingMusicNowPlayingTab =
               ctrl.activeTab == NavTab.music && ctrl.musicSubTab == 3;
           final showMiniMusic = ctrl.currentTrack != null &&
               !inPlayer &&
               !ctrl.musicNowPlayingOpen &&
-              !viewingMusicNowPlayingTab;
+              !viewingMusicNowPlayingTab &&
+              !(ctrl.activeTab == NavTab.tvbox && ctrl.tvImmersive);
+
+          if (ctrl.activeTab != NavTab.player) {
+            _visitedTabs.add(ctrl.activeTab);
+          }
 
           return CallbackShortcuts(
             bindings: {
@@ -70,12 +83,18 @@ class _DesktopShellState extends State<DesktopShell> {
               const SingleActivator(LogicalKeyboardKey.keyH, meta: true, shift: true): () =>
                   ctrl.toggleBossHide(),
               const SingleActivator(LogicalKeyboardKey.escape): () {
-                if (ctrl.commandPaletteOpen) {
+                if (ctrl.sourceManageOpen) {
+                  ctrl.setSourceManageOpen(false);
+                } else if (ctrl.commandPaletteOpen) {
                   ctrl.setCommandPalette(false);
                 } else if (ctrl.musicNowPlayingOpen ||
                     ctrl.inspectingActor != null ||
                     ctrl.inspectingDetail != null) {
                   ctrl.closeOverlays();
+                } else if (ctrl.activeTab == NavTab.comic && ctrl.comicImmersive) {
+                  ctrl.setComicImmersive(false);
+                } else if (ctrl.activeTab == NavTab.tvbox && ctrl.tvImmersive) {
+                  ctrl.setTvImmersive(false);
                 }
               },
             },
@@ -92,116 +111,249 @@ class _DesktopShellState extends State<DesktopShell> {
                 },
                 child: Scaffold(
                   backgroundColor: c.bg,
-                  body: Stack(
-                    children: [
-                      // Active Screen Canvas
-                      Positioned.fill(
-                        child: _buildActiveScreen(ctrl),
-                      ),
-
-                      // 42:58 Cinema Detail Overlay (preserves underlying tab & scroll position)
-                      if (ctrl.inspectingDetail != null)
+                  body: LayoutBuilder(
+                    builder: (_, shellBox) => Stack(
+                      children: [
+                        // Active Screen Canvas (keep-alive tabs + smooth fade/slide transitions)
                         Positioned.fill(
-                          child: DramaDetailScreen(ctrl: ctrl),
+                          child: _buildActiveScreen(ctrl),
                         ),
 
-                      // Actor Profile & Filmography Overlay
-                      if (ctrl.inspectingActor != null)
+                        // 42:58 Cinema Detail Overlay (smooth fade + gentle rise, preserves underlying scroll!)
                         Positioned.fill(
-                          child: ActorProfileScreen(ctrl: ctrl),
-                        ),
-
-                      // Integrated Transparent Desktop Titlebar (hidden in Player & 9:16 mini PiP)
-                      if (!ctrl.miniDramaWindowMode && !inPlayer)
-                        Positioned(
-                          top: 0,
-                          left: 0,
-                          right: 0,
-                          height: 50,
-                          child: _buildTopTitlebar(c, ctrl, inPlayer),
-                        ),
-
-                      // Left Floating Obsidian Doodle Navigation Rail (auto-hidden in Player)
-                      if (!inPlayer)
-                        Positioned(
-                          left: 14,
-                          top: 0,
-                          bottom: 0,
-                          child: Center(child: _buildFloatingRail(c, ctrl)),
-                        ),
-
-                      // Bottom-Right Floating Yimeng Mini Music Dock (persistent across tabs incl. Music!)
-                      if (showMiniMusic)
-                        Positioned(
-                          right: 22,
-                          bottom: 18,
-                          child: _buildMiniMusicDock(c, ctrl),
-                        ),
-
-                      // Global Full-Bleed Music Now Playing Overlay (opened by tapping Mini Bar without leaving current tab!)
-                      if (ctrl.musicNowPlayingOpen)
-                        Positioned.fill(
-                          child: MusicNowPlayingOverlay(ctrl: ctrl),
-                        ),
-
-                      // Drag-Drop Overlay Halo
-                      if (_draggingFile)
-                        Positioned.fill(
-                          child: Container(
-                            color: c.bg.withValues(alpha: 0.84),
-                            padding: const EdgeInsets.all(36),
-                            child: CustomPaint(
-                              painter: SketchRimPainter(
-                                color: c.accent,
-                                radius: 24,
-                                strokeWidth: 2,
-                                dash: 10,
-                                gap: 7,
-                              ),
-                              child: Center(
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(Icons.file_download_outlined, color: c.accent, size: 42),
-                                    const SizedBox(height: 12),
-                                    Text(
-                                      '松手导入 .idjplugin / MusicFree / M3U / .idjbackup 或播放本地视频',
-                                      style: TextStyle(color: c.text, fontSize: 16, fontWeight: FontWeight.w700),
-                                    ),
-                                  ],
-                                ),
-                              ),
+                          child: IgnorePointer(
+                            ignoring: ctrl.inspectingDetail == null,
+                            child: AnimatedSwitcher(
+                              duration: const Duration(milliseconds: 220),
+                              switchInCurve: Curves.easeOutCubic,
+                              switchOutCurve: Curves.easeInCubic,
+                              transitionBuilder: _slideFadeTransition,
+                              child: ctrl.inspectingDetail != null
+                                  ? DramaDetailScreen(
+                                      key: ValueKey('detail_${ctrl.inspectingDetail!.sid}'),
+                                      ctrl: ctrl,
+                                    )
+                                  : const SizedBox.shrink(),
                             ),
                           ),
                         ),
 
-                      // ⌘K Global Command Palette Modal
-                      if (ctrl.commandPaletteOpen)
-                        _buildCommandPalette(c, ctrl),
+                        // Actor Profile & Filmography Overlay (smooth transition)
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            ignoring: ctrl.inspectingActor == null,
+                            child: AnimatedSwitcher(
+                              duration: const Duration(milliseconds: 220),
+                              switchInCurve: Curves.easeOutCubic,
+                              switchOutCurve: Curves.easeInCubic,
+                              transitionBuilder: _slideFadeTransition,
+                              child: ctrl.inspectingActor != null
+                                  ? ActorProfileScreen(
+                                      key: ValueKey('actor_${ctrl.inspectingActor!.actor.id}'),
+                                      ctrl: ctrl,
+                                    )
+                                  : const SizedBox.shrink(),
+                            ),
+                          ),
+                        ),
 
-                      // Quiet Obsidian Toast (width-clamped so long errors never overflow)
-                      if (ctrl.toastMessage != null)
-                        Positioned(
-                          top: 60,
-                          left: 0,
-                          right: 0,
-                          child: Center(
-                            child: ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: 440),
-                              child: YMDockSurface(
-                                radius: 999,
-                                padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 9),
-                                child: Text(
-                                  ctrl.toastMessage!,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(color: c.text, fontSize: 13, fontWeight: FontWeight.w600),
+                        // Integrated Transparent Desktop Titlebar (hidden in Player / Comic Fullscreen / TV Immersive)
+                        if (!ctrl.miniDramaWindowMode && !inImmersive)
+                          Positioned(
+                            top: 0,
+                            left: 0,
+                            right: 0,
+                            height: 50,
+                            child: _buildTopTitlebar(c, ctrl, inPlayer),
+                          ),
+
+                        // Left Floating Obsidian Doodle Navigation Rail (auto-hidden in Player & Immersive modes)
+                        if (!inImmersive)
+                          Positioned(
+                            left: 14,
+                            top: 0,
+                            bottom: 0,
+                            child: Center(child: _buildFloatingRail(c, ctrl)),
+                          ),
+
+                        // Freely Draggable & Collapsible Yimeng Mini Music Dock (auto-tucks in Comic Reader!)
+                        if (showMiniMusic)
+                          _buildDraggableMiniMusicDock(c, ctrl, shellBox.biggest),
+
+                        // Global Full-Bleed Music Now Playing Overlay (smooth slide-up + fade!)
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            ignoring: !ctrl.musicNowPlayingOpen,
+                            child: AnimatedSwitcher(
+                              duration: const Duration(milliseconds: 240),
+                              switchInCurve: Curves.easeOutCubic,
+                              switchOutCurve: Curves.easeInCubic,
+                              transitionBuilder: _slideFadeTransition,
+                              child: ctrl.musicNowPlayingOpen
+                                  ? MusicNowPlayingOverlay(
+                                      key: const ValueKey('music_overlay'),
+                                      ctrl: ctrl,
+                                    )
+                                  : const SizedBox.shrink(),
+                            ),
+                          ),
+                        ),
+
+                        // Drag-Drop Overlay Halo
+                        if (_draggingFile)
+                          Positioned.fill(
+                            child: Container(
+                              color: c.bg.withValues(alpha: 0.84),
+                              padding: const EdgeInsets.all(36),
+                              child: CustomPaint(
+                                painter: SketchRimPainter(
+                                  color: c.accent,
+                                  radius: 24,
+                                  strokeWidth: 2,
+                                  dash: 10,
+                                  gap: 7,
+                                ),
+                                child: Center(
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(Icons.file_download_outlined, color: c.accent, size: 42),
+                                      const SizedBox(height: 12),
+                                      Text(
+                                        '松手导入 .idjplugin / MusicFree / M3U / .idjbackup 或播放本地视频',
+                                        style: TextStyle(color: c.text, fontSize: 16, fontWeight: FontWeight.w700),
+                                      ),
+                                    ],
+                                  ),
                                 ),
                               ),
                             ),
                           ),
+
+                        // ⌘K Global Command Palette Modal (smooth fade + scale)
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            ignoring: !ctrl.commandPaletteOpen,
+                            child: AnimatedSwitcher(
+                              duration: const Duration(milliseconds: 180),
+                              switchInCurve: Curves.easeOutCubic,
+                              transitionBuilder: _modalFadeScaleTransition,
+                              child: ctrl.commandPaletteOpen
+                                  ? _buildCommandPalette(c, ctrl)
+                                  : const SizedBox.shrink(),
+                            ),
+                          ),
                         ),
-                    ],
+
+                        // Mobile-Parity Top Source Bar Management Modal
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            ignoring: !ctrl.sourceManageOpen,
+                            child: AnimatedSwitcher(
+                              duration: const Duration(milliseconds: 200),
+                              switchInCurve: Curves.easeOutCubic,
+                              transitionBuilder: _modalFadeScaleTransition,
+                              child: ctrl.sourceManageOpen
+                                  ? SourceManageModal(
+                                      key: const ValueKey('source_manage'),
+                                      ctrl: ctrl,
+                                      onClose: () => ctrl.setSourceManageOpen(false),
+                                    )
+                                  : const SizedBox.shrink(),
+                            ),
+                          ),
+                        ),
+
+                        // First-Launch Interactive Onboarding Guide
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            ignoring: !ctrl.showOnboarding,
+                            child: AnimatedSwitcher(
+                              duration: const Duration(milliseconds: 220),
+                              switchInCurve: Curves.easeOutCubic,
+                              transitionBuilder: _modalFadeScaleTransition,
+                              child: ctrl.showOnboarding
+                                  ? OnboardingOverlay(
+                                      key: const ValueKey('onboarding'),
+                                      ctrl: ctrl,
+                                    )
+                                  : const SizedBox.shrink(),
+                            ),
+                          ),
+                        ),
+
+                        // Global Interactive Importing Progress Banner (prevents silent freeze on slow networks)
+                        if (ctrl.importingSource)
+                          Positioned(
+                            top: 56,
+                            left: 0,
+                            right: 0,
+                            child: Center(
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(maxWidth: 520),
+                                child: YMDockSurface(
+                                  radius: 16,
+                                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(Icons.cloud_download_outlined, size: 16, color: c.accent),
+                                          const SizedBox(width: 8),
+                                          Flexible(
+                                            child: Text(
+                                              ctrl.importingElapsedSec >= 8
+                                                  ? '${ctrl.importingStatusText}（${ctrl.importingElapsedSec}s · 网络较慢，请稍候…）'
+                                                  : '${ctrl.importingStatusText}（${ctrl.importingElapsedSec}s）',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(color: c.text, fontSize: 12.8, fontWeight: FontWeight.w700),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 7),
+                                      ClipRRect(
+                                        borderRadius: BorderRadius.circular(999),
+                                        child: LinearProgressIndicator(
+                                          minHeight: 3,
+                                          backgroundColor: c.hairline,
+                                          valueColor: AlwaysStoppedAnimation<Color>(c.accent),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+
+                        // Quiet Obsidian Toast (width-clamped so long errors never overflow)
+                        if (ctrl.toastMessage != null)
+                          Positioned(
+                            top: ctrl.importingSource ? 114 : 60,
+                            left: 0,
+                            right: 0,
+                            child: Center(
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(maxWidth: 440),
+                                child: YMDockSurface(
+                                  radius: 999,
+                                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 9),
+                                  child: Text(
+                                    ctrl.toastMessage!,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(color: c.text, fontSize: 13, fontWeight: FontWeight.w600),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -212,160 +364,289 @@ class _DesktopShellState extends State<DesktopShell> {
     );
   }
 
+  static Widget _slideFadeTransition(Widget child, Animation<double> anim) {
+    final offsetAnim = Tween<Offset>(
+      begin: const Offset(0, 0.025),
+      end: Offset.zero,
+    ).animate(CurvedAnimation(parent: anim, curve: Curves.easeOutCubic));
+    return FadeTransition(
+      opacity: anim,
+      child: SlideTransition(position: offsetAnim, child: child),
+    );
+  }
+
+  static Widget _modalFadeScaleTransition(Widget child, Animation<double> anim) {
+    final scaleAnim = Tween<double>(begin: 0.965, end: 1.0)
+        .animate(CurvedAnimation(parent: anim, curve: Curves.easeOutCubic));
+    return FadeTransition(
+      opacity: anim,
+      child: ScaleTransition(scale: scaleAnim, child: child),
+    );
+  }
+
+  static const _cachedTabs = <NavTab>[
+    NavTab.home,
+    NavTab.discover,
+    NavTab.tvbox,
+    NavTab.comic,
+    NavTab.music,
+    NavTab.plugins,
+  ];
+
+  Widget _buildTabWidget(NavTab tab, AppController ctrl) => switch (tab) {
+        NavTab.home => HomeScreen(ctrl: ctrl),
+        NavTab.discover => DiscoverScreen(ctrl: ctrl),
+        NavTab.tvbox => TvBoxScreen(ctrl: ctrl),
+        NavTab.comic => ComicScreen(ctrl: ctrl),
+        NavTab.music => MusicScreen(ctrl: ctrl),
+        NavTab.plugins => PluginsScreen(ctrl: ctrl),
+        NavTab.player => const SizedBox.shrink(),
+      };
+
   Widget _buildActiveScreen(AppController ctrl) {
     if (!ctrl.initialized) {
       return const YMBootHomeSkeleton();
     }
-    return switch (ctrl.activeTab) {
-      NavTab.home => HomeScreen(ctrl: ctrl),
-      NavTab.discover => DiscoverScreen(ctrl: ctrl),
-      NavTab.player => PlayerScreen(ctrl: ctrl),
-      NavTab.tvbox => TvBoxScreen(ctrl: ctrl),
-      NavTab.comic => ComicScreen(ctrl: ctrl),
-      NavTab.music => MusicScreen(ctrl: ctrl),
-      NavTab.plugins => PluginsScreen(ctrl: ctrl),
-    };
+    final inPlayer = ctrl.activeTab == NavTab.player || ctrl.miniDramaWindowMode;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        // Keep-alive animated tab stack: preserves Music/Comic/Home state & loaded covers across switches!
+        for (final tab in _cachedTabs)
+          if (_visitedTabs.contains(tab))
+            Positioned.fill(
+              key: ValueKey('keepalive_${tab.name}'),
+              child: IgnorePointer(
+                ignoring: inPlayer || ctrl.activeTab != tab,
+                child: TickerMode(
+                  enabled: !inPlayer && ctrl.activeTab == tab,
+                  child: AnimatedOpacity(
+                    opacity: (!inPlayer && ctrl.activeTab == tab) ? 1.0 : 0.0,
+                    duration: const Duration(milliseconds: 190),
+                    curve: Curves.easeOutCubic,
+                    child: AnimatedSlide(
+                      offset: (!inPlayer && ctrl.activeTab == tab)
+                          ? Offset.zero
+                          : const Offset(0, 0.012),
+                      duration: const Duration(milliseconds: 210),
+                      curve: Curves.easeOutCubic,
+                      child: _buildTabWidget(tab, ctrl),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+
+        // Full-bleed Video Player layer with smooth fade-in transition
+        Positioned.fill(
+          child: IgnorePointer(
+            ignoring: !inPlayer,
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 220),
+              switchInCurve: Curves.easeOutCubic,
+              switchOutCurve: Curves.easeInCubic,
+              child: inPlayer
+                  ? PlayerScreen(key: const ValueKey('player_screen'), ctrl: ctrl)
+                  : const SizedBox.shrink(),
+            ),
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _buildTopTitlebar(IdjColors c, AppController ctrl, bool inPlayer) {
     final sources = ctrl.videoSources;
-    return DragToMoveArea(
-      child: Container(
-        padding: EdgeInsets.only(left: Platform.isMacOS ? 78 : 18, right: 18),
-        alignment: Alignment.center,
-        child: Row(
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(7),
-              child: Image.asset('assets/app_icon.png', width: 22, height: 22),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              'i短剧',
-              style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w800),
-            ),
-            const SizedBox(width: 18),
-            // Source channels on Home (dynamic from installed plugins; zero novel!)
-            if (ctrl.activeTab == NavTab.home &&
-                ctrl.inspectingDetail == null &&
-                ctrl.inspectingActor == null &&
-                sources.isNotEmpty)
-              Expanded(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: sources.map((s) {
-                      return Padding(
-                        padding: const EdgeInsets.only(right: 6),
-                        child: YMDoodleTab(
-                          label: s.$2,
-                          active: ctrl.activeSourceId == s.$1,
-                          onTap: () => ctrl.selectHomeSource(s.$1),
-                        ),
-                      );
-                    }).toList(),
-                  ),
-                ),
-              )
-            else
-              const Spacer(),
+    final allSources = ctrl.allVideoSources;
+    final hiddenCount = (allSources.length - sources.length).clamp(0, 999);
+    final showHomeSourceBar = ctrl.activeTab == NavTab.home &&
+        ctrl.inspectingDetail == null &&
+        ctrl.inspectingActor == null &&
+        allSources.isNotEmpty;
 
-            // Unified Right Controls (YMControlSurface — zero discordant glass pills!)
-            if (!inPlayer) ...[
-              if (ctrl.floatingVideoActive) ...[
-                YMControlSurface(
-                  radius: 999,
-                  height: 34,
-                  focused: true,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  tooltip: '独立悬浮窗播放中 — 点击无缝回到主窗口',
-                  onTap: ctrl.restoreFloatingVideoToMain,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.picture_in_picture_alt_rounded, size: 15, color: c.accent),
-                      const SizedBox(width: 6),
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 160),
-                        child: Text(
-                          '悬浮窗 · ${ctrl.activeDetail?.title ?? ctrl.activeLiveChannelTitle ?? "播放中"}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700),
+    return SizedBox(
+      height: 50,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          WindowDragSurface(ctrl: ctrl),
+          Container(
+            padding: EdgeInsets.only(left: Platform.isMacOS ? 78 : 16, right: Platform.isMacOS ? 18 : 10),
+            alignment: Alignment.center,
+            child: Row(
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(7),
+                child: Image.asset('assets/app_icon.png', width: 22, height: 22),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                'i短剧',
+                style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w800),
+              ),
+              const SizedBox(width: 14),
+              // Source channels on Home (direct mouse-wheel horizontal scroll + left/right arrows + Manage modal!)
+              if (showHomeSourceBar) ...[
+                Expanded(
+                  child: sources.isEmpty
+                      ? Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text(
+                            '已收起全部 $hiddenCount 个片源',
+                            style: TextStyle(color: c.tertiary, fontSize: 12.5),
+                          ),
+                        )
+                      : HorizontalWheelScrollView(
+                          height: 36,
+                          child: Row(
+                            children: sources.map((s) {
+                              return Padding(
+                                padding: const EdgeInsets.only(right: 6),
+                                child: YMDoodleTab(
+                                  label: s.$2,
+                                  active: ctrl.activeSourceId == s.$1,
+                                  onTap: () => ctrl.selectHomeSource(s.$1),
+                                ),
+                              );
+                            }).toList(),
+                          ),
                         ),
-                      ),
-                      const SizedBox(width: 6),
-                      Text('回主窗', style: TextStyle(color: c.secondary, fontSize: 11.5)),
-                    ],
-                  ),
                 ),
                 const SizedBox(width: 6),
                 YMControlSurface(
-                  circle: true,
-                  width: 32,
-                  height: 32,
-                  tooltip: '关闭独立悬浮窗',
-                  onTap: ctrl.closeFloatingVideo,
-                  child: Icon(Icons.close_rounded, size: 15, color: c.secondary),
-                ),
-                const SizedBox(width: 8),
-              ] else if (ctrl.hasActiveVideo) ...[
-                YMControlSurface(
                   radius: 999,
-                  height: 34,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  tooltip: '回到正在播放的画面',
-                  onTap: () => ctrl.setTab(NavTab.player),
+                  height: 30,
+                  focused: hiddenCount > 0,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  tooltip: '顶部片源管理：排序、置顶、收起隐藏（滚轮可直接横滑源栏）',
+                  onTap: () => ctrl.setSourceManageOpen(true),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(Icons.play_circle_outline_rounded, size: 15, color: c.accent),
-                      const SizedBox(width: 5),
-                      Text('继续播放', style: TextStyle(color: c.text, fontSize: 12.5, fontWeight: FontWeight.w600)),
+                      Icon(Icons.tune_rounded, size: 13.5, color: hiddenCount > 0 ? c.accent : c.secondary),
+                      const SizedBox(width: 4),
+                      Text(
+                        hiddenCount > 0 ? '管理 ($hiddenCount隐)' : '管理',
+                        style: TextStyle(
+                          color: hiddenCount > 0 ? c.accent : c.secondary,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 10),
+              ] else
+                const Spacer(),
+
+              // Unified Right Controls (YMControlSurface — zero discordant glass pills!)
+              if (!inPlayer) ...[
+                if (ctrl.floatingVideoActive) ...[
+                  YMControlSurface(
+                    radius: 999,
+                    height: 34,
+                    focused: true,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    tooltip: '独立悬浮窗播放中 — 点击无缝回到主窗口',
+                    onTap: ctrl.restoreFloatingVideoToMain,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.picture_in_picture_alt_rounded, size: 15, color: c.accent),
+                        const SizedBox(width: 6),
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 160),
+                          child: Text(
+                            '悬浮窗 · ${ctrl.activeDetail?.title ?? ctrl.activeLiveChannelTitle ?? "播放中"}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text('回主窗', style: TextStyle(color: c.secondary, fontSize: 11.5)),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  YMControlSurface(
+                    circle: true,
+                    width: 32,
+                    height: 32,
+                    tooltip: '关闭独立悬浮窗',
+                    onTap: ctrl.closeFloatingVideo,
+                    child: Icon(Icons.close_rounded, size: 15, color: c.secondary),
+                  ),
+                  const SizedBox(width: 8),
+                ] else if (ctrl.hasActiveVideo) ...[
+                  YMControlSurface(
+                    radius: 999,
+                    height: 34,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    tooltip: '回到正在播放的画面',
+                    onTap: () => ctrl.setTab(NavTab.player),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.play_circle_outline_rounded, size: 15, color: c.accent),
+                        const SizedBox(width: 5),
+                        Text('继续播放', style: TextStyle(color: c.text, fontSize: 12.5, fontWeight: FontWeight.w600)),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                YMControlSurface(
+                  radius: 999,
+                  height: 34,
+                  width: 196,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  onTap: () {
+                    ctrl.ensureHotSearchLoaded();
+                    ctrl.setCommandPalette(true);
+                  },
+                  child: Row(
+                    children: [
+                      YMTabIcon(glyph: YMTabGlyph.search, size: 14, colorOverride: c.secondary),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '搜索剧集、歌曲',
+                          style: TextStyle(color: c.tertiary, fontSize: 12.5),
+                        ),
+                      ),
+                      Text(
+                        Platform.isMacOS ? '⌘K' : 'Ctrl+K',
+                        style: IdjFonts.monoStyle(color: c.secondary, fontSize: 10.5),
+                      ),
                     ],
                   ),
                 ),
                 const SizedBox(width: 8),
+                YMControlSurface(
+                  circle: true,
+                  width: 34,
+                  height: 34,
+                  tooltip: ctrl.settings.darkMode ? '切到暖纸昼光' : '切到深黑曜石',
+                  onTap: ctrl.toggleTheme,
+                  child: Icon(
+                    ctrl.settings.darkMode ? Icons.wb_sunny_outlined : Icons.dark_mode_outlined,
+                    size: 16,
+                    color: c.text,
+                  ),
+                ),
               ],
-              YMControlSurface(
-                radius: 999,
-                height: 34,
-                width: 210,
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                onTap: () {
-                  ctrl.ensureHotSearchLoaded();
-                  ctrl.setCommandPalette(true);
-                },
-                child: Row(
-                  children: [
-                    YMTabIcon(glyph: YMTabGlyph.search, size: 14, colorOverride: c.secondary),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        '搜索剧集、歌曲',
-                        style: TextStyle(color: c.tertiary, fontSize: 12.5),
-                      ),
-                    ),
-                    Text('⌘K', style: TextStyle(color: c.secondary, fontSize: 11, fontFamily: 'Menlo')),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 8),
-              YMControlSurface(
-                circle: true,
-                width: 34,
-                height: 34,
-                tooltip: ctrl.settings.darkMode ? '切到暖纸昼光' : '切到深黑曜石',
-                onTap: ctrl.toggleTheme,
-                child: Icon(
-                  ctrl.settings.darkMode ? Icons.wb_sunny_outlined : Icons.dark_mode_outlined,
-                  size: 16,
-                  color: c.text,
-                ),
-              ),
+              if (!Platform.isMacOS) ...[
+                const SizedBox(width: 10),
+                Container(width: 1, height: 18, color: c.hairline),
+                const SizedBox(width: 6),
+                WindowCaptionButtons(ctrl: ctrl),
+              ],
             ],
-          ],
+          ),
         ),
+        ],
       ),
     );
   }
@@ -454,125 +735,248 @@ class _DesktopShellState extends State<DesktopShell> {
     );
   }
 
-  Widget _buildMiniMusicDock(IdjColors c, AppController ctrl) {
+  Widget _buildDraggableMiniMusicDock(IdjColors c, AppController ctrl, Size bounds) {
     final t = ctrl.currentTrack!;
+    final autoCompact = ctrl.activeTab == NavTab.comic;
+    final collapsed = _miniBarManualCollapsed || autoCompact;
+    final dockW = collapsed ? 54.0 : 374.0;
+    final dockH = collapsed ? 54.0 : 58.0;
+    final maxX = (bounds.width - dockW - 14).clamp(14.0, bounds.width);
+    final maxY = (bounds.height - dockH - 14).clamp(56.0, bounds.height);
+    final raw = _miniBarOffset ?? Offset(maxX - 8, maxY - 4);
+    final left = raw.dx.clamp(14.0, maxX);
+    final top = raw.dy.clamp(56.0, maxY);
+
     final frac = ctrl.musicDuration.inMilliseconds > 0
         ? (ctrl.musicPosition.inMilliseconds / ctrl.musicDuration.inMilliseconds).clamp(0.0, 1.0)
         : 0.0;
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      child: Tooltip(
-        message: '点击原地展开歌词与播放详情（不切换当前页面）',
-        child: GestureDetector(
-          onTap: () => ctrl.setMusicNowPlayingOpen(true),
-          child: YMDockSurface(
-            radius: 22,
-            padding: const EdgeInsets.fromLTRB(10, 7, 8, 5),
-            child: SizedBox(
-              width: 344,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Row(
-                    children: [
-                      ClipOval(
-                        child: t.cover.isNotEmpty
-                            ? Image.network(
-                                t.cover,
-                                width: 34,
-                                height: 34,
-                                fit: BoxFit.cover,
-                                errorBuilder: (_, _, _) => Container(
-                                  width: 34,
-                                  height: 34,
-                                  color: c.surface,
-                                  child: Icon(Icons.music_note_rounded, color: c.accent, size: 17),
-                                ),
-                              )
-                            : Container(
-                                width: 34,
-                                height: 34,
-                                color: c.surface,
-                                child: Icon(Icons.music_note_rounded, color: c.accent, size: 17),
-                              ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              t.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(color: c.text, fontSize: 13, fontWeight: FontWeight.w700),
+
+    return Positioned(
+      left: left,
+      top: top,
+      child: GestureDetector(
+        onPanUpdate: (details) {
+          setState(() {
+            final cur = _miniBarOffset ?? Offset(left, top);
+            _miniBarOffset = Offset(
+              (cur.dx + details.delta.dx).clamp(14.0, maxX),
+              (cur.dy + details.delta.dy).clamp(56.0, maxY),
+            );
+          });
+        },
+        child: AnimatedSwitcher(
+          duration: const Duration(milliseconds: 200),
+          switchInCurve: Curves.easeOutCubic,
+          child: collapsed
+              ? Tooltip(
+                  key: const ValueKey('mini_collapsed'),
+                  message: '${t.title} · 拖动移动位置 / 点击展开音乐条 / 双击打开全屏播放',
+                  child: MouseRegion(
+                    cursor: SystemMouseCursors.grab,
+                    child: GestureDetector(
+                      onTap: () {
+                        if (autoCompact) {
+                          ctrl.setMusicNowPlayingOpen(true);
+                        } else {
+                          setState(() => _miniBarManualCollapsed = false);
+                        }
+                      },
+                      onDoubleTap: () => ctrl.setMusicNowPlayingOpen(true),
+                      child: Container(
+                        width: 54,
+                        height: 54,
+                        padding: const EdgeInsets.all(3),
+                        decoration: BoxDecoration(
+                          color: c.dockBg,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: ctrl.musicPlaying ? c.accent : c.hairline,
+                            width: ctrl.musicPlaying ? 1.8 : 1.0,
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.36),
+                              blurRadius: 16,
+                              offset: const Offset(0, 6),
                             ),
-                            Text(
-                              t.artist,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(color: c.secondary, fontSize: 11),
+                          ],
+                        ),
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            ClipOval(
+                              child: t.cover.isNotEmpty
+                                  ? Image.network(
+                                      t.cover,
+                                      fit: BoxFit.cover,
+                                      gaplessPlayback: true,
+                                      errorBuilder: (_, _, _) => Container(
+                                        color: c.surface,
+                                        child: Icon(Icons.music_note_rounded, color: c.accent, size: 22),
+                                      ),
+                                    )
+                                  : Container(
+                                      color: c.surface,
+                                      child: Icon(Icons.music_note_rounded, color: c.accent, size: 22),
+                                    ),
+                            ),
+                            Align(
+                              alignment: Alignment.bottomRight,
+                              child: Container(
+                                width: 18,
+                                height: 18,
+                                decoration: BoxDecoration(
+                                  color: c.accent,
+                                  shape: BoxShape.circle,
+                                ),
+                                child: Icon(
+                                  ctrl.musicPlaying ? Icons.graphic_eq_rounded : Icons.play_arrow_rounded,
+                                  color: c.onAccent,
+                                  size: 12,
+                                ),
+                              ),
                             ),
                           ],
                         ),
                       ),
-                      YMCrayonWave(active: ctrl.musicPlaying, width: 20, height: 11),
-                      const SizedBox(width: 4),
-                      IconButton(
-                        visualDensity: VisualDensity.compact,
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                        iconSize: 18,
-                        tooltip: '上一首',
-                        onPressed: ctrl.playPrevMusic,
-                        icon: Icon(Icons.skip_previous_rounded, color: c.secondary),
-                      ),
-                      IconButton(
-                        visualDensity: VisualDensity.compact,
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
-                        iconSize: 21,
-                        tooltip: ctrl.musicPlaying ? '暂停' : '播放',
-                        onPressed: () => ctrl.musicPlayer.playOrPause(),
-                        icon: Icon(
-                          ctrl.musicPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                          color: c.accent,
-                        ),
-                      ),
-                      IconButton(
-                        visualDensity: VisualDensity.compact,
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                        iconSize: 18,
-                        tooltip: '下一首',
-                        onPressed: ctrl.playNextMusic,
-                        icon: Icon(Icons.skip_next_rounded, color: c.secondary),
-                      ),
-                    ],
+                    ),
                   ),
-                  const SizedBox(height: 5),
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(999),
-                    child: SizedBox(
-                      height: 2,
-                      child: Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          Container(color: c.hairline),
-                          FractionallySizedBox(
-                            alignment: Alignment.centerLeft,
-                            widthFactor: frac,
-                            child: Container(color: c.accent),
+                )
+              : MouseRegion(
+                  key: const ValueKey('mini_expanded'),
+                  cursor: SystemMouseCursors.click,
+                  child: Tooltip(
+                    message: '拖动可任意挪动位置 · 点击原地展开音乐播放页',
+                    child: GestureDetector(
+                      onTap: () => ctrl.setMusicNowPlayingOpen(true),
+                      child: YMDockSurface(
+                        radius: 22,
+                        padding: const EdgeInsets.fromLTRB(8, 7, 6, 5),
+                        child: SizedBox(
+                          width: 360,
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Row(
+                                children: [
+                                  MouseRegion(
+                                    cursor: SystemMouseCursors.grab,
+                                    child: Padding(
+                                      padding: const EdgeInsets.only(right: 4),
+                                      child: Icon(Icons.drag_indicator_rounded, size: 15, color: c.tertiary),
+                                    ),
+                                  ),
+                                  ClipOval(
+                                    child: t.cover.isNotEmpty
+                                        ? Image.network(
+                                            t.cover,
+                                            width: 34,
+                                            height: 34,
+                                            fit: BoxFit.cover,
+                                            gaplessPlayback: true,
+                                            errorBuilder: (_, _, _) => Container(
+                                              width: 34,
+                                              height: 34,
+                                              color: c.surface,
+                                              child: Icon(Icons.music_note_rounded, color: c.accent, size: 17),
+                                            ),
+                                          )
+                                        : Container(
+                                            width: 34,
+                                            height: 34,
+                                            color: c.surface,
+                                            child: Icon(Icons.music_note_rounded, color: c.accent, size: 17),
+                                          ),
+                                  ),
+                                  const SizedBox(width: 9),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          t.title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(color: c.text, fontSize: 13, fontWeight: FontWeight.w700),
+                                        ),
+                                        Text(
+                                          t.artist,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(color: c.secondary, fontSize: 11),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  YMCrayonWave(active: ctrl.musicPlaying, width: 18, height: 11),
+                                  const SizedBox(width: 2),
+                                  IconButton(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                                    iconSize: 17,
+                                    tooltip: '上一首',
+                                    onPressed: ctrl.playPrevMusic,
+                                    icon: Icon(Icons.skip_previous_rounded, color: c.secondary),
+                                  ),
+                                  IconButton(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                                    iconSize: 20,
+                                    tooltip: ctrl.musicPlaying ? '暂停' : '播放',
+                                    onPressed: () => ctrl.musicPlayer.playOrPause(),
+                                    icon: Icon(
+                                      ctrl.musicPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                                      color: c.accent,
+                                    ),
+                                  ),
+                                  IconButton(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                                    iconSize: 17,
+                                    tooltip: '下一首',
+                                    onPressed: ctrl.playNextMusic,
+                                    icon: Icon(Icons.skip_next_rounded, color: c.secondary),
+                                  ),
+                                  IconButton(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: EdgeInsets.zero,
+                                    constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+                                    iconSize: 15,
+                                    tooltip: '收起为悬浮唱片小球',
+                                    onPressed: () => setState(() => _miniBarManualCollapsed = true),
+                                    icon: Icon(Icons.unfold_less_rounded, color: c.tertiary),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 5),
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(999),
+                                child: SizedBox(
+                                  height: 2,
+                                  child: Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      Container(color: c.hairline),
+                                      FractionallySizedBox(
+                                        alignment: Alignment.centerLeft,
+                                        widthFactor: frac,
+                                        child: Container(color: c.accent),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
-                ],
-              ),
-            ),
-          ),
+                ),
         ),
       ),
     );
@@ -588,9 +992,9 @@ class _DesktopShellState extends State<DesktopShell> {
     }
     final searchablePlugins = ctrl.videoOnlyPlugins.where((p) => p.hasCap('search')).toList();
 
-    return Positioned.fill(
-      child: GestureDetector(
-        onTap: () => ctrl.setCommandPalette(false),
+    return GestureDetector(
+      key: const ValueKey('cmd_palette'),
+      onTap: () => ctrl.setCommandPalette(false),
         child: Container(
           color: Colors.black.withValues(alpha: 0.52),
           alignment: const Alignment(0, -0.28),
@@ -709,7 +1113,7 @@ class _DesktopShellState extends State<DesktopShell> {
                               subtitle: Text(item.displayMeta.isNotEmpty ? item.displayMeta : item.remarks,
                                   style: TextStyle(color: c.secondary, fontSize: 12)),
                               trailing: Text(item.pluginId.split('.').last,
-                                  style: TextStyle(color: c.tertiary, fontSize: 11, fontFamily: 'Menlo')),
+                                  style: IdjFonts.monoStyle(color: c.tertiary, fontSize: 11)),
                               onTap: () {
                                 ctrl.setCommandPalette(false);
                                 ctrl.openDetail(item);
@@ -809,8 +1213,7 @@ class _DesktopShellState extends State<DesktopShell> {
             ),
           ),
         ),
-      ),
-    );
+      );
   }
 }
 

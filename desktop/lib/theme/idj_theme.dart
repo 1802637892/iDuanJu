@@ -1,4 +1,58 @@
+import 'dart:io';
 import 'package:material_ui/material_ui.dart';
+
+/// Unified cross-platform typography (bundled Noto Sans SC + JetBrains Mono, with crisp OS fallbacks).
+/// Eliminates Windows legacy SimSun/Roboto fallback and missing macOS-only `Menlo`.
+class IdjFonts {
+  static const String bundledSans = 'IdjSans';
+  static const String bundledMono = 'IdjMono';
+
+  static String primarySans(String preset) {
+    if (preset == 'system') {
+      return Platform.isMacOS ? 'PingFang SC' : 'Microsoft YaHei UI';
+    }
+    return bundledSans;
+  }
+
+  static List<String> sansFallback(String preset) {
+    if (preset == 'system') {
+      return Platform.isMacOS
+          ? const ['PingFang SC', 'Hiragino Sans GB', 'SF Pro Text', bundledSans]
+          : const ['Microsoft YaHei UI', 'Segoe UI Variable', 'Segoe UI', bundledSans];
+    }
+    return Platform.isMacOS
+        ? const ['PingFang SC', 'SF Pro Text', 'Hiragino Sans GB']
+        : const ['Microsoft YaHei UI', 'Segoe UI', 'Microsoft YaHei'];
+  }
+
+  static const String mono = bundledMono;
+  static const List<String> monoFallback = [
+    'SF Mono',
+    'Menlo',
+    'Cascadia Mono',
+    'Consolas',
+    bundledSans,
+    'PingFang SC',
+    'Microsoft YaHei UI',
+  ];
+
+  static TextStyle monoStyle({
+    Color? color,
+    double? fontSize,
+    FontWeight? fontWeight,
+    double? height,
+    double? letterSpacing,
+  }) =>
+      TextStyle(
+        color: color,
+        fontSize: fontSize,
+        fontWeight: fontWeight,
+        height: height,
+        letterSpacing: letterSpacing,
+        fontFamily: mono,
+        fontFamilyFallback: monoFallback,
+      );
+}
 
 /// Pixel-matched to STV/Views/Theme.swift & android/.../Theme.kt.
 /// Deep Obsidian (#0A0A0C) / Warm Paper (#F6F5F1) + Acid Lime (#C8F542 / #4F6B00) + Heart Pink (#FF5FA8).

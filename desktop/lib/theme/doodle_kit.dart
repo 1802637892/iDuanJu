@@ -275,7 +275,7 @@ class _YMTextFieldState extends State<YMTextField> {
               style: TextStyle(
                 color: c.text,
                 fontSize: 13.5,
-                fontFamily: widget.mono ? 'Menlo' : null,
+                fontFamily: widget.mono ? IdjFonts.mono : null, fontFamilyFallback: widget.mono ? IdjFonts.monoFallback : null,
               ),
               decoration: InputDecoration(
                 isDense: true,
@@ -1008,7 +1008,7 @@ class YMTicketStub extends StatelessWidget {
                         style: TextStyle(
                           color: ticketInk.withValues(alpha: 0.48),
                           fontSize: 10.5,
-                          fontFamily: 'Menlo',
+                          fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback,
                         ),
                       ),
                     ],

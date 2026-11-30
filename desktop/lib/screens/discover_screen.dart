@@ -4,6 +4,7 @@ import '../core/models.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
 import '../theme/skeleton_kit.dart';
+import '../widgets/desktop_chrome.dart';
 import 'detail_actor_screens.dart';
 
 /// 找剧 Screen: full mobile parity (`CategoryView` + `ActorRankView`) in Obsidian Doodle.
@@ -140,30 +141,30 @@ class _RankBoardTab extends StatelessWidget {
                     const SizedBox(height: 10),
                   ],
                   if (subs.isNotEmpty)
-                    SizedBox(
+                    HorizontalWheelScrollView(
                       height: 36,
-                      child: ListView.separated(
-                        scrollDirection: Axis.horizontal,
-                        itemCount: subs.length,
-                        separatorBuilder: (_, _) => const SizedBox(width: 8),
-                        itemBuilder: (_, i) {
+                      child: Row(
+                        children: List.generate(subs.length, (i) {
                           final cat = subs[i];
                           final on = cat.id == (ctrl.discoverRankCatId ?? subs.first.id);
-                          return YMControlSurface(
-                            radius: 999,
-                            focused: on,
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                            onTap: () => ctrl.selectDiscoverRankCategory(cat.id),
-                            child: Text(
-                              _shortLabel(cat, groups.isNotEmpty),
-                              style: TextStyle(
-                                color: on ? c.accent : c.secondary,
-                                fontSize: 12.5,
-                                fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                          return Padding(
+                            padding: EdgeInsets.only(right: i < subs.length - 1 ? 8 : 0),
+                            child: YMControlSurface(
+                              radius: 999,
+                              focused: on,
+                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                              onTap: () => ctrl.selectDiscoverRankCategory(cat.id),
+                              child: Text(
+                                _shortLabel(cat, groups.isNotEmpty),
+                                style: TextStyle(
+                                  color: on ? c.accent : c.secondary,
+                                  fontSize: 12.5,
+                                  fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                                ),
                               ),
                             ),
                           );
-                        },
+                        }),
                       ),
                     ),
                   const SizedBox(height: 18),
@@ -279,7 +280,7 @@ class _RankListRow extends StatelessWidget {
                     color: c.secondary,
                     fontSize: 16,
                     fontWeight: FontWeight.w800,
-                    fontFamily: 'Menlo',
+                    fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback,
                   ),
                 ),
               ),
@@ -316,7 +317,7 @@ class _RankListRow extends StatelessWidget {
               if (item.playCount != null && item.playCount!.isNotEmpty)
                 Text(
                   item.playCount!,
-                  style: TextStyle(color: c.accentWarm, fontSize: 12, fontWeight: FontWeight.w700, fontFamily: 'Menlo'),
+                  style: TextStyle(color: c.accentWarm, fontSize: 12, fontWeight: FontWeight.w700, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback),
                 ),
             ],
           ),
@@ -699,7 +700,7 @@ class _PodiumCard extends StatelessWidget {
                   Icon(place == 1 ? Icons.workspace_premium_rounded : Icons.military_tech_rounded,
                       color: _tint, size: place == 1 ? 20 : 16),
                   const SizedBox(width: 4),
-                  Text('NO.$place', style: TextStyle(color: _tint, fontSize: 12, fontWeight: FontWeight.w800, fontFamily: 'Menlo')),
+                  Text('NO.$place', style: TextStyle(color: _tint, fontSize: 12, fontWeight: FontWeight.w800, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback)),
                 ],
               ),
               const SizedBox(height: 10),
@@ -721,7 +722,7 @@ class _PodiumCard extends StatelessWidget {
               Text(actor.name, maxLines: 1, overflow: TextOverflow.ellipsis,
                   style: TextStyle(color: c.text, fontSize: 15.5, fontWeight: FontWeight.w800)),
               const SizedBox(height: 4),
-              Text(actor.score, maxLines: 1, style: TextStyle(color: _tint, fontSize: 12.5, fontWeight: FontWeight.w700, fontFamily: 'Menlo')),
+              Text(actor.score, maxLines: 1, style: TextStyle(color: _tint, fontSize: 12.5, fontWeight: FontWeight.w700, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback)),
               if (actor.subTitles.isNotEmpty) ...[
                 const SizedBox(height: 4),
                 Text(
@@ -761,7 +762,7 @@ class _ActorRankRowTile extends StatelessWidget {
               SizedBox(
                 width: 32,
                 child: Text('$rank', textAlign: TextAlign.center,
-                    style: TextStyle(color: c.secondary, fontSize: 15, fontWeight: FontWeight.w800, fontFamily: 'Menlo')),
+                    style: TextStyle(color: c.secondary, fontSize: 15, fontWeight: FontWeight.w800, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback)),
               ),
               const SizedBox(width: 8),
               ClipOval(
@@ -804,7 +805,7 @@ class _ActorRankRowTile extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              Text(actor.score, style: TextStyle(color: c.accentWarm, fontSize: 13, fontWeight: FontWeight.w700, fontFamily: 'Menlo')),
+              Text(actor.score, style: TextStyle(color: c.accentWarm, fontSize: 13, fontWeight: FontWeight.w700, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback)),
             ],
           ),
         ),

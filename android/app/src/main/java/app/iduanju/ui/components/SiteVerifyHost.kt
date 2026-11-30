@@ -1,10 +1,14 @@
 package app.iduanju.ui.components
 
 import android.annotation.SuppressLint
+import android.content.Intent
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
@@ -40,6 +44,7 @@ object SiteVerifyHost {
     data class Pending(
         val title: String,
         val url: String,
+        val extraCookieUrls: List<String> = emptyList(),
         val finish: (cookies: String?, ua: String?) -> Unit,
     )
 
@@ -56,6 +61,7 @@ object SiteVerifyHost {
     fun requestUserVerificationBlocking(
         title: String,
         url: String,
+        extraCookieUrls: List<String> = emptyList(),
         onSynced: (cookies: String, ua: String) -> Unit,
     ): Boolean {
         if (Looper.myLooper() == Looper.getMainLooper()) return false
@@ -74,9 +80,9 @@ object SiteVerifyHost {
                 }
             }
             mainHandler.post {
-                pending = Pending(title = title, url = url, finish = finishFn)
+                pending = Pending(title = title, url = url, extraCookieUrls = extraCookieUrls, finish = finishFn)
             }
-            latch.await(120, TimeUnit.SECONDS)
+            latch.await(180, TimeUnit.SECONDS)
             if (completed.compareAndSet(false, true)) {
                 mainHandler.post { pending = null }
             }
@@ -113,6 +119,9 @@ fun SiteVerifyHostOverlay() {
         collect(req.url)
         val currentUrl = runCatching { webView?.url }.getOrNull()
         if (!currentUrl.isNullOrBlank() && currentUrl != req.url) collect(currentUrl)
+        for (extra in req.extraCookieUrls) {
+            collect(extra)
+        }
         val cookies = merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
         val ua = runCatching { webView?.settings?.userAgentString }.getOrNull().orEmpty()
         req.finish(cookies, ua)
@@ -134,8 +143,9 @@ fun SiteVerifyHostOverlay() {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 GlassTextButton("取消", color = c.secondary, fontSize = 16.sp) { req.finish(null, null) }
+                val isLoginFlow = req.title.contains("登录")
                 Text(
-                    "${req.title} · 站点验证",
+                    if (isLoginFlow) req.title else "${req.title} · 站点验证",
                     color = c.text,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -152,10 +162,16 @@ fun SiteVerifyHostOverlay() {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                val isLoginFlow = req.title.contains("登录")
                 Icon(Icons.Outlined.Shield, null, Modifier.size(18.dp), tint = c.accentWarm)
                 Text(
-                    if (pageTitle.isNotEmpty()) "请在下方完成人机验证后点击右上角「完成」 · $pageTitle"
-                    else "请在下方页面完成人机验证，验证通过后点击右上角「完成」返回",
+                    if (isLoginFlow) {
+                        if (pageTitle.isNotEmpty()) "请在下方完成账号登录后，点击右上角「完成」同步会话 · $pageTitle"
+                        else "请在下方页面完成账号登录，登录成功后点击右上角「完成」返回"
+                    } else {
+                        if (pageTitle.isNotEmpty()) "请在下方完成人机验证后点击右上角「完成」 · $pageTitle"
+                        else "请在下方页面完成人机验证，验证通过后点击右上角「完成」返回"
+                    },
                     color = c.secondary,
                     fontSize = 13.sp,
                     lineHeight = 18.sp,
@@ -173,12 +189,47 @@ fun SiteVerifyHostOverlay() {
                         settings.domStorageEnabled = true
                         settings.useWideViewPort = true
                         settings.loadWithOverviewMode = true
+                        settings.setSupportMultipleWindows(true)
+                        settings.javaScriptCanOpenWindowsAutomatically = true
                         webChromeClient = object : WebChromeClient() {
                             override fun onReceivedTitle(view: WebView?, title: String?) {
                                 if (!title.isNullOrBlank()) pageTitle = title
                             }
+                            override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean {
+                                val target = view?.hitTestResult?.extra
+                                if (!target.isNullOrBlank() && (target.startsWith("http://") || target.startsWith("https://"))) {
+                                    view.loadUrl(target)
+                                    return false
+                                }
+                                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                                val temp = WebView(ctx).apply {
+                                    webViewClient = object : WebViewClient() {
+                                        override fun shouldOverrideUrlLoading(v: WebView?, r: WebResourceRequest?): Boolean {
+                                            val next = r?.url?.toString()
+                                            if (!next.isNullOrBlank() && (next.startsWith("http://") || next.startsWith("https://"))) {
+                                                view?.loadUrl(next)
+                                            }
+                                            v?.destroy()
+                                            return true
+                                        }
+                                    }
+                                }
+                                transport.webView = temp
+                                resultMsg.sendToTarget()
+                                return true
+                            }
                         }
                         webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                val uri = request?.url ?: return false
+                                val scheme = uri.scheme?.lowercase().orEmpty()
+                                if (scheme == "http" || scheme == "https" || scheme == "about") return false
+                                // Launch QQ / WeChat / official app deep-links cleanly instead of ERR_UNKNOWN_URL_SCHEME
+                                runCatching {
+                                    ctx.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                }
+                                return true
+                            }
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 runCatching { CookieManager.getInstance().flush() }
                             }

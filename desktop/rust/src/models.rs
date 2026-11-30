@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub const APP_VERSION: &str = "1.0.3";
+pub const APP_VERSION: &str = "1.0.4";
 pub const PLUGIN_COMPAT_VERSION: &str = "1.6.50";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -369,7 +369,7 @@ pub struct MediaDetail {
     pub chapters: Vec<ComicChapter>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginAccountProfile {
     #[serde(default)]
@@ -379,6 +379,18 @@ pub struct PluginAccountProfile {
     pub avatar_url: String,
     #[serde(default)]
     pub subtitle: String,
+    #[serde(default)]
+    pub vip_label: String,
+    #[serde(default)]
+    pub level: Option<i32>,
+    #[serde(default)]
+    pub playlist_count: Option<usize>,
+    #[serde(default)]
+    pub cookie_count: usize,
+    #[serde(default)]
+    pub last_synced_at_ms: Option<i64>,
+    #[serde(default)]
+    pub last_sync_note: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -586,6 +598,10 @@ pub struct MusicResolveResult {
     pub entitlement: String,
     #[serde(default)]
     pub actual_source: String,
+    #[serde(default)]
+    pub cover: Option<String>,
+    #[serde(default)]
+    pub album: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -707,6 +723,28 @@ pub struct AppSettings {
     pub danmaku_opacity: f64,
     #[serde(default = "default_dm_area")]
     pub danmaku_top_ratio: f64,
+    #[serde(default = "default_dm_font_size")]
+    pub danmaku_font_size: f64,
+    #[serde(default = "default_playback_speed")]
+    pub default_playback_speed: f64,
+    #[serde(default = "default_true")]
+    pub auto_next_episode: bool,
+    #[serde(default = "default_prebuffer_episodes")]
+    pub prebuffer_episodes: u32,
+    #[serde(default = "default_font_preset")]
+    pub font_preset: String, // "bundled" | "system"
+    #[serde(default = "default_music_eq")]
+    pub music_eq_preset: String, // "flat" | "bass" | "pop" | "rock" | "jazz" | "surround" | "vocal"
+    #[serde(default = "default_music_play_mode")]
+    pub music_play_mode: String, // "loop" | "single" | "shuffle"
+    #[serde(default)]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default)]
+    pub home_source_order: Vec<String>,
+    #[serde(default)]
+    pub hidden_home_sources: Vec<String>,
     #[serde(default = "default_audio_resume")]
     pub music_resume_policy: String, // "smart" | "always" | "manual"
     #[serde(default)]
@@ -720,10 +758,28 @@ fn default_cas() -> String {
     "standard".to_string()
 }
 fn default_dm_opacity() -> f64 {
-    0.82
+    0.86
 }
 fn default_dm_area() -> f64 {
-    0.18
+    0.24
+}
+fn default_dm_font_size() -> f64 {
+    20.0
+}
+fn default_playback_speed() -> f64 {
+    1.0
+}
+fn default_prebuffer_episodes() -> u32 {
+    2
+}
+fn default_font_preset() -> String {
+    "bundled".to_string()
+}
+fn default_music_eq() -> String {
+    "flat".to_string()
+}
+fn default_music_play_mode() -> String {
+    "loop".to_string()
 }
 fn default_audio_resume() -> String {
     "smart".to_string()
@@ -742,6 +798,17 @@ impl Default for AppSettings {
             danmaku_enabled: true,
             danmaku_opacity: default_dm_opacity(),
             danmaku_top_ratio: default_dm_area(),
+            danmaku_font_size: default_dm_font_size(),
+            default_playback_speed: default_playback_speed(),
+            auto_next_episode: true,
+            prebuffer_episodes: default_prebuffer_episodes(),
+            font_preset: default_font_preset(),
+            music_eq_preset: default_music_eq(),
+            music_play_mode: default_music_play_mode(),
+            close_to_tray: false,
+            onboarding_completed: false,
+            home_source_order: Vec::new(),
+            hidden_home_sources: Vec::new(),
             music_resume_policy: default_audio_resume(),
             webdav: None,
         }

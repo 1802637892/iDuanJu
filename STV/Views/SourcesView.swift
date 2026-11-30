@@ -6,12 +6,23 @@ struct SourcesView: View {
     @ObservedObject private var gate = SourceGate.shared
     @ObservedObject private var pluginStore = PluginStore.shared
     @ObservedObject private var cmsStore = CMSStore.shared
+    @ObservedObject private var danmaku = DanmakuSettings.shared
     @State private var message: String?
     @State private var showHomeOrder = false
     @State private var bufferMB = BufferSettings.megabytes
     @State private var cacheBytes: Int64 = 0
     @State private var adStrip = HLSAdFilter.enabled
     @State private var engineKind = PlayerEngineSettings.preferred
+    @State private var defaultRate: Double = {
+        let saved = UserDefaults.standard.double(forKey: "stv.player.rate")
+        let options: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
+        guard saved > 0 else { return 1.0 }
+        return options.min(by: { abs($0 - saved) < abs($1 - saved) }) ?? 1.0
+    }()
+    @State private var autoNext: Bool = UserDefaults.standard.object(forKey: "stv.player.autoNext") as? Bool ?? true
+    @State private var autoNextDrama: Bool = UserDefaults.standard.object(forKey: "stv.player.autoNextDrama") as? Bool ?? true
+
+    private static let rateOptions: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
     private var homeOrderSummary: String {
         let labels = HomeSource.all.prefix(4).map(\.label)
@@ -65,6 +76,7 @@ struct SourcesView: View {
                                     subtitle: "控制你自行安装的成人漫画插件；插件结果一律过滤未成年人相关标签")
                     }
                     playback
+                    danmakuPreferences
                     privacy
                 }
             }
@@ -80,6 +92,29 @@ struct SourcesView: View {
 
     private var playback: some View {
         DSSection("播放设置", separatorInset: 58) {
+            VStack(alignment: .leading, spacing: 12) {
+                DSRowLabel(title: "默认播放倍速", icon: "speedometer", subtitle: "打开任意剧集时默认生效，支持播放器内随时微调")
+                SegmentedTabs(
+                    items: Self.rateOptions,
+                    selection: $defaultRate,
+                    label: { String(format: $0.truncatingRemainder(dividingBy: 1) == 0 ? "%.1f×" : "%.2f×", $0) },
+                    idPrefix: "settings.rate"
+                )
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("settings.rate")
+                .compatOnChange(of: defaultRate) { v in
+                    UserDefaults.standard.set(v, forKey: "stv.player.rate")
+                }
+            }
+            .dsRow(vertical: 14)
+            DSToggleRow("自动连播下一集", isOn: Binding(get: { autoNext }, set: {
+                autoNext = $0
+                UserDefaults.standard.set($0, forKey: "stv.player.autoNext")
+            }), icon: "play.square.stack", subtitle: "当前集播完自动切至下一集")
+            DSToggleRow("播完连刷推荐", isOn: Binding(get: { autoNextDrama }, set: {
+                autoNextDrama = $0
+                UserDefaults.standard.set($0, forKey: "stv.player.autoNextDrama")
+            }), icon: "sparkles.tv", subtitle: "追完最后一集后自动衔接下一部推荐短剧")
             VStack(alignment: .leading, spacing: 12) {
                 DSRowLabel(title: "长视频预缓冲", icon: "arrow.down.circle", subtitle: "播放时从当前位置向后预先下载到本机，弱网下拖动/连续观看更流畅；短剧仍按预加载后续 3–4 集")
                 SegmentedTabs(items: BufferSettings.options, selection: $bufferMB, label: { BufferSettings.label($0) }, idPrefix: "settings.prebuffer")
@@ -106,6 +141,45 @@ struct SourcesView: View {
                     message = "已清空预缓冲缓存"
                 }
             }
+        }
+    }
+
+    private var danmakuPreferences: some View {
+        DSSection("全局弹幕偏好", separatorInset: 58) {
+            DSToggleRow("默认开启弹幕", isOn: $danmaku.enabled, icon: "text.bubble", subtitle: "进入播放器时默认展示顶部弹幕流")
+            VStack(alignment: .leading, spacing: 12) {
+                DSRowLabel(title: "弹幕显示区域", icon: "rectangle.topthird.inset.filled", subtitle: "限制弹幕仅在画面顶部指定占比内滚动，避免遮挡主角")
+                SegmentedTabs(
+                    items: Array(DanmakuSettings.Area.allCases),
+                    selection: $danmaku.area,
+                    label: { $0.label },
+                    idPrefix: "settings.dm.area"
+                )
+            }
+            .dsRow(vertical: 14)
+            VStack(alignment: .leading, spacing: 12) {
+                DSRowLabel(title: "弹幕滚动速度", icon: "hare", subtitle: "调整弹幕横穿画面的默认流速")
+                SegmentedTabs(
+                    items: Array(DanmakuSettings.Speed.allCases),
+                    selection: $danmaku.speed,
+                    label: { $0.label },
+                    idPrefix: "settings.dm.speed"
+                )
+            }
+            .dsRow(vertical: 14)
+            VStack(alignment: .leading, spacing: 8) {
+                DSRowLabel(title: "弹幕不透明度", icon: "circle.lefthalf.filled", value: "\(Int((danmaku.opacity * 100).rounded()))%")
+                Slider(value: $danmaku.opacity, in: 0.20...1.0, step: 0.05)
+                    .tint(STVTheme.accent)
+            }
+            .dsRow(vertical: 12)
+            VStack(alignment: .leading, spacing: 8) {
+                DSRowLabel(title: "弹幕字号缩放", icon: "textformat.size", value: "\(Int(danmaku.fontPoints.rounded())) pt")
+                Slider(value: $danmaku.fontScale, in: 0.65...1.40, step: 0.05)
+                    .tint(STVTheme.accent)
+            }
+            .dsRow(vertical: 12)
+            DSToggleRow("智能防挡字幕", isOn: $danmaku.avoidSubtitle, icon: "captions.bubble", subtitle: "自动避开底部字幕显示区")
         }
     }
 
@@ -137,7 +211,7 @@ struct SourcesView: View {
         @State private var draggingRow = false
 
         var body: some View {
-            DSSheet("首页来源排序", subtitle: "点 ↑↓ 调序，或按住右侧 ≡ 拖动", onClose: { dismiss() }) {
+            DSSheet("首页来源排序", subtitle: "按住右侧 ≡ 直接上下拖动排序", onClose: { dismiss() }) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         HomeSourceOrderRows(

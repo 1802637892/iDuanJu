@@ -4,7 +4,10 @@ import '../core/models.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
 import '../theme/skeleton_kit.dart';
+import '../widgets/add_music_source_dialog.dart';
+import '../widgets/desktop_chrome.dart';
 import 'detail_actor_screens.dart';
+import 'music_now_playing_overlay.dart';
 
 /// Complete 5-Tab Yimeng Serverless Desktop Music Hub (发现 / 排行 / 典藏 / 正在播放 / 音源).
 class MusicScreen extends StatefulWidget {
@@ -15,22 +18,16 @@ class MusicScreen extends StatefulWidget {
   State<MusicScreen> createState() => _MusicScreenState();
 }
 
-class _MusicScreenState extends State<MusicScreen> with SingleTickerProviderStateMixin {
-  late AnimationController _vinylCtrl;
+class _MusicScreenState extends State<MusicScreen> {
   final _searchCtrl = TextEditingController();
-  final _importCtrl = TextEditingController();
-  final _nasNameCtrl = TextEditingController(text: '我的 Navidrome');
-  final _nasUrlCtrl = TextEditingController();
-  final _nasUserCtrl = TextEditingController();
-  final _nasPassCtrl = TextEditingController();
 
   int get _subTab => widget.ctrl.musicSubTab;
   set _subTab(int idx) => widget.ctrl.setMusicSubTab(idx);
   String _chartPlatformFilter = 'all';
   bool _showingSearch = false;
-  bool _showNasForm = false;
+  int _lastSearchTrigger = 0;
 
-  // Inline tracklist drawer/view for opened Chart / Playlist / Daily / FM
+  // Inline tracklist drawer/view for opened Chart / Playlist / Daily / FM / NAS
   String? _openedCollectionTitle;
   String? _openedCollectionSubtitle;
   String? _openedCollectionCover;
@@ -40,33 +37,23 @@ class _MusicScreenState extends State<MusicScreen> with SingleTickerProviderStat
   @override
   void initState() {
     super.initState();
-    _vinylCtrl = AnimationController(vsync: this, duration: const Duration(seconds: 18));
-    if (widget.ctrl.musicPlaying) _vinylCtrl.repeat();
+    _lastSearchTrigger = widget.ctrl.musicSearchTrigger;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       widget.ctrl.ensureMusicHubLoaded();
     });
   }
 
   @override
-  void didUpdateWidget(covariant MusicScreen oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.ctrl.musicPlaying && !_vinylCtrl.isAnimating) {
-      _vinylCtrl.repeat();
-    } else if (!widget.ctrl.musicPlaying && _vinylCtrl.isAnimating) {
-      _vinylCtrl.stop();
-    }
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
   }
 
-  @override
-  void dispose() {
-    _vinylCtrl.dispose();
-    _searchCtrl.dispose();
-    _importCtrl.dispose();
-    _nasNameCtrl.dispose();
-    _nasUrlCtrl.dispose();
-    _nasUserCtrl.dispose();
-    _nasPassCtrl.dispose();
-    super.dispose();
+  void _openAddSourceModal({int initialTab = 0}) {
+    showDialog<bool>(
+      context: context,
+      builder: (_) => AddMusicSourceDialog(ctrl: widget.ctrl, initialTab: initialTab),
+    );
   }
 
   Future<void> _openPlaylist(MusicPlaylist pl) async {
@@ -111,10 +98,11 @@ class _MusicScreenState extends State<MusicScreen> with SingleTickerProviderStat
   Widget build(BuildContext context) {
     final c = context.idj;
     final ctrl = widget.ctrl;
-    if (ctrl.musicPlaying && !_vinylCtrl.isAnimating) {
-      _vinylCtrl.repeat();
-    } else if (!ctrl.musicPlaying && _vinylCtrl.isAnimating) {
-      _vinylCtrl.stop();
+    if (ctrl.musicSearchTrigger != _lastSearchTrigger) {
+      _lastSearchTrigger = ctrl.musicSearchTrigger;
+      _searchCtrl.text = ctrl.musicSearchQuery;
+      _showingSearch = true;
+      _openedCollectionTitle = null;
     }
     final sources = ctrl.unifiedMusicSources;
 
@@ -196,17 +184,24 @@ class _MusicScreenState extends State<MusicScreen> with SingleTickerProviderStat
           ),
           const SizedBox(height: 18),
           Expanded(
-            child: _openedCollectionTitle != null
-                ? _buildCollectionView(c, ctrl)
-                : _showingSearch
-                    ? _buildSearchCatalog(c, ctrl)
-                    : switch (_subTab) {
-                        0 => _buildDiscoverTab(c, ctrl, sources),
-                        1 => _buildChartsTab(c, ctrl),
-                        2 => _buildCollectionTab(c, ctrl),
-                        3 => _buildVinylStage(c, ctrl),
-                        _ => _buildMusicSources(c, ctrl, sources),
-                      },
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 220),
+              switchInCurve: Curves.easeOutCubic,
+              child: KeyedSubtree(
+                key: ValueKey('ms_${_openedCollectionTitle ?? ""}_${_showingSearch}_$_subTab'),
+                child: _openedCollectionTitle != null
+                    ? _buildCollectionView(c, ctrl)
+                    : _showingSearch
+                        ? _buildSearchCatalog(c, ctrl)
+                        : switch (_subTab) {
+                            0 => _buildDiscoverTab(c, ctrl, sources),
+                            1 => _buildChartsTab(c, ctrl),
+                            2 => _buildCollectionTab(c, ctrl),
+                            3 => MusicNowPlayingBody(ctrl: ctrl, isOverlay: false),
+                            _ => _buildMusicSources(c, ctrl, sources),
+                          },
+              ),
+            ),
           ),
         ],
       ),
@@ -323,12 +318,13 @@ class _MusicScreenState extends State<MusicScreen> with SingleTickerProviderStat
                 child: YMDoodleSectionHeader(
                   title: '推荐歌单',
                   note: '${ctrl.musicPlaylists.length} 个精选歌单',
-                  trailing: YMControlSurface(
-                    radius: 999,
+                  trailing: YMAsyncButton(
+                    label: '刷新',
+                    loadingLabel: '刷新中…',
+                    icon: Icons.refresh_rounded,
                     height: 30,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    onTap: () => ctrl.ensureMusicHubLoaded(force: true),
-                    child: Center(child: Text('刷新', style: TextStyle(color: c.secondary, fontSize: 12))),
+                    loading: ctrl.loadingMusicHub,
+                    onPressed: () => ctrl.ensureMusicHubLoaded(force: true),
                   ),
                 ),
               ),
@@ -439,7 +435,9 @@ class _MusicScreenState extends State<MusicScreen> with SingleTickerProviderStat
   // ==================== 2. 典藏 (Favorites + Cloud Playlists) ====================
 
   Widget _buildCollectionTab(IdjColors c, AppController ctrl) {
-    final netease = ctrl.unifiedMusicSources.where((s) => s.supportsQrLogin).firstOrNull;
+    final loginSources = ctrl.unifiedMusicSources.where((s) => s.enabled && s.allowsLogin).toList();
+    final unloggedSources = loginSources.where((s) => s.profile == null).toList();
+    final loggedSources = loginSources.where((s) => s.profile != null).toList();
     return ListView(
       padding: const EdgeInsets.only(bottom: 92),
       children: [
@@ -473,30 +471,66 @@ class _MusicScreenState extends State<MusicScreen> with SingleTickerProviderStat
                 onTap: () {
                   ctrl.playMusicTrack(t, queue: ctrl.musicFavorites);
                 },
+                onPlayNext: () => ctrl.playTrackNextInQueue(t),
                 onToggleFav: () => ctrl.toggleMusicFavorite(t),
               )),
         const SizedBox(height: 26),
         YMDoodleSectionHeader(
           title: '云端歌单',
-          note: ctrl.musicCloudPlaylists.isNotEmpty ? '${ctrl.musicCloudPlaylists.length} 个' : '登录后同步',
-          trailing: (netease != null && netease.profile == null)
-              ? YMControlSurface(
-                  radius: 999,
-                  focused: true,
+          note: ctrl.musicCloudPlaylists.isNotEmpty
+              ? '${ctrl.musicCloudPlaylists.length} 个（已连接 ${loggedSources.length} 个账号）'
+              : '登录后同步',
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (loggedSources.isNotEmpty) ...[
+                YMAsyncButton(
+                  label: '同步云歌单',
+                  loadingLabel: '同步中…',
+                  icon: Icons.sync_rounded,
                   height: 30,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  onTap: () => showDialog(
-                    context: context,
-                    builder: (_) => QrLoginDialog(ctrl: ctrl, pluginId: netease.id, pluginName: netease.name),
-                  ),
-                  child: Center(child: Text('扫码登录${netease.name}', style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700))),
-                )
-              : null,
+                  onPressed: () async {
+                    for (final s in loggedSources) {
+                      await ctrl.syncAccount(s.id);
+                    }
+                  },
+                ),
+                const SizedBox(width: 8),
+              ],
+              ...unloggedSources.take(3).map((s) => Padding(
+                    padding: const EdgeInsets.only(left: 6),
+                    child: YMControlSurface(
+                      radius: 999,
+                      focused: true,
+                      height: 30,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      onTap: () => showDialog(
+                        context: context,
+                        builder: (_) => QrLoginDialog(
+                          ctrl: ctrl,
+                          pluginId: s.id,
+                          pluginName: s.name,
+                          supportsQr: s.supportsQrLogin,
+                          loginUrl: s.loginUrl,
+                        ),
+                      ),
+                      child: Center(
+                        child: Text(
+                          '登录 ${s.name}',
+                          style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ),
+                  )),
+            ],
+          ),
         ),
         const SizedBox(height: 12),
         if (ctrl.musicCloudPlaylists.isEmpty)
-          Text('在「音源」登录网易云音乐账号后，你的云端红心歌单与日推将自动同步到此处。',
-              style: TextStyle(color: c.secondary, fontSize: 13))
+          Text(
+            '在「音源」登录任意支持账号同步的音乐源（扫码或浏览器 Cookie 均可）后，你的云端红心歌单与日推将自动同步到此处。',
+            style: TextStyle(color: c.secondary, fontSize: 13),
+          )
         else
           GridView.builder(
             shrinkWrap: true,
@@ -517,457 +551,532 @@ class _MusicScreenState extends State<MusicScreen> with SingleTickerProviderStat
     );
   }
 
-  // ==================== 3. 正在播放 (33⅓ rpm Vinyl Stage) ====================
+  // ==================== 4. 音源管理 (Modal Add + Rich Accounts + Multi-NAS) ====================
 
-  Widget _buildVinylStage(IdjColors c, AppController ctrl) {
-    final track = ctrl.currentTrack;
-    final lines = _parseLrc(ctrl.currentLyricsLrc);
-    final transMap = _parseLrcMap(ctrl.currentLyricsTrans);
-    final posSec = ctrl.musicPosition.inMilliseconds / 1000.0;
-    int activeIdx = 0;
-    for (int i = 0; i < lines.length; i++) {
-      if (posSec >= lines[i].$1) activeIdx = i;
-    }
+  String _formatSyncTime(int? ms) {
+    if (ms == null || ms <= 0) return '';
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms);
+    final diff = DateTime.now().difference(dt);
+    if (diff.inMinutes < 1) return '刚刚同步';
+    if (diff.inMinutes < 60) return '${diff.inMinutes} 分钟前同步';
+    if (diff.inHours < 24) return '${diff.inHours} 小时前同步';
+    return '${dt.month}/${dt.day} ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+  }
 
-    return Row(
+  Widget _buildMusicSources(IdjColors c, AppController ctrl, List<UnifiedMusicSource> sources) {
+    final pluginSources = sources.where((s) => s.protocol != 'nas').toList();
+    final nasSources = sources.where((s) => s.protocol == 'nas').toList();
+
+    return ListView(
+      padding: const EdgeInsets.only(bottom: 92),
       children: [
-        SizedBox(
-          width: 400,
-          child: Column(
+        // Top Action Banner with Modal Launchers
+        YMDockSurface(
+          radius: 18,
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+          child: Row(
             children: [
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(color: c.accentSoft, borderRadius: BorderRadius.circular(12)),
+                child: Icon(Icons.library_music_rounded, color: c.accent, size: 22),
+              ),
+              const SizedBox(width: 14),
               Expanded(
-                child: YMDockSurface(
-                  radius: 22,
-                  padding: const EdgeInsets.all(22),
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      SizedBox(
-                        width: 244,
-                        height: 244,
-                        child: Stack(
-                          alignment: Alignment.center,
-                          children: [
-                            RotationTransition(
-                              turns: _vinylCtrl,
-                              child: _VinylDisc(coverUrl: track?.cover ?? ''),
-                            ),
-                            Positioned(
-                              top: 4,
-                              right: 10,
-                              child: CustomPaint(
-                                size: const Size(60, 142),
-                                painter: _TonearmPainter(playing: ctrl.musicPlaying, color: c.text),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(height: 18),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Flexible(
-                            child: Text(
-                              track?.title ?? '前往「发现」或「排行」挑一首歌开始聆听',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(color: c.text, fontSize: 18, fontWeight: FontWeight.w800),
-                            ),
-                          ),
-                          if (track != null) ...[
-                            const SizedBox(width: 8),
-                            IconButton(
-                              visualDensity: VisualDensity.compact,
-                              onPressed: () => ctrl.toggleMusicFavorite(track),
-                              icon: Icon(
-                                ctrl.isMusicFavorited(track) ? Icons.favorite_rounded : Icons.favorite_border_rounded,
-                                color: ctrl.isMusicFavorited(track) ? c.favorite : c.secondary,
-                                size: 20,
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                      const SizedBox(height: 3),
-                      Text(
-                        track != null
-                            ? '${track.artist}${track.album.isNotEmpty ? " · ${track.album}" : ""}'
-                            : '已集成 5 平台聚合、自动跨源换源与本地唱机',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(color: c.secondary, fontSize: 13),
-                      ),
-                      if (ctrl.currentAudioQuality.isNotEmpty) ...[
-                        const SizedBox(height: 6),
-                        Text(
-                          ctrl.currentAudioQuality,
-                          style: TextStyle(color: c.accent, fontSize: 11.5, fontWeight: FontWeight.w700, fontFamily: 'Menlo'),
-                        ),
-                      ],
-                      const SizedBox(height: 12),
-                      SliderTheme(
-                        data: SliderThemeData(
-                          trackHeight: 3,
-                          activeTrackColor: c.accent,
-                          inactiveTrackColor: c.hairline,
-                          thumbColor: c.accent,
-                          thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5),
-                        ),
-                        child: Slider(
-                          value: ctrl.musicDuration.inMilliseconds > 0
-                              ? (ctrl.musicPosition.inMilliseconds / ctrl.musicDuration.inMilliseconds).clamp(0.0, 1.0)
-                              : 0.0,
-                          onChanged: (v) {
-                            if (ctrl.musicDuration.inMilliseconds > 0) {
-                              ctrl.musicPlayer.seek(Duration(milliseconds: (v * ctrl.musicDuration.inMilliseconds).round()));
-                            }
-                          },
-                        ),
-                      ),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text(_fmtDur(ctrl.musicPosition), style: TextStyle(color: c.tertiary, fontSize: 11, fontFamily: 'Menlo')),
-                          Text(_fmtDur(ctrl.musicDuration), style: TextStyle(color: c.tertiary, fontSize: 11, fontFamily: 'Menlo')),
-                        ],
-                      ),
-                      const SizedBox(height: 6),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          IconButton(
-                            onPressed: ctrl.playPrevMusic,
-                            icon: Icon(Icons.skip_previous_rounded, color: c.text, size: 26),
-                          ),
-                          const SizedBox(width: 12),
-                          MouseRegion(
-                            cursor: SystemMouseCursors.click,
-                            child: GestureDetector(
-                              onTap: () => ctrl.musicPlayer.playOrPause(),
-                              child: Container(
-                                width: 48,
-                                height: 48,
-                                decoration: BoxDecoration(color: c.text, shape: BoxShape.circle),
-                                child: Icon(
-                                  ctrl.musicPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                                  color: c.bg,
-                                  size: 26,
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          IconButton(
-                            onPressed: ctrl.playNextMusic,
-                            icon: Icon(Icons.skip_next_rounded, color: c.text, size: 26),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('自由扩展桌面音乐库', style: TextStyle(color: c.text, fontSize: 15, fontWeight: FontWeight.w800)),
+                    const SizedBox(height: 2),
+                    Text(
+                      '支持插件订阅 / MusicFree / 洛雪自定义源，以及 Navidrome / Emby / Jellyfin / 飞牛音乐直连',
+                      style: TextStyle(color: c.secondary, fontSize: 12),
+                    ),
+                  ],
                 ),
               ),
-              if (ctrl.musicQueue.length > 1) ...[
-                const SizedBox(height: 12),
-                YMControlSurface(
-                  radius: 14,
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                  onTap: () => _openStaticCollection(
-                    '当前播放队列',
-                    '共 ${ctrl.musicQueue.length} 首',
-                    track?.cover ?? '',
-                    ctrl.musicQueue,
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(Icons.queue_music_rounded, size: 17, color: c.accent),
-                      const SizedBox(width: 8),
-                      Text('当前队列 (${ctrl.musicQueueIndex + 1}/${ctrl.musicQueue.length})',
-                          style: TextStyle(color: c.text, fontSize: 12.5, fontWeight: FontWeight.w600)),
-                      const Spacer(),
-                      Text('查看全部 →', style: TextStyle(color: c.secondary, fontSize: 12)),
-                    ],
-                  ),
+              const SizedBox(width: 12),
+              YMControlSurface(
+                radius: 999,
+                height: 36,
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                onTap: () => _openAddSourceModal(initialTab: 2),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.dns_rounded, size: 15, color: c.accent),
+                    const SizedBox(width: 6),
+                    Text('直连个人 NAS', style: TextStyle(color: c.text, fontSize: 12.5, fontWeight: FontWeight.w700)),
+                  ],
                 ),
-              ],
+              ),
+              const SizedBox(width: 10),
+              YMAsyncButton(
+                label: '添加音乐音源',
+                icon: Icons.add_rounded,
+                filled: true,
+                height: 36,
+                onPressed: () async => _openAddSourceModal(initialTab: 0),
+              ),
             ],
           ),
         ),
-        const SizedBox(width: 34),
-        // Right: Synced Lyrics + Translation Stage
-        Expanded(
-          child: lines.isEmpty
-              ? Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
+
+        // Section 1: Online Music Plugins & Accounts (Rich Account Cards)
+        const SizedBox(height: 22),
+        YMDoodleSectionHeader(
+          title: '在线音乐源与账号管理',
+          note: '${pluginSources.length} 个音源 · 支持扫码与网页 Cookie 登录',
+        ),
+        const SizedBox(height: 12),
+        if (pluginSources.isEmpty)
+          YMDockSurface(
+            radius: 16,
+            padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 20),
+            child: Center(
+              child: Column(
+                children: [
+                  Text('尚未接入在线音乐源', style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 6),
+                  Text('点击右上角「添加音乐音源」或直接拖拽 .idjplugin / .js 文件到窗口',
+                      style: TextStyle(color: c.secondary, fontSize: 12.5)),
+                ],
+              ),
+            ),
+          )
+        else
+          ...pluginSources.map((s) => _buildMusicSourceCard(c, ctrl, s)),
+
+        // Section 2: Personal NAS Direct Libraries (Navidrome / Emby / Jellyfin / 飞牛音乐)
+        const SizedBox(height: 24),
+        YMDoodleSectionHeader(
+          title: '个人曲库直连（NAS）',
+          note: 'Navidrome · Emby · Jellyfin · 飞牛音乐 (${nasSources.length})',
+          trailing: YMControlSurface(
+            radius: 999,
+            focused: true,
+            height: 30,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            onTap: () => _openAddSourceModal(initialTab: 2),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.add_rounded, size: 15, color: c.accent),
+                const SizedBox(width: 4),
+                Text('添加 NAS', style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700)),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        if (nasSources.isEmpty)
+          MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: GestureDetector(
+              onTap: () => _openAddSourceModal(initialTab: 2),
+              child: YMDockSurface(
+                radius: 16,
+                padding: const EdgeInsets.all(16),
+                child: Row(
                   children: [
-                    Text('逐句同步歌词', style: TextStyle(color: c.accent, fontSize: 22, fontWeight: FontWeight.w800)),
-                    const SizedBox(height: 10),
-                    Text(
-                      '播放歌曲后优先从 QQ / 网易云 / 酷狗 / 汽水原生音源匹配双语歌词，缺失时自动回退公网 LRCLIB。',
-                      style: TextStyle(color: c.secondary, fontSize: 14.5, height: 1.7),
+                    Container(
+                      width: 40,
+                      height: 40,
+                      decoration: BoxDecoration(color: c.accentSoft, borderRadius: BorderRadius.circular(11)),
+                      child: Icon(Icons.cloud_queue_rounded, color: c.accent, size: 20),
                     ),
-                  ],
-                )
-              : Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (ctrl.currentLyricsSource.isNotEmpty)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: Text('歌词来源：${ctrl.currentLyricsSource}',
-                            style: TextStyle(color: c.tertiary, fontSize: 11.5, fontFamily: 'Menlo')),
-                      ),
+                    const SizedBox(width: 12),
                     Expanded(
-                      child: ListView.builder(
-                        padding: const EdgeInsets.symmetric(vertical: 20),
-                        itemCount: lines.length,
-                        itemBuilder: (_, i) {
-                          final on = i == activeIdx;
-                          final trans = transMap[lines[i].$1.round()];
-                          return Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 8),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  lines[i].$2,
-                                  style: TextStyle(
-                                    color: on ? c.accent : c.secondary.withValues(alpha: 0.72),
-                                    fontSize: on ? 22 : 16,
-                                    fontWeight: on ? FontWeight.w800 : FontWeight.w500,
-                                  ),
-                                ),
-                                if (trans != null && trans.isNotEmpty)
-                                  Padding(
-                                    padding: const EdgeInsets.only(top: 3),
-                                    child: Text(
-                                      trans,
-                                      style: TextStyle(
-                                        color: on ? c.text.withValues(alpha: 0.85) : c.tertiary,
-                                        fontSize: on ? 14 : 12.5,
-                                      ),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          );
-                        },
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('直连你的 Navidrome / Emby / Jellyfin / 飞牛音乐',
+                              style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w700)),
+                          const SizedBox(height: 2),
+                          Text('电脑直连家中 FLAC / ALAC 原流，无需中转服务器，支持全库浏览与全局搜歌',
+                              style: TextStyle(color: c.secondary, fontSize: 12)),
+                        ],
                       ),
                     ),
+                    Icon(Icons.chevron_right_rounded, color: c.secondary, size: 20),
                   ],
                 ),
+              ),
+            ),
+          )
+        else
+          ...nasSources.map((s) => _buildNasSourceCard(c, ctrl, s)),
+
+        // Section 3: Audio Interruption Resume Policy (iOS/Android Parity)
+        const SizedBox(height: 24),
+        const YMDoodleSectionHeader(title: '看视频打断后的音乐续播策略', note: '切走看剧后自动恢复听歌'),
+        const SizedBox(height: 12),
+        YMDockSurface(
+          radius: 16,
+          padding: const EdgeInsets.all(14),
+          child: YMSegmentedTabs(
+            labels: const ['智能续播（3分钟内）', '总是自动续播', '不自动续播'],
+            selectedIndex: switch (ctrl.settings.musicResumePolicy) {
+              'always' => 1,
+              'never' => 2,
+              _ => 0,
+            },
+            onChanged: (i) {
+              final next = i == 1 ? 'always' : (i == 2 ? 'never' : 'smart');
+              ctrl.updateSettings(ctrl.settings.copyWith(musicResumePolicy: next));
+            },
+          ),
         ),
       ],
     );
   }
 
-  // ==================== 4. 音源管理 (Unified Sources + NAS + QR Login) ====================
+  Widget _buildMusicSourceCard(IdjColors c, AppController ctrl, UnifiedMusicSource s) {
+    final prof = s.profile;
+    final syncTime = _formatSyncTime(prof?.lastSyncedAtMs);
+    final metaChips = <String>[
+      if (prof != null && prof.id.isNotEmpty) 'ID: ${prof.id}',
+      if (prof != null && prof.level != null) 'Lv.${prof.level}',
+      if (prof != null && prof.playlistCount != null) '云歌单 ${prof.playlistCount} 个',
+      if (prof != null && prof.cookieCount > 0) '会话 ${prof.cookieCount} 项',
+      if (syncTime.isNotEmpty) syncTime,
+    ];
 
-  Widget _buildMusicSources(IdjColors c, AppController ctrl, List<UnifiedMusicSource> sources) {
-    return ListView(
-      padding: const EdgeInsets.only(bottom: 92),
-      children: [
-        Row(
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: YMDockSurface(
+        radius: 18,
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Expanded(
-              child: YMTextField(
-                controller: _importCtrl,
-                placeholder: '粘贴订阅地址 / MusicFree plugins.json / 洛雪自定义源 .js 链接',
-                leadingIcon: Icons.library_music_rounded,
-                onSubmitted: (v) async {
-                  await ctrl.importUrlSmart(v);
-                  _importCtrl.clear();
-                },
-              ),
-            ),
-            const SizedBox(width: 10),
-            MouseRegion(
-              cursor: SystemMouseCursors.click,
-              child: GestureDetector(
-                onTap: () async {
-                  await ctrl.importUrlSmart(_importCtrl.text);
-                  _importCtrl.clear();
-                },
-                child: Container(
-                  height: 42,
-                  padding: const EdgeInsets.symmetric(horizontal: 18),
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(color: c.accent, borderRadius: BorderRadius.circular(14)),
-                  child: Text('导入音源', style: TextStyle(color: c.onAccent, fontSize: 13.5, fontWeight: FontWeight.w800)),
-                ),
-              ),
-            ),
-            const SizedBox(width: 10),
-            YMControlSurface(
-              radius: 14,
-              height: 42,
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              focused: _showNasForm,
-              onTap: () => setState(() => _showNasForm = !_showNasForm),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.dns_rounded, size: 16, color: c.accent),
-                  const SizedBox(width: 6),
-                  Text('添加 Navidrome NAS', style: TextStyle(color: c.text, fontSize: 13, fontWeight: FontWeight.w600)),
-                ],
-              ),
-            ),
-          ],
-        ),
-        if (_showNasForm) ...[
-          const SizedBox(height: 14),
-          YMDockSurface(
-            radius: 16,
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                Text('直连个人 Navidrome (OpenSubsonic) 音乐库', style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w700)),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(child: YMTextField(controller: _nasNameCtrl, placeholder: '名称')),
-                    const SizedBox(width: 10),
-                    Expanded(flex: 2, child: YMTextField(controller: _nasUrlCtrl, placeholder: '服务器地址 (https://music.example.com)', mono: true)),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(child: YMTextField(controller: _nasUserCtrl, placeholder: '用户名')),
-                    const SizedBox(width: 10),
-                    Expanded(child: YMTextField(controller: _nasPassCtrl, placeholder: '密码', obscureText: true)),
-                    const SizedBox(width: 10),
-                    YMControlSurface(
-                      radius: 12,
-                      focused: true,
-                      height: 42,
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
-                      onTap: () async {
-                        if (_nasUrlCtrl.text.trim().isEmpty) return;
-                        await ctrl.addNavidromeNas(
-                          name: _nasNameCtrl.text,
-                          serverUrl: _nasUrlCtrl.text,
-                          username: _nasUserCtrl.text,
-                          password: _nasPassCtrl.text,
-                        );
-                        setState(() => _showNasForm = false);
-                      },
-                      child: Center(child: Text('保存连接', style: TextStyle(color: c.accent, fontSize: 13, fontWeight: FontWeight.w700))),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ],
-        const SizedBox(height: 20),
-        YMDoodleSectionHeader(title: '已接入音乐源', note: '${sources.length} 个'),
-        const SizedBox(height: 10),
-        if (sources.isEmpty)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 40),
-            child: Center(
-              child: Text('暂无已安装音乐源（支持订阅源一键导入、拖拽 .js 或添加个人 Navidrome NAS）',
-                  style: TextStyle(color: c.secondary, fontSize: 13.5)),
-            ),
-          )
-        else
-          ...sources.map((s) {
-            return Container(
-              padding: const EdgeInsets.symmetric(vertical: 12),
-              decoration: BoxDecoration(border: Border(bottom: BorderSide(color: c.hairline))),
-              child: Row(
-                children: [
+                // Avatar or Protocol Icon
+                if (prof != null)
                   Container(
-                    width: 8,
-                    height: 8,
+                    width: 46,
+                    height: 46,
                     decoration: BoxDecoration(
-                      color: s.enabled ? c.accent : c.tertiary,
                       shape: BoxShape.circle,
+                      border: Border.all(color: c.accent.withValues(alpha: 0.6), width: 1.5),
+                    ),
+                    child: ClipOval(
+                      child: prof.avatarUrl.isNotEmpty
+                          ? Image.network(
+                              prof.avatarUrl,
+                              width: 46,
+                              height: 46,
+                              fit: BoxFit.cover,
+                              gaplessPlayback: true,
+                              errorBuilder: (_, _, _) => _UserInitialAvatar(
+                                text: prof.nickname.isNotEmpty ? prof.nickname[0] : s.name[0],
+                              ),
+                            )
+                          : _UserInitialAvatar(
+                              text: prof.nickname.isNotEmpty ? prof.nickname[0] : s.name[0],
+                            ),
+                    ),
+                  )
+                else
+                  Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                      color: s.enabled ? c.accentSoft : c.surface,
+                      borderRadius: BorderRadius.circular(13),
+                    ),
+                    child: Icon(
+                      s.allowsLogin ? Icons.account_circle_outlined : Icons.music_note_rounded,
+                      color: s.enabled ? c.accent : c.tertiary,
+                      size: 22,
                     ),
                   ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Text(s.name, style: TextStyle(color: c.text, fontSize: 14.5, fontWeight: FontWeight.w700)),
-                            const SizedBox(width: 8),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Text(s.name, style: TextStyle(color: c.text, fontSize: 15, fontWeight: FontWeight.w800)),
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: c.surface,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: c.hairline),
+                            ),
+                            child: Text(s.protocolLabel,
+                                style: TextStyle(color: c.secondary, fontSize: 10.5, fontWeight: FontWeight.w600)),
+                          ),
+                          if (prof != null) ...[
+                            const SizedBox(width: 6),
                             Container(
                               padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                               decoration: BoxDecoration(
-                                color: c.surface,
-                                borderRadius: BorderRadius.circular(6),
+                                color: c.accent.withValues(alpha: 0.16),
+                                borderRadius: BorderRadius.circular(999),
                               ),
-                              child: Text(s.protocolLabel, style: TextStyle(color: c.secondary, fontSize: 11, fontWeight: FontWeight.w600)),
+                              child: Text('已登录',
+                                  style: TextStyle(color: c.accent, fontSize: 10.5, fontWeight: FontWeight.w800)),
                             ),
-                            if (s.profile != null) ...[
-                              const SizedBox(width: 8),
-                              Text('已登录：${s.profile!.nickname}',
-                                  style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w600)),
+                            if (prof.vipLabel.isNotEmpty) ...[
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: c.accentWarm.withValues(alpha: 0.18),
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(prof.vipLabel,
+                                    style: TextStyle(color: c.accentWarm, fontSize: 10.5, fontWeight: FontWeight.w800)),
+                              ),
                             ],
                           ],
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      if (prof != null) ...[
+                        Text(
+                          '${prof.nickname}${prof.subtitle.isNotEmpty ? "  ·  ${prof.subtitle}" : ""}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: c.text.withValues(alpha: 0.9), fontSize: 13, fontWeight: FontWeight.w600),
                         ),
                         const SizedBox(height: 3),
+                        Text(
+                          metaChips.isNotEmpty
+                              ? metaChips.join('  ·  ')
+                              : (prof.lastSyncNote.isNotEmpty ? prof.lastSyncNote : '登录会话有效，支持云端歌单与红心同步'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: IdjFonts.monoStyle(color: c.secondary, fontSize: 11.2),
+                        ),
+                      ] else ...[
                         Text(
                           'v${s.version}  ·  ${s.capabilities.take(8).join(", ")}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: TextStyle(color: c.secondary, fontSize: 11.5, fontFamily: 'Menlo'),
+                          style: IdjFonts.monoStyle(color: c.secondary, fontSize: 11.5),
                         ),
                       ],
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 10),
+                YMToggleSwitch(
+                  value: s.enabled,
+                  onChanged: (v) async {
+                    await ctrl.core?.invoke('music.toggle', {'id': s.id, 'enabled': v});
+                    await ctrl.refreshSnapshot();
+                    ctrl.musicHubLoaded = false;
+                  },
+                ),
+                const SizedBox(width: 6),
+                YMAsyncIconButton(
+                  icon: Icons.delete_outline_rounded,
+                  tooltip: '移除该音源',
+                  onPressed: () async {
+                    await ctrl.core?.invoke('music.remove', {'id': s.id});
+                    await ctrl.refreshSnapshot();
+                    ctrl.musicHubLoaded = false;
+                    ctrl.showToast('已移除音源「${s.name}」');
+                  },
+                ),
+              ],
+            ),
+            // Dedicated Account Action Bar for ALL login-capable sources (QR + Web/Cookie!)
+            if (s.allowsLogin && s.enabled) ...[
+              const SizedBox(height: 12),
+              Divider(color: c.hairline, height: 1),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  if (prof != null) ...[
+                    YMAsyncButton(
+                      label: '同步云歌单',
+                      loadingLabel: '同步中…',
+                      icon: Icons.sync_rounded,
+                      height: 30,
+                      focused: true,
+                      onPressed: () => ctrl.syncAccount(s.id),
                     ),
-                  ),
-                  if (s.supportsQrLogin) ...[
-                    if (s.profile != null)
-                      YMControlSurface(
-                        radius: 999,
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                        onTap: () => ctrl.logoutAccount(s.id),
-                        child: Text('退出账号', style: TextStyle(color: c.secondary, fontSize: 12)),
-                      )
-                    else
-                      YMControlSurface(
-                        radius: 999,
-                        focused: true,
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                        onTap: () => showDialog(
-                          context: context,
-                          builder: (_) => QrLoginDialog(ctrl: ctrl, pluginId: s.id, pluginName: s.name),
+                    const SizedBox(width: 8),
+                    YMAsyncButton(
+                      label: '刷新资料',
+                      loadingLabel: '刷新中…',
+                      icon: Icons.badge_outlined,
+                      height: 30,
+                      onPressed: () => ctrl.refreshAccountProfile(s.id),
+                    ),
+                    const SizedBox(width: 8),
+                    YMControlSurface(
+                      radius: 999,
+                      height: 30,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      onTap: () => showDialog(
+                        context: context,
+                        builder: (_) => QrLoginDialog(
+                          ctrl: ctrl,
+                          pluginId: s.id,
+                          pluginName: s.name,
+                          supportsQr: s.supportsQrLogin,
+                          loginUrl: s.loginUrl,
                         ),
-                        child: Text('扫码登录', style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700)),
                       ),
+                      child: Center(
+                        child: Text('重新登录 / Cookie',
+                            style: TextStyle(color: c.secondary, fontSize: 12, fontWeight: FontWeight.w600)),
+                      ),
+                    ),
+                    const Spacer(),
+                    YMAsyncButton(
+                      label: '退出账号',
+                      loadingLabel: '退出中…',
+                      danger: true,
+                      height: 30,
+                      onPressed: () => ctrl.logoutAccount(s.id),
+                    ),
+                  ] else ...[
+                    Icon(
+                      s.supportsQrLogin ? Icons.qr_code_2_rounded : Icons.language_rounded,
+                      size: 15,
+                      color: c.tertiary,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        s.supportsQrLogin
+                            ? '支持官方 App 扫码登录，也支持浏览器 Cookie 导入'
+                            : '支持浏览器打开官网登录并导入 Cookie，解锁完整无损音质与云歌单',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: c.secondary, fontSize: 12),
+                      ),
+                    ),
                     const SizedBox(width: 10),
+                    YMAsyncButton(
+                      label: s.supportsQrLogin ? '扫码 / 账号登录' : '网页 / Cookie 登录',
+                      icon: s.supportsQrLogin ? Icons.qr_code_scanner_rounded : Icons.login_rounded,
+                      filled: true,
+                      height: 32,
+                      onPressed: () async {
+                        await showDialog(
+                          context: context,
+                          builder: (_) => QrLoginDialog(
+                            ctrl: ctrl,
+                            pluginId: s.id,
+                            pluginName: s.name,
+                            supportsQr: s.supportsQrLogin,
+                            loginUrl: s.loginUrl,
+                          ),
+                        );
+                      },
+                    ),
                   ],
-                  YMToggleSwitch(
-                    value: s.enabled,
-                    onChanged: (v) async {
-                      await ctrl.core?.invoke('music.toggle', {'id': s.id, 'enabled': v});
-                      await ctrl.refreshSnapshot();
-                      ctrl.musicHubLoaded = false;
-                    },
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildNasSourceCard(IdjColors c, AppController ctrl, UnifiedMusicSource s) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: YMDockSurface(
+        radius: 16,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+        child: Row(
+          children: [
+            Container(
+              width: 42,
+              height: 42,
+              decoration: BoxDecoration(
+                color: s.enabled ? c.accentSoft : c.surface,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Icon(Icons.dns_rounded, color: s.enabled ? c.accent : c.tertiary, size: 20),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Text(s.name, style: TextStyle(color: c.text, fontSize: 14.5, fontWeight: FontWeight.w800)),
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: c.accent.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(s.protocolLabel,
+                            style: TextStyle(color: c.accent, fontSize: 10.5, fontWeight: FontWeight.w700)),
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 8),
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () async {
-                      await ctrl.core?.invoke('music.remove', {'id': s.id});
-                      await ctrl.refreshSnapshot();
-                      ctrl.musicHubLoaded = false;
-                    },
-                    icon: Icon(Icons.delete_outline_rounded, color: c.secondary, size: 18),
+                  const SizedBox(height: 3),
+                  Text(
+                    s.sourceUrl ?? s.author,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: IdjFonts.monoStyle(color: c.secondary, fontSize: 11.5),
                   ),
                 ],
               ),
-            );
-          }),
-      ],
+            ),
+            const SizedBox(width: 10),
+            YMAsyncButton(
+              label: '浏览曲库',
+              loadingLabel: '拉取中…',
+              icon: Icons.library_music_outlined,
+              focused: true,
+              height: 32,
+              onPressed: () async {
+                final tracks = await ctrl.fetchNasTracks(s.id);
+                if (!mounted) return;
+                if (tracks.isEmpty) {
+                  ctrl.showToast('未拉取到曲目，请检查 NAS 服务状态或账号权限');
+                } else {
+                  _openStaticCollection(
+                    s.name,
+                    '${s.protocolLabel} · 共 ${tracks.length} 首无损曲目',
+                    tracks.first.cover,
+                    tracks,
+                  );
+                }
+              },
+            ),
+            const SizedBox(width: 10),
+            YMToggleSwitch(
+              value: s.enabled,
+              onChanged: (v) async {
+                await ctrl.core?.invoke('music.toggle', {'id': s.id, 'enabled': v});
+                await ctrl.refreshSnapshot();
+              },
+            ),
+            const SizedBox(width: 4),
+            YMAsyncIconButton(
+              icon: Icons.delete_outline_rounded,
+              tooltip: '移除 NAS 配置',
+              onPressed: () async {
+                await ctrl.core?.invoke('music.remove', {'id': s.id});
+                await ctrl.refreshSnapshot();
+                ctrl.showToast('已移除 NAS「${s.name}」');
+              },
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -1017,6 +1126,7 @@ class _MusicScreenState extends State<MusicScreen> with SingleTickerProviderStat
                           onTap: () {
                             ctrl.playMusicTrack(t, queue: ctrl.musicResults);
                           },
+                          onPlayNext: () => ctrl.playTrackNextInQueue(t),
                           onToggleFav: () => ctrl.toggleMusicFavorite(t),
                         );
                       },
@@ -1052,6 +1162,7 @@ class _MusicScreenState extends State<MusicScreen> with SingleTickerProviderStat
               ClipRRect(
                 borderRadius: BorderRadius.circular(10),
                 child: Image.network(_openedCollectionCover!, width: 44, height: 44, fit: BoxFit.cover,
+                    gaplessPlayback: true,
                     errorBuilder: (_, _, _) => const SizedBox.shrink()),
               ),
               const SizedBox(width: 12),
@@ -1114,6 +1225,7 @@ class _MusicScreenState extends State<MusicScreen> with SingleTickerProviderStat
                           onTap: () {
                             ctrl.playMusicTrack(t, queue: tracks);
                           },
+                          onPlayNext: () => ctrl.playTrackNextInQueue(t),
                           onToggleFav: () => ctrl.toggleMusicFavorite(t),
                         );
                       },
@@ -1145,34 +1257,6 @@ class _MusicScreenState extends State<MusicScreen> with SingleTickerProviderStat
         ],
       ),
     );
-  }
-
-  String _fmtDur(Duration d) {
-    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
-    return '$m:$s';
-  }
-
-  List<(double, String)> _parseLrc(String raw) {
-    final out = <(double, String)>[];
-    final re = RegExp(r'\[(\d+):(\d+(?:\.\d+)?)\](.*)');
-    for (final line in raw.split('\n')) {
-      final m = re.firstMatch(line.trim());
-      if (m != null) {
-        final sec = int.parse(m.group(1)!) * 60 + double.parse(m.group(2)!);
-        final text = m.group(3)!.trim();
-        if (text.isNotEmpty) out.add((sec, text));
-      }
-    }
-    return out;
-  }
-
-  Map<int, String> _parseLrcMap(String raw) {
-    final out = <int, String>{};
-    for (final item in _parseLrc(raw)) {
-      out[item.$1.round()] = item.$2;
-    }
-    return out;
   }
 }
 
@@ -1212,7 +1296,7 @@ class _MusicHeroCard extends StatelessWidget {
               fit: StackFit.expand,
               children: [
                 if (coverUrl.isNotEmpty)
-                  Image.network(coverUrl, fit: BoxFit.cover, errorBuilder: (_, _, _) => Container(color: c.surface))
+                  Image.network(coverUrl, fit: BoxFit.cover, gaplessPlayback: true, errorBuilder: (_, _, _) => Container(color: c.surface))
                 else
                   Container(color: c.surface),
                 DecoratedBox(
@@ -1316,7 +1400,7 @@ class _PlaylistTileState extends State<_PlaylistTile> {
                   fit: StackFit.expand,
                   children: [
                     if (pl.cover.isNotEmpty)
-                      Image.network(pl.cover, fit: BoxFit.cover, errorBuilder: (_, _, _) => Container(color: c.surface))
+                      Image.network(pl.cover, fit: BoxFit.cover, gaplessPlayback: true, errorBuilder: (_, _, _) => Container(color: c.surface))
                     else
                       Container(
                         color: c.surface,
@@ -1349,7 +1433,7 @@ class _PlaylistTileState extends State<_PlaylistTile> {
                           const Spacer(),
                           if (pl.playCountText.isNotEmpty)
                             Text(pl.playCountText,
-                                style: const TextStyle(color: Color(0xCCFFFFFF), fontSize: 10.5, fontFamily: 'Menlo')),
+                                style: const TextStyle(color: Color(0xCCFFFFFF), fontSize: 10.5, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback)),
                         ],
                       ),
                     ),
@@ -1411,6 +1495,7 @@ class _ChartCard extends StatelessWidget {
                     borderRadius: BorderRadius.circular(12),
                     child: cover.isNotEmpty
                         ? Image.network(cover, width: 108, height: 108, fit: BoxFit.cover,
+                            gaplessPlayback: true,
                             errorBuilder: (_, _, _) => _ChartFallbackCover(title: chart.name))
                         : _ChartFallbackCover(title: chart.name),
                   ),
@@ -1466,7 +1551,7 @@ class _ChartCard extends StatelessWidget {
                             SizedBox(
                               width: 16,
                               child: Text('${i + 1}',
-                                  style: TextStyle(color: _medal(i), fontSize: 12, fontWeight: FontWeight.w800, fontFamily: 'Menlo')),
+                                  style: TextStyle(color: _medal(i), fontSize: 12, fontWeight: FontWeight.w800, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback)),
                             ),
                             Expanded(
                               child: Text(
@@ -1497,6 +1582,7 @@ class _MusicTrackRowTile extends StatelessWidget {
   final bool active;
   final bool favorited;
   final VoidCallback onTap;
+  final VoidCallback? onPlayNext;
   final VoidCallback onToggleFav;
 
   const _MusicTrackRowTile({
@@ -1505,6 +1591,7 @@ class _MusicTrackRowTile extends StatelessWidget {
     required this.active,
     required this.favorited,
     required this.onTap,
+    this.onPlayNext,
     required this.onToggleFav,
   });
 
@@ -1534,7 +1621,7 @@ class _MusicTrackRowTile extends StatelessWidget {
                       color: active ? c.accent : c.tertiary,
                       fontSize: 13,
                       fontWeight: FontWeight.w700,
-                      fontFamily: 'Menlo',
+                      fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback,
                     ),
                   ),
                 ),
@@ -1542,6 +1629,7 @@ class _MusicTrackRowTile extends StatelessWidget {
                 borderRadius: BorderRadius.circular(8),
                 child: track.cover.isNotEmpty
                     ? Image.network(track.cover, width: 42, height: 42, fit: BoxFit.cover,
+                        gaplessPlayback: true,
                         errorBuilder: (_, _, _) => Container(width: 42, height: 42, color: c.surface))
                     : Container(
                         width: 42,
@@ -1577,7 +1665,16 @@ class _MusicTrackRowTile extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               Text(track.platform, style: TextStyle(color: c.tertiary, fontSize: 11.5)),
-              const SizedBox(width: 8),
+              if (onPlayNext != null) ...[
+                const SizedBox(width: 4),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: '下一首播放',
+                  onPressed: onPlayNext,
+                  icon: Icon(Icons.playlist_play_rounded, color: c.secondary, size: 19),
+                ),
+              ],
+              const SizedBox(width: 2),
               IconButton(
                 visualDensity: VisualDensity.compact,
                 onPressed: onToggleFav,
@@ -1595,68 +1692,22 @@ class _MusicTrackRowTile extends StatelessWidget {
   }
 }
 
-class _VinylDisc extends StatelessWidget {
-  final String coverUrl;
-  const _VinylDisc({required this.coverUrl});
+class _UserInitialAvatar extends StatelessWidget {
+  final String text;
+  const _UserInitialAvatar({required this.text});
 
   @override
   Widget build(BuildContext context) {
+    final c = context.idj;
     return Container(
-      width: 236,
-      height: 236,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        gradient: const RadialGradient(
-          colors: [Color(0xFF1F2024), Color(0xFF0C0C0E), Color(0xFF17181C), Color(0xFF09090B)],
-          stops: [0.28, 0.52, 0.78, 1.0],
-        ),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.12), width: 1.5),
-      ),
+      color: c.accentSoft,
       alignment: Alignment.center,
-      child: Container(
-        width: 92,
-        height: 92,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          border: Border.all(color: Colors.black, width: 3),
-        ),
-        child: ClipOval(
-          child: coverUrl.isNotEmpty
-              ? Image.network(coverUrl, fit: BoxFit.cover,
-                  errorBuilder: (_, _, _) => const Icon(Icons.music_note_rounded, color: Color(0xFFC8F542), size: 30))
-              : Container(
-                  color: const Color(0xFF1E1F24),
-                  alignment: Alignment.center,
-                  child: const Icon(Icons.music_note_rounded, color: Color(0xFFC8F542), size: 32),
-                ),
-        ),
+      child: Text(
+        text.toUpperCase(),
+        style: TextStyle(color: c.accent, fontSize: 18, fontWeight: FontWeight.w900),
       ),
     );
   }
-}
-
-class _TonearmPainter extends CustomPainter {
-  final bool playing;
-  final Color color;
-  const _TonearmPainter({required this.playing, required this.color});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    canvas.save();
-    canvas.translate(size.width * 0.72, 12);
-    canvas.rotate(playing ? 0.34 : 0.06);
-    final p = Paint()
-      ..color = color.withValues(alpha: 0.78)
-      ..strokeWidth = 3.2
-      ..strokeCap = StrokeCap.round;
-    canvas.drawCircle(Offset.zero, 7, Paint()..color = color.withValues(alpha: 0.35));
-    canvas.drawLine(Offset.zero, const Offset(-14, 82), p);
-    canvas.drawLine(const Offset(-14, 82), const Offset(-28, 108), p);
-    canvas.restore();
-  }
-
-  @override
-  bool shouldRepaint(covariant _TonearmPainter old) => old.playing != playing || old.color != color;
 }
 
 class _ChartFallbackCover extends StatelessWidget {
@@ -1683,7 +1734,7 @@ class _ChartFallbackCover extends StatelessWidget {
         children: [
           Text(ch, style: TextStyle(color: c.accent, fontSize: 32, fontWeight: FontWeight.w900)),
           const SizedBox(height: 2),
-          Text('TOP CHART', style: TextStyle(color: c.secondary, fontSize: 9, fontFamily: 'Menlo', letterSpacing: 1)),
+          Text('TOP CHART', style: TextStyle(color: c.secondary, fontSize: 9, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback, letterSpacing: 1)),
         ],
       ),
     );

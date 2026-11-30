@@ -271,18 +271,110 @@ pub async fn fetch_lrclib_lyrics(title: &str, artist: &str) -> Result<LyricsResu
     Err("未找到匹配歌词".to_string())
 }
 
-/// Direct Navidrome (OpenSubsonic) search & stream resolver (zero backend server needed).
-pub async fn navidrome_search(cfg: &NasMusicConfig, query: &str, plugin_id: &str) -> Result<Vec<MusicTrack>, String> {
-    let salt = crate::crypto_host::random_hex(6);
-    let token = encode_bytes(&hash_bytes("md5", format!("{}{}", cfg.password, salt).as_bytes())?, Some("hex"))?;
-    let base = cfg.server_url.trim_end_matches('/');
-    let url = format!("{}/rest/search3.view", base);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(12))
+/// Direct personal NAS connectors (1:1 parity with iOS `MusicProviders.swift`):
+/// supports Navidrome (OpenSubsonic), Emby, Jellyfin, and 飞牛音乐 (fnOS).
+pub async fn nas_fetch_tracks(
+    cfg: &NasMusicConfig,
+    query: Option<&str>,
+    plugin_id: &str,
+) -> Result<Vec<MusicTrack>, String> {
+    match cfg.kind.to_ascii_lowercase().as_str() {
+        "emby" => emby_fetch_tracks(cfg, query, plugin_id, false).await,
+        "jellyfin" => emby_fetch_tracks(cfg, query, plugin_id, true).await,
+        "fnos" => fnos_fetch_tracks(cfg, query, plugin_id).await,
+        _ => navidrome_fetch_tracks(cfg, query, plugin_id).await,
+    }
+}
+
+pub async fn nas_resolve_stream(
+    cfg: &NasMusicConfig,
+    track_id: &str,
+) -> Result<MusicResolveResult, String> {
+    match cfg.kind.to_ascii_lowercase().as_str() {
+        "emby" => emby_resolve_stream(cfg, track_id, false).await,
+        "jellyfin" => emby_resolve_stream(cfg, track_id, true).await,
+        "fnos" => fnos_resolve_stream(cfg, track_id).await,
+        _ => navidrome_stream_url(cfg, track_id),
+    }
+}
+
+fn nas_url_encode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+fn nas_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(16))
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
+
+/// Navidrome / OpenSubsonic: supports keyword search AND full-library fetch (with `getRandomSongs` fallback).
+async fn navidrome_fetch_tracks(
+    cfg: &NasMusicConfig,
+    query: Option<&str>,
+    plugin_id: &str,
+) -> Result<Vec<MusicTrack>, String> {
+    let base = cfg.server_url.trim().trim_end_matches('/');
+    if base.is_empty() || cfg.username.trim().is_empty() {
+        return Err("请填写完整的 Navidrome 服务器地址与用户名".into());
+    }
+    let salt = crate::crypto_host::random_hex(6);
+    let token = encode_bytes(
+        &hash_bytes("md5", format!("{}{}", cfg.password, salt).as_bytes())?,
+        Some("hex"),
+    )?;
+    let client = nas_http_client()?;
+
+    let parse_songs = |songs: &[Value]| -> Vec<MusicTrack> {
+        let mut out = Vec::new();
+        for s in songs {
+            let id = s.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let cover_id = s.get("coverArt").and_then(|v| v.as_str()).unwrap_or(&id);
+            let cover = format!(
+                "{}/rest/getCoverArt.view?u={}&t={}&s={}&v=1.16.1&c=iDuanJuPC&id={}&size=500",
+                base,
+                nas_url_encode(&cfg.username),
+                token,
+                salt,
+                nas_url_encode(cover_id)
+            );
+            let suffix = s
+                .get("suffix")
+                .and_then(|v| v.as_str())
+                .unwrap_or("FLAC")
+                .to_ascii_uppercase();
+            let br = s.get("bitRate").and_then(|v| v.as_i64()).unwrap_or(0);
+            let quality_label = if br > 0 {
+                format!("{} {}k", suffix, br)
+            } else {
+                format!("{} 无损", suffix)
+            };
+            out.push(MusicTrack {
+                id: id.clone(),
+                plugin_id: plugin_id.to_string(),
+                platform: "Navidrome".to_string(),
+                title: s.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                artist: s.get("artist").and_then(|v| v.as_str()).unwrap_or("未知歌手").to_string(),
+                album: s.get("album").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                cover,
+                duration_ms: s.get("duration").and_then(|v| v.as_i64()).unwrap_or(0) * 1000,
+                quality_label,
+                entitlement: "full".to_string(),
+                raw: Some(s.clone()),
+                ..Default::default()
+            });
+        }
+        out
+    };
+
+    let q_str = query.unwrap_or("").trim();
+    let song_count = if q_str.is_empty() { "200" } else { "50" };
     let resp: Value = client
-        .get(&url)
+        .get(format!("{}/rest/search3.view", base))
         .query(&[
             ("u", cfg.username.as_str()),
             ("t", token.as_str()),
@@ -290,8 +382,51 @@ pub async fn navidrome_search(cfg: &NasMusicConfig, query: &str, plugin_id: &str
             ("v", "1.16.1"),
             ("c", "iDuanJuPC"),
             ("f", "json"),
-            ("query", query),
-            ("songCount", "40"),
+            ("query", q_str),
+            ("songCount", song_count),
+            ("albumCount", "0"),
+            ("artistCount", "0"),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("连接 Navidrome 失败：{}", e))?
+        .json()
+        .await
+        .map_err(|e| format!("解析 Navidrome 响应失败：{}", e))?;
+
+    if resp
+        .pointer("/subsonic-response/status")
+        .and_then(|v| v.as_str())
+        == Some("failed")
+    {
+        let msg = resp
+            .pointer("/subsonic-response/error/message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("账号或密码错误");
+        return Err(format!("Navidrome 认证失败：{}", msg));
+    }
+
+    let songs = resp
+        .pointer("/subsonic-response/searchResult3/song")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let tracks = parse_songs(&songs);
+    if !tracks.is_empty() || !q_str.is_empty() {
+        return Ok(tracks);
+    }
+
+    // Fallback for servers that reject empty search3 query
+    let fb: Value = client
+        .get(format!("{}/rest/getRandomSongs.view", base))
+        .query(&[
+            ("u", cfg.username.as_str()),
+            ("t", token.as_str()),
+            ("s", salt.as_str()),
+            ("v", "1.16.1"),
+            ("c", "iDuanJuPC"),
+            ("f", "json"),
+            ("size", "200"),
         ])
         .send()
         .await
@@ -299,61 +434,388 @@ pub async fn navidrome_search(cfg: &NasMusicConfig, query: &str, plugin_id: &str
         .json()
         .await
         .map_err(|e| e.to_string())?;
-
-    let songs = resp
-        .pointer("/subsonic-response/searchResult3/song")
+    let fb_songs = fb
+        .pointer("/subsonic-response/randomSongs/song")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    Ok(parse_songs(&fb_songs))
+}
 
+pub fn navidrome_stream_url(cfg: &NasMusicConfig, track_id: &str) -> Result<MusicResolveResult, String> {
+    let salt = crate::crypto_host::random_hex(6);
+    let token = encode_bytes(
+        &hash_bytes("md5", format!("{}{}", cfg.password, salt).as_bytes())?,
+        Some("hex"),
+    )?;
+    let base = cfg.server_url.trim().trim_end_matches('/');
+    let url = format!(
+        "{}/rest/stream.view?u={}&t={}&s={}&v=1.16.1&c=iDuanJuPC&id={}&format=raw",
+        base,
+        nas_url_encode(&cfg.username),
+        token,
+        salt,
+        nas_url_encode(track_id)
+    );
+    Ok(MusicResolveResult {
+        url,
+        proxied_url: None,
+        headers: HashMap::new(),
+        quality: "Navidrome 无损".to_string(),
+        entitlement: "full".to_string(),
+        actual_source: "Navidrome NAS".to_string(),
+        cover: None,
+        album: None,
+    })
+}
+
+async fn emby_authenticate(
+    client: &reqwest::Client,
+    base: &str,
+    cfg: &NasMusicConfig,
+    is_jellyfin: bool,
+) -> Result<(String, String), String> {
+    if !cfg.username.trim().is_empty() {
+        let auth_hdr = if is_jellyfin {
+            "MediaBrowser Client=\"iDuanJu\", Device=\"Desktop\", DeviceId=\"idj-desktop\", Version=\"1.0.4\""
+        } else {
+            "Emby Client=\"iDuanJu\", Device=\"Desktop\", DeviceId=\"idj-desktop\", Version=\"1.0.4\""
+        };
+        let resp = client
+            .post(format!("{}/Users/AuthenticateByName", base))
+            .header("X-Emby-Authorization", auth_hdr)
+            .json(&json!({
+                "Username": cfg.username.trim(),
+                "Pw": cfg.password
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("连接 {} 失败：{}", if is_jellyfin { "Jellyfin" } else { "Emby" }, e))?;
+        if resp.status().is_success() {
+            let root: Value = resp.json().await.map_err(|e| e.to_string())?;
+            if let Some(tok) = root.get("AccessToken").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                let uid = root
+                    .pointer("/User/Id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                return Ok((tok.to_string(), uid));
+            }
+        } else {
+            return Err(format!(
+                "{} 登录失败 (HTTP {})，请核对用户名密码或留空用户名改填 API Key",
+                if is_jellyfin { "Jellyfin" } else { "Emby" },
+                resp.status().as_u16()
+            ));
+        }
+    }
+    let raw_key = cfg.password.trim();
+    if raw_key.is_empty() {
+        return Err("请填写密码或 API Key".into());
+    }
+    Ok((raw_key.to_string(), String::new()))
+}
+
+async fn emby_fetch_tracks(
+    cfg: &NasMusicConfig,
+    query: Option<&str>,
+    plugin_id: &str,
+    is_jellyfin: bool,
+) -> Result<Vec<MusicTrack>, String> {
+    let base = cfg.server_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("请填写服务器地址".into());
+    }
+    let client = nas_http_client()?;
+    let (token, uid) = emby_authenticate(&client, base, cfg, is_jellyfin).await?;
+    let label = if is_jellyfin { "Jellyfin" } else { "Emby" };
+    let path_prefix = if uid.is_empty() {
+        format!("{}/Items", base)
+    } else {
+        format!("{}/Users/{}/Items", base, uid)
+    };
+    let enc_tok = nas_url_encode(&token);
+    let q_str = query.unwrap_or("").trim();
+    let endpoint = if !q_str.is_empty() {
+        format!(
+            "{}?IncludeItemTypes=Audio&Recursive=true&Limit=50&Fields=MediaSources&SearchTerm={}&api_key={}",
+            path_prefix,
+            nas_url_encode(q_str),
+            enc_tok
+        )
+    } else {
+        format!(
+            "{}?IncludeItemTypes=Audio&Recursive=true&SortBy=Album,ParentIndexNumber,IndexNumber,SortName&SortOrder=Ascending&StartIndex=0&Limit=250&Fields=MediaSources&api_key={}",
+            path_prefix, enc_tok
+        )
+    };
+    let resp = client
+        .get(&endpoint)
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .map_err(|e| format!("拉取 {} 曲库失败：{}", label, e))?;
+    if !resp.status().is_success() {
+        return Err(format!("{} 返回 HTTP {}", label, resp.status().as_u16()));
+    }
+    let root: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let items = root
+        .get("Items")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut hdrs = HashMap::new();
+    hdrs.insert("X-Emby-Token".to_string(), token.clone());
     let mut out = Vec::new();
-    for s in songs {
-        let id = s.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        if id.is_empty() {
+    for it in items {
+        let id = it.get("Id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let title = it.get("Name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if id.is_empty() || title.is_empty() {
             continue;
         }
-        let cover_id = s.get("coverArt").and_then(|v| v.as_str()).unwrap_or("");
-        let cover = if cover_id.is_empty() {
-            String::new()
+        let artists_arr: Vec<&str> = it
+            .get("Artists")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        let album_artist = it.get("AlbumArtist").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let artist = if !artists_arr.is_empty() {
+            artists_arr.join(" / ")
+        } else if !album_artist.is_empty() {
+            album_artist.to_string()
         } else {
-            format!(
-                "{}/rest/getCoverArt.view?u={}&t={}&s={}&v=1.16.1&c=iDuanJuPC&id={}&size=500",
-                base, cfg.username, token, salt, cover_id
-            )
+            "未知歌手".to_string()
         };
+        let album = it.get("Album").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let ticks = it.get("RunTimeTicks").and_then(|v| v.as_i64()).unwrap_or(0);
+        let duration_ms = ticks / 10_000;
+        let mut q_label = format!("{} 原流", label);
+        if let Some(first_ms) = it.pointer("/MediaSources/0") {
+            let container = first_ms
+                .get("Container")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            let br = first_ms.get("Bitrate").and_then(|v| v.as_i64()).unwrap_or(0) / 1000;
+            if !container.is_empty() && br > 0 {
+                q_label = format!("{} {}k", container, br);
+            } else if !container.is_empty() {
+                q_label = format!("{} 原流", container);
+            }
+        }
+        let cover = format!(
+            "{}/Items/{}/Images/Primary?maxWidth=500&api_key={}",
+            base,
+            nas_url_encode(&id),
+            enc_tok
+        );
+        let stream_url = format!(
+            "{}/Audio/{}/stream?static=true&api_key={}",
+            base,
+            nas_url_encode(&id),
+            enc_tok
+        );
         out.push(MusicTrack {
-            id: id.clone(),
+            id,
             plugin_id: plugin_id.to_string(),
-            platform: "navidrome".to_string(),
-            title: s.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            artist: s.get("artist").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            album: s.get("album").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            platform: label.to_string(),
+            title,
+            artist,
+            album,
             cover,
-            duration_ms: s.get("duration").and_then(|v| v.as_i64()).unwrap_or(0) * 1000,
-            quality_label: "无损 NAS".to_string(),
+            duration_ms,
+            quality_label: q_label,
             entitlement: "full".to_string(),
-            raw: Some(s),
+            stream_url: Some(stream_url),
+            stream_headers: hdrs.clone(),
+            raw: Some(it),
             ..Default::default()
         });
     }
     Ok(out)
 }
 
-pub fn navidrome_stream_url(cfg: &NasMusicConfig, track_id: &str) -> Result<MusicResolveResult, String> {
-    let salt = crate::crypto_host::random_hex(6);
-    let token = encode_bytes(&hash_bytes("md5", format!("{}{}", cfg.password, salt).as_bytes())?, Some("hex"))?;
-    let base = cfg.server_url.trim_end_matches('/');
+async fn emby_resolve_stream(
+    cfg: &NasMusicConfig,
+    track_id: &str,
+    is_jellyfin: bool,
+) -> Result<MusicResolveResult, String> {
+    let base = cfg.server_url.trim().trim_end_matches('/');
+    let client = nas_http_client()?;
+    let (token, _) = emby_authenticate(&client, base, cfg, is_jellyfin).await?;
+    let label = if is_jellyfin { "Jellyfin" } else { "Emby" };
     let url = format!(
-        "{}/rest/stream.view?u={}&t={}&s={}&v=1.16.1&c=iDuanJuPC&id={}",
-        base, cfg.username, token, salt, track_id
+        "{}/Audio/{}/stream?static=true&api_key={}",
+        base,
+        nas_url_encode(track_id),
+        nas_url_encode(&token)
     );
+    let mut headers = HashMap::new();
+    headers.insert("X-Emby-Token".to_string(), token);
     Ok(MusicResolveResult {
         url,
         proxied_url: None,
-        headers: HashMap::new(),
-        quality: "lossless".to_string(),
+        headers,
+        quality: format!("{} 原流", label),
         entitlement: "full".to_string(),
-        actual_source: "Navidrome NAS".to_string(),
+        actual_source: format!("{} NAS", label),
+        cover: None,
+        album: None,
+    })
+}
+
+async fn fnos_login(client: &reqwest::Client, base: &str, cfg: &NasMusicConfig) -> Result<String, String> {
+    if cfg.username.trim().is_empty() {
+        return Err("请填写飞牛音乐账号".into());
+    }
+    let pw_hash = encode_bytes(&hash_bytes("sha256", cfg.password.as_bytes())?, Some("hex"))?;
+    let resp = client
+        .post(format!("{}/music/api/v1/user/password-login", base))
+        .header("X-Music-API", "v1")
+        .json(&json!({
+            "username": cfg.username.trim(),
+            "password": pw_hash,
+            "deviceId": "iduanju0000000000000000000000001"
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("连接飞牛音乐失败：{}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("飞牛音乐登录返回 HTTP {}", resp.status().as_u16()));
+    }
+    let root: Value = resp.json().await.map_err(|e| e.to_string())?;
+    root.pointer("/data/userToken")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .ok_or_else(|| {
+            let msg = root
+                .get("message")
+                .or_else(|| root.get("msg"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("用户名或密码错误");
+            format!("飞牛音乐登录失败：{}", msg)
+        })
+}
+
+async fn fnos_fetch_tracks(
+    cfg: &NasMusicConfig,
+    query: Option<&str>,
+    plugin_id: &str,
+) -> Result<Vec<MusicTrack>, String> {
+    let base = cfg.server_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("请填写飞牛音乐服务器地址".into());
+    }
+    let client = nas_http_client()?;
+    let token = fnos_login(&client, base, cfg).await?;
+    let cookie_val = format!("music-token={}", token);
+    let q_str = query.unwrap_or("").trim();
+    let endpoint = if !q_str.is_empty() {
+        format!(
+            "{}/music/api/v1/search/track?q={}&page=1&pageSize=50",
+            base,
+            nas_url_encode(q_str)
+        )
+    } else {
+        format!("{}/music/api/v1/track/list?page=1&pageSize=200", base)
+    };
+    let resp = client
+        .get(&endpoint)
+        .header("Cookie", &cookie_val)
+        .header("X-Music-API", "v1")
+        .send()
+        .await
+        .map_err(|e| format!("拉取飞牛音乐曲库失败：{}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("飞牛音乐返回 HTTP {}", resp.status().as_u16()));
+    }
+    let root: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let list = root
+        .pointer("/data/list")
+        .or_else(|| root.pointer("/data/tracks"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut hdrs = HashMap::new();
+    hdrs.insert("Cookie".to_string(), cookie_val);
+    hdrs.insert("X-Music-API".to_string(), "v1".to_string());
+
+    let mut out = Vec::new();
+    for it in list {
+        let guid = it.get("guid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let title = it.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if guid.is_empty() || title.is_empty() {
+            continue;
+        }
+        let artist = it
+            .get("artists")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.get("name").and_then(|n| n.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            })
+            .filter(|s| !s.is_empty())
+            .or_else(|| it.get("artist").and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .unwrap_or_else(|| "未知歌手".to_string());
+        let album = it
+            .get("albumTitle")
+            .or_else(|| it.get("album"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let dur_ms = it.get("duration").and_then(|v| v.as_i64()).unwrap_or(0) * 1000;
+        let cover_id = it.get("coverId").and_then(|v| v.as_str()).unwrap_or("");
+        let cover = if cover_id.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{}/music/api/v1/static/cover?coverId={}&size=500",
+                base,
+                nas_url_encode(cover_id)
+            )
+        };
+        let stream_url = format!("{}/music/api/v1/track/stream?guid={}", base, nas_url_encode(&guid));
+        out.push(MusicTrack {
+            id: guid,
+            plugin_id: plugin_id.to_string(),
+            platform: "飞牛音乐".to_string(),
+            title,
+            artist,
+            album,
+            cover,
+            duration_ms: dur_ms,
+            quality_label: "飞牛无损".to_string(),
+            entitlement: "full".to_string(),
+            stream_url: Some(stream_url),
+            stream_headers: hdrs.clone(),
+            raw: Some(it),
+            ..Default::default()
+        });
+    }
+    Ok(out)
+}
+
+async fn fnos_resolve_stream(cfg: &NasMusicConfig, track_id: &str) -> Result<MusicResolveResult, String> {
+    let base = cfg.server_url.trim().trim_end_matches('/');
+    let client = nas_http_client()?;
+    let token = fnos_login(&client, base, cfg).await?;
+    let url = format!("{}/music/api/v1/track/stream?guid={}", base, nas_url_encode(track_id));
+    let mut headers = HashMap::new();
+    headers.insert("Cookie".to_string(), format!("music-token={}", token));
+    headers.insert("X-Music-API".to_string(), "v1".to_string());
+    Ok(MusicResolveResult {
+        url,
+        proxied_url: None,
+        headers,
+        quality: "飞牛无损".to_string(),
+        entitlement: "full".to_string(),
+        actual_source: "飞牛音乐 fnOS".to_string(),
+        cover: None,
+        album: None,
     })
 }
 

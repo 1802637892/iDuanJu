@@ -45,9 +45,13 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DragHandle
+import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VerticalAlignTop
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -321,6 +325,20 @@ fun HomeScreen(onOpenDetail: (String) -> Unit, onSearch: () -> Unit = {}, onPlay
     LaunchedEffect(immersive) { onImmersiveChanged(immersive) }
     DisposableEffect(Unit) { onDispose { onImmersiveChanged(false) } }
     val pinned by remember { derivedStateOf { scrolled[current.key] == true } }
+    val ctx = LocalContext.current
+    val navGo = app.iduanju.ui.LocalNavigate.current
+    var showOnboarding by remember {
+        val sp = ctx.getSharedPreferences("idj", android.content.Context.MODE_PRIVATE)
+        val done = sp.getBoolean("stv.onboarding.done", false)
+        val empty = IdjApp.instance.plugins.plugins.isEmpty() && IdjApp.instance.cms.sites.isEmpty()
+        if (!done && !empty) sp.edit().putBoolean("stv.onboarding.done", true).apply()
+        mutableStateOf(!done && empty)
+    }
+    fun dismissOnboarding() {
+        ctx.getSharedPreferences("idj", android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean("stv.onboarding.done", true).apply()
+        showOnboarding = false
+    }
 
     // Local backdrop of what sits behind the header: page colour + ambient glow. The header is a sibling drawn on top
     // of this layer, so its search capsule gets real drawBackdrop lens refraction (LIQUID) / blur (FROSTED). The
@@ -415,6 +433,11 @@ fun HomeScreen(onOpenDetail: (String) -> Unit, onSearch: () -> Unit = {}, onPlay
                         }
                     },
                 )
+                if (showOnboarding) MobileOnboardingSheet(
+                    onDismiss = { dismissOnboarding() },
+                    onGoPlugins = { dismissOnboarding(); navGo("plugins") },
+                    onGoBackup = { dismissOnboarding(); navGo("webdav") },
+                )
             }
             HorizontalPager(
                 pager,
@@ -450,15 +473,109 @@ fun HomeScreen(onOpenDetail: (String) -> Unit, onSearch: () -> Unit = {}, onPlay
 /** Empty onboarding page shown on 发现 when no video/shortdrama plugins or CMS sites are installed yet. */
 @Composable
 private fun HomePluginsEmptyPage() {
+    val c = IdjThemeColors
     val go = app.iduanju.ui.LocalNavigate.current
     Box(Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
             EmptyState(
                 "暂未安装片源插件",
                 note = "App 保持纯净，不内置第三方片源与插件。请前往「我的 → 插件」导入 .idjplugin 插件包或添加订阅，也可向右滑动使用频道、漫画与小说。",
                 icon = Icons.Filled.FilterList,
             )
             GlassButton("前往安装插件") { go("plugins") }
+            Row(
+                Modifier
+                    .clip(CircleShape)
+                    .background(c.accentSoft)
+                    .pressClick(label = "从备份还原") { go("webdav") }
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(Icons.Rounded.Download, null, tint = c.accent, modifier = Modifier.size(16.dp))
+                Text("从 PC / 手机备份还原 (.idjbackup)", color = c.accent, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+/** First-launch welcome sheet shown once on a fresh install with no plugins/sites yet. */
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+private fun MobileOnboardingSheet(
+    onDismiss: () -> Unit,
+    onGoPlugins: () -> Unit,
+    onGoBackup: () -> Unit,
+) {
+    val c = IdjThemeColors
+    val items = remember {
+        listOf(
+            Triple(Icons.Rounded.Add, "零内置纯净空壳", "不内置任何第三方源，支持导入 .idjplugin 沙箱插件、订阅链接与苹果 CMS 采集站。"),
+            Triple(Icons.Rounded.Refresh, "与 PC / iOS 100% 备份互通", "支持导出或导入 .idjbackup 备份与 WebDAV 双向同步，一键复刻片源、进度与音乐库。"),
+            Triple(Icons.Rounded.DragHandle, "频道拖动排序与收起", "点击首页右上角「频道」，长按行或直接按住右侧 ≡ 拖动排序、收起不常用频道。"),
+            Triple(Icons.Rounded.Tune, "全局播放偏好与影音体验", "可在设置中固定默认倍速与弹幕外观，同时畅享漫画、小说与译梦聚合音乐。"),
+        )
+    }
+    GlassBottomSheet(onDismiss, title = "欢迎使用 i短剧", doneText = "跳过", scroll = true) {
+        Column(
+            Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                "几步接入你的插件订阅，或直接导入 PC / 手机端备份文件即可开始追剧听歌。",
+                color = c.secondary,
+                fontSize = 13.5.sp,
+                lineHeight = 20.sp,
+            )
+            items.forEach { (icon, title, detail) ->
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(c.surface)
+                        .border(0.75.dp, c.hairline, RoundedCornerShape(14.dp))
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Box(
+                        Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(c.accentSoft),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(icon, null, tint = c.accent, modifier = Modifier.size(18.dp))
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(title, color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text(detail, color = c.secondary, fontSize = 12.5.sp, lineHeight = 18.sp)
+                    }
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            GlassButton("去导入插件 / 订阅", Modifier.fillMaxWidth()) { onGoPlugins() }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+                    .clip(CircleShape)
+                    .background(c.surface)
+                    .border(0.75.dp, c.hairline, CircleShape)
+                    .pressClick(label = "从备份还原") { onGoBackup() },
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Rounded.Download, null, tint = c.text, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("从 PC / 手机备份还原 (.idjbackup)", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .pressClick(label = "先自己逛逛") { onDismiss() }
+                    .padding(vertical = 8.dp),
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Text("先自己逛逛", color = c.secondary, fontSize = 13.5.sp)
+            }
         }
     }
 }
@@ -637,31 +754,15 @@ private fun ChannelSheet(
                     }
 
                     DisposableEffect(Unit) { onDispose { draggingKey = null; dragOffsetY = 0f } }
-                    fun moveBy(itemKey: String, delta: Int) {
-                        val filt = latestFiltered
-                        val curFiltIdx = filt.indexOfFirst { it.key == itemKey }
-                        val targetFiltIdx = curFiltIdx + delta
-                        if (curFiltIdx < 0 || targetFiltIdx !in filt.indices) return
-                        val full = latestVisible
-                        val fromFull = full.indexOfFirst { it.key == itemKey }
-                        val toFull = full.indexOfFirst { it.key == filt[targetFiltIdx].key }
-                        if (fromFull >= 0 && toFull >= 0) {
-                            val next = full.toMutableList()
-                            val tmp = next[fromFull]; next[fromFull] = next[toFull]; next[toFull] = tmp
-                            settings.updateHomeOrder(next.map { it.key })
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        }
-                    }
 
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("首页已显示（${filteredVisible.size}）", color = c.secondary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                            Text("点 ↑↓ 调序，或拖右侧 ≡", color = c.tertiary, fontSize = 11.5.sp)
+                            Text("拖动右侧 ≡ 或长按整行直接排序", color = c.tertiary, fontSize = 11.5.sp)
                         }
                         Column(Modifier.fillMaxWidth().dsCard(16.dp)) {
                             filteredVisible.forEachIndexed { idx, item ->
                                 key(item.key) {
-                                    val fullIdx = visibleItems.indexOfFirst { it.key == item.key }
                                     val isDragging = draggingKey == item.key
                                     Box(
                                         Modifier
@@ -675,75 +776,73 @@ private fun ChannelSheet(
                                             }
                                             .then(
                                                 if (isDragging) Modifier
-                                                    .shadow(10.dp, RoundedCornerShape(14.dp))
+                                                    .shadow(12.dp, RoundedCornerShape(14.dp))
                                                     .clip(RoundedCornerShape(14.dp))
                                                     .background(c.card)
-                                                    .border(1.2.dp, c.accent.copy(alpha = 0.8f), RoundedCornerShape(14.dp))
+                                                    .border(1.5.dp, c.accent, RoundedCornerShape(14.dp))
                                                 else Modifier
-                                            ),
+                                            )
+                                            .pointerInput(item.key) {
+                                                detectDragGesturesAfterLongPress(
+                                                    onDragStart = {
+                                                        draggingKey = item.key
+                                                        dragOffsetY = 0f
+                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    },
+                                                    onDrag = { change, dragAmount ->
+                                                        change.consume()
+                                                        onDragDelta(item.key, dragAmount.y)
+                                                    },
+                                                    onDragEnd = { draggingKey = null; dragOffsetY = 0f },
+                                                    onDragCancel = { draggingKey = null; dragOffsetY = 0f },
+                                                )
+                                            },
                                     ) {
                                         Row(
-                                            Modifier.fillMaxSize().padding(horizontal = 10.dp),
+                                            Modifier.fillMaxSize().padding(start = 12.dp, end = 6.dp),
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
                                             Text(
                                                 "${idx + 1}",
-                                                color = if (idx == 0) c.accent else c.tertiary,
-                                                fontSize = 12.sp,
+                                                color = if (isDragging || idx == 0) c.accent else c.tertiary,
+                                                fontSize = 12.5.sp,
                                                 fontWeight = FontWeight.Bold,
-                                                modifier = Modifier.width(22.dp),
+                                                modifier = Modifier.width(24.dp),
                                                 textAlign = TextAlign.Center,
                                             )
                                             Text(
                                                 item.label,
-                                                color = c.text,
-                                                fontSize = 14.5.sp,
-                                                fontWeight = if (isDragging) FontWeight.SemiBold else FontWeight.Medium,
+                                                color = if (isDragging) c.accent else c.text,
+                                                fontSize = 15.sp,
+                                                fontWeight = if (isDragging) FontWeight.Bold else FontWeight.Medium,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+                                                modifier = Modifier.weight(1f),
                                             )
                                             if (item.kind.isImported) DSTag(item.kind.label)
-                                            PlainIconButton(
-                                                Icons.Rounded.KeyboardArrowUp,
-                                                "上移 ${item.label}",
-                                                tint = if (idx > 0) c.secondary else c.tertiary.copy(alpha = 0.3f),
-                                                iconSize = 18.dp,
-                                            ) { if (idx > 0) moveBy(item.key, -1) }
-                                            PlainIconButton(
-                                                Icons.Rounded.KeyboardArrowDown,
-                                                "下移 ${item.label}",
-                                                tint = if (idx < filteredVisible.lastIndex) c.secondary else c.tertiary.copy(alpha = 0.3f),
-                                                iconSize = 18.dp,
-                                            ) { if (idx < filteredVisible.lastIndex) moveBy(item.key, 1) }
-                                            PlainIconButton(
-                                                Icons.Rounded.VerticalAlignTop,
-                                                "置顶 ${item.label}",
-                                                tint = if (fullIdx > 0) c.secondary else c.tertiary.copy(alpha = 0.3f),
-                                                iconSize = 17.dp,
-                                            ) {
-                                                if (fullIdx > 0) {
-                                                    val next = visibleItems.toMutableList()
-                                                    val picked = next.removeAt(fullIdx)
-                                                    next.add(0, picked)
-                                                    settings.updateHomeOrder(next.map { it.key })
-                                                }
-                                            }
                                             if (item.canHideFromHome) {
-                                                PlainIconButton(
-                                                    Icons.Rounded.VisibilityOff,
-                                                    "从首页收起 ${item.label}",
-                                                    tint = c.secondary,
-                                                    iconSize = 16.dp,
+                                                Box(
+                                                    Modifier
+                                                        .size(34.dp)
+                                                        .clip(CircleShape)
+                                                        .pressClick(0.92f, label = "从首页收起 ${item.label}") {
+                                                            settings.setHomeHidden(item.key, true)
+                                                        },
+                                                    contentAlignment = Alignment.Center,
                                                 ) {
-                                                    settings.setHomeHidden(item.key, true)
+                                                    Icon(
+                                                        Icons.Rounded.VisibilityOff,
+                                                        "从首页收起 ${item.label}",
+                                                        tint = c.secondary,
+                                                        modifier = Modifier.size(17.dp),
+                                                    )
                                                 }
                                             }
-                                            // Dedicated trailing drag grip (isolated so row body always scrolls smoothly)
+                                            // Dedicated trailing drag grip (immediate drag without waiting for long-press)
                                             Box(
                                                 Modifier
-                                                    .size(30.dp, 48.dp)
+                                                    .size(40.dp, 52.dp)
                                                     .pointerInput(item.key) {
                                                         detectVerticalDragGestures(
                                                             onDragStart = {
@@ -765,12 +864,12 @@ private fun ChannelSheet(
                                                     Icons.Rounded.DragHandle,
                                                     "拖动排序 ${item.label}",
                                                     tint = if (isDragging) c.accent else c.tertiary,
-                                                    modifier = Modifier.size(18.dp),
+                                                    modifier = Modifier.size(20.dp),
                                                 )
                                             }
                                         }
                                         if (!isDragging && idx < filteredVisible.lastIndex) {
-                                            Hairline(Modifier.align(Alignment.BottomCenter).padding(start = 34.dp))
+                                            Hairline(Modifier.align(Alignment.BottomCenter).padding(start = 40.dp))
                                         }
                                     }
                                 }

@@ -66,16 +66,34 @@ fun PluginLoginDialog(
 
     fun launchWebLogin() {
         val url = webUrl ?: return
+        val extraUrls = buildList {
+            val domains = ia.plugins.manifest(pluginId)?.httpDomains.orEmpty()
+            for (d in domains) {
+                val clean = d.trim().removePrefix("*.")
+                if (clean.isNotEmpty()) {
+                    add("https://$clean/")
+                    val parts = clean.split('.')
+                    if (parts.size >= 3) {
+                        add("https://${parts[parts.size - 2]}.${parts[parts.size - 1]}/")
+                    }
+                }
+            }
+        }.distinct()
         scope.launch {
             val ok = withContext(Dispatchers.IO) {
-                SiteVerifyHost.requestUserVerificationBlocking("$pluginName 登录", url) { rawCookies, ua ->
+                SiteVerifyHost.requestUserVerificationBlocking("$pluginName 登录", url, extraUrls) { rawCookies, ua ->
                     ia.plugins.importWebCookies(pluginId, url, rawCookies, ua)
                 }
             }
             if (ok) {
                 val prof = accounts.refreshProfile(pluginId, pullAfter = true)
-                onLoggedIn(prof?.nickname ?: pluginName)
-                onDismiss()
+                if (prof != null) {
+                    onLoggedIn(prof.nickname)
+                    onDismiss()
+                } else {
+                    GlassToast.show("未检测到有效登录态，请确认在网页完成登录后再点击「完成」")
+                    if (!supportsQr) onDismiss()
+                }
             } else if (!supportsQr) {
                 onDismiss()
             }
