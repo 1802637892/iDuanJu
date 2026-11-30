@@ -120,18 +120,23 @@ class WebDAVSync(private val ctx: Context) {
             withContext(Dispatchers.IO) { probeAndEnsureFolder(target) }
 
             var mergedRemote = false
+            var carryover: AppBackup.RemoteCarryover? = null
+            var booksCount = 0
             val remoteData = withContext(Dispatchers.IO) { getFile(target) }
             if (remoteData != null && AppBackup.isBackupData(remoteData)) {
-                AppBackup.restore(ctx, remoteData)
+                carryover = withContext(Dispatchers.IO) { AppBackup.extractCarryover(remoteData) }
+                val summary = AppBackup.restore(ctx, remoteData)
+                booksCount = summary.books
                 mergedRemote = true
             }
 
-            val localData = AppBackup.createBackupData(ctx)
+            val localData = AppBackup.createBackupData(ctx, preserving = carryover)
             withContext(Dispatchers.IO) { putFile(target, localData) }
 
             val app = IdjApp.instance
+            val bookPart = if (booksCount > 0) " · 小说 $booksCount" else ""
             val msg = (if (mergedRemote) "双向合并完成" else "首次上传完成") +
-                " · 插件 ${app.plugins.plugins.size} · 进度 ${app.library.history.size} · 收藏 ${app.library.favorites.size}"
+                " · 插件 ${app.plugins.plugins.size} · 进度 ${app.library.history.size} · 收藏 ${app.library.favorites.size}$bookPart"
             recordStatus(msg, stampDate = true)
             msg
         } finally {

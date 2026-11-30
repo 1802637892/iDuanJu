@@ -58,7 +58,7 @@ fun WebDAVSyncScreen(onBack: () -> Unit) {
                     "${sync.lastStatus} · $fmt"
                 } else sync.lastStatus!!
             }
-            else -> "与 iOS / Android 多端互通：同步观看进度、我的收藏、已安装插件及脚本、订阅源、采集站、TVBox 与阅读书源。"
+            else -> "与 iOS / Android 多端互通：同步播放进度与删除、收藏、小说书架与阅读进度、漫画、音乐、登录态、插件及书源。"
         }
     }
 

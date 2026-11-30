@@ -2,7 +2,7 @@ import SwiftUI
 
 struct ProfileView: View {
     @State private var message: String?
-    @State private var showHongguoLogin = false
+    @State private var loginPluginID: String?
     @State private var backupBusy: String?
     @State private var refreshTick = 0
 
@@ -29,7 +29,7 @@ struct ProfileView: View {
                 if layout.tier == .expanded {
                     HStack(alignment: .top, spacing: 24) {
                         VStack(alignment: .leading, spacing: 22) {
-                            HongguoAccountCard(message: $message, login: $showHongguoLogin)
+                            PluginAccountsSection(message: $message, loginPluginID: $loginPluginID)
                             ProfileLibrary(compactGrid: true)
                         }
                         .frame(minWidth: 330, idealWidth: 390, maxWidth: 430)
@@ -46,7 +46,7 @@ struct ProfileView: View {
                     .frame(maxWidth: .infinity)
                 } else {
                     VStack(alignment: .leading, spacing: 24) {
-                        HongguoAccountCard(message: $message, login: $showHongguoLogin)
+                        PluginAccountsSection(message: $message, loginPluginID: $loginPluginID)
                         ProfileLibrary()
                         ProfileLinks(refreshTick: refreshTick)
                         backupAndMaintenance
@@ -63,9 +63,17 @@ struct ProfileView: View {
         .dsStatusFade()
         .dsAmbient(cool: true)
         .toolbar(.hidden, for: .navigationBar)
-        .sheet(isPresented: $showHongguoLogin) { HongguoLoginView() }
+        .sheet(item: Binding(get: { loginPluginID.map(LoginTarget.init) }, set: { loginPluginID = $0?.id })) { t in
+            PluginLoginSheet(pluginID: t.id) {
+                if let p = PluginAccountManager.shared.profile(for: t.id) {
+                    message = "已登录：\(p.nickname)"
+                }
+            }
+        }
         .dsToast($message, icon: "checkmark.circle.fill", bottom: 16)
     }
+
+    private struct LoginTarget: Identifiable { let id: String }
 
     @ViewBuilder private var backupAndMaintenance: some View {
         DSSection(
@@ -86,12 +94,13 @@ struct ProfileView: View {
             ) { Task { await importBackup() } }
         }
         DSSection("维护", separatorInset: 58) {
-            maintenance("重置红果设备注册", "arrow.counterclockwise") { await HongguoClient.shared.resetDevice(); message = "已重置红果设备" }
-            maintenance("重置黄果访客会话", "person.badge.key") { await HuangguoClient.shared.resetSession(); message = "已清除黄果会话" }
+            maintenance("重启插件运行时", "arrow.counterclockwise") {
+                PluginRuntime.unloadAll()
+                message = "已重载所有插件运行时"
+            }
             maintenance("清空封面缓存", "photo.stack") { await CoverStore.shared.clear(); message = "封面缓存已清空" }
             maintenance("清空播放缓存", "trash") {
                 await Task.detached { try? FileManager.default.removeItem(at: EpisodePlaybackLoader.cacheDir) }.value
-                await HongguoClient.shared.clearResolveCache()
                 message = "播放缓存已清空"
             }
         }
@@ -146,45 +155,78 @@ struct ProfileView: View {
 
 // Every block observes only what it shows: playback progress, plugin installs or a profile refresh re-render one block.
 
-private struct HongguoAccountCard: View {
+private struct PluginAccountsSection: View {
     @Binding var message: String?
-    @Binding var login: Bool
-    @ObservedObject private var account = HongguoWebAccount.shared
+    @Binding var loginPluginID: String?
+    @ObservedObject private var store = PluginStore.shared
+    @ObservedObject private var accounts = PluginAccountManager.shared
+
+    private var loginPlugins: [InstalledPlugin] {
+        store.visiblePlugins.filter { $0.enabled && $0.manifest.allowsLogin }
+    }
 
     var body: some View {
-        HStack(spacing: 12) {
-            if let p = account.profile {
-                if !p.avatarUrl.isEmpty {
-                    CoverView(url: p.avatarUrl, corner: 24, maxPixelSize: CoverPixels.thumb).frame(width: 48, height: 48)
-                } else {
-                    Circle().fill(STVTheme.accentSoft).frame(width: 48, height: 48)
-                        .overlay(Text(String(p.nickname.prefix(1))).font(.headline).foregroundStyle(STVTheme.accent))
+        if !loginPlugins.isEmpty {
+            VStack(spacing: 12) {
+                ForEach(loginPlugins) { plugin in
+                    let pid = plugin.id
+                    let prof = accounts.profile(for: pid)
+                    HStack(spacing: 12) {
+                        if let prof {
+                            if !prof.avatarUrl.isEmpty {
+                                CoverView(url: prof.avatarUrl, corner: 24, maxPixelSize: CoverPixels.thumb).frame(width: 48, height: 48)
+                            } else {
+                                Circle().fill(STVTheme.accentSoft).frame(width: 48, height: 48)
+                                    .overlay(Text(String(prof.nickname.prefix(1))).font(.headline).foregroundStyle(STVTheme.accent))
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(prof.nickname).dsFont(17, .semibold, relativeTo: .headline).foregroundStyle(STVTheme.text).lineLimit(1)
+                                    DSTag(text: plugin.manifest.name)
+                                }
+                                Text(accounts.lastSyncNote[pid] ?? (prof.subtitle.isEmpty ? "已连接，观看进度与收藏自动同步" : prof.subtitle))
+                                    .dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary).lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                            Button {
+                                Task {
+                                    await accounts.syncAccount(pid, force: true)
+                                    message = accounts.lastSyncNote[pid] ?? "同步完成"
+                                }
+                            } label: {
+                                MiniButtonLabel(title: accounts.syncing.contains(pid) ? "同步中" : "同步", tint: STVTheme.accent, ground: STVTheme.accentSoft)
+                            }
+                            .buttonStyle(PressScale())
+                            Button {
+                                Task {
+                                    await accounts.logout(pid)
+                                    message = "已退出 \(plugin.manifest.name) 账号"
+                                }
+                            } label: { MiniButtonLabel(title: "退出", tint: STVTheme.secondary, ground: STVTheme.glass) }
+                            .buttonStyle(PressScale())
+                        } else {
+                            IconWell(systemName: accounts.supportsQrLogin(pid) ? "qrcode.viewfinder" : "person.crop.circle", size: 48)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("\(plugin.manifest.name) 登录").dsFont(17, .semibold, relativeTo: .headline).foregroundStyle(STVTheme.text).lineLimit(1)
+                                Text(accounts.supportsQrLogin(pid) ? "扫码连接账号，同步观看进度与收藏" : "登录插件账号，同步云端记录")
+                                    .dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary).lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                            Button { loginPluginID = pid } label: {
+                                PillButtonLabel(title: accounts.supportsQrLogin(pid) ? "去扫码" : "去登录", small: true)
+                            }
+                            .buttonStyle(PressScale())
+                        }
+                    }
+                    .padding(14)
+                    .dsCard(20)
+                    .padding(.horizontal, 16)
+                    .task(id: pid) {
+                        if accounts.isLoggedIn(pid) { _ = await accounts.refreshProfile(pid, pullAfter: false) }
+                    }
                 }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(p.nickname).dsFont(17, .semibold, relativeTo: .headline).foregroundStyle(STVTheme.text).lineLimit(1)
-                    Text(account.lastSyncNote ?? "已连接红果短剧，观看进度自动同步")
-                        .dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary).lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                Button {
-                    account.logout()
-                    message = "已退出红果短剧账号"
-                } label: { MiniButtonLabel(title: "退出", tint: STVTheme.secondary, ground: STVTheme.glass) }
-                    .buttonStyle(PressScale())
-            } else {
-                IconWell(systemName: "qrcode.viewfinder", size: 48)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("红果短剧扫码登录").dsFont(17, .semibold, relativeTo: .headline).foregroundStyle(STVTheme.text)
-                    Text("扫码连接账号，同步短剧观看进度").dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary)
-                }
-                Spacer(minLength: 0)
-                Button { login = true } label: { PillButtonLabel(title: "去扫码", small: true) }.buttonStyle(PressScale())
             }
         }
-        .padding(14)
-        .dsCard(20)
-        .padding(.horizontal, 16)
-        .task { if account.isLoggedIn { _ = await account.refreshProfile() } }
     }
 }
 
@@ -242,7 +284,7 @@ private struct ProfileLinks: View {
                 DSLinkRow("下载管理", route: Route.downloads, icon: "arrow.down.circle", value: counts.downloads)
             }
             DSSection(separatorInset: 58) {
-                DSLinkRow("片源管理", route: Route.sources, icon: "square.stack.3d.down.right", value: gate.enabledCount > 0 ? "已启用 \(gate.enabledCount) 个" : "红果 · 黄果")
+                DSLinkRow("片源管理", route: Route.sources, icon: "square.stack.3d.down.right", value: counts.plugins ?? "插件驱动")
                 DSLinkRow("插件", route: Route.plugins, icon: "puzzlepiece.extension", value: counts.plugins)
                 DSLinkRow("内容过滤词表", route: Route.contentFilter, icon: "line.3.horizontal.decrease.circle", value: ContentFilterStore.shared.isDefault ? nil : "已自定义")
                 DSLinkRow("开源许可", route: Route.licenses, icon: "doc.text")
@@ -250,7 +292,7 @@ private struct ProfileLinks: View {
         }
         .task(id: refreshTick) {
             await Task.yield()
-            let plugins = PluginStore.shared.visiblePlugins.count + CMSStore.shared.visibleSites.count
+            let plugins = PluginStore.shared.visiblePlugins.count + (SourceGate.shared.enableCMS ? CMSStore.shared.visibleSites.count : 0)
             let loggedInCount = MusicStore.shared.sourcePrefs.filter { $0.customCookie?.isEmpty == false }.count
             let musicSrc = MusicStore.shared.enabledOnlineSources.count + MusicStore.shared.nasConfigs.count
             counts = Counts(channels: "\(TGStore.shared.visibleChannels.count) 个",

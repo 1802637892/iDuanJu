@@ -29,11 +29,18 @@ struct NovelProgress: Codable, Hashable {
     var updatedAt: Date
 }
 
+/// LWW deletion tombstones for novel shelf books so removals propagate across devices.
+struct NovelShelfMeta: Codable, Equatable {
+    /// Canonical book key (`web|<sourceURL>|<bookURL>` or `local|<title>|<author>`) -> deletion epoch ms.
+    var deletedBooks: [String: Int64] = [:]
+}
+
 @MainActor
 final class NovelStore: ObservableObject {
     static let shared = NovelStore()
     @Published private(set) var books: [NovelBook] = []
     @Published private(set) var progress: [String: NovelProgress] = [:]
+    private(set) var shelfMeta: NovelShelfMeta = NovelShelfMeta()
     private var textCache: [String: String] = [:]
     private var migratedBooks: Set<String> = []
     private let d = UserDefaults.standard
@@ -46,7 +53,15 @@ final class NovelStore: ObservableObject {
             books = Self.decode("stv.novel.books") ?? []
             progress = Self.decode("stv.novel.progress") ?? [:]
         }
+        shelfMeta = Self.decode("stv.novel.meta") ?? NovelShelfMeta()
         Self.prewarmed = true
+    }
+
+    nonisolated static func canonicalKey(for b: NovelBook) -> String {
+        if let src = b.sourceURL, !src.isEmpty, let url = b.bookURL, !url.isEmpty {
+            return "web|\(src)|\(url)"
+        }
+        return "local|\(b.title)|\(b.author ?? "")"
     }
 
     private static var warm: (books: [NovelBook], progress: [String: NovelProgress])?
@@ -105,21 +120,39 @@ final class NovelStore: ObservableObject {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try Data(p.text.utf8).write(to: dir.appendingPathComponent("book.txt"))
         if let c = p.cover { try? c.write(to: Self.coverURL(id)) }
-        let book = NovelBook(id: id, title: p.title, author: p.author, format: format.isEmpty ? "txt" : format,
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        var book = NovelBook(id: id, title: p.title, author: p.author, format: format.isEmpty ? "txt" : format,
             chapters: p.chapters, hasCover: p.cover != nil, addedAt: Date())
+        let cKey = Self.canonicalKey(for: book)
+        if let prevDel = shelfMeta.deletedBooks.removeValue(forKey: cKey) {
+            book.addedAt = Date(timeIntervalSince1970: Double(max(nowMs, prevDel + 1)) / 1000.0)
+            save(shelfMeta, "stv.novel.meta")
+        }
         books.insert(book, at: 0)
         save(books, "stv.novel.books")
         return book
     }
 
     func remove(_ b: NovelBook) {
+        let cKey = Self.canonicalKey(for: b)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let addedMs = Int64((b.addedAt.timeIntervalSince1970 * 1000.0).rounded())
+        let progMs = progress[b.id].map { Int64(($0.updatedAt.timeIntervalSince1970 * 1000.0).rounded()) } ?? 0
+        shelfMeta.deletedBooks[cKey] = max(nowMs, addedMs + 1, progMs + 1, (shelfMeta.deletedBooks[cKey] ?? 0) + 1)
+        if shelfMeta.deletedBooks.count > 400 {
+            let keep = shelfMeta.deletedBooks.sorted { $0.value > $1.value }.prefix(400)
+            shelfMeta.deletedBooks = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+        }
         books.removeAll { $0.id == b.id }
         progress[b.id] = nil
+        readTime[b.id] = nil
         textCache[b.id] = nil
         migratedBooks.remove(b.id)
         try? FileManager.default.removeItem(at: Self.dir(b.id))
         save(books, "stv.novel.books")
         save(progress, "stv.novel.progress")
+        save(shelfMeta, "stv.novel.meta")
+        d.set(readTime, forKey: "stv.novel.readTime")
     }
 
     nonisolated static func chapterFile(_ b: NovelBook, _ i: Int) -> URL {
@@ -184,6 +217,7 @@ final class NovelStore: ObservableObject {
         if let b = webBook(source: item.sourceURL, url: item.bookURL) { return b }
         // Synthetic 1000-character slots keep the shared position maths (fraction, slider) chapter-based.
         let chapters = toc.enumerated().map { NovelChapter(title: $1.title, start: $0 * 1000, end: ($0 + 1) * 1000) }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         var b = NovelBook(id: UUID().uuidString, title: info?.name.isEmpty == false ? info!.name : item.name,
             author: (info?.author).flatMap { $0.isEmpty ? nil : $0 } ?? (item.author.isEmpty ? nil : item.author),
             format: "web", chapters: chapters, hasCover: false, addedAt: Date())
@@ -192,6 +226,11 @@ final class NovelStore: ObservableObject {
         b.tocURL = info?.tocURL ?? item.bookURL
         b.coverURL = (info?.cover).flatMap { $0.isEmpty ? nil : $0 } ?? (item.cover.isEmpty ? nil : item.cover)
         b.chapterURLs = toc.map(\.url)
+        let cKey = Self.canonicalKey(for: b)
+        if let prevDel = shelfMeta.deletedBooks.removeValue(forKey: cKey) {
+            b.addedAt = Date(timeIntervalSince1970: Double(max(nowMs, prevDel + 1)) / 1000.0)
+            save(shelfMeta, "stv.novel.meta")
+        }
         let bookDir = Self.dir(b.id)
         try? FileManager.default.createDirectory(at: bookDir, withIntermediateDirectories: true)
         books.insert(b, at: 0)
@@ -267,7 +306,14 @@ final class NovelStore: ObservableObject {
     }
 
     func record(_ b: NovelBook, chapter: Int, offset: Int) {
-        progress[b.id] = NovelProgress(chapter: chapter, offset: offset, updatedAt: Date())
+        let cKey = Self.canonicalKey(for: b)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let prevDel = shelfMeta.deletedBooks[cKey] ?? 0
+        let stampMs = max(nowMs, prevDel + 1)
+        if shelfMeta.deletedBooks.removeValue(forKey: cKey) != nil {
+            save(shelfMeta, "stv.novel.meta")
+        }
+        progress[b.id] = NovelProgress(chapter: chapter, offset: offset, updatedAt: Date(timeIntervalSince1970: Double(stampMs) / 1000.0))
         save(progress, "stv.novel.progress")
     }
 
@@ -286,7 +332,109 @@ final class NovelStore: ObservableObject {
         migratedBooks.removeAll()
         books = Self.decode("stv.novel.books") ?? []
         progress = Self.decode("stv.novel.progress") ?? [:]
+        shelfMeta = Self.decode("stv.novel.meta") ?? NovelShelfMeta()
         readTime = (d.dictionary(forKey: "stv.novel.readTime") as? [String: Double]) ?? [:]
+    }
+
+    /// Merges two novel shelves + progress + readTime using canonical keys (`web|sourceURL|bookURL`) and LWW deletion tombstones.
+    nonisolated static func mergeState(
+        localBooks: [NovelBook],
+        localProgress: [String: NovelProgress],
+        localReadTime: [String: Double],
+        localMeta: NovelShelfMeta,
+        incomingBooks: [NovelBook],
+        incomingProgress: [String: NovelProgress],
+        incomingReadTime: [String: Double],
+        incomingMeta: NovelShelfMeta
+    ) -> (books: [NovelBook], progress: [String: NovelProgress], readTime: [String: Double], meta: NovelShelfMeta) {
+        var deleted = localMeta.deletedBooks
+        for (k, v) in incomingMeta.deletedBooks where v > (deleted[k] ?? 0) {
+            deleted[k] = v
+        }
+
+        // Index local books first so existing local UUIDs (and their disk directories) are preserved.
+        var byKey: [String: NovelBook] = [:]
+        var idToKey: [String: String] = [:]
+        var keyToId: [String: String] = [:]
+
+        for b in localBooks {
+            let ck = canonicalKey(for: b)
+            idToKey[b.id] = ck
+            if byKey[ck] == nil {
+                byKey[ck] = b
+                keyToId[ck] = b.id
+            }
+        }
+        for b in incomingBooks {
+            let ck = canonicalKey(for: b)
+            idToKey[b.id] = ck
+            if var cur = byKey[ck] {
+                // Keep local id/files, but enrich TOC & metadata if incoming is richer.
+                if b.chapters.count > cur.chapters.count {
+                    cur.chapters = b.chapters
+                    cur.chapterURLs = b.chapterURLs
+                }
+                if (cur.coverURL ?? "").isEmpty, let c = b.coverURL, !c.isEmpty { cur.coverURL = c }
+                if (cur.author ?? "").isEmpty, let a = b.author, !a.isEmpty { cur.author = a }
+                if b.addedAt > cur.addedAt { cur.addedAt = b.addedAt }
+                byKey[ck] = cur
+            } else {
+                byKey[ck] = b
+                keyToId[ck] = b.id
+            }
+        }
+
+        // Remap progress & readTime onto each canonical book's winning local ID.
+        var mergedProg: [String: NovelProgress] = [:]
+        func absorbProgress(_ map: [String: NovelProgress]) {
+            for (rawId, p) in map {
+                let targetId = idToKey[rawId].flatMap { keyToId[$0] } ?? rawId
+                if let cur = mergedProg[targetId] {
+                    if p.updatedAt >= cur.updatedAt { mergedProg[targetId] = p }
+                } else {
+                    mergedProg[targetId] = p
+                }
+            }
+        }
+        absorbProgress(localProgress)
+        absorbProgress(incomingProgress)
+
+        var mergedTime: [String: Double] = [:]
+        func absorbTime(_ map: [String: Double]) {
+            for (rawId, sec) in map {
+                let targetId = idToKey[rawId].flatMap { keyToId[$0] } ?? rawId
+                mergedTime[targetId] = max(mergedTime[targetId] ?? 0, sec)
+            }
+        }
+        absorbTime(localReadTime)
+        absorbTime(incomingReadTime)
+
+        // Apply LWW deletion tombstones: delete if both addedAt and latest progress are <= deletedTs.
+        var aliveBooks: [NovelBook] = []
+        var aliveIDs = Set<String>()
+        for (ck, book) in byKey {
+            let delTs = deleted[ck] ?? 0
+            let addedMs = Int64((book.addedAt.timeIntervalSince1970 * 1000.0).rounded())
+            let progMs = mergedProg[book.id].map { Int64(($0.updatedAt.timeIntervalSince1970 * 1000.0).rounded()) } ?? 0
+            let latestMs = max(addedMs, progMs)
+            if delTs > 0 && latestMs <= delTs {
+                mergedProg.removeValue(forKey: book.id)
+                mergedTime.removeValue(forKey: book.id)
+                continue
+            }
+            if delTs > 0 && latestMs > delTs {
+                deleted.removeValue(forKey: ck)
+            }
+            aliveBooks.append(book)
+            aliveIDs.insert(book.id)
+        }
+        aliveBooks.sort {
+            (mergedProg[$0.id]?.updatedAt ?? $0.addedAt) > (mergedProg[$1.id]?.updatedAt ?? $1.addedAt)
+        }
+        let trimmedDeleted: [String: Int64] = deleted.count > 400
+            ? Dictionary(uniqueKeysWithValues: deleted.sorted { $0.value > $1.value }.prefix(400).map { ($0.key, $0.value) })
+            : deleted
+        return (aliveBooks, mergedProg.filter { aliveIDs.contains($0.key) }, mergedTime.filter { aliveIDs.contains($0.key) }, NovelShelfMeta(deletedBooks: trimmedDeleted))
     }
 }
 

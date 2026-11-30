@@ -111,83 +111,47 @@ object MusicProviderHub {
         cookies: Map<MusicSourceKind, String>,
         force: Boolean = false,
     ): DailyRecResult = withContext(Dispatchers.IO) {
+        val plugins = app.iduanju.IdjApp.instance.plugins.musicPlugins()
+        val mfPlugins = app.iduanju.IdjApp.instance.musicFreeStore.enabledPlugins()
+        if (plugins.isEmpty() && mfPlugins.isEmpty()) return@withContext DailyRecResult(emptyList(), false, "暂未安装音乐插件")
         val cal = java.util.Calendar.getInstance()
         val dayKey = "${cal.get(java.util.Calendar.YEAR)}-${cal.get(java.util.Calendar.MONTH) + 1}-${cal.get(java.util.Calendar.DAY_OF_MONTH)}"
-        val allowed = enabledSources.toSet()
-        val allowNE = allowed.isEmpty() || MusicSourceKind.NETEASE in allowed
-        val allowKG = allowed.isEmpty() || MusicSourceKind.KUGOU in allowed
-        val enabledKey = enabledSources.joinToString(",") { it.id }
-        val neCookie = if (allowNE) cookies[MusicSourceKind.NETEASE]?.trim().orEmpty() else ""
-        val kgCookie = if (allowKG) cookies[MusicSourceKind.KUGOU]?.trim().orEmpty() else ""
-        val cacheKey = "$dayKey|$enabledKey|${md5Hex(neCookie).take(10)}|${md5Hex(kgCookie).take(10)}"
+        val cacheKey = "plg|$dayKey|" + plugins.joinToString(",") { "${it.id}:${it.version}" } +
+            "|mf:" + mfPlugins.joinToString(",") { "${it.id}:${it.version}" }
         val now = System.currentTimeMillis()
         if (!force) {
             dailyRecCache?.takeIf { it.key == cacheKey && now - it.fetchedAtMs < 30 * 60_000L }?.let {
                 return@withContext it.result
             }
         }
-
-        // 1) Real personalized NetEase account daily recommendations (only when NetEase source is enabled)
-        if (allowNE && neCookie.isNotEmpty()) {
-            val res = postNetEaseEAPI(
-                apiPath = "/api/v3/discovery/recommend/songs",
-                payload = JSONObject(),
-                extraCookie = neCookie,
-            )?.first
-            if (res?.optInt("code", 0) == 200) {
-                val arr = res.optJSONObject("data")?.optJSONArray("dailySongs")
-                if (arr != null && arr.length() > 0) {
-                    val tracks = ArrayList<MusicTrack>()
-                    for (i in 0 until arr.length()) {
-                        val t = arr.optJSONObject(i) ?: continue
-                        val tid = t.optLong("id", 0L).takeIf { it > 0 }?.toString() ?: continue
-                        val title = t.optString("name").trim().takeIf { it.isNotEmpty() } ?: continue
-                        val arArr = t.optJSONArray("ar")
-                        val artists = parseJoinedNames(arArr, "name").ifBlank { "未知歌手" }
-                        val arId = arArr?.optJSONObject(0)?.optLong("id", 0L)?.takeIf { it > 0 }?.toString()
-                        val al = t.optJSONObject("al")
-                        val album = al?.optString("name").orEmpty()
-                        val alId = al?.optLong("id", 0L)?.takeIf { it > 0 }?.toString()
-                        val cover = secureHttps(al?.optString("picUrl").orEmpty())
-                        val dt = (t.optLong("dt", 210_000L) / 1000.0).coerceAtLeast(30.0)
-                        tracks += MusicTrack(
-                            id = "netease:$tid",
-                            title = title,
-                            artist = artists,
-                            album = album,
-                            coverURL = cover,
-                            duration = dt,
-                            sourceId = MusicSourceKind.NETEASE.id,
-                            sourceTrackId = tid,
-                            qualityLabel = "HQ 320k",
-                            entitlementName = MusicEntitlement.FULL.name,
-                            artistId = arId,
-                            albumId = alId,
-                        )
-                    }
-                    if (tracks.isNotEmpty()) {
-                        val out = DailyRecResult(tracks, true, "网易云账号私人日推 · 共 ${tracks.size} 首")
-                        dailyRecCache = DailyRecCacheEntry(cacheKey, now, out)
-                        return@withContext out
-                    }
+        val personal = ArrayList<MusicTrack>()
+        var personalName: String? = null
+        val publicList = ArrayList<MusicTrack>()
+        for (rec in plugins) {
+            if (!app.iduanju.IdjApp.instance.plugins.hasCapability(rec.id, "daily")) continue
+            val (tracks, isPers) = PluginMusic(rec.id).daily(30)
+            if (tracks.isNotEmpty()) {
+                if (isPers && personal.isEmpty()) {
+                    personal += tracks
+                    personalName = rec.name
+                } else {
+                    publicList += tracks
                 }
             }
         }
-
-        // 2) Real personalized Kugou account daily recommendations when Kugou is enabled & logged in
-        if (allowKG && kgCookie.isNotEmpty()) {
-            val kgTracks = fetchKugouDailyRecommendations(kgCookie)
-            if (kgTracks.isNotEmpty()) {
-                val out = DailyRecResult(kgTracks, true, "酷狗账号私人日推 · 共 ${kgTracks.size} 首")
-                dailyRecCache = DailyRecCacheEntry(cacheKey, now, out)
-                return@withContext out
-            }
+        if (personal.isNotEmpty()) {
+            val out = DailyRecResult(personal, true, "${personalName ?: "插件"}私人日推 · 共 ${personal.size} 首")
+            dailyRecCache = DailyRecCacheEntry(cacheKey, now, out)
+            return@withContext out
         }
-
-        // 3) Logged-out / fallback: diverse daily-seeded round-robin mix across non-Hot charts & sources
+        if (publicList.isNotEmpty()) {
+            val dedup = publicList.distinctBy { "${it.title.lowercase(Locale.ROOT)}|${it.primaryArtistName.lowercase(Locale.ROOT)}" }.take(30)
+            val out = DailyRecResult(dedup, false, "今日精选推荐 · 共 ${dedup.size} 首")
+            dailyRecCache = DailyRecCacheEntry(cacheKey, now, out)
+            return@withContext out
+        }
         val charts = fetchCharts(enabledSources, cookies, force = false)
-        val nonHot = charts.filter { it.id != "ne-3778678" && !it.name.contains("热歌") }
-        val buckets = (nonHot.ifEmpty { charts }).map { it.tracks }.filter { it.isNotEmpty() }
+        val buckets = charts.map { it.tracks }.filter { it.isNotEmpty() }
         val daySeed = cal.get(java.util.Calendar.DAY_OF_YEAR)
         val picked = ArrayList<MusicTrack>()
         val seen = HashSet<String>()
@@ -206,7 +170,7 @@ object MusicProviderHub {
                 }
             }
         }
-        val out = DailyRecResult(picked, false, "多源今日混排精选 · 共 ${picked.size} 首（登录网易云或酷狗解锁私人日推）")
+        val out = DailyRecResult(picked, false, "今日混排精选 · 共 ${picked.size} 首")
         dailyRecCache = DailyRecCacheEntry(cacheKey, now, out)
         out
     }
@@ -322,35 +286,13 @@ object MusicProviderHub {
         enabledSources: List<MusicSourceKind>,
         cookies: Map<MusicSourceKind, String>,
     ): PersonalFMResult = withContext(Dispatchers.IO) {
-        val allowed = enabledSources.toSet()
-        val allowNE = allowed.isEmpty() || MusicSourceKind.NETEASE in allowed
-        val allowKG = allowed.isEmpty() || MusicSourceKind.KUGOU in allowed
-        val neCookie = if (allowNE) cookies[MusicSourceKind.NETEASE]?.trim().orEmpty() else ""
-        if (neCookie.isNotEmpty()) {
-            val collected = ArrayList<MusicTrack>()
-            val seen = HashSet<String>()
-            val hdrs = mapOf("User-Agent" to UA, "Referer" to "https://music.163.com/", "Cookie" to neCookie)
-            repeat(3) {
-                val json = getJson("https://music.163.com/api/v1/radio/get", hdrs) ?: return@repeat
-                val arr = json.optJSONArray("data") ?: return@repeat
-                for (i in 0 until arr.length()) {
-                    val tr = arr.optJSONObject(i)?.let { parseNetEaseSongObj(it, loggedIn = true) } ?: continue
-                    if (seen.add(tr.id)) collected += tr
-                }
-            }
-            if (collected.isNotEmpty()) {
-                return@withContext PersonalFMResult(collected, true, "网易云私人 FM")
-            }
-        }
-        val kgCookie = if (allowKG) cookies[MusicSourceKind.KUGOU]?.trim().orEmpty() else ""
-        if (kgCookie.isNotEmpty()) {
-            val kg = fetchKugouDailyRecommendations(kgCookie)
-            if (kg.isNotEmpty()) {
-                return@withContext PersonalFMResult(kg.shuffled(), true, "酷狗私人漫游 FM")
-            }
+        val plugins = app.iduanju.IdjApp.instance.plugins.musicPlugins("fm")
+        for (rec in plugins) {
+            val (tracks, isPers, label) = PluginMusic(rec.id).fm(15)
+            if (tracks.isNotEmpty()) return@withContext PersonalFMResult(tracks, isPers, label)
         }
         val daily = fetchDailyRecommendations(enabledSources, cookies, force = false)
-        PersonalFMResult(daily.tracks.shuffled(), daily.isPersonalized, "多源探索 FM")
+        PersonalFMResult(daily.tracks.shuffled(), daily.isPersonalized, "插件探索 FM")
     }
 
     suspend fun fetchRecommendedPlaylists(
@@ -358,64 +300,36 @@ object MusicProviderHub {
         cookies: Map<MusicSourceKind, String>,
         force: Boolean = false,
     ): RecommendPlaylistsResult = withContext(Dispatchers.IO) {
-        val neCookie = cookies[MusicSourceKind.NETEASE]?.trim().orEmpty()
-        val key = "${md5Hex(neCookie).take(10)}|${enabledSources.joinToString(",") { it.id }}"
+        val plugins = app.iduanju.IdjApp.instance.plugins.musicPlugins("playlists")
+        val mfPlugins = app.iduanju.IdjApp.instance.musicFreeStore.enabledPlugins("recommendSheets")
+        if (plugins.isEmpty() && mfPlugins.isEmpty()) return@withContext RecommendPlaylistsResult(emptyList(), false)
+        val key = "plg|" + plugins.joinToString(",") { "${it.id}:${it.version}" } +
+            "|mf:" + mfPlugins.joinToString(",") { "${it.id}:${it.version}" }
         val now = System.currentTimeMillis()
         if (!force) {
             recPlaylistsCache?.takeIf { it.key == key && now - it.fetchedAtMs < 20 * 60_000L }?.let {
                 return@withContext it.result
             }
         }
-        val allow = enabledSources.toSet()
-        val allowNE = allow.isEmpty() || MusicSourceKind.NETEASE in allow
-        val allowQQ = allow.isEmpty() || MusicSourceKind.QQ in allow
-        val allowQS = allow.isEmpty() || MusicSourceKind.QISHUI in allow
-
-        val (nePersonal, nePublic, qqList, qsCharts) = coroutineScope {
-            val d1 = async { if (allowNE && neCookie.isNotEmpty()) runCatching { fetchNetEasePersonalizedPlaylists(neCookie) }.getOrDefault(emptyList()) else emptyList() }
-            val d2 = async { if (allowNE) runCatching { fetchNetEasePublicRecommendPlaylists() }.getOrDefault(emptyList()) else emptyList() }
-            val d3 = async { if (allowQQ) runCatching { fetchQQRecommendPlaylists() }.getOrDefault(emptyList()) else emptyList() }
-            val d4 = async { if (allowQS) runCatching { fetchQishuiCharts() }.getOrDefault(emptyList()) else emptyList() }
-            listOf(d1.await(), d2.await(), d3.await(), d4.await())
+        val results = coroutineScope {
+            val idjTasks = plugins.map { rec -> async { PluginMusic(rec.id).playlists(12) } }
+            val mfTasks = mfPlugins.map { mf -> async { MusicFreeRuntime.fetchRecommendedPlaylists(mf, 10) to false } }
+            (idjTasks + mfTasks).awaitAll()
         }
-        @Suppress("UNCHECKED_CAST")
-        val p1 = nePersonal as List<MusicPlaylist>
-        @Suppress("UNCHECKED_CAST")
-        val p2 = nePublic as List<MusicPlaylist>
-        @Suppress("UNCHECKED_CAST")
-        val p3 = qqList as List<MusicPlaylist>
-        @Suppress("UNCHECKED_CAST")
-        val qs = (qsCharts as List<MusicChart>).map { c ->
-            val rid = c.id.removePrefix("qishui:")
-            MusicPlaylist(
-                id = "rec:qishui:$rid",
-                name = c.name,
-                subtitle = "汽水精选 · ${c.tracks.size} 首",
-                coverURL = c.coverURLs.firstOrNull().orEmpty(),
-                tracks = c.tracks,
-                sourceId = MusicSourceKind.QISHUI.id,
-                remoteId = rid,
-                trackCountHint = c.tracks.size,
-                playCountText = "汽水精选",
-            )
-        }
+        val buckets = results.map { it.first }.filter { it.isNotEmpty() }
         val merged = ArrayList<MusicPlaylist>()
         val seen = HashSet<String>()
-        fun addIfNew(pl: MusicPlaylist) {
-            if (seen.add(pl.id)) merged += pl
-        }
-        p1.forEach(::addIfNew)
-        val maxLen = maxOf(p2.size, maxOf(p3.size, qs.size))
+        val maxLen = buckets.maxOfOrNull { it.size } ?: 0
         for (i in 0 until maxLen) {
-            if (i < p2.size) addIfNew(p2[i])
-            if (i < p3.size) addIfNew(p3[i])
-            if (i < qs.size) addIfNew(qs[i])
+            for (b in buckets) {
+                if (i < b.size && seen.add(b[i].id)) merged += b[i]
+            }
         }
-        val capped = merged.take(18)
+        val capped = merged.take(20)
         synchronized(remotePlaylistsById) {
             capped.forEach { remotePlaylistsById[it.id] = it }
         }
-        val out = RecommendPlaylistsResult(capped, p1.isNotEmpty())
+        val out = RecommendPlaylistsResult(capped, results.any { it.second && it.first.isNotEmpty() })
         if (capped.isNotEmpty()) recPlaylistsCache = RecPlCacheEntry(key, now, out)
         out
     }
@@ -600,16 +514,22 @@ object MusicProviderHub {
         source: MusicSourceKind,
         remoteId: String,
         cookie: String?,
+        pluginId: String? = null,
     ): List<MusicTrack> = withContext(Dispatchers.IO) {
         val rid = remoteId.trim()
         if (rid.isEmpty()) return@withContext emptyList()
-        when (source) {
-            MusicSourceKind.NETEASE -> fetchNetEasePlaylistTracks(rid, cookie)
-            MusicSourceKind.QQ -> fetchQQPlaylistTracks(rid, cookie)
-            MusicSourceKind.KUGOU -> fetchKugouPlaylistTracks(rid, cookie)
-            MusicSourceKind.QISHUI -> fetchQishuiPlaylistTracks(rid, cookie)
-            else -> emptyList()
+        if (!pluginId.isNullOrBlank()) {
+            if (pluginId.startsWith("mf:")) {
+                val mf = app.iduanju.IdjApp.instance.musicFreeStore.plugin(pluginId) ?: return@withContext emptyList()
+                return@withContext MusicFreeRuntime.fetchPlaylistTracks(mf, rid)
+            }
+            return@withContext PluginMusic(pluginId).playlistDetail(rid)
         }
+        for (rec in app.iduanju.IdjApp.instance.plugins.musicPlugins("playlistDetail")) {
+            val tracks = PluginMusic(rec.id).playlistDetail(rid)
+            if (tracks.isNotEmpty()) return@withContext tracks
+        }
+        emptyList()
     }
 
     private fun fetchQishuiPlaylistTracks(pid: String, cookie: String?): List<MusicTrack> {
@@ -731,41 +651,63 @@ object MusicProviderHub {
         }
     }
 
-    // ── Charts ──────────────────────────────────────────────────────────────────────────────────────
+    // ── Charts (strictly from installed `type: "music"` plugins) ────────────────────────────────────
+
+    private val pluginChartCache = HashMap<String, ChartCacheEntry>()
 
     suspend fun fetchCharts(
         enabledSources: List<MusicSourceKind>,
         cookies: Map<MusicSourceKind, String> = emptyMap(),
         force: Boolean = false,
+        pluginId: String? = null,
     ): List<MusicChart> = withContext(Dispatchers.IO) {
-        val sources = enabledSources.filter { it in setOf(MusicSourceKind.NETEASE, MusicSourceKind.QQ, MusicSourceKind.KUGOU, MusicSourceKind.QISHUI) }
-        if (sources.isEmpty()) return@withContext emptyList()
-        coroutineScope {
-            sources.map { src ->
+        val allPlugins = app.iduanju.IdjApp.instance.plugins.musicPlugins("charts")
+        val allMF = app.iduanju.IdjApp.instance.musicFreeStore.enabledPlugins("topLists")
+        val targets = if (!pluginId.isNullOrBlank()) allPlugins.filter { it.id == pluginId } else allPlugins
+        val mfTargets = if (!pluginId.isNullOrBlank()) allMF.filter { it.pluginID == pluginId } else allMF
+        if (targets.isEmpty() && mfTargets.isEmpty()) return@withContext emptyList()
+        val now = System.currentTimeMillis()
+        val buckets = coroutineScope {
+            val idjTasks = targets.map { rec ->
                 async {
-                    val now = System.currentTimeMillis()
+                    val key = "${rec.id}:${rec.version}"
                     if (!force) {
-                        synchronized(chartCache) {
-                            chartCache[src]?.takeIf { now - it.fetchedAtMs < 15 * 60_000L }?.let { return@async it.charts }
+                        synchronized(pluginChartCache) {
+                            pluginChartCache[key]?.takeIf { now - it.fetchedAtMs < 15 * 60_000L }?.let { return@async it.charts }
                         }
                     }
-                    val fetched = runCatching {
-                        when (src) {
-                            MusicSourceKind.NETEASE -> fetchNetEaseCharts(cookies[MusicSourceKind.NETEASE])
-                            MusicSourceKind.QQ -> fetchQQCharts()
-                            MusicSourceKind.KUGOU -> fetchKugouCharts()
-                            MusicSourceKind.QISHUI -> fetchQishuiCharts()
-                            else -> emptyList()
-                        }
-                    }.getOrDefault(emptyList())
+                    val fetched = runCatching { PluginMusic(rec.id).charts(10) }.getOrDefault(emptyList())
                     if (fetched.isNotEmpty()) {
-                        synchronized(chartCache) { chartCache[src] = ChartCacheEntry(now, fetched) }
+                        synchronized(pluginChartCache) { pluginChartCache[key] = ChartCacheEntry(now, fetched) }
                         synchronized(chartsById) { fetched.forEach { chartsById[it.id] = it } }
                     }
                     fetched
                 }
-            }.awaitAll().flatten()
+            }
+            val mfTasks = mfTargets.map { mf ->
+                async {
+                    val key = "mf:${mf.id}:${mf.version}"
+                    if (!force) {
+                        synchronized(pluginChartCache) {
+                            pluginChartCache[key]?.takeIf { now - it.fetchedAtMs < 15 * 60_000L }?.let { return@async it.charts }
+                        }
+                    }
+                    val fetched = runCatching { MusicFreeRuntime.fetchCharts(mf, 4) }.getOrDefault(emptyList())
+                    if (fetched.isNotEmpty()) {
+                        synchronized(pluginChartCache) { pluginChartCache[key] = ChartCacheEntry(now, fetched) }
+                        synchronized(chartsById) { fetched.forEach { chartsById[it.id] = it } }
+                    }
+                    fetched
+                }
+            }
+            (idjTasks + mfTasks).awaitAll().filter { it.isNotEmpty() }
         }
+        val merged = ArrayList<MusicChart>()
+        val maxDepth = buckets.maxOfOrNull { it.size } ?: 0
+        for (i in 0 until maxDepth) {
+            for (b in buckets) if (i < b.size) merged += b[i]
+        }
+        merged
     }
 
     private suspend fun fetchNetEaseCharts(cookie: String?): List<MusicChart> = coroutineScope {
@@ -970,21 +912,21 @@ object MusicProviderHub {
                 it.artist.lowercase(Locale.ROOT).contains(qLower) ||
                 it.album.lowercase(Locale.ROOT).contains(qLower)
         }
-        val online = coroutineScope {
-            enabledSources.map { src ->
-                async {
-                    runCatching {
-                        when (src) {
-                            MusicSourceKind.NETEASE -> searchNetEase(clean, cookies[MusicSourceKind.NETEASE])
-                            MusicSourceKind.QQ -> searchQQ(clean)
-                            MusicSourceKind.KUGOU -> searchKugou(clean)
-                            MusicSourceKind.QISHUI -> searchQishui(clean, cookies[MusicSourceKind.QISHUI])
-                            MusicSourceKind.ITUNES -> searchITunes(clean)
-                            else -> emptyList()
-                        }
-                    }.getOrDefault(emptyList())
-                }
-            }.awaitAll().flatten()
+        val plugins = app.iduanju.IdjApp.instance.plugins.musicPlugins("search")
+        val mfPlugins = app.iduanju.IdjApp.instance.musicFreeStore.enabledPlugins("search")
+        val buckets = coroutineScope {
+            val idjTasks = plugins.map { rec ->
+                async { runCatching { PluginMusic(rec.id).search(clean, 18) }.getOrDefault(emptyList()) }
+            }
+            val mfTasks = mfPlugins.map { mf ->
+                async { runCatching { MusicFreeRuntime.search(mf, clean, 1, 18) }.getOrDefault(emptyList()) }
+            }
+            (idjTasks + mfTasks).awaitAll().filter { it.isNotEmpty() }
+        }
+        val online = ArrayList<MusicTrack>()
+        val maxLen = buckets.maxOfOrNull { it.size } ?: 0
+        for (i in 0 until maxLen) {
+            for (b in buckets) if (i < b.size) online += b[i]
         }
         (localNas + online).distinctBy { it.id }
     }
@@ -1135,8 +1077,7 @@ object MusicProviderHub {
             val ext = cachedFile.extension.lowercase(Locale.ROOT)
             val isCachedLossless = ext == "flac" || ext == "wav"
             val wantsLossless = preferredQuality == MusicAudioQuality.HIRES || preferredQuality == MusicAudioQuality.LOSSLESS
-            val isLoggedInOnline = (track.source in setOf(MusicSourceKind.NETEASE, MusicSourceKind.QQ, MusicSourceKind.KUGOU)) &&
-                !cookies[track.source].isNullOrBlank()
+            val isLoggedInOnline = track.pluginId?.let { app.iduanju.IdjApp.instance.pluginAccounts.isLoggedIn(it) } == true
             val shouldUpgradeLossyCache = isLoggedInOnline && wantsLossless && !isCachedLossless
             if (!shouldUpgradeLossyCache) {
                 val fileBytes = runCatching { cachedFile.length() }.getOrDefault(0L)
@@ -1154,7 +1095,7 @@ object MusicProviderHub {
                     headers = emptyMap(),
                     actualSource = track.source,
                     qualityLabel = qLabel,
-                    entitlement = if (track.source == MusicSourceKind.ITUNES) MusicEntitlement.PREVIEW else MusicEntitlement.FULL,
+                    entitlement = MusicEntitlement.FULL,
                     isCached = true,
                 )
             }
@@ -1162,8 +1103,15 @@ object MusicProviderHub {
 
         // Direct NAS / pre-populated stream
         if (!track.streamURL.isNullOrBlank()) {
-            val hdrs = track.extraMeta?.filterKeys { it.startsWith("header:") }
-                ?.mapKeys { it.key.removePrefix("header:") }.orEmpty()
+            val hdrs = HashMap<String, String>()
+            track.extraMeta?.filterKeys { it.startsWith("header:") }
+                ?.forEach { (k, v) -> hdrs[k.removePrefix("header:")] = v }
+            track.extraMeta?.get("headersJson")?.let { raw ->
+                runCatching {
+                    val o = JSONObject(raw)
+                    for (k in o.keys()) hdrs[k] = o.optString(k)
+                }
+            }
             return@withContext ResolvedAudio(
                 url = track.streamURL,
                 headers = hdrs,
@@ -1174,35 +1122,33 @@ object MusicProviderHub {
             )
         }
 
-        // LX Music custom JS sources (priority mode or automatic full-track upgrade when native fails/previews)
+        // LX Music custom JS sources (priority mode)
         val (lxSources, preferLX) = runCatching { app.iduanju.IdjApp.instance.lxMusicStore.snapshotForResolver() }
             .getOrDefault(emptyList<LXMusicSourceConfig>() to false)
         if (preferLX && lxSources.isNotEmpty()) {
             LXMusicRuntime.resolveAudio(track, preferredQuality, lxSources)?.let { return@withContext it }
         }
 
-        // Direct native resolve for NetEase, logged-in QQ/Kugou, and Qishui
-        val nativeResult: ResolvedAudio? = when (track.source) {
-            MusicSourceKind.NETEASE -> resolveNetEaseStream(track.sourceTrackId, cookies[MusicSourceKind.NETEASE], preferredQuality)
-            MusicSourceKind.QQ -> cookies[MusicSourceKind.QQ]?.takeIf { it.isNotBlank() }?.let { ck ->
-                resolveQQStream(track.sourceTrackId, ck, preferredQuality = preferredQuality)
+        // Primary music plugin resolver (idj1 or MusicFree)
+        val primary: ResolvedAudio? = track.pluginId?.let { pid ->
+            if (pid.startsWith("mf:")) {
+                app.iduanju.IdjApp.instance.musicFreeStore.plugin(pid)?.let { mf ->
+                    runCatching { MusicFreeRuntime.resolveAudio(mf, track, preferredQuality) }.getOrNull()
+                }
+            } else {
+                runCatching { PluginMusic(pid).play(track, preferredQuality) }.getOrNull()
             }
-            MusicSourceKind.KUGOU -> cookies[MusicSourceKind.KUGOU]?.takeIf { it.isNotBlank() }?.let { ck ->
-                resolveKugouStream(track.sourceTrackId, ck, preferredQuality = preferredQuality, expectedDurationSec = track.duration)
-            }
-            MusicSourceKind.QISHUI -> resolveQishuiStream(track.sourceTrackId, cookies[MusicSourceKind.QISHUI], preferredQuality, track.duration)
-            else -> null
         }
-        if (nativeResult != null && nativeResult.entitlement == MusicEntitlement.FULL) {
-            return@withContext nativeResult
+        if (primary != null && primary.entitlement == MusicEntitlement.FULL) {
+            return@withContext primary
         }
 
-        // Upgrade preview-only or unavailable native results via enabled LX Music custom sources
+        // Upgrade preview-only or unavailable results via enabled LX Music custom sources
         if (!preferLX && lxSources.isNotEmpty()) {
             LXMusicRuntime.resolveAudio(track, preferredQuality, lxSources)?.let { return@withContext it }
         }
 
-        if (!autoFallback) return@withContext nativeResult
+        if (!autoFallback) return@withContext primary
 
         // 1. Personal NAS match (always full lossless if user owns it)
         bestMatch(track, nasTracks)?.let { match ->
@@ -1218,33 +1164,19 @@ object MusicProviderHub {
             }
         }
 
-        // 2. Cross-source NetEase full track
-        if (track.source != MusicSourceKind.NETEASE && MusicSourceKind.NETEASE in enabledSources) {
-            val hits = runCatching { searchNetEase("${track.title} ${track.artist}", cookies[MusicSourceKind.NETEASE]) }.getOrDefault(emptyList())
-            val match = bestMatch(track, hits)
-            if (match != null) {
-                resolveNetEaseStream(match.sourceTrackId, cookies[MusicSourceKind.NETEASE], preferredQuality)?.let { r ->
-                    if (r.entitlement == MusicEntitlement.FULL || nativeResult == null) return@withContext r
-                }
+        // 2. Cross-plugin automatic fallback across other installed music plugins
+        for (rec in app.iduanju.IdjApp.instance.plugins.musicPlugins("search")) {
+            if (rec.id == track.pluginId) continue
+            val prov = PluginMusic(rec.id)
+            val hits = runCatching { prov.search("${track.title} ${track.primaryArtistName}", 6) }.getOrDefault(emptyList())
+            val match = bestMatch(track, hits) ?: continue
+            val res = runCatching { prov.play(match, preferredQuality) }.getOrNull()
+            if (res != null && (res.entitlement == MusicEntitlement.FULL || primary == null)) {
+                return@withContext res
             }
         }
 
-        if (nativeResult != null) return@withContext nativeResult
-
-        // 3. Reliable iTunes AAC preview fallback so user always gets audible playback
-        val itHits = runCatching { searchITunes("${track.title} ${track.artist}") }.getOrDefault(emptyList())
-        val itMatch = bestMatch(track, itHits) ?: itHits.firstOrNull()
-        if (itMatch != null && !itMatch.streamURL.isNullOrBlank()) {
-            return@withContext ResolvedAudio(
-                url = itMatch.streamURL,
-                headers = emptyMap(),
-                actualSource = MusicSourceKind.ITUNES,
-                qualityLabel = "AAC 256k · 30s试听",
-                entitlement = MusicEntitlement.PREVIEW,
-                isCached = false,
-            )
-        }
-        null
+        primary
     }
 
     suspend fun resolveFallbackStream(
@@ -1252,14 +1184,13 @@ object MusicProviderHub {
         excludingUrl: String,
         cookies: Map<MusicSourceKind, String>,
     ): ResolvedAudio? = withContext(Dispatchers.IO) {
-        if (track.source == MusicSourceKind.NETEASE) {
-            resolveNetEaseOuter(track.sourceTrackId)?.takeIf { it.url != excludingUrl }?.let { return@withContext it }
-        }
-        val itHits = runCatching { searchITunes("${track.title} ${track.primaryArtistName}") }.getOrDefault(emptyList())
-        val itMatch = bestMatch(track, itHits) ?: itHits.firstOrNull()
-        val u = itMatch?.streamURL
-        if (!u.isNullOrBlank() && u != excludingUrl) {
-            return@withContext ResolvedAudio(u, emptyMap(), MusicSourceKind.ITUNES, "AAC 256k · 试听", MusicEntitlement.PREVIEW, false)
+        for (rec in app.iduanju.IdjApp.instance.plugins.musicPlugins("search")) {
+            val prov = PluginMusic(rec.id)
+            val cand = if (track.pluginId == rec.id) track else {
+                bestMatch(track, runCatching { prov.search("${track.title} ${track.primaryArtistName}", 5) }.getOrDefault(emptyList()))
+            } ?: continue
+            val res = runCatching { prov.play(cand, MusicAudioQuality.EXHIGH) }.getOrNull()
+            if (res != null && res.url != excludingUrl) return@withContext res
         }
         null
     }
@@ -3315,135 +3246,18 @@ object MusicProviderHub {
     }
 
     suspend fun fetchArtistDetail(name: String, artistId: String?, sourceId: String, coverHint: String = ""): MusicArtistDetail = withContext(Dispatchers.IO) {
-        var aid = if (sourceId == MusicSourceKind.NETEASE.id) artistId else null
-        if (aid.isNullOrBlank()) {
-            val hits = runCatching { searchNetEase(name, null) }.getOrDefault(emptyList())
-            aid = hits.firstOrNull { it.primaryArtistName.contains(name, true) }?.artistId ?: hits.firstOrNull()?.artistId
+        for (rec in app.iduanju.IdjApp.instance.plugins.musicPlugins("artist")) {
+            runCatching { PluginMusic(rec.id).artist(artistId, name) }.getOrNull()?.let { return@withContext it }
         }
-        if (!aid.isNullOrBlank()) {
-            val topJson = getJson("https://music.163.com/api/v1/artist/$aid", mapOf("Referer" to "https://music.163.com/", "User-Agent" to UA))
-            val albJson = getJson("https://music.163.com/api/artist/albums/$aid?limit=18", mapOf("Referer" to "https://music.163.com/", "User-Agent" to UA))
-            if (topJson != null) {
-                val artistObj = topJson.optJSONObject("artist")
-                val resolvedName = artistObj?.optString("name")?.takeIf { it.isNotBlank() } ?: name
-                val pic = secureHttps(artistObj?.optString("picUrl").orEmpty().ifBlank { artistObj?.optString("img1v1Url").orEmpty() }).ifBlank { coverHint }
-                val bio = artistObj?.optString("briefDesc").orEmpty().trim()
-                val hotArr = topJson.optJSONArray("hotSongs")
-                val hotSongs = buildList {
-                    if (hotArr != null) {
-                        for (i in 0 until minOf(hotArr.length(), 30)) {
-                            val t = hotArr.optJSONObject(i) ?: continue
-                            val tid = t.optLong("id", 0L).takeIf { it > 0 }?.toString() ?: continue
-                            val title = t.optString("name").takeIf { it.isNotBlank() } ?: continue
-                            val arArr = t.optJSONArray("ar")
-                            val al = t.optJSONObject("al")
-                            val alId = al?.optLong("id", 0L)?.takeIf { it > 0 }?.toString()
-                            val fee = t.optInt("fee", 0)
-                            add(
-                                MusicTrack(
-                                    id = "netease:$tid",
-                                    title = title,
-                                    artist = parseJoinedNames(arArr, "name").ifEmpty { resolvedName },
-                                    album = al?.optString("name").orEmpty(),
-                                    coverURL = secureHttps(al?.optString("picUrl").orEmpty()).ifBlank { pic },
-                                    duration = t.optDouble("dt", 0.0) / 1000.0,
-                                    sourceId = MusicSourceKind.NETEASE.id,
-                                    sourceTrackId = tid,
-                                    qualityLabel = if (fee == 0 || fee == 8) "HQ 320k" else "320k / 自动换源",
-                                    entitlementName = if (fee == 0 || fee == 8) MusicEntitlement.FULL.name else MusicEntitlement.PREVIEW.name,
-                                    artistId = aid,
-                                    albumId = alId,
-                                ),
-                            )
-                        }
-                    }
-                }
-                val hotAlbumsArr = albJson?.optJSONArray("hotAlbums")
-                val fmtYear = java.text.SimpleDateFormat("yyyy", Locale.US)
-                val albums = buildList {
-                    if (hotAlbumsArr != null) {
-                        for (i in 0 until hotAlbumsArr.length()) {
-                            val a = hotAlbumsArr.optJSONObject(i) ?: continue
-                            val alId = a.optLong("id", 0L).takeIf { it > 0 }?.toString() ?: continue
-                            val alName = a.optString("name").takeIf { it.isNotBlank() } ?: continue
-                            val pub = a.optLong("publishTime", 0L)
-                            add(
-                                MusicAlbumSummary(
-                                    id = alId,
-                                    name = alName,
-                                    artist = resolvedName,
-                                    artistId = aid,
-                                    sourceId = MusicSourceKind.NETEASE.id,
-                                    coverURL = secureHttps(a.optString("picUrl").orEmpty()),
-                                    yearText = if (pub > 0) fmtYear.format(java.util.Date(pub)) else null,
-                                    trackCount = a.optInt("size", 0),
-                                ),
-                            )
-                        }
-                    }
-                }
-                if (hotSongs.isNotEmpty() || albums.isNotEmpty() || bio.isNotEmpty()) {
-                    return@withContext MusicArtistDetail(aid, resolvedName, MusicSourceKind.NETEASE.id, pic, bio, hotSongs, albums)
-                }
-            }
-        }
-        val fallback = runCatching { searchNetEase(name, null) }.getOrDefault(emptyList())
+        val fallback = searchAll(name, listOf(MusicSourceKind.PLUGIN), emptyList())
         MusicArtistDetail(artistId ?: name, name, sourceId, coverHint.ifBlank { fallback.firstOrNull()?.coverURL.orEmpty() }, "", fallback, emptyList())
     }
 
     suspend fun fetchAlbumDetail(name: String, albumId: String?, artist: String, artistId: String?, sourceId: String, coverHint: String = ""): MusicAlbumDetail = withContext(Dispatchers.IO) {
-        var alId = if (sourceId == MusicSourceKind.NETEASE.id) albumId else null
-        if (alId.isNullOrBlank()) {
-            val hits = runCatching { searchNetEase("$name $artist", null) }.getOrDefault(emptyList())
-            alId = hits.firstOrNull { it.album.contains(name, true) }?.albumId ?: hits.firstOrNull()?.albumId
+        for (rec in app.iduanju.IdjApp.instance.plugins.musicPlugins("album")) {
+            runCatching { PluginMusic(rec.id).album(albumId, name, artist) }.getOrNull()?.let { return@withContext it }
         }
-        if (!alId.isNullOrBlank()) {
-            val json = getJson("https://music.163.com/api/v1/album/$alId", mapOf("Referer" to "https://music.163.com/", "User-Agent" to UA))
-            if (json != null) {
-                val alb = json.optJSONObject("album")
-                val resolvedName = alb?.optString("name")?.takeIf { it.isNotBlank() } ?: name
-                val cover = secureHttps(alb?.optString("picUrl").orEmpty()).ifBlank { coverHint }
-                val artObj = alb?.optJSONObject("artist")
-                val artName = artObj?.optString("name")?.takeIf { it.isNotBlank() } ?: artist
-                val artId = artObj?.optLong("id", 0L)?.takeIf { it > 0 }?.toString() ?: artistId
-                val pub = alb?.optLong("publishTime", 0L) ?: 0L
-                val relDate = if (pub > 0) java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).format(java.util.Date(pub)) else null
-                val company = alb?.optString("company")?.takeIf { it.isNotBlank() }
-                val desc = alb?.optString("description").orEmpty().trim()
-                val songsArr = json.optJSONArray("songs")
-                val tracks = buildList {
-                    if (songsArr != null) {
-                        for (i in 0 until songsArr.length()) {
-                            val t = songsArr.optJSONObject(i) ?: continue
-                            val tid = t.optLong("id", 0L).takeIf { it > 0 }?.toString() ?: continue
-                            val title = t.optString("name").takeIf { it.isNotBlank() } ?: continue
-                            val arArr = t.optJSONArray("ar")
-                            val fee = t.optInt("fee", 0)
-                            add(
-                                MusicTrack(
-                                    id = "netease:$tid",
-                                    title = title,
-                                    artist = parseJoinedNames(arArr, "name").ifEmpty { artName },
-                                    album = resolvedName,
-                                    coverURL = cover,
-                                    duration = t.optDouble("dt", 0.0) / 1000.0,
-                                    sourceId = MusicSourceKind.NETEASE.id,
-                                    sourceTrackId = tid,
-                                    qualityLabel = if (fee == 0 || fee == 8) "HQ 320k" else "320k / 自动换源",
-                                    entitlementName = if (fee == 0 || fee == 8) MusicEntitlement.FULL.name else MusicEntitlement.PREVIEW.name,
-                                    artistId = arArr?.optJSONObject(0)?.optLong("id", 0L)?.takeIf { it > 0 }?.toString() ?: artId,
-                                    albumId = alId,
-                                ),
-                            )
-                        }
-                    }
-                }
-                if (tracks.isNotEmpty()) {
-                    return@withContext MusicAlbumDetail(alId, resolvedName, artName, artId, MusicSourceKind.NETEASE.id, cover, relDate, company, desc, tracks)
-                }
-            }
-        }
-        val fallback = runCatching { searchNetEase("$name $artist", null) }.getOrDefault(emptyList())
+        val fallback = searchAll("$name $artist", listOf(MusicSourceKind.PLUGIN), emptyList())
         MusicAlbumDetail(albumId ?: name, name, artist, artistId, sourceId, coverHint.ifBlank { fallback.firstOrNull()?.coverURL.orEmpty() }, null, null, "", fallback)
     }
 
@@ -3458,46 +3272,46 @@ object MusicProviderHub {
                 out += MusicAlternative("alt-nas-${m.id}", m.source, m, "NAS 原声 · ${m.qualityLabel}", MusicEntitlement.FULL, u)
             }
         }
-        val neHits = runCatching { searchNetEase("${track.title} ${track.artist}", cookies[MusicSourceKind.NETEASE]) }.getOrDefault(emptyList())
-        bestMatch(track, neHits)?.let { m ->
-            resolveNetEaseStream(m.sourceTrackId, cookies[MusicSourceKind.NETEASE])?.let { r ->
-                out += MusicAlternative("alt-ne-${m.id}", MusicSourceKind.NETEASE, m, r.qualityLabel, r.entitlement, r.url, r.headers)
-            }
-        }
-        val itHits = runCatching { searchITunes("${track.title} ${track.artist}") }.getOrDefault(emptyList())
-        (bestMatch(track, itHits) ?: itHits.firstOrNull())?.let { m ->
-            m.streamURL?.let { u ->
-                out += MusicAlternative("alt-it-${m.id}", MusicSourceKind.ITUNES, m, "AAC 256k · 试听", MusicEntitlement.PREVIEW, u)
+        for (rec in app.iduanju.IdjApp.instance.plugins.musicPlugins("search")) {
+            val prov = PluginMusic(rec.id)
+            val cand = if (track.pluginId == rec.id) track else {
+                bestMatch(track, runCatching { prov.search("${track.title} ${track.primaryArtistName}", 6) }.getOrDefault(emptyList()))
+            } ?: continue
+            val res = runCatching { prov.play(cand, MusicAudioQuality.LOSSLESS) }.getOrNull()
+            if (res != null) {
+                out += MusicAlternative("alt-plg-${rec.id}-${cand.id}", MusicSourceKind.PLUGIN, cand, res.qualityLabel, res.entitlement, res.url, res.headers)
             }
         }
         out
     }
 
-    // ── Lyrics (Qishui KRC / NetEase / QQ / Kugou + LRCLIB + NetEase Search Fallback) ────────────────
+    // ── Lyrics (Installed Music Plugin -> LX JS -> LRCLIB -> Cross-Plugin Match) ────────────────────
 
     suspend fun fetchLyrics(
         track: MusicTrack,
         lrclibEnabled: Boolean,
         cookies: Map<MusicSourceKind, String>,
     ): List<MusicLyricLine> = withContext(Dispatchers.IO) {
-        if (track.source == MusicSourceKind.QISHUI) {
-            val lrc = fetchQishuiSEOTrack(track.sourceTrackId, cookies[MusicSourceKind.QISHUI])?.lyric
-            if (!lrc.isNullOrBlank()) {
-                val parsed = MusicLyricsParser.parse(lrc)
-                if (parsed.isNotEmpty()) return@withContext parsed
+        track.pluginId?.let { pid ->
+            val own = if (pid.startsWith("mf:")) {
+                app.iduanju.IdjApp.instance.musicFreeStore.plugin(pid)?.let { mf ->
+                    runCatching { MusicFreeRuntime.resolveLyrics(mf, track) }.getOrDefault(emptyList())
+                }.orEmpty()
+            } else {
+                runCatching { PluginMusic(pid).lyrics(track) }.getOrDefault(emptyList())
             }
+            if (own.isNotEmpty()) return@withContext own
         }
-        if (track.source == MusicSourceKind.NETEASE) {
-            val ne = fetchNetEaseLyrics(track.sourceTrackId, cookies[MusicSourceKind.NETEASE])
-            if (ne.isNotEmpty()) return@withContext ne
-        }
-        if (track.source == MusicSourceKind.QQ) {
-            val qq = fetchQQLyrics(track.sourceTrackId)
-            if (qq.isNotEmpty()) return@withContext qq
-        }
-        if (track.source == MusicSourceKind.KUGOU) {
-            val kg = fetchKugouLyrics(track.sourceTrackId, track.title, track.primaryArtistName, track.duration)
-            if (kg.isNotEmpty()) return@withContext kg
+        for (mf in app.iduanju.IdjApp.instance.musicFreeStore.enabledPlugins("lyric")) {
+            if (mf.pluginID == track.pluginId) continue
+            val res = if (mf.supports("search")) {
+                val hits = runCatching { MusicFreeRuntime.search(mf, "${track.title} ${track.primaryArtistName}", 1, 5) }.getOrDefault(emptyList())
+                val match = bestMatch(track, hits) ?: continue
+                runCatching { MusicFreeRuntime.resolveLyrics(mf, match) }.getOrDefault(emptyList())
+            } else {
+                runCatching { MusicFreeRuntime.resolveLyrics(mf, track) }.getOrDefault(emptyList())
+            }
+            if (res.isNotEmpty()) return@withContext res
         }
         val lxSources = runCatching { app.iduanju.IdjApp.instance.lxMusicStore.snapshotForResolver().first }.getOrDefault(emptyList())
         if (lxSources.isNotEmpty()) {
@@ -3508,13 +3322,13 @@ object MusicProviderHub {
             val lrc = fetchLRCLib(track.title, track.artist)
             if (lrc.isNotEmpty()) return@withContext lrc
         }
-        if (track.source != MusicSourceKind.NETEASE) {
-            val hits = runCatching { searchNetEase("${track.title} ${track.artist}", cookies[MusicSourceKind.NETEASE]) }.getOrDefault(emptyList())
-            val match = bestMatch(track, hits)
-            if (match != null) {
-                val ne = fetchNetEaseLyrics(match.sourceTrackId, cookies[MusicSourceKind.NETEASE])
-                if (ne.isNotEmpty()) return@withContext ne
-            }
+        for (rec in app.iduanju.IdjApp.instance.plugins.musicPlugins("lyrics")) {
+            if (rec.id == track.pluginId) continue
+            val prov = PluginMusic(rec.id)
+            val hits = runCatching { prov.search("${track.title} ${track.primaryArtistName}", 5) }.getOrDefault(emptyList())
+            val match = bestMatch(track, hits) ?: continue
+            val res = runCatching { prov.lyrics(match) }.getOrDefault(emptyList())
+            if (res.isNotEmpty()) return@withContext res
         }
         emptyList()
     }
@@ -3593,110 +3407,251 @@ object MusicProviderHub {
         }.getOrDefault(emptyList())
     }
 
+    private const val NAS_PAGE_SIZE = 200
+    private const val NAS_MAX_TRACKS = 10_000
+
     private fun fetchNavidrome(base: String, cfg: MusicNASConfig): List<MusicTrack> {
         val salt = "idj${(100000..999999).random()}"
         val token = md5Hex(cfg.passwordOrToken + salt)
         val auth = "u=${enc(cfg.username)}&t=$token&s=$salt&v=1.16.1&c=iDuanJu&f=json"
-        val json = getJson("$base/rest/getRandomSongs?$auth&size=60", emptyMap()) ?: return emptyList()
-        val songs = json.optJSONObject("subsonic-response")?.optJSONObject("randomSongs")?.optJSONArray("song") ?: return emptyList()
-        return buildList {
-            for (i in 0 until songs.length()) {
-                val s = songs.optJSONObject(i) ?: continue
-                val id = s.optString("id").takeIf { it.isNotBlank() } ?: continue
-                val coverId = s.optString("coverArt")
-                val cover = if (coverId.isNotBlank()) "$base/rest/getCoverArt?$auth&id=${enc(coverId)}&size=500" else ""
-                val stream = "$base/rest/stream?$auth&id=${enc(id)}"
-                val suffix = s.optString("suffix").uppercase(Locale.ROOT).ifBlank { "LOSSLESS" }
-                add(
-                    MusicTrack(
-                        id = "navidrome:${cfg.id}:$id",
-                        title = s.optString("title").ifBlank { "未知曲目" },
-                        artist = s.optString("artist").ifBlank { "未知艺人" },
-                        album = s.optString("album"),
-                        coverURL = cover,
-                        duration = s.optDouble("duration", 0.0),
-                        sourceId = MusicSourceKind.NAVIDROME.id,
-                        sourceTrackId = id,
-                        streamURL = stream,
-                        qualityLabel = suffix,
-                        entitlementName = MusicEntitlement.FULL.name,
-                        extraMeta = mapOf("sourceName" to cfg.name),
-                    ),
-                )
+
+        fun parseSongs(songs: JSONArray?): List<MusicTrack> {
+            if (songs == null) return emptyList()
+            return buildList {
+                for (i in 0 until songs.length()) {
+                    val s = songs.optJSONObject(i) ?: continue
+                    val id = s.optString("id").takeIf { it.isNotBlank() } ?: continue
+                    val coverId = s.optString("coverArt")
+                    val cover = if (coverId.isNotBlank()) "$base/rest/getCoverArt?$auth&id=${enc(coverId)}&size=500" else ""
+                    val stream = "$base/rest/stream?$auth&id=${enc(id)}&format=raw"
+                    val suffix = s.optString("suffix").uppercase(Locale.ROOT).ifBlank { "LOSSLESS" }
+                    val br = s.optInt("bitRate", 0)
+                    add(
+                        MusicTrack(
+                            id = "navidrome:${cfg.id}:$id",
+                            title = s.optString("title").ifBlank { "未知曲目" },
+                            artist = s.optString("artist").ifBlank { "未知艺人" },
+                            album = s.optString("album"),
+                            coverURL = cover,
+                            duration = s.optDouble("duration", 0.0),
+                            sourceId = MusicSourceKind.NAVIDROME.id,
+                            sourceTrackId = id,
+                            streamURL = stream,
+                            qualityLabel = if (br > 0) "$suffix ${br}k" else suffix,
+                            entitlementName = MusicEntitlement.FULL.name,
+                            extraMeta = mapOf("sourceName" to cfg.name),
+                        ),
+                    )
+                }
             }
         }
+
+        // OpenSubsonic full-library pagination via search3; fallback to getRandomSongs for legacy Subsonic servers.
+        val collected = ArrayList<MusicTrack>()
+        val seen = HashSet<String>()
+        var offset = 0
+        while (collected.size < NAS_MAX_TRACKS) {
+            val json = getJson(
+                "$base/rest/search3?$auth&query=&songCount=$NAS_PAGE_SIZE&songOffset=$offset&albumCount=0&artistCount=0",
+                emptyMap(),
+            ) ?: break
+            val songs = json.optJSONObject("subsonic-response")?.optJSONObject("searchResult3")?.optJSONArray("song") ?: break
+            if (songs.length() == 0) break
+            var added = 0
+            for (t in parseSongs(songs)) {
+                if (seen.add(t.id)) {
+                    collected += t
+                    added++
+                }
+            }
+            offset += songs.length()
+            if (songs.length() < NAS_PAGE_SIZE || added == 0) break
+        }
+        if (collected.isNotEmpty()) return collected
+
+        val fallback = getJson("$base/rest/getRandomSongs?$auth&size=200", emptyMap()) ?: return emptyList()
+        val songs = fallback.optJSONObject("subsonic-response")?.optJSONObject("randomSongs")?.optJSONArray("song")
+        return parseSongs(songs)
     }
 
     private fun fetchEmby(base: String, cfg: MusicNASConfig): List<MusicTrack> {
         val authHdr = "MediaBrowser Client=\"iDuanJu\", Device=\"Android\", DeviceId=\"idj-android\", Version=\"1.6\""
         val body = JSONObject().put("Username", cfg.username).put("Pw", cfg.passwordOrToken).toString()
-        val login = postJson("$base/Users/AuthenticateByName", body, mapOf("X-Emby-Authorization" to authHdr))
-        val accessToken = login?.optString("AccessToken").orEmpty().ifBlank { cfg.passwordOrToken }
+        val login = if (cfg.username.isNotBlank()) {
+            postJson("$base/Users/AuthenticateByName", body, mapOf("X-Emby-Authorization" to authHdr))
+        } else null
+        val accessToken = login?.optString("AccessToken").orEmpty().ifBlank { cfg.passwordOrToken.trim() }
+        if (accessToken.isBlank()) return emptyList()
         val userId = login?.optJSONObject("User")?.optString("Id").orEmpty()
-        val url = if (userId.isNotBlank()) {
-            "$base/Users/$userId/Items?IncludeItemTypes=Audio&Recursive=true&Limit=60&api_key=${enc(accessToken)}"
-        } else {
-            "$base/Items?IncludeItemTypes=Audio&Recursive=true&Limit=60&api_key=${enc(accessToken)}"
-        }
-        val json = getJson(url, mapOf("X-Emby-Token" to accessToken)) ?: return emptyList()
-        val items = json.optJSONArray("Items") ?: return emptyList()
-        return buildList {
+        val pathPrefix = if (userId.isNotBlank()) "$base/Users/$userId/Items" else "$base/Items"
+        val encToken = enc(accessToken)
+        val headers = mapOf("X-Emby-Token" to accessToken)
+
+        val collected = ArrayList<MusicTrack>()
+        val seen = HashSet<String>()
+        var startIndex = 0
+        var totalExpected = Int.MAX_VALUE
+        while (collected.size < NAS_MAX_TRACKS && startIndex < totalExpected) {
+            val url = "$pathPrefix?IncludeItemTypes=Audio&Recursive=true&SortBy=Album,ParentIndexNumber,IndexNumber,SortName&SortOrder=Ascending&StartIndex=$startIndex&Limit=$NAS_PAGE_SIZE&Fields=MediaSources&api_key=$encToken"
+            val json = getJson(url, headers) ?: break
+            val items = json.optJSONArray("Items") ?: break
+            if (items.length() == 0) break
+            val total = json.optInt("TotalRecordCount", 0)
+            if (total > 0) totalExpected = minOf(total, NAS_MAX_TRACKS)
+            var added = 0
             for (i in 0 until items.length()) {
                 val it = items.optJSONObject(i) ?: continue
                 val id = it.optString("Id").takeIf { s -> s.isNotBlank() } ?: continue
-                val cover = "$base/Items/$id/Images/Primary?maxWidth=500&api_key=${enc(accessToken)}"
-                val stream = "$base/Audio/$id/stream?static=true&api_key=${enc(accessToken)}"
+                val trackId = "emby:${cfg.id}:$id"
+                if (!seen.add(trackId)) continue
+                val artistsArr = it.optJSONArray("Artists")
+                val artistNames = buildList {
+                    if (artistsArr != null) {
+                        for (j in 0 until artistsArr.length()) {
+                            artistsArr.optString(j).trim().takeIf { s -> s.isNotEmpty() }?.let { add(it) }
+                        }
+                    }
+                }
+                val artist = artistNames.joinToString(" / ").ifBlank {
+                    it.optString("AlbumArtist").trim().ifBlank { "未知艺人" }
+                }
+                var qLabel = "NAS 原流"
+                val firstSrc = it.optJSONArray("MediaSources")?.optJSONObject(0)
+                if (firstSrc != null) {
+                    val container = firstSrc.optString("Container").uppercase(Locale.ROOT)
+                    val br = firstSrc.optInt("Bitrate", 0) / 1000
+                    qLabel = when {
+                        container.isNotBlank() && br > 0 -> "$container ${br}k"
+                        container.isNotBlank() -> "$container 原流"
+                        else -> "NAS 原流"
+                    }
+                }
+                val cover = "$base/Items/$id/Images/Primary?maxWidth=500&api_key=$encToken"
+                val stream = "$base/Audio/$id/stream?static=true&api_key=$encToken"
                 val dur = it.optLong("RunTimeTicks", 0L).toDouble() / 10_000_000.0
-                add(
-                    MusicTrack(
-                        id = "emby:${cfg.id}:$id",
-                        title = it.optString("Name").ifBlank { "未知曲目" },
-                        artist = it.optString("AlbumArtist").ifBlank { "未知艺人" },
-                        album = it.optString("Album"),
-                        coverURL = cover,
-                        duration = dur,
-                        sourceId = MusicSourceKind.EMBY.id,
-                        sourceTrackId = id,
-                        streamURL = stream,
-                        qualityLabel = "NAS 原流",
-                        entitlementName = MusicEntitlement.FULL.name,
-                        extraMeta = mapOf("sourceName" to cfg.name),
-                    ),
+                collected += MusicTrack(
+                    id = trackId,
+                    title = it.optString("Name").ifBlank { "未知曲目" },
+                    artist = artist,
+                    album = it.optString("Album"),
+                    coverURL = cover,
+                    duration = dur,
+                    sourceId = MusicSourceKind.EMBY.id,
+                    sourceTrackId = id,
+                    streamURL = stream,
+                    qualityLabel = qLabel,
+                    entitlementName = MusicEntitlement.FULL.name,
+                    extraMeta = mapOf("sourceName" to cfg.name, "header:X-Emby-Token" to accessToken),
                 )
+                added++
             }
+            startIndex += items.length()
+            if (items.length() < NAS_PAGE_SIZE && totalExpected == Int.MAX_VALUE) break
+            if (added == 0) break
         }
+        return collected
     }
 
     private fun fetchFnos(base: String, cfg: MusicNASConfig): List<MusicTrack> {
+        // 1) Official fnOS Music v1 password-login + paginated track/list (parity with iOS)
+        if (cfg.username.isNotBlank() && cfg.passwordOrToken.isNotBlank()) {
+            val pwHash = MessageDigest.getInstance("SHA-256")
+                .digest(cfg.passwordOrToken.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            val loginBody = JSONObject()
+                .put("username", cfg.username)
+                .put("password", pwHash)
+                .put("deviceId", "iduanju0000000000000000000000001")
+                .toString()
+            val login = postJson("$base/music/api/v1/user/password-login", loginBody, mapOf("X-Music-API" to "v1"))
+            val token = login?.optJSONObject("data")?.optString("userToken").orEmpty()
+            if (token.isNotBlank()) {
+                val hdrs = mapOf("Cookie" to "music-token=$token", "X-Music-API" to "v1")
+                val collected = ArrayList<MusicTrack>()
+                val seen = HashSet<String>()
+                var page = 1
+                while (collected.size < NAS_MAX_TRACKS) {
+                    val json = getJson("$base/music/api/v1/track/list?page=$page&pageSize=$NAS_PAGE_SIZE", hdrs) ?: break
+                    val d = json.optJSONObject("data") ?: break
+                    val list = d.optJSONArray("list") ?: d.optJSONArray("tracks") ?: break
+                    if (list.length() == 0) break
+                    var added = 0
+                    for (i in 0 until list.length()) {
+                        val it = list.optJSONObject(i) ?: continue
+                        val guid = it.optString("guid").takeIf { s -> s.isNotBlank() } ?: continue
+                        val tid = "fnos:${cfg.id}:$guid"
+                        if (!seen.add(tid)) continue
+                        val artist = parseJoinedNames(it.optJSONArray("artists"), "name")
+                            .ifBlank { it.optString("artist").ifBlank { "未知歌手" } }
+                        val coverId = it.optString("coverId")
+                        val cover = if (coverId.isNotBlank()) "$base/music/api/v1/static/cover?coverId=${enc(coverId)}&size=500" else ""
+                        collected += MusicTrack(
+                            id = tid,
+                            title = it.optString("title").ifBlank { "未知曲目" },
+                            artist = artist,
+                            album = it.optString("albumTitle"),
+                            coverURL = cover,
+                            duration = it.optDouble("duration", 210.0),
+                            sourceId = MusicSourceKind.FNOS.id,
+                            sourceTrackId = guid,
+                            streamURL = "$base/music/api/v1/track/stream?guid=${enc(guid)}",
+                            qualityLabel = "飞牛无损",
+                            entitlementName = MusicEntitlement.FULL.name,
+                            extraMeta = mapOf(
+                                "sourceName" to cfg.name,
+                                "header:Cookie" to "music-token=$token",
+                                "header:X-Music-API" to "v1",
+                            ),
+                        )
+                        added++
+                    }
+                    val total = d.optInt("total", d.optInt("totalCount", 0))
+                    if (list.length() < NAS_PAGE_SIZE || (total > 0 && collected.size >= total) || added == 0) break
+                    page++
+                }
+                if (collected.isNotEmpty()) return collected
+            }
+        }
+
+        // 2) Fallback bearer-token endpoint
         val hdrs = buildMap {
             put("User-Agent", UA)
             if (cfg.passwordOrToken.isNotBlank()) put("Authorization", "Bearer ${cfg.passwordOrToken}")
         }
-        val json = getJson("$base/api/music/tracks?limit=60", hdrs) ?: return emptyList()
-        val arr = json.optJSONArray("data") ?: json.optJSONArray("items") ?: return emptyList()
-        return buildList {
+        val collected = ArrayList<MusicTrack>()
+        val seen = HashSet<String>()
+        var page = 1
+        while (collected.size < NAS_MAX_TRACKS) {
+            val json = getJson("$base/api/music/tracks?page=$page&limit=$NAS_PAGE_SIZE", hdrs) ?: break
+            val arr = json.optJSONArray("data") ?: json.optJSONArray("items") ?: break
+            if (arr.length() == 0) break
+            var added = 0
             for (i in 0 until arr.length()) {
                 val it = arr.optJSONObject(i) ?: continue
                 val id = it.optString("id").takeIf { s -> s.isNotBlank() } ?: continue
+                val tid = "fnos:${cfg.id}:$id"
+                if (!seen.add(tid)) continue
                 val stream = it.optString("url").ifBlank { "$base/api/music/stream/$id" }
-                add(
-                    MusicTrack(
-                        id = "fnos:${cfg.id}:$id",
-                        title = it.optString("title").ifBlank { "未知曲目" },
-                        artist = it.optString("artist").ifBlank { "未知艺人" },
-                        album = it.optString("album"),
-                        coverURL = it.optString("cover"),
-                        duration = it.optDouble("duration", 0.0),
-                        sourceId = MusicSourceKind.FNOS.id,
-                        sourceTrackId = id,
-                        streamURL = stream,
-                        qualityLabel = it.optString("format").ifBlank { "FLAC" },
-                        entitlementName = MusicEntitlement.FULL.name,
-                        extraMeta = mapOf("sourceName" to cfg.name),
-                    ),
+                collected += MusicTrack(
+                    id = tid,
+                    title = it.optString("title").ifBlank { "未知曲目" },
+                    artist = it.optString("artist").ifBlank { "未知艺人" },
+                    album = it.optString("album"),
+                    coverURL = it.optString("cover"),
+                    duration = it.optDouble("duration", 0.0),
+                    sourceId = MusicSourceKind.FNOS.id,
+                    sourceTrackId = id,
+                    streamURL = stream,
+                    qualityLabel = it.optString("format").ifBlank { "FLAC" },
+                    entitlementName = MusicEntitlement.FULL.name,
+                    extraMeta = mapOf("sourceName" to cfg.name),
                 )
+                added++
             }
+            if (arr.length() < NAS_PAGE_SIZE || added == 0) break
+            page++
         }
+        return collected
     }
 
     // ── Matching & HTTP Utilities ───────────────────────────────────────────────────────────────────

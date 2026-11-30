@@ -22,11 +22,18 @@ struct MangaOffline: Codable, Hashable {
     var error: String? = nil
 }
 
+/// LWW deletion tombstones for manga favorites so unfavoriting propagates across devices.
+struct MangaFavMeta: Codable, Equatable {
+    var added: [String: Int64] = [:]
+    var deleted: [String: Int64] = [:]
+}
+
 /// Favorites, reading progress and offline chapters (local only).
 @MainActor
 final class MangaStore: ObservableObject {
     static let shared = MangaStore()
     @Published private(set) var favorites: [MangaItem] = []
+    private(set) var favMeta: MangaFavMeta = MangaFavMeta()
     @Published private(set) var progress: [String: MangaProgress] = [:]
     @Published private(set) var offline: [String: MangaOffline] = [:]
     private var tasks: [String: Task<Void, Never>] = [:]
@@ -35,6 +42,7 @@ final class MangaStore: ObservableObject {
     private init() {
         if MangaFixtures.provider != nil { return }   // DEBUG fixture runs: in-memory only
         favorites = load("stv.manga.favorites") ?? []
+        favMeta = load("stv.manga.favMeta") ?? MangaFavMeta()
         progress = load("stv.manga.progress") ?? [:]
         offline = (load("stv.manga.offline") as [String: MangaOffline]?)?.mapValues { var o = $0; if o.state == .running { o.state = .failed; o.error = "已中断" }; return o } ?? [:]
     }
@@ -45,8 +53,24 @@ final class MangaStore: ObservableObject {
 
     func isFavorite(_ m: MangaItem) -> Bool { favorites.contains { $0.id == m.id } }
     func toggleFavorite(_ m: MangaItem) {
-        if isFavorite(m) { favorites.removeAll { $0.id == m.id } } else { favorites.insert(m, at: 0) }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        if isFavorite(m) {
+            let prevAdd = favMeta.added[m.id] ?? 0
+            favorites.removeAll { $0.id == m.id }
+            favMeta.added.removeValue(forKey: m.id)
+            favMeta.deleted[m.id] = max(nowMs, prevAdd + 1, (favMeta.deleted[m.id] ?? 0) + 1)
+        } else {
+            let prevDel = favMeta.deleted[m.id] ?? 0
+            favorites.insert(m, at: 0)
+            favMeta.added[m.id] = max(nowMs, prevDel + 1)
+            favMeta.deleted.removeValue(forKey: m.id)
+        }
+        if favMeta.deleted.count > 400 {
+            let keep = favMeta.deleted.sorted { $0.value > $1.value }.prefix(400)
+            favMeta.deleted = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+        }
         save(favorites, "stv.manga.favorites")
+        save(favMeta, "stv.manga.favMeta")
     }
 
     func record(_ m: MangaItem, _ c: MangaChapter, page: Int, of n: Int) {
@@ -57,7 +81,40 @@ final class MangaStore: ObservableObject {
 
     func reloadFromDefaults() {
         favorites = load("stv.manga.favorites") ?? []
+        favMeta = load("stv.manga.favMeta") ?? MangaFavMeta()
         progress = load("stv.manga.progress") ?? [:]
+    }
+
+    nonisolated static func mergeFavorites(
+        localItems: [MangaItem],
+        localMeta: MangaFavMeta,
+        incomingItems: [MangaItem],
+        incomingMeta: MangaFavMeta
+    ) -> ([MangaItem], MangaFavMeta) {
+        var added = localMeta.added
+        for (k, v) in incomingMeta.added where v > (added[k] ?? 0) { added[k] = v }
+        var deleted = localMeta.deleted
+        for (k, v) in incomingMeta.deleted where v > (deleted[k] ?? 0) { deleted[k] = v }
+        var byId: [String: MangaItem] = [:]
+        var order: [String] = []
+        for m in incomingItems + localItems {
+            if byId[m.id] == nil { byId[m.id] = m; order.append(m.id) }
+        }
+        var aliveIds: [String] = []
+        for id in order {
+            let a = added[id] ?? 0
+            let d = deleted[id] ?? 0
+            if d > 0 && a <= d { continue }
+            if d > 0 && a > d { deleted.removeValue(forKey: id) }
+            aliveIds.append(id)
+        }
+        aliveIds.sort { (added[$0] ?? 0) > (added[$1] ?? 0) }
+        let aliveSet = Set(aliveIds)
+        let trimmedAdded = added.filter { aliveSet.contains($0.key) }
+        let trimmedDeleted: [String: Int64] = deleted.count > 400
+            ? Dictionary(uniqueKeysWithValues: deleted.sorted { $0.value > $1.value }.prefix(400).map { ($0.key, $0.value) })
+            : deleted
+        return (aliveIds.compactMap { byId[$0] }, MangaFavMeta(added: trimmedAdded, deleted: trimmedDeleted))
     }
 
     // MARK: Offline chapters

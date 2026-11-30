@@ -56,11 +56,21 @@ object LegadoLogin {
     }
 
     fun logout(source: NovelSource) {
+        val prevUpd = NovelScript.getSourceKey(source.id, "_updatedAtMs").toLongOrNull() ?: 0L
+        val outTs = maxOf(System.currentTimeMillis(), prevUpd + 1L)
         NovelScript.putSourceKey(source.id, "loginInfo", "")
         NovelScript.putSourceKey(source.id, "loginHeader", "")
         NovelScript.putSourceKey(source.id, "webLogin", "")
+        NovelScript.putSourceKey(source.id, "_updatedAtMs", "")
+        NovelScript.putSourceKey(source.id, "_loggedOutAtMs", outTs.toString())
         LegadoCookies.remove(source.id)
     }
+
+    /** Public sync bridge for AppBackup: exports per-source login states with LWW timestamps. */
+    fun exportAuthStatesForSync(): Map<String, Map<String, String>> = NovelScript.snapshotAuthStates()
+
+    /** Public sync bridge for AppBackup: LWW-merges incoming per-source login states & persists immediately. */
+    fun mergeAuthStatesFromSync(incoming: Map<String, Map<String, String>>) = NovelScript.mergeAuthStates(incoming)
 
     fun loginPageUrl(source: NovelSource): String? {
         if (loginJs(source) != null) return null

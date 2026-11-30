@@ -10,13 +10,35 @@ final class ActorRankStore: ObservableObject {
     @Published private(set) var hasMore = true
     @Published private(set) var loading = false
     @Published private(set) var error: Error?
+    @Published var activePluginID: String?
     private var nextOffset = 0
     private var sessionId = ""
     private var loadedAt = Date.distantPast
 
+    var availablePlugins: [InstalledPlugin] {
+        PluginStore.shared.visiblePlugins.filter { $0.enabled && PluginRuntime.supportsCapability($0.id, "peopleRank") }
+    }
+
+    var resolvedPluginID: String? {
+        if let id = activePluginID, availablePlugins.contains(where: { $0.id == id }) { return id }
+        return availablePlugins.first?.id
+    }
+
     var stale: Bool { actors.isEmpty || Date().timeIntervalSince(loadedAt) > 900 }
 
+    func celebrity(for actor: HGRankedActor) -> HGCelebrity {
+        var c = actor.celebrity
+        c.pluginID = resolvedPluginID
+        return c
+    }
+
     func filtered(_ g: HGRankedActor.Gender) -> [HGRankedActor] { g == .all ? actors : actors.filter { $0.gender == g } }
+
+    func selectPlugin(_ id: String) async {
+        guard id != activePluginID else { return }
+        activePluginID = id
+        await reload()
+    }
 
     func reload() async {
         actors = []; nextOffset = 0; sessionId = ""; hasMore = true; error = nil
@@ -24,71 +46,95 @@ final class ActorRankStore: ObservableObject {
     }
 
     func loadMore() async {
+        guard let pid = resolvedPluginID else {
+            hasMore = false; error = nil; return
+        }
         guard !loading, hasMore else { return }
+        activePluginID = pid
         loading = true
         defer { loading = false }
         do {
-            let p = try await HongguoClient.shared.actorRank(offset: nextOffset, sessionId: sessionId, startRank: actors.count)
+            let p = try await JSVideoProvider(source: .plugin(pid)).peopleRank(offset: nextOffset, sessionId: sessionId, startRank: actors.count)
             let seen = Set(actors.map(\.id))
             actors += p.actors.filter { !seen.contains($0.id) }
             if !p.rankDate.isEmpty { rankDate = p.rankDate }
-            NSLog("[HG] 剧星榜 page n=%d date=%@ more=%d", p.actors.count, p.rankDate, p.hasMore ? 1 : 0)
             hasMore = p.hasMore && !p.actors.isEmpty && actors.count < 300
             nextOffset = p.nextOffset; sessionId = p.sessionId
             loadedAt = Date(); error = nil
         } catch { self.error = error }
     }
 
-    /// Gender filter is client-side; keep paging until a page's worth matches (max 15 upstream pages, like theirs).
+    /// Gender filter is client-side; keep paging until a page's worth matches (max 15 upstream pages).
     func ensure(_ g: HGRankedActor.Gender, count: Int = 20) async {
+        guard resolvedPluginID != nil else { return }
         var guardPages = 0
         while filtered(g).count < count, hasMore, error == nil, guardPages < 15 { guardPages += 1; await loadMore() }
     }
 }
 
-/// Embeddable list (Home tab) — no own ScrollView.
+/// Embeddable list — no own ScrollView.
 struct ActorRankList: View {
     /// The pushed page already carries the title in its bar.
     var showsTitle = true
     @State private var gender: HGRankedActor.Gender = .all
     @ObservedObject private var store = ActorRankStore.shared
+    @ObservedObject private var pluginStore = PluginStore.shared
 
     var body: some View {
+        let plugins = store.availablePlugins
         let list = store.filtered(gender)
         VStack(alignment: .leading, spacing: 14) {
-            header
-            if let e = store.error, store.actors.isEmpty {
-                ErrorStateView(error: e) { Task { await store.reload() } }
-            } else if list.isEmpty && store.loading {
-                VStack(spacing: 12) { ForEach(0..<6, id: \.self) { _ in ShimmerBlock().frame(height: 64) } }.padding(.horizontal, 16)
+            if plugins.isEmpty {
+                VStack(spacing: 16) {
+                    DSEmptyState("暂无演员榜插件", systemImage: "star.circle", message: "安装支持演员榜（peopleRank）的插件后即可查看剧星榜。")
+                    NavigationLink(value: Route.plugins) { PillButtonLabel(title: "前往插件管理") }.buttonStyle(PressScale())
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 52)
             } else {
-                if list.count >= 3 { podium(Array(list.prefix(3))).padding(.horizontal, 16) }
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(list.dropFirst(list.count >= 3 ? 3 : 0).enumerated()), id: \.element.id) { i, a in
-                        NavigationLink(value: Route.actor(a.celebrity)) {
-                            ActorRankRow(actor: a, shownRank: gender == .all ? a.rank : i + 4)
-                                .overlay(alignment: .top) { if i > 0 { Hairline().padding(.leading, 42) } }
+                header(plugins: plugins)
+                if let e = store.error, store.actors.isEmpty {
+                    ErrorStateView(error: e) { Task { await store.reload() } }
+                } else if list.isEmpty && store.loading {
+                    VStack(spacing: 12) { ForEach(0..<6, id: \.self) { _ in ShimmerBlock().frame(height: 64) } }.padding(.horizontal, 16)
+                } else {
+                    if list.count >= 3 { podium(Array(list.prefix(3))).padding(.horizontal, 16) }
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(list.dropFirst(list.count >= 3 ? 3 : 0).enumerated()), id: \.element.id) { i, a in
+                            NavigationLink(value: Route.actor(store.celebrity(for: a))) {
+                                ActorRankRow(actor: a, shownRank: gender == .all ? a.rank : i + 4)
+                                    .overlay(alignment: .top) { if i > 0 { Hairline().padding(.leading, 42) } }
+                            }
+                            .buttonStyle(PressScale(scale: 0.985))
+                            .onAppear { if a.id == list.last?.id { Task { await store.loadMore() } } }
                         }
-                        .buttonStyle(PressScale(scale: 0.985))
-                        .onAppear { if a.id == list.last?.id { Task { await store.loadMore() } } }
-                    }
-                    if store.loading { DSLoading() }
-                    else if !store.hasMore { Text("已经到底了").font(.caption).foregroundStyle(STVTheme.tertiary).padding() }
-                }.padding(.horizontal, 16)
+                        if store.loading { DSLoading() }
+                        else if !store.hasMore { Text("已经到底了").font(.caption).foregroundStyle(STVTheme.tertiary).padding() }
+                    }.padding(.horizontal, 16)
+                }
             }
         }
-        .task(id: gender) {
+        .task(id: "\(gender.rawValue)-\(pluginStore.revision)") {
+            guard store.resolvedPluginID != nil else { return }
             if store.stale { await store.reload() }
             await store.ensure(gender)
         }
     }
 
-    private var header: some View {
+    private func header(plugins: [InstalledPlugin]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 if showsTitle { Text("剧星榜").dsFont(19, .bold, relativeTo: .title3).foregroundStyle(STVTheme.text) }
                 Spacer()
                 if !store.rankDate.isEmpty { Text("统计截至 \(store.rankDate)").dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary) }
+            }
+            if plugins.count > 1 {
+                ChipRow(
+                    items: plugins.map(\.id),
+                    selection: Binding(get: { store.resolvedPluginID ?? "" }, set: { id in Task { await store.selectPlugin(id) } }),
+                    label: { id in plugins.first(where: { $0.id == id })?.manifest.name ?? id },
+                    idPrefix: "actor.plugin"
+                )
             }
             SegmentedTabs(items: Array(HGRankedActor.Gender.allCases), selection: $gender, label: \.label, idPrefix: "actor.gender")
         }.padding(.horizontal, 16)
@@ -97,7 +143,7 @@ struct ActorRankList: View {
     private func podium(_ top: [HGRankedActor]) -> some View {
         HStack(alignment: .bottom, spacing: 10) {
             ForEach([1, 0, 2], id: \.self) { i in
-                NavigationLink(value: Route.actor(top[i].celebrity)) { PodiumCell(actor: top[i], place: i + 1) }.buttonStyle(PressScale(scale: 0.97))
+                NavigationLink(value: Route.actor(store.celebrity(for: top[i]))) { PodiumCell(actor: top[i], place: i + 1) }.buttonStyle(PressScale(scale: 0.97))
             }
         }
     }

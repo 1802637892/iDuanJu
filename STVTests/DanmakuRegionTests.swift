@@ -143,11 +143,10 @@ final class DanmakuRegionTests: XCTestCase {
         let backupData = try await AppBackup.createBackupData()
         XCTAssertTrue(AppBackup.isBackupData(backupData))
 
-        // Simulate fresh install where old plugin & s1 are absent, while user already favorited s2.
+        // Simulate genuine fresh install (no prior records or deletion tombstones), while user already favorited s2.
         store.uninstall(DebugPlugins.demoID)
         XCTAssertNil(store.plugin(DebugPlugins.demoID))
-        if lib.isFavorite(s1) { lib.toggleFavorite(s1) }
-        lib.removeProgress(s1)
+        lib.resetAllForFreshInstallTest()
         if !lib.isFavorite(s2) { lib.toggleFavorite(s2) }
 
         let summary = try await AppBackup.restore(from: backupData)
@@ -156,6 +155,145 @@ final class DanmakuRegionTests: XCTestCase {
         XCTAssertTrue(lib.isFavorite(s2), "Smart merge must keep favorites added in the new install")
         XCTAssertEqual(lib.progress(for: s1)?.episodeNumber, 5)
         XCTAssertGreaterThanOrEqual(summary.plugins, 1)
+    }
+
+    @MainActor
+    func testWatchHistoryAndFavoritesDeletionPropagatesAcrossSync() async throws {
+        let lib = LibraryStore.shared
+        let s1 = HGSeries(seriesId: "tomb_ut_1", title: "同步删除剧A", cover: "", episodeCount: 20)
+        let s2 = HGSeries(seriesId: "tomb_ut_2", title: "同步保留剧B", cover: "", episodeCount: 15)
+        defer { lib.resetAllForFreshInstallTest() }
+        lib.resetAllForFreshInstallTest()
+
+        // Both Device A and Device B start with s1 & s2 in watch history and favorites.
+        lib.record(s1, index: 4, ep: 5, seconds: 60, duration: 120)
+        lib.record(s2, index: 1, ep: 2, seconds: 30, duration: 120)
+        lib.toggleFavorite(s1)
+        lib.toggleFavorite(s2)
+        lib.flush()
+        let initialSharedBackup = try await AppBackup.createBackupData()
+
+        // Device A deletes s1 from watch history and unfavorites s1, then exports.
+        lib.removeProgress(s1)
+        lib.removeFavorite(s1)
+        lib.flush()
+        let deviceAAfterDelete = try await AppBackup.createBackupData()
+
+        // 1) Even if Device A pulls the older cloud snapshot (syncNow pull-before-push), s1 must NOT resurrect on A.
+        _ = try await AppBackup.restore(from: initialSharedBackup)
+        XCTAssertNil(lib.progress(for: s1), "Deleted watch progress must not resurrect on A from older cloud snapshot")
+        XCTAssertFalse(lib.isFavorite(s1), "Removed favorite must not resurrect on A from older cloud snapshot")
+        XCTAssertNotNil(lib.progress(for: s2))
+        XCTAssertTrue(lib.isFavorite(s2))
+
+        // 2) Device B (which still has initialSharedBackup state) pulls A's backup -> s1 must be deleted on B too.
+        lib.resetAllForFreshInstallTest()
+        _ = try await AppBackup.restore(from: initialSharedBackup)
+        XCTAssertNotNil(lib.progress(for: s1))
+        XCTAssertTrue(lib.isFavorite(s1))
+
+        _ = try await AppBackup.restore(from: deviceAAfterDelete)
+        XCTAssertNil(lib.progress(for: s1), "Watch progress deleted on A must also be removed on B after sync")
+        XCTAssertFalse(lib.isFavorite(s1), "Favorite removed on A must also be removed on B after sync")
+        XCTAssertNotNil(lib.progress(for: s2), "Untouched watch progress s2 must remain on B")
+        XCTAssertTrue(lib.isFavorite(s2), "Untouched favorite s2 must remain on B")
+
+        // 3) Re-watching s1 later must cleanly revive it and survive subsequent sync with older tombstone backup.
+        lib.record(s1, index: 6, ep: 7, seconds: 42, duration: 120)
+        lib.flush()
+        _ = try await AppBackup.restore(from: deviceAAfterDelete)
+        XCTAssertEqual(lib.progress(for: s1)?.episodeNumber, 7, "Re-watching after deletion must revive watch progress")
+
+        // 4) Cross-platform SID normalization for Huangguo & Telegram.
+        let hgSeries = HGSeries(source: .huangguo, seriesId: "video:abc/123", title: "HG", cover: "")
+        let hgPortable = LibraryStore.portableSid(for: hgSeries)
+        XCTAssertEqual(hgPortable, "huangguo:video:abc~123")
+        let (hgSrc, hgId) = LibraryStore.parsePortableSid(hgPortable)
+        XCTAssertEqual(hgSrc, .huangguo)
+        XCTAssertEqual(hgId, "video:abc/123")
+        let (legacyHgSrc, legacyHgId) = LibraryStore.parsePortableSid("hg:video:abc~123")
+        XCTAssertEqual(legacyHgSrc, .huangguo)
+        XCTAssertEqual(legacyHgId, "video:abc/123")
+
+        let tgSeries = HGSeries(source: .telegram, seriesId: "chan/99/0", title: "TG", cover: "")
+        let tgPortable = LibraryStore.portableSid(for: tgSeries)
+        XCTAssertEqual(tgPortable, "tg:chan:99:0")
+        let (tgSrc, tgId) = LibraryStore.parsePortableSid(tgPortable)
+        XCTAssertEqual(tgSrc, .telegram)
+        XCTAssertEqual(tgId, "chan/99/0")
+    }
+
+    @MainActor
+    func testNovelDedupeMusicLoginMergeAndCarryoverPreservation() async throws {
+        let novelStore = NovelStore.shared
+        let musicStore = MusicStore.shared
+        let testSource = "https://sync-test.example.invalid"
+        let testBookURL = "https://sync-test.example.invalid/book/42"
+        let item = LegadoSearchItem(name: "同步测试小说", author: "作者", kind: "", intro: "", cover: "", latest: "", bookURL: testBookURL, sourceURL: testSource, sourceName: "测试书源")
+        let toc = [
+            LegadoChapter(title: "第一章", url: "https://sync-test.example.invalid/c1"),
+            LegadoChapter(title: "第二章", url: "https://sync-test.example.invalid/c2"),
+            LegadoChapter(title: "第三章", url: "https://sync-test.example.invalid/c3"),
+        ]
+        defer {
+            if let existing = novelStore.webBook(source: testSource, url: testBookURL) {
+                novelStore.remove(existing)
+            }
+            musicStore.logoutSource("netease")
+            LegadoSourceState.logout(testSource)
+        }
+
+        // Snapshot before login (simulating an older cloud backup without music login)
+        musicStore.logoutSource("netease")
+        let olderNoLoginBackup = try await AppBackup.createBackupData()
+
+        // Device A adds web novel + reads to chapter 2 + logs into NetEase Music + logs into Legado book source
+        let bookA = novelStore.addWeb(item, info: nil, toc: toc)
+        novelStore.record(bookA, chapter: 2, offset: 180)
+        novelStore.addReadTime(bookA, 320)
+        musicStore.setSourceAccount("netease", cookie: "MUSIC_U=ut_fresh_token_123", nickname: "测试用户", avatarURL: nil)
+        LegadoSourceState.setLoginInfo(testSource, ["token": "legado_tok_1"])
+        let deviceABackup = try await AppBackup.createBackupData()
+
+        // Verify portable payload contains novel book, novel progress, music login, and legado auth
+        let decodedA = try AppBackup.decodeArchive(deviceABackup)
+        XCTAssertTrue(decodedA.portable?.novelBooks?.contains(where: { $0.bookURL == testBookURL }) == true)
+        XCTAssertTrue(decodedA.portable?.novelProgress?.contains(where: { $0.key == "web|\(testSource)|\(testBookURL)" && $0.chapter == 2 && $0.offset == 180 }) == true)
+        XCTAssertEqual(decodedA.portable?.music?.sources?.first(where: { $0.kind == "netease" })?.customCookie, "MUSIC_U=ut_fresh_token_123")
+        XCTAssertNotNil(decodedA.portable?.legadoAuth?.states?[testSource])
+
+        // 1) Pulling older backup (where netease wasn't logged in) MUST NOT wipe newly logged-in music account
+        _ = try await AppBackup.restore(from: olderNoLoginBackup)
+        XCTAssertEqual(musicStore.cookie(for: .netease), "MUSIC_U=ut_fresh_token_123", "Pulling stale remote backup must not clobber newer music login")
+
+        // 2) Device B independently adds the SAME web novel (different random UUID!) with older progress (chapter 0)
+        //    Clear tombstone manually to simulate a separate fresh device B, then add the book locally.
+        novelStore.remove(bookA)
+        UserDefaults.standard.removeObject(forKey: "stv.novel.meta")
+        novelStore.reloadFromDefaults()
+        let bookB = novelStore.addWeb(item, info: nil, toc: Array(toc.prefix(2)))
+        XCTAssertNotEqual(bookA.id, bookB.id)
+        let oldProg = [bookB.id: NovelProgress(chapter: 0, offset: 10, updatedAt: Date(timeIntervalSinceNow: -3600))]
+        if let d = try? JSONEncoder().encode(oldProg) { UserDefaults.standard.set(d, forKey: "stv.novel.progress") }
+        novelStore.reloadFromDefaults()
+
+        // Restore Device A's backup on Device B -> must dedupe into 1 book and merge chapter 2, offset 180!
+        _ = try await AppBackup.restore(from: deviceABackup)
+        let matchingBooks = novelStore.books.filter { $0.sourceURL == testSource && $0.bookURL == testBookURL }
+        XCTAssertEqual(matchingBooks.count, 1, "Same web novel on two devices must deduplicate instead of creating duplicates")
+        let winner = try XCTUnwrap(matchingBooks.first)
+        XCTAssertEqual(novelStore.progress[winner.id]?.chapter, 2)
+        XCTAssertEqual(novelStore.progress[winner.id]?.offset, 180)
+        XCTAssertGreaterThanOrEqual(novelStore.readTime[winner.id] ?? 0, 320)
+
+        // 3) Peer-platform native snapshot (`androidPrefsBase64`) is preserved across iOS carryover round-trip.
+        var syntheticAndroidArchive = AppBackup.Archive(appVersion: "1.6")
+        syntheticAndroidArchive.androidPrefsBase64 = Data("{\"idj\":{}}".utf8).base64EncodedString()
+        let syntheticBytes = try AppBackup.encodeArchive(syntheticAndroidArchive)
+        let carryover = AppBackup.extractCarryover(from: syntheticBytes)
+        let iosNextBytes = try await AppBackup.createBackupData(preserving: carryover)
+        let decodedNext = try AppBackup.decodeArchive(iosNextBytes)
+        XCTAssertEqual(decodedNext.androidPrefsBase64, syntheticAndroidArchive.androidPrefsBase64, "iOS must preserve Android native prefs blob during cross-platform sync")
     }
 
     @MainActor
@@ -183,5 +321,35 @@ final class DanmakuRegionTests: XCTestCase {
         XCTAssertEqual(PlayerAdjuster.zone(x: 310, width: 393, landscape: false, edge: 36), .volume)
         XCTAssertNil(PlayerAdjuster.zone(x: 200, width: 393, landscape: false, edge: 36))
         XCTAssertEqual(PlayerAdjuster.zone(x: 520, width: 852, landscape: true, edge: 36), .volume)
+    }
+
+    func testSeasonParserHandlesSubtitleSuffixesAndDeduplicatesImplicitSeasonOne() {
+        let s1 = HGSeries(seriesId: "s1", title: "和离后我带女儿横扫魔域", cover: "", episodeCount: 1000)
+        let s3 = HGSeries(seriesId: "s3", title: "和离后我带女儿横扫魔域第三季完结篇", cover: "", episodeCount: 520)
+        let s2 = HGSeries(seriesId: "s2", title: "和离后我带女儿横扫魔域第二季", cover: "", episodeCount: 521)
+        let spin = HGSeries(seriesId: "s_spin", title: "和离后我带女儿横扫魔域番外篇", cover: "", episodeCount: 12)
+
+        let p3 = SeasonParser.parse(s3.title)
+        XCTAssertEqual(p3.base, "和离后我带女儿横扫魔域")
+        XCTAssertEqual(p3.number, 3)
+        XCTAssertTrue(p3.explicit)
+
+        XCTAssertEqual(SeasonParser.parse("某剧第三季·大结局").number, 3)
+        XCTAssertEqual(SeasonParser.parse("某剧第4部（精编版）").number, 4)
+        XCTAssertEqual(SeasonParser.parse("某剧 Season 2 Finale").number, 2)
+        XCTAssertFalse(SeasonParser.parse("春风四季").explicit, "Normal title containing 四季 must not parse as Season 4")
+
+        let sorted = SeasonParser.sorted([s3, spin, s2, s1])
+        XCTAssertEqual(sorted.map(\.seriesId), ["s1", "s2", "s3", "s_spin"])
+        XCTAssertEqual(SeasonParser.label(s1, in: sorted), "第1季")
+        XCTAssertEqual(SeasonParser.label(s2, in: sorted), "第2季")
+        XCTAssertEqual(SeasonParser.label(s3, in: sorted), "第3季")
+        XCTAssertEqual(SeasonParser.label(spin, in: sorted), "番外")
+
+        // Even if two unnumbered non-spinoff entries exist, never print duplicate "第1季"
+        let extraUnnumbered = HGSeries(seriesId: "s_extra", title: "和离后我带女儿横扫魔域重制", cover: "", episodeCount: 80)
+        let dupList = [s1, extraUnnumbered, s2]
+        XCTAssertEqual(SeasonParser.label(s1, in: dupList), "第1季")
+        XCTAssertNil(SeasonParser.label(extraUnnumbered, in: dupList))
     }
 }

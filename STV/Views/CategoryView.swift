@@ -6,14 +6,17 @@ import SwiftUI
 /// strip once it scrolls away; 「展开」 springs back to the full panel.
 struct CategoryView: View {
     enum Mode: String, CaseIterable { case rank = "榜单", filter = "筛选找片" }
+    @ObservedObject private var pluginStore = PluginStore.shared
     @State private var mode: Mode = {
         #if DEBUG
         if ProcessInfo.processInfo.environment["STV_CATEGORY_MODE"] == "filter" { return .filter }
         #endif
         return .rank
     }()
-    @State private var genre: HGRankGenre = .all
-    @State private var sub: HGRankSub = .hotSearch
+    @State private var selectedRankPluginID: String = ""
+    @State private var selectedFilterPluginID: String = ""
+    @State private var selectedGroup: String = ""
+    @State private var selectedCatID: String = ""
     @State private var panel: HGPanel?
     @State private var panelError: Error?
     @State private var selected: [String: String] = [:]
@@ -23,6 +26,51 @@ struct CategoryView: View {
     @State private var panelGeneration = 0
     @State private var collapsed = false
     @State private var scrolled = false
+    @State private var warmingHome = false
+
+    private var videoPlugins: [InstalledPlugin] {
+        pluginStore.visiblePlugins.filter { $0.enabled && [.video, .shortdrama].contains($0.manifest.type) }
+    }
+    private var filterPlugins: [InstalledPlugin] {
+        videoPlugins.filter { PluginRuntime.supportsCapability($0.id, "filterPanel") }
+    }
+    private var activeRankPlugin: InstalledPlugin? {
+        videoPlugins.first { $0.id == selectedRankPluginID } ?? videoPlugins.first
+    }
+    private var activeFilterPlugin: InstalledPlugin? {
+        filterPlugins.first { $0.id == selectedFilterPluginID } ?? filterPlugins.first
+    }
+    private var activeRankCategories: [PluginCategory] {
+        guard let p = activeRankPlugin else { return [] }
+        let ranked = p.cachedCategories.filter(\.isRank)
+        return ranked.isEmpty ? p.cachedCategories : ranked
+    }
+    /// Groups derived from categories named `"<组>·<榜>"` (e.g. "全部·热播", "真人剧·热播").
+    private var rankGroups: [String] {
+        var out: [String] = []
+        for c in activeRankCategories {
+            guard let dot = c.name.firstIndex(of: "·") else { continue }
+            let g = String(c.name[..<dot])
+            if !g.isEmpty && !out.contains(g) { out.append(g) }
+        }
+        return out
+    }
+    private var visibleRankSubs: [PluginCategory] {
+        let cats = activeRankCategories
+        let groups = rankGroups
+        if groups.isEmpty { return cats }
+        let g = groups.contains(selectedGroup) ? selectedGroup : groups[0]
+        return cats.filter { $0.name.hasPrefix(g + "·") }
+    }
+    private var activeRankCategory: PluginCategory? {
+        visibleRankSubs.first { $0.id == selectedCatID } ?? visibleRankSubs.first
+    }
+    private func shortRankLabel(_ c: PluginCategory) -> String {
+        if !rankGroups.isEmpty, let dot = c.name.firstIndex(of: "·") {
+            return String(c.name[c.name.index(after: dot)...])
+        }
+        return c.name
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -63,16 +111,27 @@ struct CategoryView: View {
         .coordinateSpace(name: "category")
         .dsAmbient(visible: !scrolled)
         .toolbar(.hidden, for: .navigationBar)
-        .task {
-            if mode == .filter, panel == nil { await loadPanel() }
-            if pager.items.isEmpty { reload() }
+        .task(id: pluginStore.revision) {
+            await ensureInitialized()
         }
         .compatOnChange(of: mode) {
             collapsed = false
-            Task { if mode == .filter, panel == nil { await loadPanel() }; reload() }
+            Task { await ensureInitialized() }
         }
-        .compatOnChange(of: genre) { if !genre.subs.contains(sub) { sub = genre.subs[0] }; reload() }
-        .compatOnChange(of: sub) { reload() }
+        .compatOnChange(of: selectedRankPluginID) {
+            selectedGroup = ""
+            selectedCatID = ""
+            Task { await warmCategoriesAndReload() }
+        }
+        .compatOnChange(of: selectedFilterPluginID) {
+            selected = [:]; selectedNames = [:]; panel = nil
+            Task { await loadPanel(); reload() }
+        }
+        .compatOnChange(of: selectedGroup) {
+            if let first = visibleRankSubs.first { selectedCatID = first.id }
+            reload()
+        }
+        .compatOnChange(of: selectedCatID) { reload() }
     }
 
     /// `.topfade`: page colour under the status bar, fading out over the content once it scrolls.
@@ -87,47 +146,79 @@ struct CategoryView: View {
 
     @ViewBuilder private var rankContent: some View {
         let gutter = layout.pagePadding
-        SegmentedTabs(items: HGRankGenre.allCases, selection: $genre, label: \.label, idPrefix: "category.genre")
-            .padding(.horizontal, gutter).padding(.top, 22)
-        ChipRow(items: genre.subs, selection: $sub, label: \.label, idPrefix: "category.sub")
-            .padding(.top, 12)
-        if let e = pager.error, pager.items.isEmpty {
-            ErrorStateView(error: e) { reload() }.padding(.top, 24)
+        if videoPlugins.isEmpty {
+            pluginInstallEmpty(
+                title: "暂未安装片源插件",
+                message: "App 不再内置第三方片源。请前往「我的 → 插件」安装视频或短剧插件后查看榜单。"
+            )
         } else {
-            let items = pager.items
-            let topCount = layout.tier == .compact ? 3 : layout.posterCols
-            LazyVGrid(columns: cols, spacing: 16) {
-                ForEach(Array(items.prefix(topCount).enumerated()), id: \.element.id) { i, s in
-                    PosterCellView(series: s, rank: i + 1)
-                }
-                if items.isEmpty && pager.isLoading { skeletonCells(topCount) }
+            if videoPlugins.count > 1 {
+                ChipRow(
+                    items: videoPlugins.map(\.id),
+                    selection: Binding(get: { activeRankPlugin?.id ?? "" }, set: { selectedRankPluginID = $0 }),
+                    label: { id in videoPlugins.first(where: { $0.id == id })?.manifest.name ?? id },
+                    idPrefix: "category.plugin"
+                )
+                .padding(.top, 14)
             }
-            .padding(.horizontal, gutter).padding(.top, 18)
-            let rest = Array(items.dropFirst(topCount))
-            if layout.tier == .expanded {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 24, alignment: .top), count: 2), spacing: 0) {
-                    ForEach(Array(rest.enumerated()), id: \.element.id) { i, s in
-                        VStack(spacing: 0) {
-                            if i >= 2 { Hairline() }
-                            RankListRow(series: s, rank: i + topCount + 1)
-                        }
-                        .onAppear { if i + topCount == items.count - 1, pager.hasMore, !pager.isLoading { pager.loadMore() } }
-                    }
-                }
-                .padding(.horizontal, gutter).padding(.top, 14)
-                footer
+            let groups = rankGroups
+            if !groups.isEmpty {
+                SegmentedTabs(
+                    items: groups,
+                    selection: Binding(get: { groups.contains(selectedGroup) ? selectedGroup : groups[0] }, set: { selectedGroup = $0 }),
+                    label: { $0 },
+                    idPrefix: "category.genre"
+                )
+                .padding(.horizontal, gutter).padding(.top, videoPlugins.count > 1 ? 12 : 22)
+            }
+            let subs = visibleRankSubs
+            if !subs.isEmpty {
+                ChipRow(
+                    items: subs,
+                    selection: Binding(get: { activeRankCategory ?? subs[0] }, set: { selectedCatID = $0.id }),
+                    label: { shortRankLabel($0) },
+                    idPrefix: "category.sub"
+                )
+                .padding(.top, 12)
+            }
+            if let e = pager.error, pager.items.isEmpty {
+                ErrorStateView(error: e) { reload() }.padding(.top, 24)
             } else {
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(rest.enumerated()), id: \.element.id) { i, s in
-                        VStack(spacing: 0) {
-                            if i > 0 { Hairline() }
-                            RankListRow(series: s, rank: i + topCount + 1)
-                        }
-                        .onAppear { if i + topCount == items.count - 1, pager.hasMore, !pager.isLoading { pager.loadMore() } }
+                let items = pager.items
+                let topCount = layout.tier == .compact ? 3 : layout.posterCols
+                LazyVGrid(columns: cols, spacing: 16) {
+                    ForEach(Array(items.prefix(topCount).enumerated()), id: \.element.id) { i, s in
+                        PosterCellView(series: s, rank: i + 1)
                     }
-                    footer
+                    if items.isEmpty && (pager.isLoading || warmingHome) { skeletonCells(topCount) }
                 }
-                .padding(.horizontal, gutter).padding(.top, 12)
+                .padding(.horizontal, gutter).padding(.top, 18)
+                let rest = Array(items.dropFirst(topCount))
+                if layout.tier == .expanded {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 24, alignment: .top), count: 2), spacing: 0) {
+                        ForEach(Array(rest.enumerated()), id: \.element.id) { i, s in
+                            VStack(spacing: 0) {
+                                if i >= 2 { Hairline() }
+                                RankListRow(series: s, rank: i + topCount + 1)
+                            }
+                            .onAppear { if i + topCount == items.count - 1, pager.hasMore, !pager.isLoading { pager.loadMore() } }
+                        }
+                    }
+                    .padding(.horizontal, gutter).padding(.top, 14)
+                    footer
+                } else {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(rest.enumerated()), id: \.element.id) { i, s in
+                            VStack(spacing: 0) {
+                                if i > 0 { Hairline() }
+                                RankListRow(series: s, rank: i + topCount + 1)
+                            }
+                            .onAppear { if i + topCount == items.count - 1, pager.hasMore, !pager.isLoading { pager.loadMore() } }
+                        }
+                        footer
+                    }
+                    .padding(.horizontal, gutter).padding(.top, 12)
+                }
             }
         }
     }
@@ -135,29 +226,57 @@ struct CategoryView: View {
     // MARK: 筛选找片
 
     @ViewBuilder private var filterContent: some View {
-        Group {
-            if let panel { filterPanel(panel) }
-            else if let panelError { ErrorStateView(error: panelError) { Task { await loadPanel(); reload() } } }
-            else { ShimmerBlock().frame(height: 230).padding(.horizontal, 16) }
-        }
-        .padding(.top, 22)
-        .compatOnFrame(in: .named("category")) { f in let v = f.maxY < 40
-            if v != collapsed { collapsed = v }
-        }
-        if let e = pager.error, pager.items.isEmpty {
-            ErrorStateView(error: e) { reload() }.padding(.top, 24)
-        } else if panel != nil {
-            let items = pager.items
-            LazyVGrid(columns: cols, spacing: 16) {
-                ForEach(Array(items.enumerated()), id: \.element.id) { i, s in
-                    PosterCellView(series: s, subtitle: DS.genres(s) ?? DS.heat(s))
-                        .onAppear { if i == items.count - 1, pager.hasMore, !pager.isLoading { pager.loadMore() } }
-                }
-                if pager.isLoading { skeletonCells(items.isEmpty ? layout.posterCols * 2 : layout.posterCols) }
+        if filterPlugins.isEmpty {
+            pluginInstallEmpty(
+                title: "暂无支持多维筛选的插件",
+                message: "安装支持「筛选找片（filterPanel）」能力的插件后即可在此按题材、年份等维度找剧。"
+            )
+        } else {
+            if filterPlugins.count > 1 {
+                ChipRow(
+                    items: filterPlugins.map(\.id),
+                    selection: Binding(get: { activeFilterPlugin?.id ?? "" }, set: { selectedFilterPluginID = $0 }),
+                    label: { id in filterPlugins.first(where: { $0.id == id })?.manifest.name ?? id },
+                    idPrefix: "category.filterPlugin"
+                )
+                .padding(.top, 14)
             }
-            .padding(.horizontal, layout.pagePadding).padding(.top, 16)
-            footer
+            Group {
+                if let panel { filterPanel(panel) }
+                else if let panelError { ErrorStateView(error: panelError) { Task { await loadPanel(); reload() } } }
+                else { ShimmerBlock().frame(height: 230).padding(.horizontal, 16) }
+            }
+            .padding(.top, filterPlugins.count > 1 ? 12 : 22)
+            .compatOnFrame(in: .named("category")) { f in let v = f.maxY < 40
+                if v != collapsed { collapsed = v }
+            }
+            if let e = pager.error, pager.items.isEmpty {
+                ErrorStateView(error: e) { reload() }.padding(.top, 24)
+            } else if panel != nil {
+                let items = pager.items
+                LazyVGrid(columns: cols, spacing: 16) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { i, s in
+                        PosterCellView(series: s, subtitle: DS.genres(s) ?? DS.heat(s))
+                            .onAppear { if i == items.count - 1, pager.hasMore, !pager.isLoading { pager.loadMore() } }
+                    }
+                    if pager.isLoading { skeletonCells(items.isEmpty ? layout.posterCols * 2 : layout.posterCols) }
+                }
+                .padding(.horizontal, layout.pagePadding).padding(.top, 16)
+                footer
+            }
         }
+    }
+
+    private func pluginInstallEmpty(title: String, message: String) -> some View {
+        VStack(spacing: 16) {
+            DSEmptyState(title, systemImage: "puzzlepiece.extension", message: message)
+            NavigationLink(value: Route.plugins) {
+                PillButtonLabel(title: "前往插件管理")
+            }
+            .buttonStyle(PressScale())
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 56)
     }
 
     private func filterPanel(_ p: HGPanel) -> some View {
@@ -320,12 +439,42 @@ struct CategoryView: View {
         Task { await loadPanel(); reload() }
     }
 
+    private func ensureInitialized() async {
+        if mode == .filter {
+            if let fp = activeFilterPlugin, selectedFilterPluginID != fp.id { selectedFilterPluginID = fp.id }
+            if panel == nil { await loadPanel() }
+            if pager.items.isEmpty { reload() }
+        } else {
+            if let rp = activeRankPlugin, selectedRankPluginID != rp.id { selectedRankPluginID = rp.id }
+            await warmCategoriesAndReload()
+        }
+    }
+
+    private func warmCategoriesAndReload() async {
+        guard let p = activeRankPlugin else { return }
+        if p.cachedCategories.isEmpty {
+            warmingHome = true
+            let prov = JSVideoProvider(source: .plugin(p.id))
+            _ = try? await prov.list(SiteCategory(id: JSVideoProvider.homeID, title: "推荐", path: JSVideoProvider.homeID), page: 1)
+            warmingHome = false
+        }
+        let groups = rankGroups
+        if !groups.isEmpty && !groups.contains(selectedGroup) {
+            selectedGroup = groups[0]
+        }
+        if let first = visibleRankSubs.first, !visibleRankSubs.contains(where: { $0.id == selectedCatID }) {
+            selectedCatID = first.id
+        }
+        reload()
+    }
+
     private func loadPanel() async {
+        guard let p = activeFilterPlugin else { panel = nil; return }
         panelGeneration += 1
         let generation = panelGeneration, selectedGenre = selected["genre"] ?? ""
         panelError = nil
         do {
-            let fresh = try await HongguoClient.shared.panel(genre: selectedGenre)
+            let fresh = try await JSVideoProvider(source: .plugin(p.id)).filterPanel(genre: selectedGenre)
             guard generation == panelGeneration, selectedGenre == (selected["genre"] ?? "") else { return }
             withAnimation(DS.panel) { panel = fresh }
         } catch { if generation == panelGeneration { panelError = error } }
@@ -333,12 +482,22 @@ struct CategoryView: View {
 
     private func reload() {
         if mode == .rank {
-            let b = BoardSpec(kind: .hongguo(genre, sub))
-            pager.reset { try await b.fetch($0, $1) }
+            guard let p = activeRankPlugin else { return }
+            let prov = JSVideoProvider(source: .plugin(p.id))
+            if let cat = activeRankCategory {
+                let sc = SiteCategory(id: cat.id, title: cat.name, path: cat.id, isRank: cat.isRank)
+                pager.reset { prev, _ in try await prov.list(sc, page: max(1, prev.nextOffset ?? 1)) }
+            } else {
+                let homeCat = SiteCategory(id: JSVideoProvider.homeID, title: "推荐", path: JSVideoProvider.homeID)
+                pager.reset { prev, _ in try await prov.list(homeCat, page: max(1, prev.nextOffset ?? 1)) }
+            }
         } else {
-            guard panel != nil else { return }
+            guard let p = activeFilterPlugin, panel != nil else { return }
             let ids = selected.values.filter { !$0.isEmpty }.sorted()
-            pager.reset { prev, seen in try await HongguoClient.shared.category(filterIds: ids, offset: prev.nextOffset ?? 0, sessionId: prev.sessionId, seenIds: seen.map(\.seriesId)) }
+            let prov = JSVideoProvider(source: .plugin(p.id))
+            pager.reset { prev, seen in
+                try await prov.filteredList(filterIds: ids, offset: prev.nextOffset ?? 0, sessionId: prev.sessionId, seenIds: seen.map(\.seriesId))
+            }
         }
     }
 }

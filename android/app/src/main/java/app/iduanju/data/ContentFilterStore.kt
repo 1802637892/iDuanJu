@@ -23,6 +23,8 @@ class ContentFilterStore(ctx: Context) {
         private set
     var nonConsent by mutableStateOf(read(KEY_NON_CONSENT) ?: HuangguoClient.defaultNonConsent)
         private set
+    var updatedAtMs: Long = sp.getLong(KEY_UPDATED_AT, 0L)
+        private set
 
     /** 词表与出厂默认一致（设置页显示「默认」徽标、禁用「恢复默认」）。 */
     val isDefault: Boolean
@@ -37,19 +39,35 @@ class ContentFilterStore(ctx: Context) {
         HuangguoClient.nonConsent = nonConsent
     }
 
-    fun save(cjk: List<String>, latin: List<String>, nonConsent: List<String>) {
+    fun save(cjk: List<String>, latin: List<String>, nonConsent: List<String>, stampMs: Long? = null) {
         val c = ContentFilter.normalize(cjk)
         val l = ContentFilter.normalize(latin)
         val n = ContentFilter.normalize(nonConsent)
+        val ts = stampMs ?: maxOf(System.currentTimeMillis(), updatedAtMs + 1L)
         this.cjk = c
         this.latin = l
         this.nonConsent = n
+        this.updatedAtMs = ts
         sp.edit()
             .putString(KEY_CJK, ContentFilter.encode(c))
             .putString(KEY_LATIN, ContentFilter.encode(l))
             .putString(KEY_NON_CONSENT, ContentFilter.encode(n))
+            .putLong(KEY_UPDATED_AT, ts)
             .apply()
         apply()
+    }
+
+    fun reloadFromPrefs() {
+        cjk = read(KEY_CJK) ?: ContentFilter.defaultCjk
+        latin = read(KEY_LATIN) ?: ContentFilter.defaultLatin
+        nonConsent = read(KEY_NON_CONSENT) ?: HuangguoClient.defaultNonConsent
+        updatedAtMs = sp.getLong(KEY_UPDATED_AT, 0L)
+        apply()
+    }
+
+    fun mergeFromSync(cjk: List<String>, latin: List<String>, nonConsent: List<String>, incTs: Long) {
+        if (incTs <= 0L || incTs < updatedAtMs) return
+        save(cjk, latin, nonConsent, stampMs = incTs)
     }
 
     fun resetToDefaults() = save(ContentFilter.defaultCjk, ContentFilter.defaultLatin, HuangguoClient.defaultNonConsent)
@@ -60,5 +78,6 @@ class ContentFilterStore(ctx: Context) {
         const val KEY_CJK = "stv.contentFilter.cjk"
         const val KEY_LATIN = "stv.contentFilter.latin"
         const val KEY_NON_CONSENT = "stv.contentFilter.nonConsent"
+        const val KEY_UPDATED_AT = "stv.contentFilter.updatedAt"
     }
 }

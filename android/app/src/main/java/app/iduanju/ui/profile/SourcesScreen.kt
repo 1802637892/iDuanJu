@@ -9,6 +9,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Tv
+import kotlinx.coroutines.launch
+import java.util.Locale
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -39,12 +42,12 @@ fun SourcesScreen(onBack: () -> Unit) {
     var prefetch by remember { mutableStateOf(ia.settings.prefetchEnabled) }
     var cacheMB by remember { mutableIntStateOf(ia.settings.playbackCacheMB) }
     var message by remember { mutableStateOf<String?>(null) }
+    var tvboxResidueBytes by remember { mutableLongStateOf(0L) }
+    val scope = rememberCoroutineScope()
     val adult = ia.cms.adultUnlocked
+    LaunchedEffect(Unit) { tvboxResidueBytes = ia.tvbox.jarSandboxBytes() }
 
     SettingsPage("片源管理", onBack) {
-        Group("内置") {
-            BuiltinRow("红果短剧", ProfileIcons.play)
-        }
         Group("首页功能频道", footer = "可按个人使用习惯开启或隐藏首页顶部的频道、漫画、小说、音乐标签；关闭后仍可在「我的」或设置中随时重新开启。") {
             SwitchRow("频道", ProfileIcons.telegram, "显示首页「频道」标签", ia.settings.showChannelsTab) {
                 ia.settings.updateShowChannelsTab(it)
@@ -61,20 +64,39 @@ fun SourcesScreen(onBack: () -> Unit) {
             SwitchRow("底部音乐入口", Icons.Filled.MusicNote, "在底部导航栏（平板侧栏）显示独立「音乐」标签", ia.settings.showMusicTab) {
                 ia.settings.updateShowMusicTab(it)
             }
+            RowDivider()
+            SwitchRow("底部 TVBox 入口", Icons.Filled.Tv, "默认关闭；开启后在底部导航栏（平板侧栏）显示「TVBox」标签", ia.settings.showTVBoxTab) {
+                ia.settings.updateShowTVBoxTab(it)
+                if (!it) ia.tvbox.unloadJars()
+            }
+            if (tvboxResidueBytes > 0L) {
+                RowDivider()
+                val mb = String.format(Locale.US, "%.1f MB", tvboxResidueBytes / (1024.0 * 1024.0))
+                LinkRow("清理 TVBox 历史残留（$mb）", ProfileIcons.reset, sub = "一键清扫旧版 TVBox JAR 写入的 .so、隔离笼与 Android/data 垃圾") {
+                    scope.launch {
+                        val r = ia.tvbox.purgeJarSandboxAndResidue()
+                        tvboxResidueBytes = ia.tvbox.jarSandboxBytes()
+                        val freed = String.format(Locale.US, "%.1f", r.freedBytes / (1024.0 * 1024.0))
+                        message = if (r.deletedFiles > 0) "已清理 ${r.deletedFiles} 个残留文件（释放 $freed MB）" else "已清理干净"
+                    }
+                }
+            }
+            RowDivider()
+            SwitchRow("启用苹果 CMS 采集站", ProfileIcons.server, "默认关闭；开启后在「插件」中管理采集站并在首页与搜索中显示", ia.settings.enableCMS) {
+                ia.settings.updateEnableCMS(it)
+            }
         }
-        Group("成人内容（默认隐藏）", footer = "开启后黄果、标记为成人的采集站 / 插件 / Telegram 频道 / 漫画插件才会出现在首页、搜索、频道与漫画；所有结果一律过滤未成年人与非自愿题材。") {
-            SwitchRow("显示成人片源", ProfileIcons.film, "黄果短剧、成人采集站 / 插件 / 频道 / 漫画 · 仅限年满 18 周岁", adult) {
+        Group(if (ia.settings.enableCMS) "插件与采集站" else "插件") {
+            LinkRow(
+                "插件管理",
+                ProfileIcons.plugin,
+                sub = if (ia.settings.enableCMS) "导入 .idjplugin 插件包、订阅、苹果 CMS 采集站与账号登录" else "导入 .idjplugin 插件包、订阅与账号登录",
+            ) { go("plugins") }
+        }
+        Group("成人内容（默认隐藏）", footer = "开启后你自行安装的成人插件、采集站、Telegram 频道与漫画插件才会显示；所有结果一律过滤未成年人与非自愿题材。") {
+            SwitchRow("显示成人片源", ProfileIcons.film, "成人插件 / 采集站 / 频道 / 漫画 · 仅限年满 18 周岁", adult) {
                 if (it) confirmAdult = true else { ia.cms.adultUnlocked = false; message = "已隐藏成人片源" }
             }
-            if (adult) {
-                RowDivider()
-                val installedAdult = ia.plugins.plugins.count { it.adult }
-                LinkRow("内置成人视频与漫画插件", ProfileIcons.plugin, trailing = if (installedAdult > 0) "已装 $installedAdult 个" else "去安装",
-                    sub = "MissAV、Jable、91Porn、Hanime1 等内置推荐插件在「插件管理」一键安装") { go("plugins") }
-            }
-        }
-        Group("插件与采集站") {
-            LinkRow("插件管理", ProfileIcons.plugin, sub = "JS 插件、订阅、苹果 CMS 采集站；成人插件在这里解锁后才显示") { go("plugins") }
         }
         Group("播放设置") {
             SwitchRow("去广告", ProfileIcons.adblock, "去掉 HLS 片源里插播的广告片段（adjump、异域名短片段、重复片段）", adStrip) {
@@ -95,53 +117,13 @@ fun SourcesScreen(onBack: () -> Unit) {
                     onValueChangeFinished = { ia.settings.playbackCacheMB = cacheMB }, label = "播放缓存上限", valueText = { "${it.roundToInt()} MB" })
             }
         }
-        DeviceOverrideGroup()
         Note(message)
     }
     if (confirmAdult) GlassConfirm(
         onDismissRequest = { confirmAdult = false },
         title = "显示成人片源？",
-        message = "仅限年满 18 周岁的用户。开启后黄果与标记为成人的片源会出现在首页、搜索、频道与漫画；可随时在这里关闭。",
+        message = "仅限年满 18 周岁的用户。开启后你自行安装的成人片源、频道与漫画插件才会显示；可随时在这里关闭。",
         confirmText = "我已年满 18 周岁",
         onConfirm = { ia.cms.adultUnlocked = true; confirmAdult = false; message = "已显示成人片源" },
     )
-}
-
-@Composable
-private fun BuiltinRow(title: String, icon: androidx.compose.ui.graphics.vector.ImageVector, sub: String? = null) {
-    val c = IdjThemeColors
-    Row(Modifier.fillMaxWidth().heightIn(min = 50.dp).padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        androidx.compose.material3.Icon(icon, null, tint = c.text, modifier = Modifier.size(22.dp)); Spacer(Modifier.width(14.dp))
-        Column(Modifier.weight(1f)) {
-            Text(title, color = c.text, fontSize = 16.sp)
-            sub?.let { Text(it, color = c.secondary, fontSize = 12.sp) }
-        }
-        Tag("内置")
-    }
-}
-
-/** 高级：红果播放设备覆盖 (iOS `stv.hg.purePlayerDevice`). Collapsed by default; empty = register automatically. */
-@Composable
-private fun DeviceOverrideGroup() {
-    val c = IdjThemeColors
-    val settings = IdjApp.instance.settings
-    var open by remember { mutableStateOf(settings.playerDeviceOverride() != null) }
-    var did by remember { mutableStateOf(settings.playerDeviceOverride()?.first ?: "") }
-    var iid by remember { mutableStateOf(settings.playerDeviceOverride()?.second ?: "") }
-    var saved by remember { mutableStateOf<String?>(null) }
-    var custom by remember { mutableStateOf(settings.playerDeviceOverride() != null) }
-    Group("高级", footer = if (open) "留空时自动注册一台播放设备（只保存在内存里）；填写后所有取流都使用这台设备，不会写进源码。" else null) {
-        LinkRow("红果播放设备", ProfileIcons.device, trailing = if (custom) "自定义" else "自动") { open = !open }
-        AnimatedVisibility(open, enter = expandVertically(DS.panel()) + fadeIn(Motion.fade()), exit = shrinkVertically(DS.panel()) + fadeOut(Motion.fade(Motion.QUICK))) {
-            Column(Modifier.padding(horizontal = 14.dp).padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                GlassTextField(did, { did = it }, label = "device_id")
-                GlassTextField(iid, { iid = it }, label = "iid")
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextAction("保存", enabled = did.isNotBlank() && iid.isNotBlank()) { settings.setPlayerDeviceOverride(did.trim(), iid.trim()); custom = true; saved = "已保存，之后取流使用这台设备" }
-                    TextAction("恢复自动") { did = ""; iid = ""; settings.setPlayerDeviceOverride(null, null); custom = false; saved = "已恢复自动注册" }
-                }
-                saved?.let { Text(it, color = c.accent, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 4.dp)) }
-            }
-        }
-    }
 }

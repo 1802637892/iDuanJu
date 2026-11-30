@@ -67,6 +67,8 @@ fun PluginsScreen(onBack: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var dialog by remember { mutableStateOf<String?>(null) }   // url | paste | sub | cms
     var removing by remember { mutableStateOf<Pair<String, String>?>(null) }  // kind:id to name
+    var loginPluginId by remember { mutableStateOf<String?>(null) }
+    val accounts = ia.pluginAccounts
 
     fun report(ok: String?, err: String?) { message = ok ?: err; error = ok == null; message?.let { GlassToast.show(it, long = true) } }
     fun run(work: suspend () -> String) {
@@ -126,13 +128,56 @@ fun PluginsScreen(onBack: () -> Unit) {
             item("installed", "group") {
                 val hidden = store.plugins.size - installed.size
                 Group("已安装（${installed.size}）", footer = if (hidden > 0) "另有 $hidden 个成人插件已隐藏：在「片源管理」解锁后显示。" else null) {
-                    if (installed.isEmpty()) Text("还没有插件。可以从下面的网址 / 文件 / 订阅添加，或安装内置推荐。", color = c.secondary, fontSize = 14.sp, modifier = Modifier.padding(14.dp))
+                    if (installed.isEmpty()) Text("还没有安装任何插件。可以从下面的网址、文件或订阅导入 .idjplugin 插件包。", color = c.secondary, fontSize = 14.sp, modifier = Modifier.padding(14.dp))
                     installed.forEachIndexed { i, p ->
                         if (i > 0) RowDivider()
                         key(p.id) {
-                            SourceRow(if (p.type == "comic") ProfileIcons.manga else ProfileIcons.plugin, p.name, listOfNotNull(typeLabel(p.type), if (p.adult) "18+" else null),
-                                "v${p.version} · ${originLabel(p.origin)} · ${if (p.enabled) "已启用" else "已停用"}", p.enabled,
-                                onToggle = { store.setEnabled(p.id, it) }) { removing = "plugin:${p.id}" to p.name }
+                            val manifest = remember(p.id, p.version) { store.manifest(p.id) }
+                            val allowsLogin = manifest?.login == true
+                            val prof = accounts.profile(p.id)
+                            val syncNote = accounts.lastSyncNote[p.id]
+                            val accountPart = when {
+                                !allowsLogin -> null
+                                prof != null -> "已登录：${prof.nickname}" + (syncNote?.let { " · $it" } ?: "")
+                                else -> "支持账号登录"
+                            }
+                            val subText = listOfNotNull(
+                                "v${p.version} · ${originLabel(p.origin)} · ${if (p.enabled) "已启用" else "已停用"}",
+                                accountPart,
+                            ).joinToString("\n")
+                            SourceRow(
+                                icon = if (p.type == "comic") ProfileIcons.manga else ProfileIcons.plugin,
+                                title = p.name,
+                                tags = listOfNotNull(typeLabel(p.type), if (p.adult) "18+" else null, if (prof != null) "已登录" else null),
+                                sub = subText,
+                                on = p.enabled,
+                                onToggle = { store.setEnabled(p.id, it) },
+                                extraActions = buildList {
+                                    if (allowsLogin) {
+                                        if (prof == null) {
+                                            add("登录账号" to { loginPluginId = p.id })
+                                        } else {
+                                            add("立即同步" to {
+                                                scope.launch {
+                                                    accounts.syncAccount(p.id, force = true)
+                                                    report(accounts.lastSyncNote[p.id] ?: "同步完成", null)
+                                                }
+                                            })
+                                            add("退出账号" to {
+                                                scope.launch {
+                                                    accounts.logout(p.id)
+                                                    report("已退出「${p.name}」账号", null)
+                                                }
+                                            })
+                                        }
+                                    }
+                                    add("清除 Cookie 与存储" to {
+                                        store.clearData(p.id)
+                                        report("已清除「${p.name}」的数据", null)
+                                    })
+                                },
+                                onRemove = { removing = "plugin:${p.id}" to p.name },
+                            )
                         }
                     }
                 }
@@ -168,7 +213,11 @@ fun PluginsScreen(onBack: () -> Unit) {
                 Group("添加插件", footer = "插件运行在 QuickJS 沙箱里，只能访问 manifest 声明的域名；未成年相关内容一律过滤。") {
                     LinkRow("从网址添加", ProfileIcons.link) { dialog = "url" }
                     RowDivider()
-                    LinkRow("从文件导入（.idjplugin / .m3u / .idjbackup）", ProfileIcons.file, sub = "支持多选 · 插件 / M3U / TVBox JSON / 完整备份") { picker.launch(arrayOf("*/*")) }
+                    LinkRow(
+                        if (ia.settings.showTVBoxTab) "从文件导入（.idjplugin / .m3u / .idjbackup）" else "从文件导入（.idjplugin / .m3u / .idjbackup）",
+                        ProfileIcons.file,
+                        sub = if (ia.settings.showTVBoxTab) "支持多选 · 插件 / M3U / TVBox JSON / 完整备份" else "支持多选 · 插件 / M3U / 完整备份",
+                    ) { picker.launch(arrayOf("*/*")) }
                     RowDivider()
                     LinkRow("粘贴插件内容", ProfileIcons.paste) { dialog = "paste" }
                     RowDivider()
@@ -210,10 +259,12 @@ fun PluginsScreen(onBack: () -> Unit) {
                                         run { describe(store.interpret(e.manifest, "订阅：" + s.url)) }
                                     }
                                 }
-                                s.cms.filter { it.adult != true || adult }.forEach { e ->
-                                    val added = cms.sites.any { st -> runCatching { app.iduanju.core.cms.MacCMS.normalize(e.api) == st.api }.getOrDefault(false) }
-                                    EntryRow("采集站 · " + e.name, emptyList(), if (added) null else "添加") {
-                                        run { val st = cms.add(e.name, e.api, e.adult ?: false, "订阅：" + s.url); "已添加采集站 ${st.name}" }
+                                if (ia.settings.enableCMS) {
+                                    s.cms.filter { it.adult != true || adult }.forEach { e ->
+                                        val added = cms.sites.any { st -> runCatching { app.iduanju.core.cms.MacCMS.normalize(e.api) == st.api }.getOrDefault(false) }
+                                        EntryRow("采集站 · " + e.name, emptyList(), if (added) null else "添加") {
+                                            run { val st = cms.add(e.name, e.api, e.adult ?: false, "订阅：" + s.url); "已添加采集站 ${st.name}" }
+                                        }
                                     }
                                 }
                             }
@@ -223,18 +274,20 @@ fun PluginsScreen(onBack: () -> Unit) {
                     LinkRow("添加订阅地址", ProfileIcons.add) { dialog = "sub" }
                 }
             }
-            item("cms", "group") {
-                Group("采集站（苹果 CMS）", footer = "采集站使用内置的苹果 CMS v10 适配器（?ac=list / ?ac=detail），只播放直链 m3u8 / mp4 线路，仅 https；未成年相关内容一律过滤。") {
-                    cms.sites.filter { !it.adult || adult }.forEachIndexed { i, s ->
-                        if (i > 0) RowDivider()
-                        key(s.key) {
-                            SourceRow(ProfileIcons.server, s.name, if (s.adult) listOf("18+") else emptyList(),
-                                "${runCatching { java.net.URI(s.api).host }.getOrNull() ?: ""} · ${s.categories.size} 个分类", s.enabled,
-                                onToggle = { cms.setEnabled(s.key, it) }) { removing = "cms:${s.key}" to s.name }
+            if (ia.settings.enableCMS) {
+                item("cms", "group") {
+                    Group("采集站（苹果 CMS）", footer = "采集站使用内置的苹果 CMS v10 适配器（?ac=list / ?ac=detail），只播放直链 m3u8 / mp4 线路，仅 https；未成年相关内容一律过滤。") {
+                        cms.sites.filter { !it.adult || adult }.forEachIndexed { i, s ->
+                            if (i > 0) RowDivider()
+                            key(s.key) {
+                                SourceRow(ProfileIcons.server, s.name, if (s.adult) listOf("18+") else emptyList(),
+                                    "${runCatching { java.net.URI(s.api).host }.getOrNull() ?: ""} · ${s.categories.size} 个分类", s.enabled,
+                                    onToggle = { cms.setEnabled(s.key, it) }) { removing = "cms:${s.key}" to s.name }
+                            }
                         }
+                        if (cms.sites.any { !it.adult || adult }) RowDivider()
+                        LinkRow("添加采集站", ProfileIcons.server) { dialog = "cms" }
                     }
-                    if (cms.sites.any { !it.adult || adult }) RowDivider()
-                    LinkRow("添加采集站", ProfileIcons.server) { dialog = "cms" }
                 }
             }
         }
@@ -258,6 +311,13 @@ fun PluginsScreen(onBack: () -> Unit) {
             dialog = null; run { val s = cms.add(name, api, isAdult); "已添加「${s.name}」· ${s.categories.size} 个分类" }
         }
     }
+    loginPluginId?.let { pid ->
+        PluginLoginDialog(
+            pluginId = pid,
+            onDismiss = { loginPluginId = null },
+            onLoggedIn = { name -> report("已登录：$name", null) },
+        )
+    }
     removing?.let { (key, name) ->
         GlassConfirm(
             onDismissRequest = { removing = null },
@@ -277,7 +337,7 @@ fun PluginsScreen(onBack: () -> Unit) {
 /** Installed plugin / 采集站 row: icon · name + tags · caption · switch · ⋯ (remove). */
 @Composable
 private fun SourceRow(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, tags: List<String>, sub: String, on: Boolean,
-    onToggle: (Boolean) -> Unit, onRemove: () -> Unit) {
+    onToggle: (Boolean) -> Unit, extraActions: List<Pair<String, () -> Unit>> = emptyList(), onRemove: () -> Unit) {
     val c = IdjThemeColors
     var menu by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -288,13 +348,16 @@ private fun SourceRow(icon: androidx.compose.ui.graphics.vector.ImageVector, tit
                 Text(title, color = c.text, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 tags.forEach { Tag(it) }
             }
-            Text(sub, color = c.secondary, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
+            Text(sub, color = c.secondary, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
         }
         Spacer(Modifier.width(8.dp))
         GlassSwitch(on, onToggle, label = title)
         Box {
             PlainIconButton(Icons.Rounded.MoreHoriz, "更多：$title", tint = c.secondary) { menu = true }
             GlassMenu(menu, { menu = false }) {
+                extraActions.forEach { (label, action) ->
+                    GlassMenuItem(label) { menu = false; action() }
+                }
                 GlassMenuItem("删除", icon = Icons.Outlined.Delete, destructive = true) { menu = false; onRemove() }
             }
         }
@@ -351,7 +414,7 @@ private fun CMSDialog(onDismiss: () -> Unit, onDone: (String, String, Boolean) -
     }
 }
 
-private fun typeLabel(t: String) = when (t) { "video" -> "长视频"; "shortdrama" -> "短剧"; "comic" -> "漫画"; "live" -> "直播"; else -> t }
+private fun typeLabel(t: String) = when (t) { "video" -> "长视频"; "shortdrama" -> "短剧"; "comic" -> "漫画"; "live" -> "直播"; "music" -> "音乐"; else -> t }
 private fun originLabel(o: String) = when {
     o == "内置" -> "i短剧"; o == "paste" -> "粘贴"; o == "file" -> "文件"; o.startsWith("订阅：") -> "订阅"
     o.startsWith("https://") -> runCatching { java.net.URI(o).host }.getOrNull() ?: "网址"; else -> o

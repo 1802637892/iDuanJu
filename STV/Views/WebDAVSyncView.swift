@@ -122,7 +122,7 @@ struct WebDAVSyncView: View {
             }
             return st
         }
-        return "同步观看进度、我的收藏、已安装插件及脚本、订阅源、CMS、TVBox、首页排序与阅读书源。"
+        return "与 iOS / Android 互通：同步播放进度与删除、收藏、小说书架与阅读进度、漫画、音乐、登录态、插件及书源。"
     }
 
     private var passwordField: some View {

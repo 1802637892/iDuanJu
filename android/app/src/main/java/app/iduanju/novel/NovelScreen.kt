@@ -68,6 +68,19 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
     val savedRank = remember { prefs.getString("rankSource", null) }
     fun pickSource() = savedRank?.takeIf { id -> sources.any { it.id == id } } ?: sources.firstOrNull()?.id ?: ""
     var selected by remember { mutableStateOf(pickSource()) }
+    var shelfRevision by remember { mutableIntStateOf(0) }
+    val syncRev = NovelSyncBus.revision
+    LaunchedEffect(syncRev) {
+        if (syncRev > 0) {
+            val latestRaw = prefs.getString("sources", "[]")!!
+            val parsed = withContext(Dispatchers.Default) { SourceMemo.parse(latestRaw) }
+            sources.clear()
+            sources.addAll(parsed)
+            if (sources.none { it.id == selected }) selected = pickSource()
+            sourcesReady = true
+            shelfRevision++
+        }
+    }
     LaunchedEffect(Unit) {
         if (!sourcesReady) {
             val parsed = withContext(Dispatchers.Default) { SourceMemo.parse(rawSources) }
@@ -90,7 +103,6 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
     var more by remember { mutableStateOf(false) }
     var chapters by remember { mutableStateOf<List<NovelChapter>>(emptyList()) }
     var bookDetails by remember { mutableStateOf<NovelBookDetails?>(null) }
-    var shelfRevision by remember { mutableIntStateOf(0) }
     var currentBook by remember { mutableStateOf<NovelHit?>(null) }
     var chapterIndex by remember { mutableIntStateOf(-1) }
     var text by remember { mutableStateOf("") }
@@ -144,16 +156,28 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
         val lastSrc = last.optString("source")
         val lastUrl = last.optString("url")
         val lastCh = last.optInt("chapter", -1)
-        val out = mutableListOf<ShelfEntry>()
+        val progMap = NovelProgressStore.readAll(prefs)
+        val out = mutableListOf<Pair<Long, ShelfEntry>>()
         if (File(context.filesDir, "novel-local.txt").exists()) {
             val name = prefs.getString("localName", "本地小说") ?: "本地小说"
             val author = prefs.getString("localAuthor", "") ?: ""
-            val ch = if (lastSrc == "local") lastCh else -1
-            out += ShelfEntry("local", NovelHit(name, author, "local", kind = "TXT 文件"), ranges.size, ch, ranges.getOrNull(ch)?.title.orEmpty(), isLocal = true)
+            val localRec = progMap["local|$name"] ?: progMap["local|local"]
+            val ch = when {
+                localRec != null && localRec.chapter in ranges.indices -> localRec.chapter
+                lastSrc == "local" -> lastCh
+                else -> -1
+            }
+            val sortTs = localRec?.updatedAt ?: if (ch >= 0) 1L else 0L
+            out += sortTs to ShelfEntry("local", NovelHit(name, author, "local", kind = "TXT 文件"), ranges.size, ch, ranges.getOrNull(ch)?.title.orEmpty(), isLocal = true)
         }
         ShelfMemo.books(cache, cacheRoot).sortedByDescending { it.addedAt }.forEach { saved ->
+            val rec = progMap["${saved.source}|${saved.book.url}"]
             val isLast = saved.source == lastSrc && saved.book.url == lastUrl
-            val ch = if (isLast && lastCh in saved.chapters.indices) lastCh else -1
+            val ch = when {
+                rec != null && rec.chapter in saved.chapters.indices -> rec.chapter
+                isLast && lastCh in saved.chapters.indices -> lastCh
+                else -> -1
+            }
             val mergedBook = saved.details?.let { d ->
                 saved.book.copy(
                     cover = d.cover.ifBlank { saved.book.cover },
@@ -162,9 +186,10 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
                     latest = d.latest.ifBlank { saved.book.latest },
                 )
             } ?: saved.book
-            out += ShelfEntry(saved.source, mergedBook, saved.chapters.size, ch, saved.chapters.getOrNull(ch)?.title.orEmpty(), isLocal = false, addedAt = saved.addedAt)
+            val sortTs = maxOf(rec?.updatedAt ?: 0L, saved.addedAt)
+            out += sortTs to ShelfEntry(saved.source, mergedBook, saved.chapters.size, ch, saved.chapters.getOrNull(ch)?.title.orEmpty(), isLocal = false, addedAt = saved.addedAt)
         }
-        return out.sortedByDescending { it.currentChapter >= 0 }
+        return out.sortedWith(compareByDescending<Pair<Long, ShelfEntry>> { it.second.currentChapter >= 0 }.thenByDescending { it.first }).map { it.second }
     }
     // Disk and JSON: the first frame only for a small shelf, every later refresh on IO while the old shelf stays up.
     val shelfHeavy = remember { ShelfMemo.heavy(cacheRoot) }
@@ -281,6 +306,8 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
         text = body.ifBlank { "${chapter.title}\n（本章暂无内容）" }; chapterIndex = index; localBook = false; readerOpen = true
         bookToSave?.let { book ->
             prefs.edit().putString("last", JSONObject().put("source", s.id).put("name", book.name).put("author", book.author).put("url", book.url).put("chapter", index).toString()).apply()
+            val savedOffset = prefs.getInt("reader.offset.${s.id}|${book.url}.$index", 0)
+            NovelProgressStore.record(prefs, "${s.id}|${book.url}", "web|${s.id}|${book.url}", index, savedOffset, chapter.title)
         }
         // Chapter replacement and scroll reset must share the NEXT layout pass.
         // scrollToItem forces an immediate remeasure of a changing reader tree.
@@ -520,14 +547,27 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
         val id=if(localBook)"local|$localTitle|${localText.length}|${localText.hashCode()}" else source?.id.orEmpty()+"|"+(book?.url?:"local")
         NovelReaderScreen(id,if(localBook)localTitle else book?.name?:"本地小说",if(localBook)localAuthor else book?.author.orEmpty(),book?.cover.orEmpty(),if (localBook) "本地文件" else source?.name.orEmpty(),chapters,chapterIndex,text,busy,error,cachedCount,
             addedAt=remember(id,shelfEntries){shelfEntries.firstOrNull{!it.isLocal&&it.sourceId==source?.id&&it.book.url==book?.url}?.addedAt?:0},
-            initialOffset=prefs.getInt("reader.offset.$id.${chapterIndex.coerceAtLeast(0)}",0),
+            initialOffset=prefs.getInt("reader.offset.$id.${chapterIndex.coerceAtLeast(0)}", 0).let { off ->
+                if (off > 0) off else {
+                    val pKey = if (localBook) "local|$localTitle" else "${source?.id.orEmpty()}|${book?.url.orEmpty()}"
+                    val rec = NovelProgressStore.readAll(prefs)[pKey]
+                    if (rec != null && rec.chapter == chapterIndex.coerceAtLeast(0)) rec.offset else 0
+                }
+            },
             source=if(localBook) null else source,
             bookUrl=book?.url.orEmpty(),
             onBack={back()},onChapter={i->launchRead{read(i)}},
             onDownload={i->work{if(i!=chapterIndex)read(i);showDownload=true}},onSwitch={i->work{if(i!=chapterIndex)read(i);findSources()}},
             onPosition={i,offset->prefs.edit().putInt("reader.offset.$id.$i",offset).apply()
-                if(localBook)prefs.edit().putString("last",JSONObject().put("source","local").put("name",localTitle).put("url","local").put("chapter",i).toString()).apply()
-                else if(book!=null&&source!=null)prefs.edit().putString("last",JSONObject().put("source",source.id).put("name",book.name).put("author",book.author).put("url",book.url).put("chapter",i).toString()).apply()},
+                val chTitle = chapters.getOrNull(i)?.title.orEmpty()
+                if(localBook){
+                    prefs.edit().putString("last",JSONObject().put("source","local").put("name",localTitle).put("url","local").put("chapter",i).toString()).apply()
+                    NovelProgressStore.record(prefs, "local|$localTitle", "local|$localTitle|$localAuthor", i, offset, chTitle)
+                }
+                else if(book!=null&&source!=null){
+                    prefs.edit().putString("last",JSONObject().put("source",source.id).put("name",book.name).put("author",book.author).put("url",book.url).put("chapter",i).toString()).apply()
+                    NovelProgressStore.record(prefs, "${source.id}|${book.url}", "web|${source.id}|${book.url}", i, offset, chTitle)
+                }},
             onSearch={q->if(localBook){val query=q.trim();val ranges=localRanges;val whole=localText;if(query.isEmpty())emptyList() else withContext(Dispatchers.Default){ranges.mapIndexedNotNull{index,range->val content=whole.substring(range.start,range.end);val at=content.indexOf(query,ignoreCase=true);if(at<0)null else NovelCache.SearchHit(index,at,content.substring((at-16).coerceAtLeast(0)).take(60).replace('\n',' '))}}}else{val sc=source?:error("书源不存在");val b=book?:error("书籍不存在");val toc=chapters.toList();withContext(Dispatchers.IO){cache.search(sc.id,b.url,toc,q)}}},
             onLoadChapter={i->
                 if (localBook) {
@@ -586,16 +626,21 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
             sourceCount = knownSourceCount,
             onBack = { back() },
             onSwitch = { findSources() },
-            onAdd = { scope.launch { withContext(Dispatchers.IO) { cache.saveBook(bookSource, book, chapters, bookDetails) }; shelfRevision++ } },
+            onAdd = { scope.launch { withContext(Dispatchers.IO) { cache.saveBook(bookSource, book, chapters, bookDetails); NovelProgressStore.clearDeletedBook(prefs, "web|$bookSource|${book.url}") }; shelfRevision++ } },
             onDownload = {
                 if (source?.isMedia == true) error = "媒体离线下载尚未实现，请使用原生播放"
-                else scope.launch { withContext(Dispatchers.IO) { cache.saveBook(bookSource, book, chapters, bookDetails) }; shelfRevision++; showDownload = true }
+                else scope.launch { withContext(Dispatchers.IO) { cache.saveBook(bookSource, book, chapters, bookDetails); NovelProgressStore.clearDeletedBook(prefs, "web|$bookSource|${book.url}") }; shelfRevision++; showDownload = true }
             },
             onRead = { requestedChapter ->
                 launchRead {
-                    withContext(Dispatchers.IO) { cache.saveBook(bookSource, book, chapters, bookDetails) }; shelfRevision++
+                    withContext(Dispatchers.IO) { cache.saveBook(bookSource, book, chapters, bookDetails); NovelProgressStore.clearDeletedBook(prefs, "web|$bookSource|${book.url}") }; shelfRevision++
+                    val savedRec = NovelProgressStore.readAll(prefs)["$bookSource|${book.url}"]
                     val last = runCatching { JSONObject(prefs.getString("last", "{}")!!) }.getOrDefault(JSONObject())
-                    val index = if (last.optString("source") == bookSource && last.optString("url") == book.url) last.optInt("chapter", 0).coerceIn(0, chapters.lastIndex) else 0
+                    val index = when {
+                        savedRec != null -> savedRec.chapter.coerceIn(0, chapters.lastIndex.coerceAtLeast(0))
+                        last.optString("source") == bookSource && last.optString("url") == book.url -> last.optInt("chapter", 0).coerceIn(0, chapters.lastIndex.coerceAtLeast(0))
+                        else -> 0
+                    }
                     read(requestedChapter ?: index)
                 }
             },
@@ -628,8 +673,13 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
                         if (chapters.isNotEmpty()) launchRead {
                             awaitSources()
                             val sc = sources.firstOrNull { it.id == entry.sourceId } ?: return@launchRead
+                            val savedRec = NovelProgressStore.readAll(prefs)["${entry.sourceId}|${entry.book.url}"]
                             val last = runCatching { JSONObject(prefs.getString("last", "{}")!!) }.getOrDefault(JSONObject())
-                            val index = if (last.optString("source") == entry.sourceId && last.optString("url") == entry.book.url) last.optInt("chapter") else 0
+                            val index = when {
+                                savedRec != null -> savedRec.chapter
+                                last.optString("source") == entry.sourceId && last.optString("url") == entry.book.url -> last.optInt("chapter")
+                                else -> 0
+                            }
                             read(index.coerceIn(chapters.indices), sc, entry.book)
                             continuingFromShelf = true
                         }
@@ -648,11 +698,15 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
                             var clearLast = false
                             for (entry in targets) {
                                 if (entry.isLocal) {
+                                    val lName = prefs.getString("localName", "本地小说") ?: "本地小说"
+                                    val lAuthor = prefs.getString("localAuthor", "") ?: ""
                                     File(context.filesDir, "novel-local.txt").delete()
                                     prefs.edit().remove("localName").remove("localAuthor").apply()
+                                    NovelProgressStore.markDeleted(prefs, "local|$lName", "local|$lName|$lAuthor")
                                     if (lastSrc == "local") clearLast = true
                                 } else {
                                     cache.removeBook(entry.sourceId, entry.book.url)
+                                    NovelProgressStore.markDeleted(prefs, "${entry.sourceId}|${entry.book.url}", "web|${entry.sourceId}|${entry.book.url}", entry.addedAt)
                                     if (lastSrc == entry.sourceId && lastUrl == entry.book.url) clearLast = true
                                 }
                             }
@@ -1131,12 +1185,15 @@ private object SourceMemo {
             } finally { settle(sources) }
         }
     }
+    @Synchronized fun invalidate() { raw = null; list = emptyList(); pending = null }
 }
 
 /** [NovelCache.books] parses every saved 目录 (thousands of rows per book): reuse the result until a book.json changes. */
 private object ShelfMemo {
     private var stamp: String? = null
     private var list = java.lang.ref.SoftReference<List<NovelCache.Saved>>(null)
+
+    @Synchronized fun invalidate() { stamp = null; list = java.lang.ref.SoftReference(null) }
 
     @Synchronized fun books(cache: NovelCache, root: File): List<NovelCache.Saved> {
         val now = root.listFiles().orEmpty().mapNotNull { dir ->
@@ -1148,4 +1205,115 @@ private object ShelfMemo {
 
     /** Small shelves load with the first frame; a big one would freeze it. */
     fun heavy(root: File): Boolean = root.listFiles().orEmpty().sumOf { File(it, "book.json").length() } > 1_500_000L
+}
+
+/** Notifies live NovelScreen instances to reload sources, shelf & reading progress after WebDAV/.idjbackup restore. */
+object NovelSyncBus {
+    var revision by mutableIntStateOf(0)
+        private set
+
+    fun notifySynced() {
+        SourceMemo.invalidate()
+        ShelfMemo.invalidate()
+        revision++
+    }
+}
+
+/** Per-book novel reading progress & LWW deletion tombstones persisted in `SharedPreferences("novel")`. */
+object NovelProgressStore {
+    const val KEY_BOOK_PROGRESS = "bookProgress"
+    const val KEY_SHELF_META = "shelfMeta"
+
+    data class Record(
+        val chapter: Int,
+        val offset: Int,
+        val updatedAt: Long,
+        val chapterTitle: String = "",
+    )
+
+    fun readAll(prefs: android.content.SharedPreferences): MutableMap<String, Record> {
+        val out = LinkedHashMap<String, Record>()
+        runCatching {
+            val obj = JSONObject(prefs.getString(KEY_BOOK_PROGRESS, "{}") ?: "{}")
+            obj.keys().forEach { k ->
+                val v = obj.optJSONObject(k) ?: return@forEach
+                out[k] = Record(
+                    chapter = v.optInt("chapter", 0),
+                    offset = v.optInt("offset", 0),
+                    updatedAt = v.optLong("updatedAt", 0L),
+                    chapterTitle = v.optString("chapterTitle"),
+                )
+            }
+        }
+        return out
+    }
+
+    fun writeAll(prefs: android.content.SharedPreferences, map: Map<String, Record>) {
+        val obj = JSONObject()
+        map.forEach { (k, r) ->
+            obj.put(
+                k,
+                JSONObject()
+                    .put("chapter", r.chapter)
+                    .put("offset", r.offset)
+                    .put("updatedAt", r.updatedAt)
+                    .put("chapterTitle", r.chapterTitle),
+            )
+        }
+        prefs.edit().putString(KEY_BOOK_PROGRESS, obj.toString()).commit()
+    }
+
+    fun readDeletedBooks(prefs: android.content.SharedPreferences): MutableMap<String, Long> {
+        val out = LinkedHashMap<String, Long>()
+        runCatching {
+            val root = JSONObject(prefs.getString(KEY_SHELF_META, "{}") ?: "{}")
+            val del = root.optJSONObject("deletedBooks") ?: return@runCatching
+            del.keys().forEach { k -> out[k] = del.optLong(k, 0L) }
+        }
+        return out
+    }
+
+    fun writeDeletedBooks(prefs: android.content.SharedPreferences, map: Map<String, Long>) {
+        val trimmed = if (map.size > 400) map.entries.sortedByDescending { it.value }.take(400) else map.entries.toList()
+        val del = JSONObject()
+        trimmed.forEach { (k, v) -> del.put(k, v) }
+        prefs.edit().putString(KEY_SHELF_META, JSONObject().put("deletedBooks", del).toString()).commit()
+    }
+
+    fun clearDeletedBook(prefs: android.content.SharedPreferences, canonicalKey: String) {
+        val del = readDeletedBooks(prefs)
+        if (del.remove(canonicalKey) != null) writeDeletedBooks(prefs, del)
+    }
+
+    fun record(
+        prefs: android.content.SharedPreferences,
+        progressKey: String,
+        canonicalKey: String,
+        chapter: Int,
+        offset: Int,
+        chapterTitle: String = "",
+    ) {
+        val del = readDeletedBooks(prefs)
+        val prevDel = del.remove(canonicalKey) ?: 0L
+        val now = maxOf(System.currentTimeMillis(), prevDel + 1L)
+        val all = readAll(prefs)
+        all[progressKey] = Record(chapter = chapter.coerceAtLeast(0), offset = offset.coerceAtLeast(0), updatedAt = now, chapterTitle = chapterTitle)
+        writeAll(prefs, all)
+        if (prevDel > 0L) writeDeletedBooks(prefs, del)
+    }
+
+    fun markDeleted(
+        prefs: android.content.SharedPreferences,
+        progressKey: String,
+        canonicalKey: String,
+        addedAtMs: Long = 0L,
+    ) {
+        val all = readAll(prefs)
+        val removed = all.remove(progressKey)
+        val del = readDeletedBooks(prefs)
+        val ts = maxOf(System.currentTimeMillis(), addedAtMs + 1L, (removed?.updatedAt ?: 0L) + 1L, (del[canonicalKey] ?: 0L) + 1L)
+        del[canonicalKey] = ts
+        writeAll(prefs, all)
+        writeDeletedBooks(prefs, del)
+    }
 }

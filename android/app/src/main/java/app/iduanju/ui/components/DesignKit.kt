@@ -200,19 +200,21 @@ fun DoodleCrayonWave(
     durationMs: Int = 2600,
     active: Boolean = true,
 ) {
-    val phase = if (active) {
+    // Defer state read into Canvas draw lambda (zero 60/120fps recomposition!) and reuse Path.
+    val phaseState = if (active) {
         val transition = rememberInfiniteTransition(label = "crayonWave")
-        val p by transition.animateFloat(
+        transition.animateFloat(
             initialValue = 0f,
             targetValue = (2.0 * kotlin.math.PI).toFloat(),
             animationSpec = infiniteRepeatable(animation = tween(durationMs, easing = LinearEasing)),
             label = "wavePhase",
         )
-        p
-    } else 0f
+    } else null
+    val path = remember { androidx.compose.ui.graphics.Path() }
     androidx.compose.foundation.Canvas(modifier) {
+        val phase = phaseState?.value ?: 0f
         val count = (waves * 14).coerceAtLeast(24)
-        val path = androidx.compose.ui.graphics.Path()
+        path.reset()
         for (i in 0..count) {
             val t = i.toFloat() / count
             val x = t * size.width

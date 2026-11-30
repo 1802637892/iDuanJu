@@ -26,7 +26,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.iduanju.IdjApp
-import app.iduanju.data.HongguoWebAccount
 import app.iduanju.data.WatchProgress
 import app.iduanju.ui.LocalNavigate
 import app.iduanju.ui.components.*
@@ -64,7 +63,8 @@ fun ProfileScreen(onOpenDetail: (String) -> Unit = {}) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
     var message by remember { mutableStateOf<String?>(null) }
-    var confirmLogout by remember { mutableStateOf(false) }
+    var loginPluginId by remember { mutableStateOf<String?>(null) }
+    var confirmLogoutPlugin by remember { mutableStateOf<Pair<String, String>?>(null) }
     var backupBusy by remember { mutableStateOf(false) }
     // Most rows sit far above the footer that shows the outcome, so it is also announced as a toast.
     val notify: (String) -> Unit = { message = it; GlassToast.show(it, long = true) }
@@ -99,7 +99,19 @@ fun ProfileScreen(onOpenDetail: (String) -> Unit = {}) {
         }
     }
 
-    LaunchedEffect(Unit) { ia.hgWebAccount.refreshProfile() }
+    val loginPlugins by remember {
+        derivedStateOf {
+            val adult = ia.cms.adultUnlocked
+            ia.plugins.visible(adult).filter { ia.plugins.manifest(it.id)?.login == true }
+        }
+    }
+    LaunchedEffect(loginPlugins.map { it.id }) {
+        for (p in loginPlugins) {
+            if (ia.pluginAccounts.isLoggedIn(p.id)) {
+                ia.pluginAccounts.refreshProfile(p.id, pullAfter = false)
+            }
+        }
+    }
 
     val watching by remember { derivedStateOf { lib.continueWatching.take(10) } }
     val favorites by remember {
@@ -211,9 +223,9 @@ fun ProfileScreen(onOpenDetail: (String) -> Unit = {}) {
     val manageGroupBlock: @Composable () -> Unit = {
         GroupItem {
             val adult = ia.cms.adultUnlocked
-            LinkRow("片源管理", ProfileIcons.sources, trailing = if (adult) "红果 · 黄果" else "红果") { go("sources") }
+            val n = ia.plugins.plugins.count { !it.adult || adult } + if (ia.settings.enableCMS) ia.cms.sites.count { !it.adult || adult } else 0
+            LinkRow("片源管理", ProfileIcons.sources, trailing = if (n > 0) "$n 个片源" else "插件驱动") { go("sources") }
             RowDivider()
-            val n = ia.plugins.plugins.count { !it.adult || adult } + ia.cms.sites.count { !it.adult || adult }
             LinkRow("插件", ProfileIcons.plugin, trailing = n.takeIf { it > 0 }?.let { "$it 个" }) { go("plugins") }
             RowDivider()
             LinkRow(
@@ -234,12 +246,11 @@ fun ProfileScreen(onOpenDetail: (String) -> Unit = {}) {
 
     val maintenanceGroupBlock: @Composable () -> Unit = {
         GroupItem {
-            ActRow("重置红果设备注册", ProfileIcons.reset, scope, notify) { withContext(Dispatchers.IO) { ia.hongguo.resetDevice() }; "已重置红果设备" }
-            RowDivider()
-            if (ia.cms.adultUnlocked) {
-                ActRow("重置黄果访客会话", ProfileIcons.key, scope, notify) { withContext(Dispatchers.IO) { ia.huangguo.resetSession() }; "已清除黄果会话" }
-                RowDivider()
+            ActRow("重载插件运行时", ProfileIcons.reset, scope, notify) {
+                withContext(Dispatchers.IO) { ia.plugins.reloadFromDisk() }
+                "已重载所有插件运行时"
             }
+            RowDivider()
             ActRow("清空封面缓存", ProfileIcons.photos, scope, notify) {
                 coil.Coil.imageLoader(ctx).let { l -> l.memoryCache?.clear(); withContext(Dispatchers.IO) { l.diskCache?.clear() } }; "封面缓存已清空"
             }
@@ -277,8 +288,18 @@ fun ProfileScreen(onOpenDetail: (String) -> Unit = {}) {
                         contentPadding = PaddingValues(bottom = rootBottomInset() + 16.dp),
                         verticalArrangement = Arrangement.spacedBy(20.dp),
                     ) {
-                        item("account", "account") {
-                            AccountCard(ia.hgWebAccount.profile, ia.hgWebAccount.lastSyncNote, { go("hongguo-login") }) { confirmLogout = true }
+                        if (loginPlugins.isNotEmpty()) item("account", "account") {
+                            PluginAccountsBlock(
+                                plugins = loginPlugins,
+                                onLogin = { loginPluginId = it },
+                                onSync = { pid ->
+                                    scope.launch {
+                                        ia.pluginAccounts.syncAccount(pid, force = true)
+                                        notify(ia.pluginAccounts.lastSyncNote[pid] ?: "同步完成")
+                                    }
+                                },
+                                onLogout = { pid, name -> confirmLogoutPlugin = pid to name },
+                            )
                         }
                         if (watching.isNotEmpty()) item("watching", "shelf") {
                             ContinueShelf(watching, onOpenDetail, { go("library/history") }) { lib.removeProgress(it) }
@@ -311,8 +332,18 @@ fun ProfileScreen(onOpenDetail: (String) -> Unit = {}) {
                 item("title", "title") {
                     Text("我的", color = c.text, fontWeight = FontWeight.Black, fontSize = 32.sp, modifier = Modifier.padding(horizontal = 16.dp).semantics { heading() })
                 }
-                item("account", "account") {
-                    AccountCard(ia.hgWebAccount.profile, ia.hgWebAccount.lastSyncNote, { go("hongguo-login") }) { confirmLogout = true }
+                if (loginPlugins.isNotEmpty()) item("account", "account") {
+                    PluginAccountsBlock(
+                        plugins = loginPlugins,
+                        onLogin = { loginPluginId = it },
+                        onSync = { pid ->
+                            scope.launch {
+                                ia.pluginAccounts.syncAccount(pid, force = true)
+                                notify(ia.pluginAccounts.lastSyncNote[pid] ?: "同步完成")
+                            }
+                        },
+                        onLogout = { pid, name -> confirmLogoutPlugin = pid to name },
+                    )
                 }
                 if (watching.isNotEmpty()) item("watching", "shelf") { ContinueShelf(watching, onOpenDetail, { go("library/history") }) { lib.removeProgress(it) } }
                 item("favorites", "header") { favoritesBlock(cols) }
@@ -327,18 +358,30 @@ fun ProfileScreen(onOpenDetail: (String) -> Unit = {}) {
         }
     }
 
-    if (confirmLogout) GlassConfirm(
-        onDismissRequest = { confirmLogout = false },
-        title = "退出红果账号？",
-        message = "退出后将停止同步看剧进度到红果网页端，本地观看记录不受影响。",
-        confirmText = "退出",
-        destructive = true,
-        onConfirm = {
-            ia.hgWebAccount.logout()
-            confirmLogout = false
-            notify("已退出红果账号")
-        },
-    )
+    loginPluginId?.let { pid ->
+        PluginLoginDialog(
+            pluginId = pid,
+            onDismiss = { loginPluginId = null },
+            onLoggedIn = { name -> notify("已登录：$name") },
+        )
+    }
+
+    confirmLogoutPlugin?.let { (pid, pname) ->
+        GlassConfirm(
+            onDismissRequest = { confirmLogoutPlugin = null },
+            title = "退出「$pname」账号？",
+            message = "退出后将停止该插件的云端历史与收藏同步，本地记录不受影响。",
+            confirmText = "退出",
+            destructive = true,
+            onConfirm = {
+                confirmLogoutPlugin = null
+                scope.launch {
+                    ia.pluginAccounts.logout(pid)
+                    notify("已退出「$pname」账号")
+                }
+            },
+        )
+    }
 }
 
 /** [Group] with the page gutter. */
@@ -346,27 +389,54 @@ fun ProfileScreen(onOpenDetail: (String) -> Unit = {}) {
 private fun GroupItem(title: String? = null, rows: @Composable ColumnScope.() -> Unit) =
     Box(Modifier.padding(horizontal = 16.dp)) { Group(title, rows = rows) }
 
-/** iOS `hongguoAccountCard`: scan-to-login, or the signed-in account with 退出. */
+/** Generic account cards for every installed enabled plugin with `permissions.login: true`. */
 @Composable
-private fun AccountCard(profile: HongguoWebAccount.Profile?, syncNote: String?, onLogin: () -> Unit, onLogout: () -> Unit) {
+private fun PluginAccountsBlock(
+    plugins: List<app.iduanju.plugin.PluginStore.Installed>,
+    onLogin: (String) -> Unit,
+    onSync: (String) -> Unit,
+    onLogout: (String, String) -> Unit,
+) {
     val c = IdjThemeColors
-    Row(
-        Modifier.padding(horizontal = 16.dp).fillMaxWidth().dsCard(18.dp)
-            .then(if (profile == null) Modifier.rowClick(onClick = onLogin) else Modifier).padding(14.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        if (profile == null) IconWell(Icons.Outlined.QrCodeScanner, 44.dp)
-        else Box(Modifier.size(44.dp).clip(CircleShape).background(c.accentSoft), contentAlignment = Alignment.Center) {
-            if (profile.avatarUrl.isNotEmpty()) AsyncImage(profile.avatarUrl, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            else Text(profile.nickname.take(1), color = c.accent, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+    val accounts = IdjApp.instance.pluginAccounts
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        plugins.forEach { plugin ->
+            val pid = plugin.id
+            val prof = accounts.profile(pid)
+            val syncNote = accounts.lastSyncNote[pid]
+            val isSyncing = pid in accounts.syncing
+            val supportsQr = accounts.supportsQrLogin(pid)
+            Row(
+                Modifier.padding(horizontal = 16.dp).fillMaxWidth().dsCard(18.dp)
+                    .then(if (prof == null) Modifier.rowClick(onClick = { onLogin(pid) }) else Modifier).padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (prof == null) IconWell(Icons.Outlined.QrCodeScanner, 44.dp)
+                else Box(Modifier.size(44.dp).clip(CircleShape).background(c.accentSoft), contentAlignment = Alignment.Center) {
+                    if (prof.avatarUrl.isNotEmpty()) AsyncImage(prof.avatarUrl, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                    else Text(prof.nickname.take(1), color = c.accent, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(prof?.nickname ?: "${plugin.name} 登录", color = c.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                        if (prof != null) Tag(plugin.name)
+                    }
+                    Text(
+                        if (prof == null) (if (supportsQr) "扫码连接账号，同步观看进度与收藏" else "登录插件账号，同步云端记录")
+                        else (syncNote ?: prof.subtitle.ifEmpty { "已连接，观看进度与收藏自动同步" }),
+                        color = c.secondary, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (prof == null) {
+                    GlassButton(if (supportsQr) "去扫码" else "去登录", size = ButtonSize.Small, onClick = { onLogin(pid) })
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        GlassButton(if (isSyncing) "同步中" else "同步", tone = ButtonTone.Glass, size = ButtonSize.Small, enabled = !isSyncing) { onSync(pid) }
+                        GlassButton("退出", tone = ButtonTone.Glass, size = ButtonSize.Small) { onLogout(pid, plugin.name) }
+                    }
+                }
+            }
         }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(profile?.nickname ?: "红果短剧扫码登录", color = c.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(if (profile == null) "扫码连接账号，同步短剧观看进度" else syncNote ?: "已连接红果短剧，观看进度自动同步",
-                color = c.secondary, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }
-        if (profile == null) GlassButton("去扫码", size = ButtonSize.Small, onClick = onLogin)
-        else GlassButton("退出", tone = ButtonTone.Glass, size = ButtonSize.Small, onClick = onLogout)
     }
 }
 

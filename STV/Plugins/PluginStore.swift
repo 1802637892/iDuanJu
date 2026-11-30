@@ -92,8 +92,22 @@ final class PluginStore: ObservableObject {
     nonisolated static func videoSources() -> [DramaSource] {
         allSnapshot().filter { $0.enabled && [.video, .shortdrama].contains($0.manifest.type) }.map { DramaSource.plugin($0.id) }
     }
+    nonisolated static func videoPlugins(capability: String? = nil) -> [InstalledPlugin] {
+        allSnapshot().filter { rec in
+            guard rec.enabled, [.video, .shortdrama].contains(rec.manifest.type) else { return false }
+            guard let cap = capability else { return true }
+            return PluginRuntime.supportsCapability(rec.id, cap)
+        }
+    }
     nonisolated static func comicSources() -> [MangaSourceID] {
         allSnapshot().filter { $0.enabled && $0.manifest.type == .comic }.map { MangaSourceID.plugin($0.id) }
+    }
+    nonisolated static func musicPlugins(capability: String? = nil) -> [InstalledPlugin] {
+        allSnapshot().filter { rec in
+            guard rec.enabled, rec.manifest.type == .music else { return false }
+            guard let cap = capability else { return true }
+            return PluginRuntime.supportsCapability(rec.id, cap)
+        }
     }
 
     private var indexURL: URL { PluginPaths.root.appendingPathComponent("index.json") }
@@ -172,6 +186,7 @@ final class PluginStore: ObservableObject {
         Task { await PluginCF.removeStore(id) }
         plugins.removeAll { $0.id == id }
         save()
+        PluginAccountManager.shared.onPluginRemoved(id)
     }
 
     func setEnabled(_ id: String, _ on: Bool) {
@@ -205,6 +220,7 @@ final class PluginStore: ObservableObject {
         for f in ["cookies.plist", "storage.json"] { try? FileManager.default.removeItem(at: dir.appendingPathComponent(f)) }
         mutate(id) { $0.learnedUA = nil; $0.cachedCategories = [] }
         Task { await PluginCF.removeStore(id) }
+        PluginAccountManager.shared.onPluginDataCleared(id)
         PluginLog.add(id, "已清除 cookie / 存储 / 浏览器数据")
     }
 
@@ -526,9 +542,15 @@ enum PluginRuntime {
         lock.lock(); defer { lock.unlock() }
         if let i = instances[id] { return i.host.net.jar }
         if let j = jars[id] { return j }
-        let j = PluginCookieJar(file: PluginPaths.dir(id).appendingPathComponent("cookies.plist"))
+        let persist = PluginStore.snapshot(id)?.manifest.allowsLogin ?? false
+        let j = PluginCookieJar(file: PluginPaths.dir(id).appendingPathComponent("cookies.plist"), persistSessionCookies: persist)
         jars[id] = j
         return j
+    }
+
+    static func clearCookies(_ id: String) {
+        jar(id).clear()
+        try? FileManager.default.removeItem(at: PluginPaths.dir(id).appendingPathComponent("cookies.plist"))
     }
 
     private static func cached(_ id: String) -> PluginInstance? { lock.withLock { instances[id] } }
@@ -568,12 +590,16 @@ enum PluginRuntime {
         return inst
     }
 
-    nonisolated static func supportsDanmaku(_ id: String) -> Bool {
+    nonisolated static func supportsCapability(_ id: String, _ cap: String) -> Bool {
         if let rec = PluginStore.snapshot(id) {
-            if rec.manifest.capabilities.contains("danmaku") { return true }
-            if rec.exported?.contains("danmaku") == true { return true }
+            if rec.manifest.capabilities.contains(cap) { return true }
+            if rec.exported?.contains(cap) == true { return true }
         }
-        return cached(id)?.exported.contains("danmaku") == true
+        return cached(id)?.exported.contains(cap) == true
+    }
+
+    nonisolated static func supportsDanmaku(_ id: String) -> Bool {
+        supportsCapability(id, "danmaku")
     }
 
     /// Calls a plugin function with optional watchdog bookkeeping and custom script timeout.

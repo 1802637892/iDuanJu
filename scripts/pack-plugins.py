@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pack PluginsSrc/<name>/{manifest.json, main.js} into STV/Resources/Plugins/<name>.idjplugin.
+"""Pack PluginsSrc/<name>/{manifest.json, main.js} into local-plugins/<name>.idjplugin (external distribution).
 
 .idjplugin = JSON bundle { "manifest": {...}, "files": { "<entry>": "<source>" } } with
 manifest.integrity.files[entry] = "sha256-<base64>" (same hash the app pins at install time).
@@ -9,7 +9,7 @@ import base64, hashlib, json, os, sys
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 src_dir = os.path.join(root, "PluginsSrc")
-out_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, "STV", "Resources", "Plugins")
+out_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, "local-plugins")
 os.makedirs(out_dir, exist_ok=True)
 for name in sorted(os.listdir(src_dir)):
     d = os.path.join(src_dir, name)

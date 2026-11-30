@@ -59,6 +59,7 @@ final class ContentFilterStore: ObservableObject {
         static let cjk = "stv.contentFilter.cjk"
         static let latin = "stv.contentFilter.latin"
         static let nonConsent = "stv.contentFilter.nonConsent"
+        static let updatedAt = "stv.contentFilter.updatedAt"
     }
 
     private let defaults: UserDefaults
@@ -68,6 +69,7 @@ final class ContentFilterStore: ObservableObject {
     @Published private(set) var cjk: [String]
     @Published private(set) var latin: [String]
     @Published private(set) var nonConsent: [String]
+    private(set) var updatedAtMs: Int64
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -77,6 +79,7 @@ final class ContentFilterStore: ObservableObject {
         cjk = c
         latin = l
         nonConsent = n
+        updatedAtMs = Int64(defaults.double(forKey: Key.updatedAt))
         current = ContentFilterRules(cjk: c, latin: l, nonConsent: n)
     }
 
@@ -93,17 +96,39 @@ final class ContentFilterStore: ObservableObject {
     /// Nothing is filtered when both minors lists are empty.
     var isMinorsFilterOff: Bool { cjk.isEmpty && latin.isEmpty }
 
-    func save(cjk: [String], latin: [String], nonConsent: [String]) {
+    func save(cjk: [String], latin: [String], nonConsent: [String], updatedAtMs stamp: Int64? = nil) {
         let c = Self.normalize(cjk), l = Self.normalize(latin), n = Self.normalize(nonConsent)
+        let ts = stamp ?? max(Int64(Date().timeIntervalSince1970 * 1000.0), self.updatedAtMs + 1)
         lock.lock()
         current = ContentFilterRules(cjk: c, latin: l, nonConsent: n)
         lock.unlock()
         self.cjk = c
         self.latin = l
         self.nonConsent = n
+        self.updatedAtMs = ts
         for (key, words) in [(Key.cjk, c), (Key.latin, l), (Key.nonConsent, n)] {
             if let data = try? JSONEncoder().encode(words) { defaults.set(data, forKey: key) }
         }
+        defaults.set(Double(ts), forKey: Key.updatedAt)
+    }
+
+    func reloadFromDefaults() {
+        let c = Self.load(defaults, Key.cjk, Self.defaultCJK)
+        let l = Self.load(defaults, Key.latin, Self.defaultLatin)
+        let n = Self.load(defaults, Key.nonConsent, Self.defaultNonConsent)
+        let ts = Int64(defaults.double(forKey: Key.updatedAt))
+        lock.lock()
+        current = ContentFilterRules(cjk: c, latin: l, nonConsent: n)
+        lock.unlock()
+        cjk = c
+        latin = l
+        nonConsent = n
+        updatedAtMs = ts
+    }
+
+    func mergeFromSync(cjk: [String], latin: [String], nonConsent: [String], updatedAtMs incTs: Int64) {
+        guard incTs > 0, incTs >= updatedAtMs else { return }
+        save(cjk: cjk, latin: latin, nonConsent: nonConsent, updatedAtMs: incTs)
     }
 
     func resetToDefaults() {

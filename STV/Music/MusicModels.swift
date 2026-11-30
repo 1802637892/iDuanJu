@@ -195,6 +195,8 @@ struct MusicTrack: Identifiable, Codable, Hashable {
     var extraHash: String?
     var artistId: String? = nil
     var albumId: String? = nil
+    var lxPlatform: String? = nil
+    var mfRawItemJSON: String? = nil
 
     var primaryArtistName: String {
         artist.components(separatedBy: "/").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? artist
@@ -215,7 +217,12 @@ struct MusicTrack: Identifiable, Codable, Hashable {
     }
 
     var sourceDisplayLabel: String {
-        if let pid = pluginId, !pid.isEmpty { return pid }
+        if let pid = pluginId, !pid.isEmpty {
+            if pid.hasPrefix("mf:") {
+                return MusicFreePluginStore.displayNameSync(forPluginID: pid) ?? "MusicFree"
+            }
+            return PluginStore.snapshot(pid)?.manifest.name ?? pid
+        }
         return source.label
     }
 }
@@ -225,7 +232,8 @@ struct MusicArtistRef: Hashable, Identifiable {
     let artistId: String?
     let source: MusicSourceKind
     let coverURL: String?
-    var id: String { "\(source.rawValue):\(artistId ?? name)" }
+    var pluginId: String? = nil
+    var id: String { "\(pluginId ?? source.rawValue):\(artistId ?? name)" }
 }
 
 struct MusicAlbumRef: Hashable, Identifiable {
@@ -235,7 +243,8 @@ struct MusicAlbumRef: Hashable, Identifiable {
     let artistId: String?
     let source: MusicSourceKind
     let coverURL: String?
-    var id: String { "\(source.rawValue):\(albumId ?? name)" }
+    var pluginId: String? = nil
+    var id: String { "\(pluginId ?? source.rawValue):\(albumId ?? name)" }
 }
 
 struct MusicAlbumSummary: Identifiable, Hashable {
@@ -281,6 +290,15 @@ struct MusicChart: Identifiable, Hashable {
     let coverURLs: [String]
     let previewTracks: [MusicTrack]
     var tracks: [MusicTrack]
+    var pluginId: String? = nil
+
+    var displaySourceLabel: String {
+        if let pid = pluginId, !pid.isEmpty {
+            if pid.hasPrefix("mf:") { return MusicFreePluginStore.displayNameSync(forPluginID: pid) ?? "MusicFree" }
+            return PluginStore.snapshot(pid)?.manifest.name ?? pid
+        }
+        return source.label
+    }
 }
 
 struct MusicPlaylist: Identifiable, Codable, Hashable {
@@ -295,6 +313,7 @@ struct MusicPlaylist: Identifiable, Codable, Hashable {
     var trackCountHint: Int?
     var playCountText: String?
     var isSubscribed: Bool?
+    var pluginId: String?
 
     init(
         id: String,
@@ -307,7 +326,8 @@ struct MusicPlaylist: Identifiable, Codable, Hashable {
         remoteId: String? = nil,
         trackCountHint: Int? = nil,
         playCountText: String? = nil,
-        isSubscribed: Bool? = nil
+        isSubscribed: Bool? = nil,
+        pluginId: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -320,10 +340,11 @@ struct MusicPlaylist: Identifiable, Codable, Hashable {
         self.trackCountHint = trackCountHint
         self.playCountText = playCountText
         self.isSubscribed = isSubscribed
+        self.pluginId = pluginId
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, subtitle, createdAt, tracks, coverURL, source, remoteId, trackCountHint, playCountText, isSubscribed
+        case id, name, subtitle, createdAt, tracks, coverURL, source, remoteId, trackCountHint, playCountText, isSubscribed, pluginId
     }
 
     init(from decoder: Decoder) throws {
@@ -339,9 +360,10 @@ struct MusicPlaylist: Identifiable, Codable, Hashable {
         trackCountHint = try c.decodeIfPresent(Int.self, forKey: .trackCountHint)
         playCountText = try c.decodeIfPresent(String.self, forKey: .playCountText)
         isSubscribed = try c.decodeIfPresent(Bool.self, forKey: .isSubscribed)
+        pluginId = try c.decodeIfPresent(String.self, forKey: .pluginId)
     }
 
-    var isCloud: Bool { source != nil && !(remoteId ?? "").isEmpty }
+    var isCloud: Bool { (source != nil || !(pluginId ?? "").isEmpty) && !(remoteId ?? "").isEmpty }
     var displayTrackCount: Int { max(tracks.count, trackCountHint ?? 0) }
     var displayCoverURL: String {
         if let c = coverURL, !c.isEmpty { return c }
@@ -520,6 +542,19 @@ enum MusicLyricsParser {
 }
 
 /// Persistent client-only store for music favorites, playlists, play history, source order, NAS servers, and LRU audio cache.
+/// LWW sync & tombstone metadata for MusicStore so music logins, recents, favorites, playlists & NAS merge cleanly.
+struct MusicSyncMeta: Codable, Equatable {
+    var favAdded: [String: Int64] = [:]
+    var favDeleted: [String: Int64] = [:]
+    var recentsPlayedAt: [String: Int64] = [:]
+    var deletedPlaylists: [String: Int64] = [:]
+    var deletedNas: [String: Int64] = [:]
+    /// MusicSourceKind.rawValue -> latest cookie/login update epoch ms.
+    var sourceUpdatedAt: [String: Int64] = [:]
+    /// MusicSourceKind.rawValue -> latest explicit logout epoch ms.
+    var sourceLoggedOutAt: [String: Int64] = [:]
+}
+
 @MainActor
 final class MusicStore: ObservableObject {
     static let shared = MusicStore()
@@ -531,6 +566,7 @@ final class MusicStore: ObservableObject {
     static let sourcesKey = "stv.music.sources"
     static let nasKey = "stv.music.nas"
     static let settingsKey = "stv.music.settings"
+    static let syncMetaKey = "stv.music.syncMeta"
 
     struct Settings: Codable, Equatable {
         var lrclibEnabled: Bool = true
@@ -578,22 +614,34 @@ final class MusicStore: ObservableObject {
     @Published private(set) var recents: [MusicTrack] = []
     @Published var sourcePrefs: [MusicSourcePref] = []
     @Published var nasConfigs: [MusicNASConfig] = []
+    private(set) var syncMeta: MusicSyncMeta = MusicSyncMeta()
     @Published var settings: Settings = Settings() {
         didSet { save(settings, key: Self.settingsKey) }
     }
     @Published private(set) var cacheBytes: Int64 = 0
     @Published private(set) var cachedCount: Int = 0
     @Published private(set) var nasTracks: [MusicTrack] = []
+    private var nasTracksByConfig: [String: [MusicTrack]] = [:]
 
     let cacheDirectory: URL
+    private let nasTracksCacheURL: URL
 
     private init() {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
         cacheDirectory = caches.appendingPathComponent("MusicAudioCache", isDirectory: true)
+        nasTracksCacheURL = caches.appendingPathComponent("MusicNASTracks.json")
         try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-        purgeLegacyDotAudioFiles()
         reloadFromDefaults()
-        refreshCacheStats()
+        loadCachedNASTracksAsync()
+        let dir = cacheDirectory
+        Task.detached(priority: .utility) {
+            Self.purgeLegacyDotAudioFiles(in: dir)
+            let stats = Self.computeCacheStats(in: dir)
+            await MainActor.run {
+                MusicStore.shared.cacheBytes = stats.bytes
+                MusicStore.shared.cachedCount = stats.count
+            }
+        }
     }
 
     func reloadFromDefaults() {
@@ -602,29 +650,17 @@ final class MusicStore: ObservableObject {
         cloudPlaylists = load([MusicPlaylist].self, key: Self.cloudPlaylistsKey) ?? []
         recents = load([MusicTrack].self, key: Self.recentsKey) ?? []
         nasConfigs = load([MusicNASConfig].self, key: Self.nasKey) ?? []
+        syncMeta = load(MusicSyncMeta.self, key: Self.syncMetaKey) ?? MusicSyncMeta()
         settings = load(Settings.self, key: Self.settingsKey) ?? Settings()
 
-        let loadedSources = load([MusicSourcePref].self, key: Self.sourcesKey)
-        if var loaded = loadedSources, !loaded.isEmpty {
-            if !loaded.contains(where: { $0.kind == .qishui }) {
-                let insertIdx = loaded.firstIndex(where: { $0.kind == .itunes }) ?? loaded.count
-                loaded.insert(MusicSourcePref(id: "qishui", kind: .qishui, enabled: true, customCookie: nil), at: insertIdx)
-                save(loaded, key: Self.sourcesKey)
-            }
-            sourcePrefs = loaded
-        } else {
-            sourcePrefs = [
-                MusicSourcePref(id: "netease", kind: .netease, enabled: true, customCookie: nil),
-                MusicSourcePref(id: "qq", kind: .qq, enabled: true, customCookie: nil),
-                MusicSourcePref(id: "kugou", kind: .kugou, enabled: true, customCookie: nil),
-                MusicSourcePref(id: "qishui", kind: .qishui, enabled: true, customCookie: nil),
-                MusicSourcePref(id: "itunes", kind: .itunes, enabled: true, customCookie: nil)
-            ]
-        }
+        // Zero built-in online music platforms on clean install: UI & MusicProviderHub only use
+        // external `type: "music"` plugins + personal NAS + LX scripts. Preserve any stored prefs
+        // so legacy WebDAV `.idjbackup` merge/restore round-trips remain intact.
+        sourcePrefs = load([MusicSourcePref].self, key: Self.sourcesKey) ?? []
     }
 
     var enabledOnlineSources: [MusicSourceKind] {
-        sourcePrefs.filter(\.enabled).map(\.kind)
+        (PluginStore.musicPlugins().isEmpty && MusicFreePluginStore.shared.enabledPlugins().isEmpty) ? [] : [.plugin]
     }
 
     func isSourceLoggedIn(_ kind: MusicSourceKind) -> Bool {
@@ -637,19 +673,34 @@ final class MusicStore: ObservableObject {
     }
 
     func toggleFavorite(_ track: MusicTrack) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         if let idx = favorites.firstIndex(where: { $0.id == track.id || ($0.title == track.title && $0.artist == track.artist) }) {
-            favorites.remove(at: idx)
+            let removed = favorites.remove(at: idx)
+            let prevAdd = max(syncMeta.favAdded[removed.id] ?? 0, syncMeta.favAdded[track.id] ?? 0)
+            syncMeta.favAdded.removeValue(forKey: removed.id)
+            syncMeta.favAdded.removeValue(forKey: track.id)
+            syncMeta.favDeleted[removed.id] = max(nowMs, prevAdd + 1)
+            syncMeta.favDeleted[track.id] = max(nowMs, prevAdd + 1)
         } else {
+            let prevDel = syncMeta.favDeleted[track.id] ?? 0
             favorites.insert(track, at: 0)
+            syncMeta.favAdded[track.id] = max(nowMs, prevDel + 1)
+            syncMeta.favDeleted.removeValue(forKey: track.id)
         }
         save(favorites, key: Self.favoritesKey)
+        save(syncMeta, key: Self.syncMetaKey)
     }
 
     func recordPlay(_ track: MusicTrack) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         recents.removeAll { $0.id == track.id }
         recents.insert(track, at: 0)
         if recents.count > 80 { recents = Array(recents.prefix(80)) }
+        syncMeta.recentsPlayedAt[track.id] = max(nowMs, (syncMeta.recentsPlayedAt[track.id] ?? 0) + 1)
+        let activeRecents = Set(recents.map(\.id))
+        syncMeta.recentsPlayedAt = syncMeta.recentsPlayedAt.filter { activeRecents.contains($0.key) }
         save(recents, key: Self.recentsKey)
+        save(syncMeta, key: Self.syncMetaKey)
     }
 
     @discardableResult
@@ -705,8 +756,11 @@ final class MusicStore: ObservableObject {
     }
 
     func deletePlaylist(id: String) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         playlists.removeAll { $0.id == id }
+        syncMeta.deletedPlaylists[id] = max(nowMs, (syncMeta.deletedPlaylists[id] ?? 0) + 1)
         save(playlists, key: Self.playlistsKey)
+        save(syncMeta, key: Self.syncMetaKey)
     }
 
     func toggleSource(_ id: String) {
@@ -722,26 +776,47 @@ final class MusicStore: ObservableObject {
         save(sourcePrefs, key: Self.sourcesKey)
     }
 
+    private func ensureSourcePrefIndex(for id: String) -> Int? {
+        if let idx = sourcePrefs.firstIndex(where: { $0.id == id }) {
+            return idx
+        }
+        guard let kind = MusicSourceKind(rawValue: id) else { return nil }
+        sourcePrefs.append(MusicSourcePref(id: id, kind: kind, enabled: false))
+        return sourcePrefs.count - 1
+    }
+
     func setSourceCookie(_ id: String, cookie: String?) {
-        guard let idx = sourcePrefs.firstIndex(where: { $0.id == id }) else { return }
+        guard let idx = ensureSourcePrefIndex(for: id) else { return }
         let kind = sourcePrefs[idx].kind
         let trimmed = cookie?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         sourcePrefs[idx].customCookie = (trimmed?.isEmpty == false) ? trimmed : nil
         if sourcePrefs[idx].customCookie == nil {
             sourcePrefs[idx].accountNickname = nil
             sourcePrefs[idx].accountAvatarURL = nil
+            let prevUpd = syncMeta.sourceUpdatedAt[kind.rawValue] ?? 0
+            syncMeta.sourceLoggedOutAt[kind.rawValue] = max(nowMs, prevUpd + 1)
             cloudPlaylists.removeAll { $0.source == kind }
             save(cloudPlaylists, key: Self.cloudPlaylistsKey)
+        } else {
+            let prevOut = syncMeta.sourceLoggedOutAt[kind.rawValue] ?? 0
+            syncMeta.sourceUpdatedAt[kind.rawValue] = max(nowMs, prevOut + 1)
         }
         save(sourcePrefs, key: Self.sourcesKey)
+        save(syncMeta, key: Self.syncMetaKey)
     }
 
     func setSourceAccount(_ id: String, cookie: String, nickname: String?, avatarURL: String?) {
-        guard let idx = sourcePrefs.firstIndex(where: { $0.id == id }) else { return }
+        guard let idx = ensureSourcePrefIndex(for: id) else { return }
+        let kind = sourcePrefs[idx].kind
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let prevOut = syncMeta.sourceLoggedOutAt[kind.rawValue] ?? 0
         sourcePrefs[idx].customCookie = cookie
         sourcePrefs[idx].accountNickname = nickname
         sourcePrefs[idx].accountAvatarURL = avatarURL
+        syncMeta.sourceUpdatedAt[kind.rawValue] = max(nowMs, prevOut + 1)
         save(sourcePrefs, key: Self.sourcesKey)
+        save(syncMeta, key: Self.syncMetaKey)
     }
 
     func logoutSource(_ id: String) {
@@ -763,13 +838,13 @@ final class MusicStore: ObservableObject {
     }
 
     var hasAnyLoggedInSource: Bool {
-        !cookieMap.isEmpty
+        PluginStore.musicPlugins().contains { PluginAccountManager.shared.isLoggedIn($0.id) }
     }
 
     var loginFingerprint: String {
-        sourcePrefs.compactMap { p -> String? in
-            guard let ck = p.customCookie?.trimmingCharacters(in: .whitespacesAndNewlines), !ck.isEmpty else { return nil }
-            return "\(p.kind.rawValue):\(ck.count):\(p.accountNickname ?? "")"
+        PluginStore.musicPlugins().compactMap { p -> String? in
+            guard let prof = PluginAccountManager.shared.profile(for: p.id) else { return nil }
+            return "\(p.id):\(prof.id):\(prof.nickname)"
         }.joined(separator: "|")
     }
 
@@ -782,8 +857,9 @@ final class MusicStore: ObservableObject {
 
     @discardableResult
     func syncCloudPlaylists() async -> Int {
-        let map = cookieMap
-        guard !map.isEmpty else {
+        let loggedInPlugins = PluginStore.musicPlugins(capability: "accountPlaylists")
+            .filter { PluginAccountManager.shared.isLoggedIn($0.id) }
+        guard !loggedInPlugins.isEmpty else {
             if !cloudPlaylists.isEmpty {
                 cloudPlaylists = []
                 save(cloudPlaylists, key: Self.cloudPlaylistsKey)
@@ -793,7 +869,11 @@ final class MusicStore: ObservableObject {
         if syncingCloudPlaylists { return cloudPlaylists.count }
         syncingCloudPlaylists = true
         defer { syncingCloudPlaylists = false }
-        let fetched = await MusicProviderHub.shared.fetchUserCloudPlaylists(cookies: map)
+        var fetched: [MusicPlaylist] = []
+        for rec in loggedInPlugins {
+            let list = await JSMusicProvider(pluginID: rec.id).accountPlaylists()
+            fetched.append(contentsOf: list)
+        }
         if !fetched.isEmpty {
             let existingTracks = Dictionary(uniqueKeysWithValues: cloudPlaylists.map { ($0.id, $0.tracks) })
             cloudPlaylists = fetched.map { pl in
@@ -814,18 +894,226 @@ final class MusicStore: ObservableObject {
         } else {
             nasConfigs.append(config)
         }
+        syncMeta.deletedNas.removeValue(forKey: config.id)
         save(nasConfigs, key: Self.nasKey)
+        save(syncMeta, key: Self.syncMetaKey)
     }
 
     func removeNAS(id: String) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         nasConfigs.removeAll { $0.id == id }
+        nasTracksByConfig.removeValue(forKey: id)
+        rebuildNASTracksAndPersist()
+        syncMeta.deletedNas[id] = max(nowMs, (syncMeta.deletedNas[id] ?? 0) + 1)
         save(nasConfigs, key: Self.nasKey)
+        save(syncMeta, key: Self.syncMetaKey)
+    }
+
+    /// Smart-merge incoming music collections & login cookies (LWW) so pull-before-push never wipes local logins/recents.
+    nonisolated static func mergeState(
+        localFavs: [MusicTrack],
+        localRecents: [MusicTrack],
+        localPlaylists: [MusicPlaylist],
+        localNas: [MusicNASConfig],
+        localSources: [MusicSourcePref],
+        localMeta: MusicSyncMeta,
+        incomingFavs: [MusicTrack],
+        incomingRecents: [MusicTrack],
+        incomingPlaylists: [MusicPlaylist],
+        incomingNas: [MusicNASConfig],
+        incomingSources: [MusicSourcePref],
+        incomingMeta: MusicSyncMeta
+    ) -> (
+        favorites: [MusicTrack],
+        recents: [MusicTrack],
+        playlists: [MusicPlaylist],
+        nas: [MusicNASConfig],
+        sources: [MusicSourcePref],
+        meta: MusicSyncMeta
+    ) {
+        var meta = localMeta
+        for (k, v) in incomingMeta.favAdded where v > (meta.favAdded[k] ?? 0) { meta.favAdded[k] = v }
+        for (k, v) in incomingMeta.favDeleted where v > (meta.favDeleted[k] ?? 0) { meta.favDeleted[k] = v }
+        for (k, v) in incomingMeta.recentsPlayedAt where v > (meta.recentsPlayedAt[k] ?? 0) { meta.recentsPlayedAt[k] = v }
+        for (k, v) in incomingMeta.deletedPlaylists where v > (meta.deletedPlaylists[k] ?? 0) { meta.deletedPlaylists[k] = v }
+        for (k, v) in incomingMeta.deletedNas where v > (meta.deletedNas[k] ?? 0) { meta.deletedNas[k] = v }
+
+        // 1. Favorites with LWW tombstones
+        var favById: [String: MusicTrack] = [:]
+        var favOrder: [String] = []
+        for t in incomingFavs + localFavs {
+            if favById[t.id] == nil { favById[t.id] = t; favOrder.append(t.id) }
+        }
+        var aliveFavIds: [String] = []
+        for id in favOrder {
+            let a = meta.favAdded[id] ?? 0
+            let d = meta.favDeleted[id] ?? 0
+            if d > 0 && a <= d { continue }
+            if d > 0 && a > d { meta.favDeleted.removeValue(forKey: id) }
+            aliveFavIds.append(id)
+        }
+        aliveFavIds.sort { (meta.favAdded[$0] ?? 0) > (meta.favAdded[$1] ?? 0) }
+        let mergedFavs = aliveFavIds.compactMap { favById[$0] }
+        let aliveFavSet = Set(aliveFavIds)
+        meta.favAdded = meta.favAdded.filter { aliveFavSet.contains($0.key) }
+
+        // 2. Recents merged by playedAt (preserving newest-first order)
+        var recById: [String: MusicTrack] = [:]
+        var recOrder: [String] = []
+        for t in localRecents + incomingRecents {
+            if recById[t.id] == nil { recById[t.id] = t; recOrder.append(t.id) }
+        }
+        let sortedRecIds = recOrder.sorted { (meta.recentsPlayedAt[$0] ?? 0) > (meta.recentsPlayedAt[$1] ?? 0) }
+        let mergedRecents = Array(sortedRecIds.prefix(120)).compactMap { recById[$0] }
+
+        // 3. Local playlists merged by id (union tracks, honoring playlist deletions)
+        var plById: [String: MusicPlaylist] = [:]
+        var plOrder: [String] = []
+        for pl in localPlaylists {
+            if plById[pl.id] == nil { plById[pl.id] = pl; plOrder.append(pl.id) }
+        }
+        for pl in incomingPlaylists {
+            if var cur = plById[pl.id] {
+                var seen = Set(cur.tracks.map(\.id))
+                for t in pl.tracks where seen.insert(t.id).inserted { cur.tracks.append(t) }
+                cur.subtitle = "自建歌单 · \(cur.tracks.count) 首"
+                plById[pl.id] = cur
+            } else {
+                plById[pl.id] = pl
+                plOrder.append(pl.id)
+            }
+        }
+        let mergedPlaylists = plOrder.compactMap { id -> MusicPlaylist? in
+            guard let pl = plById[id] else { return nil }
+            let delTs = meta.deletedPlaylists[id] ?? 0
+            let createdMs = Int64((pl.createdAt.timeIntervalSince1970 * 1000.0).rounded())
+            if delTs > 0 && createdMs <= delTs { return nil }
+            return pl
+        }
+
+        // 4. NAS configs unioned by id (honoring deletions)
+        var nasById: [String: MusicNASConfig] = [:]
+        var nasOrder: [String] = []
+        for n in incomingNas + localNas {
+            if nasById[n.id] == nil { nasById[n.id] = n; nasOrder.append(n.id) }
+        }
+        let mergedNas = nasOrder.compactMap { id -> MusicNASConfig? in
+            if (meta.deletedNas[id] ?? 0) > 0 { return nil }
+            return nasById[id]
+        }
+
+        // 5. Music source prefs & account login cookies (LWW per platform — never wipe local login with empty remote!)
+        var mergedSources = localSources
+        if mergedSources.isEmpty { mergedSources = incomingSources }
+        for inc in incomingSources {
+            let k = inc.kind.rawValue
+            let incCookie = inc.customCookie?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasIncCookie = !(incCookie ?? "").isEmpty
+            let incUpd = incomingMeta.sourceUpdatedAt[k] ?? (hasIncCookie ? 1 : 0)
+            let incOut = incomingMeta.sourceLoggedOutAt[k] ?? 0
+
+            if let idx = mergedSources.firstIndex(where: { $0.kind == inc.kind }) {
+                let locCookie = mergedSources[idx].customCookie?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hasLocCookie = !(locCookie ?? "").isEmpty
+                let locUpd = localMeta.sourceUpdatedAt[k] ?? (hasLocCookie ? 1 : 0)
+                let locOut = localMeta.sourceLoggedOutAt[k] ?? 0
+
+                let bestOut = max(locOut, incOut)
+                let bestUpd = max(locUpd, incUpd)
+                if bestOut > 0 { meta.sourceLoggedOutAt[k] = bestOut }
+                if bestUpd > 0 { meta.sourceUpdatedAt[k] = bestUpd }
+
+                if bestOut > bestUpd {
+                    mergedSources[idx].customCookie = nil
+                    mergedSources[idx].accountNickname = nil
+                    mergedSources[idx].accountAvatarURL = nil
+                } else if hasIncCookie && (!hasLocCookie || incUpd >= locUpd) {
+                    mergedSources[idx].customCookie = incCookie
+                    if let nick = inc.accountNickname, !nick.isEmpty { mergedSources[idx].accountNickname = nick }
+                    if let av = inc.accountAvatarURL, !av.isEmpty { mergedSources[idx].accountAvatarURL = av }
+                }
+            } else {
+                var added = inc
+                if incOut > incUpd {
+                    added.customCookie = nil
+                    added.accountNickname = nil
+                    added.accountAvatarURL = nil
+                }
+                mergedSources.append(added)
+                if incOut > 0 { meta.sourceLoggedOutAt[k] = max(meta.sourceLoggedOutAt[k] ?? 0, incOut) }
+                if incUpd > 0 { meta.sourceUpdatedAt[k] = max(meta.sourceUpdatedAt[k] ?? 0, incUpd) }
+            }
+        }
+
+        return (mergedFavs, mergedRecents, mergedPlaylists, mergedNas, mergedSources, meta)
     }
 
     func deleteNAS(id: String) { removeNAS(id: id) }
 
-    func setNASTracks(_ tracks: [MusicTrack]) {
-        nasTracks = tracks
+    func setNASTracks(_ tracks: [MusicTrack], for configId: String? = nil) {
+        if let cid = configId, !cid.isEmpty {
+            nasTracksByConfig[cid] = tracks
+            rebuildNASTracksAndPersist()
+        } else {
+            nasTracksByConfig = tracks.isEmpty ? [:] : ["_default": tracks]
+            nasTracks = tracks
+            persistNASTracksAsync(nasTracksByConfig)
+        }
+    }
+
+    private func rebuildNASTracksAndPersist() {
+        let validIds = Set(nasConfigs.map(\.id))
+        var merged: [MusicTrack] = []
+        var seen = Set<String>()
+        for cfg in nasConfigs {
+            for t in nasTracksByConfig[cfg.id] ?? [] where seen.insert(t.id).inserted {
+                merged.append(t)
+            }
+        }
+        for (k, list) in nasTracksByConfig where !validIds.contains(k) && k == "_default" {
+            for t in list where seen.insert(t.id).inserted {
+                merged.append(t)
+            }
+        }
+        nasTracks = merged
+        persistNASTracksAsync(nasTracksByConfig)
+    }
+
+    private func loadCachedNASTracksAsync() {
+        let url = nasTracksCacheURL
+        Task.detached(priority: .utility) {
+            guard let data = try? Data(contentsOf: url),
+                  let dict = try? JSONDecoder().decode([String: [MusicTrack]].self, from: data),
+                  !dict.isEmpty else { return }
+            await MainActor.run {
+                let store = MusicStore.shared
+                guard store.nasTracks.isEmpty else { return }
+                let validIds = Set(store.nasConfigs.map(\.id))
+                store.nasTracksByConfig = dict.filter { validIds.contains($0.key) || ($0.key == "_default" && !validIds.isEmpty) }
+                var merged: [MusicTrack] = []
+                var seen = Set<String>()
+                for cfg in store.nasConfigs {
+                    for t in store.nasTracksByConfig[cfg.id] ?? [] where seen.insert(t.id).inserted {
+                        merged.append(t)
+                    }
+                }
+                if merged.isEmpty, let legacy = store.nasTracksByConfig["_default"] {
+                    merged = legacy
+                }
+                store.nasTracks = merged
+            }
+        }
+    }
+
+    private func persistNASTracksAsync(_ snapshot: [String: [MusicTrack]]) {
+        let url = nasTracksCacheURL
+        Task.detached(priority: .utility) {
+            if snapshot.isEmpty {
+                try? FileManager.default.removeItem(at: url)
+            } else if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
     }
 
     var formattedCacheSize: String {
@@ -851,26 +1139,46 @@ final class MusicStore: ObservableObject {
 
     func removeCachedFile(for track: MusicTrack) {
         let base = safeCacheStem(for: track)
-        for ext in ["flac", "wav", "m4a", "mp3", "aac", "audio"] {
-            let f = cacheDirectory.appendingPathComponent("\(base).\(ext)")
-            try? FileManager.default.removeItem(at: f)
+        let dir = cacheDirectory
+        Task.detached(priority: .utility) {
+            for ext in ["flac", "wav", "m4a", "mp3", "aac", "audio"] {
+                let f = dir.appendingPathComponent("\(base).\(ext)")
+                try? FileManager.default.removeItem(at: f)
+            }
+            let stats = Self.computeCacheStats(in: dir)
+            await MainActor.run {
+                MusicStore.shared.cacheBytes = stats.bytes
+                MusicStore.shared.cachedCount = stats.count
+            }
         }
-        refreshCacheStats()
     }
 
     func cacheAudioData(_ data: Data, for track: MusicTrack, sourceURL: URL? = nil) {
         guard data.count > 16_384, let ext = Self.detectAudioExtension(data: data, url: sourceURL) else { return }
         let base = safeCacheStem(for: track)
-        for oldExt in ["flac", "wav", "m4a", "mp3", "aac", "audio"] where oldExt != ext {
-            try? FileManager.default.removeItem(at: cacheDirectory.appendingPathComponent("\(base).\(oldExt)"))
+        let dir = cacheDirectory
+        let maxMB = settings.maxCacheMB
+        Task.detached(priority: .background) {
+            Self.writeCachedAudioOffMain(data: data, ext: ext, base: base, dir: dir, maxCacheMB: maxMB)
+            let stats = Self.computeCacheStats(in: dir)
+            await MainActor.run {
+                MusicStore.shared.cacheBytes = stats.bytes
+                MusicStore.shared.cachedCount = stats.count
+            }
         }
-        let dest = cacheDirectory.appendingPathComponent("\(base).\(ext)")
-        try? data.write(to: dest, options: .atomic)
-        trimCacheLRUIfNeeded()
-        refreshCacheStats()
     }
 
-    static func detectAudioExtension(data: Data, url: URL?) -> String? {
+    /// Background-safe write + LRU trim so large FLAC saves never block the UI thread.
+    nonisolated static func writeCachedAudioOffMain(data: Data, ext: String, base: String, dir: URL, maxCacheMB: Int) {
+        for oldExt in ["flac", "wav", "m4a", "mp3", "aac", "audio"] where oldExt != ext {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(base).\(oldExt)"))
+        }
+        let dest = dir.appendingPathComponent("\(base).\(ext)")
+        try? data.write(to: dest, options: .atomic)
+        trimCacheLRUIfNeeded(in: dir, maxCacheMB: maxCacheMB)
+    }
+
+    nonisolated static func detectAudioExtension(data: Data, url: URL?) -> String? {
         guard data.count >= 12 else { return nil }
         let b = [UInt8](data.prefix(12))
         if b[0] == 0x3C || b[0] == 0x7B { return nil }
@@ -883,9 +1191,9 @@ final class MusicStore: ObservableObject {
         return nil
     }
 
-    private func purgeLegacyDotAudioFiles() {
+    nonisolated private static func purgeLegacyDotAudioFiles(in dir: URL) {
         let fm = FileManager.default
-        if let items = try? fm.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil) {
+        if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
             for u in items where u.pathExtension.lowercased() == "audio" {
                 try? fm.removeItem(at: u)
             }
@@ -893,33 +1201,52 @@ final class MusicStore: ObservableObject {
     }
 
     func clearCache() {
-        let fm = FileManager.default
-        if let items = try? fm.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil) {
-            for u in items { try? fm.removeItem(at: u) }
+        let dir = cacheDirectory
+        cacheBytes = 0
+        cachedCount = 0
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for u in items { try? fm.removeItem(at: u) }
+            }
+            let stats = Self.computeCacheStats(in: dir)
+            await MainActor.run {
+                MusicStore.shared.cacheBytes = stats.bytes
+                MusicStore.shared.cachedCount = stats.count
+            }
         }
-        refreshCacheStats()
     }
 
     func clearAudioCache() { clearCache() }
 
     func refreshCacheStats() {
+        let dir = cacheDirectory
+        Task.detached(priority: .utility) {
+            let stats = Self.computeCacheStats(in: dir)
+            await MainActor.run {
+                MusicStore.shared.cacheBytes = stats.bytes
+                MusicStore.shared.cachedCount = stats.count
+            }
+        }
+    }
+
+    nonisolated static func computeCacheStats(in dir: URL) -> (bytes: Int64, count: Int) {
         let fm = FileManager.default
-        guard let items = try? fm.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: [.fileSizeKey]) else {
-            cacheBytes = 0; cachedCount = 0; return
+        guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey]) else {
+            return (0, 0)
         }
         var total: Int64 = 0
         for u in items {
             let sz = (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             total += Int64(sz)
         }
-        cacheBytes = total
-        cachedCount = items.count
+        return (total, items.count)
     }
 
-    private func trimCacheLRUIfNeeded() {
-        let limit = Int64(max(128, settings.maxCacheMB)) * 1024 * 1024
+    nonisolated private static func trimCacheLRUIfNeeded(in dir: URL, maxCacheMB: Int) {
+        let limit = Int64(max(128, maxCacheMB)) * 1024 * 1024
         let fm = FileManager.default
-        guard let items = try? fm.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]) else { return }
+        guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]) else { return }
         var entries: [(url: URL, size: Int64, date: Date)] = items.map { u in
             let rv = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             return (u, Int64(rv?.fileSize ?? 0), rv?.contentModificationDate ?? .distantPast)
@@ -933,8 +1260,12 @@ final class MusicStore: ObservableObject {
         }
     }
 
+    nonisolated static func safeCacheStem(for trackId: String) -> String {
+        trackId.replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression)
+    }
+
     private func safeCacheStem(for track: MusicTrack) -> String {
-        track.id.replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression)
+        Self.safeCacheStem(for: track.id)
     }
 
     private func save<T: Encodable>(_ value: T, key: String) {

@@ -63,7 +63,7 @@ data class LXMusicSourceConfig(
 ) {
     val platformBadges: List<String>
         get() {
-            val map = listOf("wy" to "网易云", "tx" to "QQ", "kg" to "酷狗", "kw" to "酷我", "mg" to "咪咕", "local" to "本地")
+            val map = listOf("wy" to "网易云", "tx" to "QQ", "kg" to "酷狗", "kw" to "酷我", "mg" to "咪咕", "qs" to "汽水", "local" to "本地")
             val out = mutableListOf<String>()
             for ((k, label) in map) if (sources.containsKey(k)) out += label
             for (k in sources.keys.sorted()) if (map.none { it.first == k }) {
@@ -74,7 +74,7 @@ data class LXMusicSourceConfig(
 
     val qualitySummary: String
         get() {
-            val order = listOf("flac24bit", "flac", "320k", "128k")
+            val order = listOf("master", "hires", "flac24bit", "flac", "320k", "128k")
             val all = sources.values.flatMap { it.qualitys }.map { it.lowercase(Locale.ROOT) }.toSet()
             val sorted = order.filter { it in all }
             return if (sorted.isEmpty()) "标准" else sorted.joinToString(" / ")
@@ -139,6 +139,39 @@ class LXMusicSourceStore(context: Context) {
     fun setPrefer(on: Boolean) {
         preferLXSource = on
         sp.edit().putBoolean("prefer_lx", on).apply()
+    }
+
+    fun reloadFromDisk() {
+        preferLXSource = sp.getBoolean("prefer_lx", false)
+        sources = loadFromDisk()
+    }
+
+    fun mergeFromSync(incoming: List<LXMusicSourceConfig>, prefer: Boolean?) {
+        if (prefer != null) setPrefer(prefer)
+        if (incoming.isEmpty()) return
+        val next = sources.toMutableList()
+        var changed = false
+        for (item in incoming) {
+            if (item.script.isBlank()) continue
+            val idx = next.indexOfFirst {
+                it.id == item.id ||
+                    (!item.sourceURL.isNullOrBlank() && it.sourceURL == item.sourceURL) ||
+                    (it.name == item.name && it.author == item.author)
+            }
+            if (idx >= 0) {
+                if (item.addedAt >= next[idx].addedAt) {
+                    next[idx] = item
+                    changed = true
+                }
+            } else {
+                next.add(item)
+                changed = true
+            }
+        }
+        if (changed) {
+            sources = next
+            persist(next)
+        }
     }
 
     fun snapshotForResolver(): Pair<List<LXMusicSourceConfig>, Boolean> =
@@ -243,12 +276,16 @@ object LXMusicRuntime {
         MusicSourceKind.NETEASE -> "wy"
         MusicSourceKind.QQ -> "tx"
         MusicSourceKind.KUGOU -> "kg"
+        MusicSourceKind.QISHUI -> "qs"
         else -> null
     }
 
+    fun lxSourceKey(track: MusicTrack): String? =
+        track.lxPlatform?.lowercase(Locale.ROOT) ?: lxSourceKey(track.source)
+
     fun qualityCandidates(quality: MusicAudioQuality, declared: List<String>): List<String> {
         val base = when (quality) {
-            MusicAudioQuality.HIRES -> listOf("flac24bit", "flac", "320k", "128k")
+            MusicAudioQuality.HIRES -> listOf("hires", "flac24bit", "master", "flac", "320k", "128k")
             MusicAudioQuality.LOSSLESS -> listOf("flac", "320k", "128k")
             MusicAudioQuality.EXHIGH -> listOf("320k", "128k")
             MusicAudioQuality.STANDARD -> listOf("128k")
@@ -261,9 +298,12 @@ object LXMusicRuntime {
 
     fun qualityDisplayBadge(lxQuality: String, sourceName: String): String {
         val q = when (lxQuality.lowercase(Locale.ROOT)) {
-            "flac24bit" -> "Hi-Res 母带"
+            "master" -> "臻品母带"
+            "hires", "flac24bit" -> "Hi-Res 24bit"
+            "spatial", "atmos", "atmos_plus" -> "空间音频"
             "flac" -> "FLAC 无损"
             "320k" -> "HQ 320k"
+            "192k" -> "192k"
             else -> "128k"
         }
         return "$q · $sourceName"
@@ -316,7 +356,7 @@ object LXMusicRuntime {
         preferredQuality: MusicAudioQuality,
         sources: List<LXMusicSourceConfig>,
     ): MusicProviderHub.ResolvedAudio? = withContext(Dispatchers.IO) {
-        val lxKey = lxSourceKey(track.source) ?: return@withContext null
+        val lxKey = lxSourceKey(track) ?: return@withContext null
         if (sources.isEmpty()) return@withContext null
         for (cfg in sources) {
             if (!cfg.enabled || !cfg.supports(lxKey, "musicUrl")) continue
@@ -344,7 +384,7 @@ object LXMusicRuntime {
         track: MusicTrack,
         sources: List<LXMusicSourceConfig>,
     ): List<MusicLyricLine> = withContext(Dispatchers.IO) {
-        val lxKey = lxSourceKey(track.source) ?: return@withContext emptyList()
+        val lxKey = lxSourceKey(track) ?: return@withContext emptyList()
         if (sources.isEmpty()) return@withContext emptyList()
         for (cfg in sources) {
             if (!cfg.enabled || !cfg.supports(lxKey, "lyric")) continue
@@ -393,7 +433,10 @@ object LXMusicRuntime {
         } else if (lxKey == "kg") {
             musicInfo.put("hash", hash)
             metaObj.put("hash", hash)
-            track.albumId?.let { metaObj.put("albumId", it) }
+            track.albumId?.let {
+                musicInfo.put("albumId", it)
+                metaObj.put("albumId", it)
+            }
         }
         musicInfo.put("meta", metaObj)
         return JSONObject()
@@ -449,6 +492,7 @@ object LXMusicRuntime {
           let _requestHandler = null;
           let _initedData = null;
           let _updateAlert = null;
+          let _dispatching = false;
           function lxCall(name, args) {
             const raw = g.__lxHost(name, JSON.stringify(args || {}));
             if (typeof raw === 'string' && raw.startsWith('__ERR__')) throw new Error(raw.slice(7));
@@ -689,6 +733,10 @@ object LXMusicRuntime {
             request(url, options, callback) {
               if (typeof options === 'function') { callback = options; options = {}; }
               options = options || {};
+              if (_initedData && !_dispatching) {
+                if (typeof callback === 'function') callback(new Error('init background probe skipped'), null, null);
+                return () => {};
+              }
               try {
                 const resp = lxCall('http', {
                   url: String(url || ''),
@@ -752,21 +800,27 @@ object LXMusicRuntime {
           g.__lxGetInited = () => ({ inited: _initedData, hasHandler: typeof _requestHandler === 'function', updateAlert: _updateAlert });
           g.__lxDispatch = async (payload) => {
             if (typeof _requestHandler !== 'function') throw new Error('LX source missing request handler');
-            return await _requestHandler(payload);
+            _dispatching = true;
+            try { return await _requestHandler(payload); } finally { _dispatching = false; }
           };
           g.__lxDispatchFirst = async (items) => {
             if (typeof _requestHandler !== 'function') throw new Error('LX source missing request handler');
-            for (const item of items || []) {
-              try {
-                const res = await _requestHandler(item.payload);
-                const s = typeof res === 'string' ? res.trim()
-                  : (res && typeof res === 'object' ? String(res.url || res.musicUrl || res.data || '').trim() : '');
-                if (s.startsWith('http://') || s.startsWith('https://')) {
-                  return { quality: item.quality, result: res };
-                }
-              } catch (_) {}
+            _dispatching = true;
+            try {
+              for (const item of items || []) {
+                try {
+                  const res = await _requestHandler(item.payload);
+                  const s = typeof res === 'string' ? res.trim()
+                    : (res && typeof res === 'object' ? String(res.url || res.musicUrl || res.data || '').trim() : '');
+                  if (s.startsWith('http://') || s.startsWith('https://')) {
+                    return { quality: item.quality, result: res };
+                  }
+                } catch (_) {}
+              }
+              return null;
+            } finally {
+              _dispatching = false;
             }
-            return null;
           };
           g.__lxRun = (fn) => {
             g.__lxState = 'pending';
@@ -850,7 +904,7 @@ object LXMusicRuntime {
                 }
                 "http" -> {
                     counter[0]++
-                    if (counter[0] > 12) JSONObject().put("error", "单次解析请求次数超限").toString()
+                    if (counter[0] > 32) JSONObject().put("error", "单次解析请求次数超限").toString()
                     else performHttp(a).toString()
                 }
                 else -> "__ERR__Unsupported LX host capability: $name"
@@ -919,8 +973,14 @@ object LXMusicRuntime {
         }
         builder.method(method, reqBody)
 
+        val timeoutMs = a.optLong("timeout", 15000L).coerceIn(3000L, 20000L)
+        val client = if (timeoutMs == 15000L) httpClient else httpClient.newBuilder()
+            .connectTimeout(timeoutMs.coerceAtMost(10000L), TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .callTimeout(timeoutMs + 2000L, TimeUnit.MILLISECONDS)
+            .build()
         return try {
-            httpClient.newCall(builder.build()).execute().use { resp ->
+            client.newCall(builder.build()).execute().use { resp ->
                 if (isBlockedHost(resp.request.url.host)) {
                     return JSONObject().put("error", "重定向到受限地址")
                 }

@@ -22,11 +22,15 @@ final class SourceGate: ObservableObject {
     @Published private(set) var homeOrder: [String]
     /// Sources folded off the Home top tab bar (still enabled for Search & 1-tap accessible in the Channel sheet).
     @Published private(set) var homeHidden: Set<String>
-    /// User-configurable visibility for Home feature tabs (频道 / 漫画 / 小说 / 音乐). Default ON.
+    /// User-configurable visibility for Home feature tabs (频道 / 漫画 / 小说 / 音乐 / TVBox) & MacCMS adapter.
     @Published private(set) var showChannelsTab: Bool
     @Published private(set) var showMangaTab: Bool
     @Published private(set) var showNovelTab: Bool
     @Published private(set) var showMusicTab: Bool
+    /// Bottom tab / iPad rail TVBox entry. Default OFF (opt-in via 片源管理 or 频道开关).
+    @Published private(set) var showTVBoxTab: Bool
+    /// Built-in MacCMS (苹果 CMS 采集站) adapter visibility. Default OFF (opt-in via 片源管理).
+    @Published private(set) var enableCMS: Bool
     /// Bumped after every state mutation so views observing `$revision` always read post-mutation values.
     @Published private(set) var revision = 0
     private let d = UserDefaults.standard
@@ -36,6 +40,8 @@ final class SourceGate: ObservableObject {
     private static let showMangaKey = "stv.home.showManga"
     private static let showNovelKey = "stv.home.showNovel"
     private static let showMusicKey = "stv.home.showMusic"
+    private static let showTVBoxKey = "stv.home.showTVBox"
+    private static let enableCMSKey = "stv.sources.enableCMS"
 
     private init() {
         let raw = d.stringArray(forKey: "stv.sources.enabled") ?? []
@@ -46,12 +52,16 @@ final class SourceGate: ObservableObject {
         adultManga = d.bool(forKey: "stv.sources.adultManga")
         huangguo = d.bool(forKey: "stv.sources.huangguo")
         homeOrder = d.stringArray(forKey: Self.homeOrderKey) ?? []
-        homeHidden = Set(d.stringArray(forKey: Self.homeHiddenKey) ?? []).subtracting(["builtin:hongguo"])
+        homeHidden = Set(d.stringArray(forKey: Self.homeHiddenKey) ?? [])
         showChannelsTab = (d.object(forKey: Self.showChannelsKey) as? Bool) ?? true
         showMangaTab = (d.object(forKey: Self.showMangaKey) as? Bool) ?? true
         showNovelTab = (d.object(forKey: Self.showNovelKey) as? Bool) ?? true
         showMusicTab = (d.object(forKey: Self.showMusicKey) as? Bool) ?? true
+        showTVBoxTab = (d.object(forKey: Self.showTVBoxKey) as? Bool) ?? false
+        enableCMS = (d.object(forKey: Self.enableCMSKey) as? Bool) ?? false
         #if DEBUG
+        if ProcessInfo.processInfo.environment["STV_TAB"] == "1" { showTVBoxTab = true }
+        if ProcessInfo.processInfo.environment["STV_CMS_FIXTURE"] == "1" { enableCMS = true }
         // Simulator screenshot hook: STV_SOURCES=jable,missav enables those sites for this run.
         if let e = ProcessInfo.processInfo.environment["STV_SOURCES"], !e.isEmpty {
             enabled = Set(e.split(separator: ",").compactMap { DramaSource(rawValue: String($0)) })
@@ -67,16 +77,18 @@ final class SourceGate: ObservableObject {
     /// (`Sites.all` includes only enabled entries); adult entries additionally require the 18+ lock to be open.
     var visibleSites: [DramaSource] {
         Sites.all.filter { s in
+            if s.cmsKey != nil && !enableCMS { return false }
             if s.isDynamic { return !s.isAdult || unlocked }
             return unlocked && enabled.contains(s)
         }
     }
     var enabledCount: Int {
-        enabled.filter { !$0.isDynamic }.count + Sites.all.filter(\.isDynamic).count
+        enabled.filter { !$0.isDynamic }.count + Sites.all.filter { $0.isDynamic && ($0.cmsKey == nil || enableCMS) }.count
     }
     func isVisible(_ s: DramaSource) -> Bool {
-        // TVBox sites are switched on and off in their own config: only the adult lock applies here.
-        if s.isTVBox { return !s.isAdult || unlocked }
+        // TVBox sites follow the TVBox switch (default off) + adult lock.
+        if s.isTVBox { return showTVBoxTab && (!s.isAdult || unlocked) }
+        if s.cmsKey != nil && !enableCMS { return false }
         if s.isDynamic { return (!s.isAdult || unlocked) && Sites.all.contains(s) }
         return s == .huangguo ? showHuangguo : s.isBuiltin || (unlocked && enabled.contains(s))
     }
@@ -85,8 +97,8 @@ final class SourceGate: ObservableObject {
         guard s.source == .telegram else { return isVisible(s.source) }
         return !(s.tags.contains(TGVideoProvider.adultTag)) || showAdultChannels
     }
-    /// Sources offered in the search tab strip.
-    var searchSources: [DramaSource] { [.hongguo] + (showHuangguo ? [.huangguo] : []) + visibleSites }
+    /// Sources offered in the search tab strip (installed video/shortdrama plugins + CMS sites).
+    var searchSources: [DramaSource] { visibleSites }
 
     var showAdultChannels: Bool { unlocked && adultChannels }
     var showAdultManga: Bool { unlocked && adultManga }
@@ -98,6 +110,8 @@ final class SourceGate: ObservableObject {
     func setShowMangaTab(_ on: Bool) { showMangaTab = on; d.set(on, forKey: Self.showMangaKey); revision += 1 }
     func setShowNovelTab(_ on: Bool) { showNovelTab = on; d.set(on, forKey: Self.showNovelKey); revision += 1 }
     func setShowMusicTab(_ on: Bool) { showMusicTab = on; d.set(on, forKey: Self.showMusicKey); revision += 1 }
+    func setShowTVBoxTab(_ on: Bool) { showTVBoxTab = on; d.set(on, forKey: Self.showTVBoxKey); revision += 1 }
+    func setEnableCMS(_ on: Bool) { enableCMS = on; d.set(on, forKey: Self.enableCMSKey); revision += 1 }
 
     func set(_ s: DramaSource, on: Bool) {
         if let pid = s.pluginID {
@@ -125,34 +139,34 @@ final class SourceGate: ObservableObject {
         adultManga = d.bool(forKey: "stv.sources.adultManga")
         huangguo = d.bool(forKey: "stv.sources.huangguo")
         homeOrder = d.stringArray(forKey: Self.homeOrderKey) ?? []
-        homeHidden = Set(d.stringArray(forKey: Self.homeHiddenKey) ?? []).subtracting(["builtin:hongguo"])
+        homeHidden = Set(d.stringArray(forKey: Self.homeHiddenKey) ?? [])
         showChannelsTab = (d.object(forKey: Self.showChannelsKey) as? Bool) ?? true
         showMangaTab = (d.object(forKey: Self.showMangaKey) as? Bool) ?? true
         showNovelTab = (d.object(forKey: Self.showNovelKey) as? Bool) ?? true
         showMusicTab = (d.object(forKey: Self.showMusicKey) as? Bool) ?? true
+        showTVBoxTab = (d.object(forKey: Self.showTVBoxKey) as? Bool) ?? false
+        enableCMS = (d.object(forKey: Self.enableCMSKey) as? Bool) ?? false
         revision += 1
     }
 
     // MARK: Home source ordering & folding
 
     func isHiddenOnHome(_ key: String) -> Bool {
-        key != "builtin:hongguo" && homeHidden.contains(key)
+        homeHidden.contains(key)
     }
 
     func setHomeHidden(_ key: String, hidden: Bool) {
-        guard key != "builtin:hongguo" else { return }
         if hidden { homeHidden.insert(key) } else { homeHidden.remove(key) }
         d.set(homeHidden.sorted(), forKey: Self.homeHiddenKey)
         revision += 1
     }
 
     func setHomeHiddenBatch(_ keys: [String], hidden: Bool) {
-        let valid = keys.filter { $0 != "builtin:hongguo" }
-        guard !valid.isEmpty else { return }
+        guard !keys.isEmpty else { return }
         if hidden {
-            homeHidden.formUnion(valid)
+            homeHidden.formUnion(keys)
         } else {
-            homeHidden.subtract(valid)
+            homeHidden.subtract(keys)
         }
         d.set(homeHidden.sorted(), forKey: Self.homeHiddenKey)
         revision += 1

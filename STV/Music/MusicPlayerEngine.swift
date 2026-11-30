@@ -39,17 +39,33 @@ enum MusicPlayMode: String, CaseIterable {
 /// - Acquires `PlaybackBackgroundLease` during manual background track changes or auto-fallback resolution.
 /// - Smooth 180ms fade-out on video/TTS interruption & 500ms fade-in on smart resume via `AppAudioArbiter`.
 /// - Supports Sleep Timer with 30s smooth background fade-out.
+/// High-frequency (4 Hz) playback clock isolated from `MusicPlayerEngine` so periodic `currentTime`
+/// ticks ONLY re-render the Now Playing scrubber instead of invalidating `RootTabView` and every music screen.
+@MainActor
+final class MusicPlaybackClock: ObservableObject {
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+}
+
 @MainActor
 final class MusicPlayerEngine: ObservableObject {
     static let shared = MusicPlayerEngine()
+
+    let clock = MusicPlaybackClock()
 
     @Published private(set) var currentTrack: MusicTrack?
     @Published private(set) var queue: [MusicTrack] = []
     @Published private(set) var currentIndex: Int = 0
     @Published private(set) var isPlaying: Bool = false
     @Published private(set) var isLoading: Bool = false
-    @Published private(set) var currentTime: Double = 0
-    @Published private(set) var duration: Double = 0
+    private(set) var currentTime: Double {
+        get { clock.currentTime }
+        set { clock.currentTime = newValue }
+    }
+    private(set) var duration: Double {
+        get { clock.duration }
+        set { clock.duration = newValue }
+    }
     @Published private(set) var lyrics: [MusicLyricLine] = []
     @Published private(set) var activeLyricIndex: Int = 0
     @Published private(set) var signalPath: MusicSignalPath?
@@ -206,8 +222,8 @@ final class MusicPlayerEngine: ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        let clamped = min(max(0, seconds), max(duration, 1))
-        currentTime = clamped
+        let clamped = min(max(0, seconds), max(clock.duration, 1))
+        clock.currentTime = clamped
         player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600), toleranceBefore: CMTime(seconds: 0.15, preferredTimescale: 600), toleranceAfter: CMTime(seconds: 0.15, preferredTimescale: 600))
         updateActiveLyric(at: clamped)
         updateLockScreenInfo()
@@ -375,8 +391,8 @@ final class MusicPlayerEngine: ObservableObject {
         activeLoadTask?.cancel()
         fadeTask?.cancel()
         currentTrack = track
-        currentTime = 0
-        duration = track.durationSec
+        clock.currentTime = 0
+        clock.duration = track.durationSec
         lyrics = []
         activeLyricIndex = 0
         isLoading = true
@@ -500,7 +516,9 @@ final class MusicPlayerEngine: ObservableObject {
                     self.isLoading = false
                     let d = observed.duration.seconds
                     if d.isFinite && d > 1 {
-                        self.duration = d
+                        if abs(self.clock.duration - d) >= 0.25 {
+                            self.clock.duration = d
+                        }
                         // Universal preview guard: if actual decoded stream is ~15-65s on a full-length song, mark accurately as preview.
                         if track.durationSec > 75 && d >= 10 && d <= 65 && d < track.durationSec * 0.55 && self.activeEntitlement != .preview {
                             self.activeEntitlement = .preview
@@ -652,14 +670,20 @@ final class MusicPlayerEngine: ObservableObject {
 
     private func onTimeTick(_ sec: Double) {
         guard sec.isFinite, sec >= 0 else { return }
-        currentTime = sec
+        if isPlaying || abs(clock.currentTime - sec) >= 0.25 {
+            if abs(clock.currentTime - sec) >= 0.05 {
+                clock.currentTime = sec
+            }
+        }
         if let itemDur = player.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 1 {
-            duration = itemDur
+            if abs(clock.duration - itemDur) >= 0.25 {
+                clock.duration = itemDur
+            }
         }
         updateActiveLyric(at: sec)
 
         // Pre-resolve next track when <= 20s remain so background transition is gapless & never suspended.
-        let remaining = duration - sec
+        let remaining = clock.duration - sec
         if isPlaying, remaining > 1, remaining <= 20, queue.count > 1, playMode != .loopOne {
             let nextIdx = (currentIndex + 1) % queue.count
             let nextTrack = queue[nextIdx]
@@ -854,14 +878,22 @@ final class MusicPlayerEngine: ObservableObject {
     }
 
     private func backgroundCacheIfEligible(url: URL, headers: [String: String], for track: MusicTrack) {
+        let dir = MusicStore.shared.cacheDirectory
+        let maxMB = MusicStore.shared.settings.maxCacheMB
+        let base = MusicStore.safeCacheStem(for: track.id)
         Task.detached(priority: .background) {
             var req = URLRequest(url: url)
             for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
             guard let (data, resp) = try? await MusicDirectNet.mediaSession.data(for: req),
                   let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                  data.count <= 45 * 1024 * 1024 else { return }
+                  data.count > 16_384,
+                  data.count <= 45 * 1024 * 1024,
+                  let ext = MusicStore.detectAudioExtension(data: data, url: url) else { return }
+            MusicStore.writeCachedAudioOffMain(data: data, ext: ext, base: base, dir: dir, maxCacheMB: maxMB)
+            let stats = MusicStore.computeCacheStats(in: dir)
             await MainActor.run {
-                MusicStore.shared.cacheAudioData(data, for: track, sourceURL: url)
+                MusicStore.shared.refreshCacheStats()
+                _ = stats
             }
         }
     }

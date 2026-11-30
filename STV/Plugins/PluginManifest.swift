@@ -18,11 +18,17 @@ enum PluginType: String, Codable, CaseIterable, Hashable {
 struct PluginManifest: Codable, Hashable {
     struct Author: Codable, Hashable { var name: String; var contact: String? }
     struct Permissions: Codable, Hashable {
+        struct CookieShareRule: Codable, Hashable {
+            var from: String
+            var to: [String]
+            var names: [String]
+        }
         var http: [String]
         var media: [String]?
         var cloudflare: Bool?
         var storage: Bool?
         var login: Bool?
+        var cookieShare: [CookieShareRule]?
     }
     struct Setting: Codable, Hashable, Identifiable {
         var key: String
@@ -75,6 +81,7 @@ struct PluginManifest: Codable, Hashable {
     var minAppVersion: String
     var entry: String
     var icon: String?
+    var loginUrl: String?
     var permissions: Permissions
     var capabilities: [String]
     var settings: [Setting]?
@@ -86,6 +93,7 @@ struct PluginManifest: Codable, Hashable {
     var allowsCF: Bool { permissions.cloudflare ?? false }
     var allowsStorage: Bool { permissions.storage ?? false }
     var allowsLogin: Bool { permissions.login ?? false }
+    var cookieShareRules: [Permissions.CookieShareRule] { permissions.cookieShare ?? [] }
 
     static func decode(_ data: Data) throws -> PluginManifest {
         if let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let c = o["compat"] as? String, c != "idj1" {
@@ -102,7 +110,7 @@ struct PluginManifest: Codable, Hashable {
     }
 
     /// All problems at once (empty = valid).
-    func problems(appVersion: String = AppInfo.version) -> [String] {
+    func problems(appVersion: String = AppInfo.pluginCompatVersion) -> [String] {
         var p: [String] = []
         if schema != 1 { p.append("schema 必须为 1") }
         if id.count > 100 || id.range(of: #"^[a-z0-9]+(\.[a-z0-9-]+){2,}$"#, options: .regularExpression) == nil { p.append("id 必须是反向域名形式（小写），如 com.yourname.site") }
@@ -115,6 +123,35 @@ struct PluginManifest: Codable, Hashable {
         if permissions.http.isEmpty { p.append("permissions.http 至少声明一个域名") }
         for d in permissions.http + (permissions.media ?? []) where DomainRule(d) == nil {
             p.append("域名格式不对：\(d)（只允许 example.com 或 *.example.com）")
+        }
+        let httpPolicy = DomainPolicy(permissions.http)
+        if let lu = loginUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !lu.isEmpty {
+            if let u = URL(string: lu), u.scheme == "https", let h = u.host, !h.isEmpty {
+                if !httpPolicy.allows(h) { p.append("loginUrl 域名未在 permissions.http 中声明：\(h)") }
+            } else {
+                p.append("loginUrl 必须是合法的 https 地址")
+            }
+        }
+        if !cookieShareRules.isEmpty {
+            if !allowsLogin { p.append("声明 cookieShare 时必须同时声明 permissions.login: true") }
+            for rule in cookieShareRules {
+                guard let fromRule = DomainRule(rule.from), httpPolicy.allows(fromRule.suffix) else {
+                    p.append("cookieShare.from 必须在 permissions.http 白名单内：\(rule.from)")
+                    continue
+                }
+                if rule.to.isEmpty { p.append("cookieShare.to 不能为空") }
+                for t in rule.to {
+                    guard let toRule = DomainRule(t), httpPolicy.allows(toRule.suffix) else {
+                        p.append("cookieShare.to 必须在 permissions.http 白名单内：\(t)")
+                        continue
+                    }
+                }
+                if rule.names.isEmpty || rule.names.count > 30 {
+                    p.append("cookieShare.names 须包含 1–30 个明确的 Cookie 名称")
+                } else if rule.names.contains(where: { $0.isEmpty || $0.contains("*") || $0.contains(" ") }) {
+                    p.append("cookieShare.names 不允许空值、空格或通配符 *")
+                }
+            }
         }
         for c in type.requiredCapabilities where !capabilities.contains(c) { p.append("type=\(type.rawValue) 必须实现 \(c)") }
         for s in settings ?? [] {
@@ -151,7 +188,11 @@ struct PluginManifest: Codable, Hashable {
 }
 
 enum AppInfo {
-    static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.5" }
+    static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0" }
+    /// Plugin host compatibility floor: v1.0.0 resets marketing version from 1.6.x while retaining full 1.6 idj1 host API compatibility.
+    static var pluginCompatVersion: String {
+        PluginManifest.compare(version, "1.6.50") >= 0 ? version : "1.6.50"
+    }
 }
 
 /// `example.com` (exact host) or `*.example.com` (the domain itself and any subdomain).
@@ -201,6 +242,10 @@ struct PermissionDiff: Hashable {
         flag("插件私有存储", old.allowsStorage, new.allowsStorage)
         flag("请你登录该站点", old.allowsLogin, new.allowsLogin)
         flag("成人内容", old.adult, new.adult)
+        let oldShare = Set(old.cookieShareRules.map { "\($0.from)->\($0.to.sorted().joined(separator: ","))[\($0.names.sorted().joined(separator: ","))]" })
+        let newShare = Set(new.cookieShareRules.map { "\($0.from)->\($0.to.sorted().joined(separator: ","))[\($0.names.sorted().joined(separator: ","))]" })
+        if !newShare.subtracting(oldShare).isEmpty { flags.append("新增：跨授权域名共享指定登录 Cookie") }
+        else if !oldShare.subtracting(newShare).isEmpty { flags.append("取消：部分跨域名 Cookie 共享") }
         if old.type != new.type { flags.append("新增：类型改为 \(new.type.label)") }
     }
 }

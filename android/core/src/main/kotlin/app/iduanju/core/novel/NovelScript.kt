@@ -69,7 +69,76 @@ internal class NovelScript(
         }
 
         internal fun getSourceKey(sourceId: String, key: String): String = storage["$sourceId|$key"].orEmpty()
-        internal fun putSourceKey(sourceId: String, key: String, value: String) { put("$sourceId|$key", value) }
+        internal fun putSourceKey(sourceId: String, key: String, value: String) {
+            put("$sourceId|$key", value)
+            if ((key == "loginInfo" || key == "loginHeader" || key == "webLogin") && value.isNotBlank()) {
+                put("$sourceId|_updatedAtMs", System.currentTimeMillis().toString())
+                put("$sourceId|_loggedOutAtMs", "")
+            }
+        }
+
+        @Synchronized internal fun snapshotAuthStates(): Map<String, Map<String, String>> {
+            val grouped = LinkedHashMap<String, MutableMap<String, String>>()
+            val authKeys = setOf("loginInfo", "loginHeader", "webLogin", "_updatedAtMs", "_loggedOutAtMs")
+            for ((composite, v) in storage) {
+                val sep = composite.lastIndexOf('|')
+                if (sep <= 0) continue
+                val src = composite.substring(0, sep)
+                val key = composite.substring(sep + 1)
+                if (key in authKeys && v.isNotBlank()) {
+                    grouped.getOrPut(src) { LinkedHashMap() }[key] = v
+                }
+            }
+            return grouped
+        }
+
+        @Synchronized internal fun mergeAuthStates(incoming: Map<String, Map<String, String>>) {
+            if (incoming.isEmpty()) return
+            var changed = false
+            for ((src, incMap) in incoming) {
+                val curInfo = storage["$src|loginInfo"].orEmpty()
+                val curHdr = storage["$src|loginHeader"].orEmpty()
+                val curWeb = storage["$src|webLogin"].orEmpty()
+                val curHas = curInfo.isNotBlank() || curHdr.isNotBlank() || curWeb == "1"
+                val curUpd = storage["$src|_updatedAtMs"]?.toLongOrNull() ?: if (curHas) 1L else 0L
+                val curOut = storage["$src|_loggedOutAtMs"]?.toLongOrNull() ?: 0L
+
+                val incInfo = incMap["loginInfo"].orEmpty()
+                val incHdr = incMap["loginHeader"].orEmpty()
+                val incWeb = incMap["webLogin"].orEmpty()
+                val incHas = incInfo.isNotBlank() || incHdr.isNotBlank() || incWeb == "1"
+                val incUpd = incMap["_updatedAtMs"]?.toLongOrNull() ?: if (incHas) 1L else 0L
+                val incOut = incMap["_loggedOutAtMs"]?.toLongOrNull() ?: 0L
+
+                val bestOut = maxOf(curOut, incOut)
+                val bestUpd = maxOf(curUpd, incUpd)
+                if (bestOut > bestUpd) {
+                    storage["$src|loginInfo"] = ""
+                    storage["$src|loginHeader"] = ""
+                    storage["$src|webLogin"] = ""
+                    storage["$src|_updatedAtMs"] = ""
+                    storage["$src|_loggedOutAtMs"] = bestOut.toString()
+                    changed = true
+                } else if (incHas && (!curHas || incUpd >= curUpd)) {
+                    if (incInfo.isNotBlank()) storage["$src|loginInfo"] = incInfo
+                    if (incHdr.isNotBlank()) storage["$src|loginHeader"] = incHdr
+                    if (incWeb.isNotBlank()) storage["$src|webLogin"] = incWeb
+                    storage["$src|_updatedAtMs"] = bestUpd.toString()
+                    storage["$src|_loggedOutAtMs"] = ""
+                    changed = true
+                }
+            }
+            if (changed) {
+                stateFile?.let { file ->
+                    runCatching {
+                        file.parentFile?.mkdirs()
+                        val tmp = java.io.File(file.parentFile, file.name + ".tmp")
+                        tmp.writeText(JSONObject(storage.toMap()).toString())
+                        java.nio.file.Files.move(tmp.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                    }
+                }
+            }
+        }
 
         @Synchronized internal fun updateSourceState(source: String, key: String, transform: (String?) -> String) {
             val scope = "$source|$key"; put(scope, transform(storage[scope]))

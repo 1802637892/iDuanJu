@@ -1693,7 +1693,20 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             if rec.episodeCount == 0 { rec.episodeCount = max(d.totalEps, d.episodes.count) }
         }
         LibraryStore.shared.record(rec, index: i, ep: episodes[i].ep, seconds: seconds, duration: duration)
-        if series.source == .hongguo {
+        if let pid = series.source.pluginID {
+            let posMs = Int64((seconds * 1000).rounded())
+            let durMs = Int64((max(0, duration) * 1000).rounded())
+            PluginAccountManager.shared.reportProgressAsync(
+                pluginID: pid,
+                seriesId: series.seriesId,
+                episodeId: episodes[i].vid,
+                episodeNumber: episodes[i].ep,
+                positionMs: posMs,
+                durationMs: durMs,
+                accumulatedMs: max(1500, posMs),
+                force: force
+            )
+        } else if series.source == .hongguo {
             let posMs = Int64((seconds * 1000).rounded())
             HongguoWebAccount.shared.reportProgressAsync(
                 seriesId: series.seriesId,

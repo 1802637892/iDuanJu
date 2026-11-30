@@ -25,6 +25,13 @@ enum LegadoSourceState {
         lock.lock(); defer { lock.unlock() }
         var all = load()
         all[source, default: [:]][k] = v
+        if k == "loginInfo" || k == "loginHeader" || k == "webLogin" {
+            let nowMs = String(Int64(Date().timeIntervalSince1970 * 1000.0))
+            if let v, !v.isEmpty {
+                all[source, default: [:]]["_updatedAtMs"] = nowMs
+                all[source]?["_loggedOutAtMs"] = nil
+            }
+        }
         mem = all
         UserDefaults.standard.set(all, forKey: key)
     }
@@ -63,13 +70,63 @@ enum LegadoSourceState {
     static func logout(_ s: String) {
         lock.lock()
         var all = load()
-        all[s] = nil
+        let prevUpd = Int64(all[s]?["_updatedAtMs"] ?? "0") ?? 0
+        let nowMs = max(Int64(Date().timeIntervalSince1970 * 1000.0), prevUpd + 1)
+        all[s] = ["_loggedOutAtMs": String(nowMs)]
         mem = all
         UserDefaults.standard.set(all, forKey: key)
         lock.unlock()
         if let u = URL(string: s) {
             LegadoCookies.remove(for: u)
         }
+    }
+
+    static func snapshotAll() -> [String: [String: String]] {
+        lock.lock(); defer { lock.unlock() }
+        return load()
+    }
+
+    static func reloadFromDefaults() {
+        lock.lock(); defer { lock.unlock() }
+        mem = (UserDefaults.standard.dictionary(forKey: key) as? [String: [String: String]]) ?? [:]
+    }
+
+    static func mergeAll(_ incoming: [String: [String: String]]) {
+        guard !incoming.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        var all = load()
+        for (src, incMap) in incoming {
+            var cur = all[src] ?? [:]
+            let curHasAuth = !(cur["loginInfo"] ?? "").isEmpty || !(cur["loginHeader"] ?? "").isEmpty || cur["webLogin"] == "1"
+            let incHasAuth = !(incMap["loginInfo"] ?? "").isEmpty || !(incMap["loginHeader"] ?? "").isEmpty || incMap["webLogin"] == "1"
+            let curUpd = Int64(cur["_updatedAtMs"] ?? "0") ?? (curHasAuth ? 1 : 0)
+            let curOut = Int64(cur["_loggedOutAtMs"] ?? "0") ?? 0
+            let incUpd = Int64(incMap["_updatedAtMs"] ?? "0") ?? (incHasAuth ? 1 : 0)
+            let incOut = Int64(incMap["_loggedOutAtMs"] ?? "0") ?? 0
+
+            let bestOut = max(curOut, incOut)
+            let bestUpd = max(curUpd, incUpd)
+            if bestOut > bestUpd {
+                cur.removeValue(forKey: "loginInfo")
+                cur.removeValue(forKey: "loginHeader")
+                cur.removeValue(forKey: "webLogin")
+                cur["_loggedOutAtMs"] = String(bestOut)
+                cur.removeValue(forKey: "_updatedAtMs")
+            } else if incHasAuth && (!curHasAuth || incUpd >= curUpd) {
+                for k in ["loginInfo", "loginHeader", "webLogin"] {
+                    if let v = incMap[k], !v.isEmpty { cur[k] = v }
+                }
+                cur["_updatedAtMs"] = String(bestUpd)
+                cur.removeValue(forKey: "_loggedOutAtMs")
+            }
+            // Merge non-auth cache entries non-destructively.
+            for (k, v) in incMap where !["loginInfo", "loginHeader", "webLogin", "_updatedAtMs", "_loggedOutAtMs"].contains(k) {
+                if cur[k] == nil { cur[k] = v }
+            }
+            all[src] = cur
+        }
+        mem = all
+        UserDefaults.standard.set(all, forKey: key)
     }
 }
 
@@ -104,6 +161,59 @@ enum LegadoCookies {
         mem = list
         if let d = try? JSONEncoder().encode(list) {
             UserDefaults.standard.set(d, forKey: key)
+        }
+    }
+
+    static func snapshotAll() -> [Stored] {
+        lock.lock(); defer { lock.unlock() }
+        let now = Date().timeIntervalSince1970
+        return load().filter { $0.expires == nil || $0.expires! >= now }
+    }
+
+    static func reloadFromDefaults() {
+        lock.lock(); defer { lock.unlock() }
+        if let d = UserDefaults.standard.data(forKey: key),
+           let list = try? JSONDecoder().decode([Stored].self, from: d) {
+            mem = list
+        } else {
+            mem = []
+        }
+    }
+
+    static func mergeStored(_ incoming: [Stored]) {
+        guard !incoming.isEmpty else { return }
+        let now = Date().timeIntervalSince1970
+        lock.lock()
+        var byKey: [String: Stored] = [:]
+        for c in load() {
+            if let exp = c.expires, exp < now { continue }
+            byKey["\(c.domain.lowercased())|\(c.path)|\(c.name)"] = c
+        }
+        var installed: [HTTPCookie] = []
+        for c in incoming {
+            if let exp = c.expires, exp < now { continue }
+            let ck = "\(c.domain.lowercased())|\(c.path)|\(c.name)"
+            byKey[ck] = c
+            var props: [HTTPCookiePropertyKey: Any] = [
+                .name: c.name,
+                .value: c.value,
+                .domain: c.domain,
+                .path: c.path.isEmpty ? "/" : c.path,
+                .expires: c.expires.map { Date(timeIntervalSince1970: $0) } ?? Date(timeIntervalSinceNow: 30 * 24 * 3600),
+            ]
+            if c.secure { props[.secure] = "TRUE" }
+            if let hc = HTTPCookie(properties: props) {
+                HTTPCookieStorage.shared.setCookie(hc)
+                installed.append(hc)
+            }
+        }
+        save(Array(byKey.values))
+        lock.unlock()
+        if !installed.isEmpty {
+            Task { @MainActor in
+                let store = WKWebsiteDataStore.default().httpCookieStore
+                for hc in installed { await store.setCookie(hc) }
+            }
         }
     }
 

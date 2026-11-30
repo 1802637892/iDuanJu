@@ -142,16 +142,17 @@ extension View {
             case .musicArtist(let ref): MusicArtistDetailView(ref: ref)
             case .musicAlbum(let ref): MusicAlbumDetailView(ref: ref)
             case .musicChart(let c):
-                MusicTrackListView(title: c.name, subtitle: c.updatedLabel, sourceLabel: c.source.label, tracks: c.tracks, canClone: true)
+                MusicTrackListView(title: c.name, subtitle: c.updatedLabel, sourceLabel: c.displaySourceLabel, tracks: c.tracks, canClone: true)
             case .musicPlaylist(let p):
                 MusicTrackListView(
                     title: p.name,
                     subtitle: p.subtitle,
-                    sourceLabel: p.source?.label ?? "本地歌单",
+                    sourceLabel: p.pluginId.flatMap { PluginStore.snapshot($0)?.manifest.name } ?? p.source?.label ?? "本地歌单",
                     tracks: p.tracks,
                     canClone: p.isCloud,
                     remoteSource: p.source,
                     remotePlaylistId: p.remoteId,
+                    remotePluginId: p.pluginId,
                     playlistId: p.id
                 )
             case .musicDailyRec(let list):

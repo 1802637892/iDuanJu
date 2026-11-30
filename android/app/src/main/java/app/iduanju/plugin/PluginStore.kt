@@ -25,6 +25,8 @@ class PluginStore(private val ctx: Context,
     val plugins = mutableStateListOf<Installed>()
     private val live = HashMap<String, PluginVideo>()
     private val danmakuCaps = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val manifestCache = java.util.concurrent.ConcurrentHashMap<String, PluginManifest>()
+    private val capsCache = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
     val logs = HashMap<String, ArrayDeque<String>>()
 
     init {
@@ -43,25 +45,65 @@ class PluginStore(private val ctx: Context,
 
     private fun save() { sp.edit().putString(KEY, JSONArray(plugins.map { it.toJSON() }).toString()).apply() }
 
-    /** Static capability check (manifest.capabilities or source export) — never blocks QuickJS on the main thread. */
-    fun hasDanmakuCapability(id: String): Boolean = danmakuCaps.getOrPut(id) { detectDanmakuFromDisk(id) }
+    /** Cached manifest loaded from disk (never blocks QuickJS). */
+    fun manifest(id: String): PluginManifest? = manifestCache[id] ?: runCatching {
+        val text = File(root, "$id/bundle.idjplugin").takeIf { it.isFile }?.readText() ?: return null
+        PluginBundle.parse(text).manifest.also { manifestCache[id] = it }
+    }.getOrNull()
 
-    private fun refreshDanmakuCap(id: String, bundle: PluginBundle? = null) {
-        val cap = if (bundle != null) {
-            "danmaku" in bundle.manifest.capabilities || DANMAKU_EXPORT_RE.containsMatchIn(bundle.source)
-        } else detectDanmakuFromDisk(id)
-        danmakuCaps[id] = cap
+    /** Static capability check (manifest.capabilities or source export) — never blocks QuickJS on the main thread. */
+    fun hasCapability(id: String, cap: String): Boolean {
+        val caps = capsCache.getOrPut(id) { detectCapsFromDisk(id) }
+        return cap in caps
     }
 
-    private fun detectDanmakuFromDisk(id: String): Boolean = runCatching {
-        val text = File(root, "$id/bundle.idjplugin").takeIf { it.isFile }?.readText() ?: return false
+    fun hasDanmakuCapability(id: String): Boolean = danmakuCaps.getOrPut(id) {
+        hasCapability(id, "danmaku")
+    }
+
+    fun videoPlugins(adultUnlocked: Boolean, capability: String? = null): List<Installed> =
+        visible(adultUnlocked).filter {
+            (it.type == "video" || it.type == "shortdrama") && (capability == null || hasCapability(it.id, capability))
+        }
+
+    fun musicPlugins(capability: String? = null): List<Installed> =
+        plugins.filter {
+            it.enabled && it.type == "music" && (capability == null || hasCapability(it.id, capability))
+        }
+
+    private fun refreshDanmakuCap(id: String, bundle: PluginBundle? = null) {
+        if (bundle != null) {
+            manifestCache[id] = bundle.manifest
+            val caps = buildStaticCaps(bundle)
+            capsCache[id] = caps
+            danmakuCaps[id] = "danmaku" in caps
+        } else {
+            val caps = detectCapsFromDisk(id)
+            capsCache[id] = caps
+            danmakuCaps[id] = "danmaku" in caps
+        }
+    }
+
+    private fun buildStaticCaps(b: PluginBundle): Set<String> {
+        val out = HashSet<String>(b.manifest.capabilities)
+        for (name in KNOWN_OPTIONAL_EXPORTS) {
+            if (Regex("""(?:async\s+)?$name\s*(?:\(|:)""").containsMatchIn(b.source)) out.add(name)
+        }
+        return out
+    }
+
+    private fun detectCapsFromDisk(id: String): Set<String> = runCatching {
+        val text = File(root, "$id/bundle.idjplugin").takeIf { it.isFile }?.readText() ?: return emptySet()
         val b = PluginBundle.parse(text)
-        "danmaku" in b.manifest.capabilities || DANMAKU_EXPORT_RE.containsMatchIn(b.source)
-    }.getOrDefault(false)
+        manifestCache[id] = b.manifest
+        buildStaticCaps(b)
+    }.getOrDefault(emptySet())
 
     fun reloadFromDisk() {
         synchronized(live) { live.values.forEach { runCatching { it.inst.close() } }; live.clear() }
         danmakuCaps.clear()
+        manifestCache.clear()
+        capsCache.clear()
         onMainSync {
             plugins.clear()
             runCatching { val a = JSONArray(sp.getString(KEY, "[]")); for (i in 0 until a.length()) plugins.add(Installed.of(a.getJSONObject(i))) }
@@ -101,8 +143,32 @@ class PluginStore(private val ctx: Context,
     fun remove(id: String) {
         synchronized(live) { live.remove(id)?.inst?.close() }
         danmakuCaps.remove(id)
+        manifestCache.remove(id)
+        capsCache.remove(id)
         File(root, id).deleteRecursively()
         onMainSync { plugins.removeAll { it.id == id }; save() }
+        runCatching { app.iduanju.IdjApp.instance.pluginAccounts.onPluginRemoved(id) }
+    }
+
+    fun clearData(id: String) {
+        synchronized(live) { live.remove(id)?.inst?.close() }
+        val dir = File(root, id)
+        runCatching { File(dir, "cookies.json").delete() }
+        runCatching { File(dir, "storage.json").delete() }
+        runCatching { app.iduanju.IdjApp.instance.pluginAccounts.onPluginDataCleared(id) }
+        log(id, "已清除 cookie 与插件存储")
+    }
+
+    fun clearCookies(id: String) {
+        synchronized(live) { live[id]?.inst?.host?.clearCookies() }
+        runCatching { File(root, "$id/cookies.json").delete() }
+    }
+
+    fun importWebCookies(id: String, url: String, rawCookies: String, ua: String = "") {
+        val v = runCatching { video(id) }.getOrNull() ?: return
+        v.inst.host.importCookies(url, rawCookies)
+        if (ua.isNotBlank()) v.inst.host.learnedUA = ua
+        log(id, "已从登录/验证页同步 Cookie")
     }
 
     fun setEnabled(id: String, on: Boolean) {
@@ -221,7 +287,13 @@ class PluginStore(private val ctx: Context,
         private val NATIVE_BUNDLED_SKIP_IDS = setOf("com.iduanju.hongguo", "com.iduanju.huangguo")
         const val KEY = "stv.plugins.index"
         const val SUBS = "stv.plugins.subscriptions"
-        private val DANMAKU_EXPORT_RE = Regex("""(?:async\s+)?danmaku\s*(?:\(|:)""")
+        private val KNOWN_OPTIONAL_EXPORTS = listOf(
+            "danmaku", "filterPanel", "peopleRank", "person", "suggestions",
+            "charts", "playlists", "playlistDetail", "daily", "fm", "lyrics", "artist", "album", "accountPlaylists",
+            "authQrStart", "authQrPoll",
+            "accountProfile", "accountLogout", "accountHistory", "accountReportProgress",
+            "accountFavorites", "accountSetFavorite",
+        )
         private val http = okhttp3.OkHttpClient.Builder().callTimeout(20, java.util.concurrent.TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false).build()
 
         fun checkedDownloadURL(value:String):okhttp3.HttpUrl {

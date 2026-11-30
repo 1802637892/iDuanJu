@@ -109,9 +109,12 @@ fun RootScreen(initialRoute: String? = null) {
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { app.iduanju.ui.player.PlayerWarmup.run() }
     }
     val showMusicTab = app.iduanju.IdjApp.instance.settings.showMusicTab
-    val tabRoutes = remember(showMusicTab) {
+    val showTVBoxTab = app.iduanju.IdjApp.instance.settings.showTVBoxTab
+    val tabRoutes = remember(showTVBoxTab, showMusicTab) {
         buildList {
-            add("home"); add("tvbox"); add("category")
+            add("home")
+            if (showTVBoxTab) add("tvbox")
+            add("category")
             if (showMusicTab) add("music")
             add("profile")
         }
@@ -122,8 +125,8 @@ fun RootScreen(initialRoute: String? = null) {
     val route = back?.destination?.route ?: "home"
     val activeTab = tabRoutes.indexOf(route).takeIf { it >= 0 } ?: tab.coerceIn(0, (tabRoutes.size - 1).coerceAtLeast(0))
     LaunchedEffect(activeTab) { tab = activeTab }
-    LaunchedEffect(showMusicTab, route) {
-        if (!showMusicTab && route == "music") {
+    LaunchedEffect(showTVBoxTab, showMusicTab, route) {
+        if ((!showMusicTab && route == "music") || (!showTVBoxTab && route == "tvbox")) {
             nav.navigate("home") {
                 popUpTo(nav.graph.id) { inclusive = true }
                 launchSingleTop = true
@@ -147,10 +150,15 @@ fun RootScreen(initialRoute: String? = null) {
                 smallestWidthDp = cfg.smallestScreenWidthDp,
             )
         }
+        val musicPlayer = app.iduanju.IdjApp.instance.musicPlayer
         val showChromeNav = atRoot && !(route == "home" && novelImmersive)
+        // Pause full-screen LayerBackdrop offscreen capture while the opaque full-screen music player covers the screen.
+        val captureBackdrop = showChromeNav && !musicPlayer.showFullPlayer
         val navItems = buildList<Pair<String, @Composable (Boolean) -> Unit>> {
             add("首页" to { on -> YMTabIcon(YMTabGlyph.HOME, size = 21.dp, active = on) })
-            add("TVBox" to { on -> YMTabIcon(YMTabGlyph.TVBOX, size = 21.dp, active = on) })
+            if (showTVBoxTab) {
+                add("TVBox" to { on -> YMTabIcon(YMTabGlyph.TVBOX, size = 21.dp, active = on) })
+            }
             add("找剧" to { on -> YMTabIcon(YMTabGlyph.DISCOVER, size = 21.dp, active = on) })
             if (showMusicTab) {
                 add("音乐" to { on -> YMTabIcon(YMTabGlyph.MUSIC, size = 21.dp, active = on) })
@@ -195,8 +203,8 @@ fun RootScreen(initialRoute: String? = null) {
         androidx.compose.runtime.CompositionLocalProvider(
             LocalNavigate provides navigate,
             LocalLayoutMetrics provides metrics,
-            // Root backdrop is only active while the NavHost is recorded into it (chrome nav visible).
-            LocalRootBackdrop provides (if (showChromeNav) backdrop else null),
+            // Root backdrop is only active while the NavHost is recorded into it (chrome nav visible and not covered by full music player).
+            LocalRootBackdrop provides (if (captureBackdrop) backdrop else null),
         ) {
             Row(Modifier.fillMaxSize().background(if (route == "music") app.iduanju.music.YMColors.base else IdjThemeColors.bg)) {
                 if (showChromeNav && metrics.useRail) {
@@ -214,7 +222,7 @@ fun RootScreen(initialRoute: String? = null) {
                     NavHost(
                         nav,
                         startDestination = "home",
-                        modifier = Modifier.weight(1f).fillMaxHeight().then(if (showChromeNav) Modifier.layerBackdrop(backdrop) else Modifier),
+                        modifier = Modifier.weight(1f).fillMaxHeight().then(if (captureBackdrop) Modifier.layerBackdrop(backdrop) else Modifier),
                         // The library default is a 700 ms cross-fade; back stack and predictive back are untouched.
                         // Keep underlying page 100% opaque when popping back from dark player / manga reader (eliminates light-mode black flash).
                         enterTransition = { if (targetState.destination.route in RootRoutes) Motion.tabEnter else Motion.pagePushEnter },
@@ -332,18 +340,22 @@ fun RootScreen(initialRoute: String? = null) {
                                 canClone = pl?.isCloud == true,
                                 remoteSource = pl?.source,
                                 remotePlaylistId = pl?.remoteId,
+                                remotePluginId = pl?.pluginId,
                                 playlistId = pl?.id,
                                 onBack = { nav.popBackStack() },
                             )
                         }
                         composable("licenses") { app.iduanju.ui.profile.LicensesScreen(onBack = { nav.popBackStack() }) }
                         composable("actorRank") { app.iduanju.ui.profile.ActorRankScreen(onBack = { nav.popBackStack() }) }
-                        composable("actor/{id}?name={name}&avatar={avatar}&role={role}&intro={intro}",
-                            arguments = listOf("name", "avatar", "role", "intro").map { navArgument(it) { defaultValue = "" } }) { entry ->
+                        composable("actor/{id}?name={name}&avatar={avatar}&role={role}&intro={intro}&pluginId={pluginId}",
+                            arguments = listOf("name", "avatar", "role", "intro", "pluginId").map { navArgument(it) { defaultValue = "" } }) { entry ->
                             val args = requireNotNull(entry.arguments)
-                            val actor = app.iduanju.core.hongguo.HGCelebrity(requireNotNull(args.getString("id")),
+                            val actor = app.iduanju.core.hongguo.HGCelebrity(
+                                requireNotNull(args.getString("id")),
                                 args.getString("name").orEmpty(), args.getString("avatar").orEmpty(),
-                                args.getString("role").orEmpty(), args.getString("intro").orEmpty())
+                                args.getString("role").orEmpty(), args.getString("intro").orEmpty(),
+                                pluginId = args.getString("pluginId").orEmpty().ifEmpty { null },
+                            )
                             app.iduanju.ui.profile.ActorProfileScreen(actor, onBack = { nav.popBackStack() }, onOpen = { nav.navigate(Routes.detail(it)) })
                         }
                         composable("actorSearch/{name}") { e ->
@@ -389,7 +401,6 @@ fun RootScreen(initialRoute: String? = null) {
                 }
             }
         }
-        val musicPlayer = app.iduanju.IdjApp.instance.musicPlayer
         val showGlobalMiniBar = musicPlayer.shouldShowGlobalMiniBar && !(route == "home" && novelImmersive)
         Column(
             modifier = Modifier
@@ -421,7 +432,7 @@ fun RootScreen(initialRoute: String? = null) {
                     selected = tab,
                     items = navItems,
                     onSelect = onSelectTab,
-                    backdrop = backdrop,
+                    backdrop = if (captureBackdrop) backdrop else null,
                 )
             }
         }
@@ -441,7 +452,7 @@ fun RootScreen(initialRoute: String? = null) {
         GlassToastHost(
             Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
                 .padding(start = 20.dp, end = 20.dp, bottom = if (showChromeNav && !metrics.useRail) 82.dp else 28.dp),
-            backdrop = if (showChromeNav) backdrop else null,
+            backdrop = if (captureBackdrop) backdrop else null,
         )
         androidx.compose.runtime.CompositionLocalProvider(
             LocalNavigate provides navigate,

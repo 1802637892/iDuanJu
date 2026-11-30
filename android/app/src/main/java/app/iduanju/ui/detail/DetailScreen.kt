@@ -1035,7 +1035,8 @@ private fun CastShelf(cast: List<app.iduanju.core.hongguo.HGCelebrity>, inset: D
                                     "?name=${android.net.Uri.encode(p.name)}" +
                                     "&avatar=${android.net.Uri.encode(p.avatar)}" +
                                     "&role=${android.net.Uri.encode(p.role)}" +
-                                    "&intro=${android.net.Uri.encode(p.intro)}",
+                                    "&intro=${android.net.Uri.encode(p.intro)}" +
+                                    "&pluginId=${android.net.Uri.encode(p.pluginId.orEmpty())}",
                             )
                         } else if (p.name.isNotBlank()) {
                             go("actorSearch/${android.net.Uri.encode(p.name)}")
@@ -1128,7 +1129,9 @@ private fun RelatedShelf(
                     }
                 }
                 Text(s.title, color = c.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp))
-                if (s.episodeCount > 0) Text("${s.episodeCount} 集", color = c.secondary, fontSize = 11.sp, maxLines = 1, modifier = Modifier.padding(top = 2.dp))
+                val seasonLabel = app.iduanju.core.hongguo.SeasonParser.label(s, items)
+                val sub = listOfNotNull(seasonLabel, if (s.episodeCount > 0) "${s.episodeCount} 集" else null).joinToString(" · ")
+                if (sub.isNotEmpty()) Text(sub, color = c.secondary, fontSize = 11.sp, maxLines = 1, modifier = Modifier.padding(top = 2.dp))
             }
         }
     }

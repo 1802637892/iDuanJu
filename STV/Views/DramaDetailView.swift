@@ -164,11 +164,11 @@ struct DramaDetailView: View {
             guard let d = detail else { return }
             if series.source.isTVBox {
                 return // lines and episodes come with the detail
-            } else if series.source.isLongVideo {
-                if d.episodes.count <= 1 { await loadSources(d) }
-            } else {
-                seasons = await SeasonStore.seasons(for: d, series: series)
             }
+            if series.source.isLongVideo, d.episodes.count <= 1 {
+                await loadSources(d)
+            }
+            seasons = await SeasonStore.seasons(for: d, series: series)
         }
     }
 

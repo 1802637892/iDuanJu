@@ -34,6 +34,7 @@ struct LXMusicSourceConfig: Identifiable, Codable, Hashable {
             ("kg", "酷狗"),
             ("kw", "酷我"),
             ("mg", "咪咕"),
+            ("qs", "汽水"),
             ("local", "本地")
         ]
         var out: [String] = []
@@ -47,8 +48,8 @@ struct LXMusicSourceConfig: Identifiable, Codable, Hashable {
     }
 
     var qualitySummary: String {
-        let order = ["flac24bit", "flac", "320k", "128k"]
-        let all = Set(sources.values.flatMap(\.qualitys))
+        let order = ["master", "hires", "flac24bit", "flac", "320k", "128k"]
+        let all = Set(sources.values.flatMap(\.qualitys).map { $0.lowercased() })
         let sorted = order.filter { all.contains($0) }
         return sorted.isEmpty ? "标准" : sorted.joined(separator: " / ")
     }
@@ -120,6 +121,38 @@ final class LXMusicSourceStore: ObservableObject {
     private init() {
         preferLXSource = UserDefaults.standard.object(forKey: Self.preferKey) as? Bool ?? false
         sources = Self.loadFromDisk()
+    }
+
+    func reloadFromDisk() {
+        preferLXSource = UserDefaults.standard.object(forKey: Self.preferKey) as? Bool ?? false
+        sources = Self.loadFromDisk()
+    }
+
+    func mergeFromSync(_ incoming: [LXMusicSourceConfig], prefer: Bool?) {
+        if let prefer { preferLXSource = prefer }
+        guard !incoming.isEmpty else { return }
+        var next = sources
+        var changed = false
+        for item in incoming {
+            guard !item.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            if let idx = next.firstIndex(where: {
+                $0.id == item.id
+                    || (!(item.sourceURL ?? "").isEmpty && $0.sourceURL == item.sourceURL)
+                    || ($0.name == item.name && $0.author == item.author)
+            }) {
+                if item.addedAt >= next[idx].addedAt {
+                    next[idx] = item
+                    changed = true
+                }
+            } else {
+                next.append(item)
+                changed = true
+            }
+        }
+        if changed {
+            sources = next
+            persist()
+        }
     }
 
     private nonisolated static func loadFromDisk() -> [LXMusicSourceConfig] {
@@ -244,13 +277,21 @@ enum LXMusicRuntime {
         case .netease: return "wy"
         case .qq: return "tx"
         case .kugou: return "kg"
+        case .qishui: return "qs"
         default: return nil
         }
     }
 
+    static func lxSourceKey(for track: MusicTrack) -> String? {
+        if let p = track.lxPlatform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !p.isEmpty {
+            return p
+        }
+        return lxSourceKey(for: track.source)
+    }
+
     static func qualityCandidates(for quality: MusicAudioQuality, declared: [String]) -> [String] {
         let base: [String] = switch quality {
-        case .hires: ["flac24bit", "flac", "320k", "128k"]
+        case .hires: ["hires", "flac24bit", "master", "flac", "320k", "128k"]
         case .lossless: ["flac", "320k", "128k"]
         case .exhigh: ["320k", "128k"]
         case .standard: ["128k"]
@@ -263,9 +304,12 @@ enum LXMusicRuntime {
 
     static func qualityDisplayBadge(_ lxQuality: String, sourceName: String) -> String {
         let q: String = switch lxQuality.lowercased() {
-        case "flac24bit": "Hi-Res 母带"
+        case "master": "臻品母带"
+        case "hires", "flac24bit": "Hi-Res 24bit"
+        case "spatial", "atmos", "atmos_plus": "空间音频"
         case "flac": "FLAC 无损"
         case "320k": "HQ 320k"
+        case "192k": "192k"
         default: "128k"
         }
         return "\(q) · \(sourceName)"
@@ -313,7 +357,7 @@ enum LXMusicRuntime {
         preferredQuality: MusicAudioQuality,
         sources: [LXMusicSourceConfig]
     ) async -> MusicProviderHub.ResolvedAudio? {
-        guard let lxKey = lxSourceKey(for: track.source), !sources.isEmpty else { return nil }
+        guard let lxKey = lxSourceKey(for: track), !sources.isEmpty else { return nil }
         for cfg in sources where cfg.enabled && cfg.supports(lxKey: lxKey, action: "musicUrl") {
             let declaredQ = cfg.sources[lxKey]?.qualitys ?? []
             let tiers = qualityCandidates(for: preferredQuality, declared: declaredQ)
@@ -338,7 +382,7 @@ enum LXMusicRuntime {
         for track: MusicTrack,
         sources: [LXMusicSourceConfig]
     ) async -> [MusicLyricLine] {
-        guard let lxKey = lxSourceKey(for: track.source), !sources.isEmpty else { return [] }
+        guard let lxKey = lxSourceKey(for: track), !sources.isEmpty else { return [] }
         for cfg in sources where cfg.enabled && cfg.supports(lxKey: lxKey, action: "lyric") {
             let meta = LXScriptHeaderMeta(name: cfg.name, description: cfg.description, version: cfg.version, author: cfg.author, homepage: cfg.homepage)
             let payload = buildPayload(lxKey: lxKey, action: "lyric", track: track, quality: "128k")
@@ -384,7 +428,10 @@ enum LXMusicRuntime {
         } else if lxKey == "kg" {
             musicInfo["hash"] = hash
             metaObj["hash"] = hash
-            if let aid = track.albumId { metaObj["albumId"] = aid }
+            if let aid = track.albumId {
+                musicInfo["albumId"] = aid
+                metaObj["albumId"] = aid
+            }
         }
         musicInfo["meta"] = metaObj
         return [
@@ -435,7 +482,7 @@ enum LXMusicRuntime {
 
     private final class HostBridge {
         var requestCount = 0
-        static let maxRequests = 12
+        static let maxRequests = 32
 
         func handle(_ name: String, _ argsJSON: String) throws -> String? {
             let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8), options: [.fragmentsAllowed])) as? [String: Any] ?? [:]
@@ -643,6 +690,7 @@ enum LXMusicRuntime {
           let _requestHandler = null;
           let _initedData = null;
           let _updateAlert = null;
+          let _dispatching = false;
           function lxCall(name, args) {
             return JSON.parse(g.__host(name, JSON.stringify(args || {})));
           }
@@ -887,6 +935,10 @@ enum LXMusicRuntime {
             request(url, options, callback) {
               if (typeof options === 'function') { callback = options; options = {}; }
               options = options || {};
+              if (_initedData && !_dispatching) {
+                if (typeof callback === 'function') callback(new Error('init background probe skipped'), null, null);
+                return () => {};
+              }
               try {
                 const resp = lxCall('http', {
                   url: String(url || ''),
@@ -950,21 +1002,27 @@ enum LXMusicRuntime {
           g.__lxGetInited = () => ({ inited: _initedData, hasHandler: typeof _requestHandler === 'function', updateAlert: _updateAlert });
           g.__lxDispatch = async (payload) => {
             if (typeof _requestHandler !== 'function') throw new Error('LX source missing request handler');
-            return await _requestHandler(payload);
+            _dispatching = true;
+            try { return await _requestHandler(payload); } finally { _dispatching = false; }
           };
           g.__lxDispatchFirst = async (items) => {
             if (typeof _requestHandler !== 'function') throw new Error('LX source missing request handler');
-            for (const item of items || []) {
-              try {
-                const res = await _requestHandler(item.payload);
-                const s = typeof res === 'string' ? res.trim()
-                  : (res && typeof res === 'object' ? String(res.url || res.musicUrl || res.data || '').trim() : '');
-                if (s.startsWith('http://') || s.startsWith('https://')) {
-                  return { quality: item.quality, result: res };
-                }
-              } catch (_) {}
+            _dispatching = true;
+            try {
+              for (const item of items || []) {
+                try {
+                  const res = await _requestHandler(item.payload);
+                  const s = typeof res === 'string' ? res.trim()
+                    : (res && typeof res === 'object' ? String(res.url || res.musicUrl || res.data || '').trim() : '');
+                  if (s.startsWith('http://') || s.startsWith('https://')) {
+                    return { quality: item.quality, result: res };
+                  }
+                } catch (_) {}
+              }
+              return null;
+            } finally {
+              _dispatching = false;
             }
-            return null;
           };
         })(globalThis);
         """

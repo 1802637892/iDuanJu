@@ -108,7 +108,11 @@ class TVBoxStore(private val ctx: Context) {
     private lateinit var engineRef: TVBoxEngine
     private val net = TVBoxNet(localDir) { engineRef.runningPort }
     private val loader = ConfigLoader(net)
-    private val jar = JarRuntime(ctx.applicationContext)
+    private val jar = JarRuntime(
+        ctx = ctx.applicationContext,
+        jarAllowed = { app.iduanju.IdjApp.instance.settings.allowTVBoxJar },
+        blockNativeSo = { app.iduanju.IdjApp.instance.settings.blockTVBoxJarSo },
+    )
     val engine: TVBoxEngine get() = engineRef
 
     var state by mutableStateOf(TVBoxState())
@@ -137,7 +141,8 @@ class TVBoxStore(private val ctx: Context) {
             storage = storage, log = { android.util.Log.d("TVBox", it.take(1500)) },
         )
         engineRef = TVBoxEngine(net, platform, TVBoxCache(File(ctx.cacheDir, "tvbox")), File(root, "scripts"), File(ctx.cacheDir, "tvbox-epg"))
-        CatInit.set(ctx)
+        // Hand CatVod's global Init the isolated sandbox context so bundled/host helpers can never write outside the cage.
+        CatInit.set(jar.sandboxContext)
         CatProxy.set(CatProxy.PortSource { engineRef.proxyPort })
         OkHttp.setClient { net.base }
         JarRuntime.guardBackgroundThreads()
@@ -374,8 +379,17 @@ class TVBoxStore(private val ctx: Context) {
             if (gone.record.url.startsWith("clan://")) net.localFile(gone.record.url)?.delete()
             gone.sites.forEach { engine.clearCache(it.uid) }
             gone.lives.forEach { engine.clearCache("live-" + it.uid) }
+            if (repos.isEmpty()) jar.purgeSandboxAndResidue()
         }
     }
+
+    suspend fun jarSandboxBytes(): Long = withContext(Dispatchers.IO) { jar.sandboxBytes() }
+
+    suspend fun purgeJarSandboxAndResidue(): JarRuntime.PurgeReport = withContext(disk) {
+        jar.purgeSandboxAndResidue()
+    }
+
+    fun unloadJars() = jar.unloadAll()
 
     fun removeDepot(id: String) = update { s -> s.copy(depots = s.depots.filterNot { it.id == id }) }
 

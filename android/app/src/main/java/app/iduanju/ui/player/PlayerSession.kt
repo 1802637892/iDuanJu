@@ -1012,7 +1012,12 @@ class PlayerSession internal constructor(
         val pos = runCatching { player.currentPosition }.getOrDefault(clock.pos).coerceAtLeast(0L)
         val dur = runCatching { player.duration.coerceAtLeast(0L) }.getOrDefault(clock.dur)
         lib.record(WatchProgress(seriesId, d.title, d.cover, epIndex, ep.ep, pos / 1000.0, dur / 1000.0, now))
-        if (app.iduanju.data.Catalog.isHongguo(seriesId) && pos > 0L) {
+        val pluginEp = app.iduanju.core.plugin.PluginVideo.parseEp(ep.vid)
+        if (pluginEp != null && pos > 0L) {
+            val (pid, rawSid, rawEid) = pluginEp
+            if (!force) IdjApp.instance.pluginAccounts.reportProgressAsync(pid, rawSid, rawEid, ep.ep, pos, dur, watchedMs[0].coerceAtLeast(1500L), force = false)
+            else if (watchedMs[0] >= 1000L) IdjApp.instance.pluginAccounts.reportProgressAsync(pid, rawSid, rawEid, ep.ep, pos, dur, watchedMs[0], force = true)
+        } else if (app.iduanju.data.Catalog.isHongguo(seriesId) && pos > 0L) {
             if (!force) IdjApp.instance.hgWebAccount.reportProgressAsync(seriesId, ep.vid, ep.ep, pos, watchedMs[0].coerceAtLeast(1500L), force = false)
             else if (watchedMs[0] >= 1000L) IdjApp.instance.hgWebAccount.reportProgressAsync(seriesId, ep.vid, ep.ep, pos, watchedMs[0], force = true)
         }

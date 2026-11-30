@@ -36,6 +36,24 @@ enum LegadoVars {
         cache = all
         UserDefaults.standard.set(all, forKey: key)
     }
+
+    static func reloadFromDefaults() {
+        lock.lock(); defer { lock.unlock() }
+        cache = (UserDefaults.standard.dictionary(forKey: key) as? [String: [String: String]]) ?? [:]
+    }
+
+    static func mergeAll(_ incoming: [String: [String: String]]) {
+        guard !incoming.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        var all = load()
+        for (scope, map) in incoming {
+            var cur = all[scope] ?? [:]
+            for (k, v) in map where !v.isEmpty { cur[k] = v }
+            all[scope] = cur
+        }
+        cache = all
+        UserDefaults.standard.set(all, forKey: key)
+    }
 }
 
 final class LegadoContext {

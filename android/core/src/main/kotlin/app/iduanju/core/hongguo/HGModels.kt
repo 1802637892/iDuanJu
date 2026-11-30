@@ -25,7 +25,7 @@ data class HGPlayLine(val id: String, val name: String, val episodes: List<HGEpi
 /** External subtitle delivered together with a stream (TVBox `subs`). */
 data class HGSubtitle(val name: String, val url: String, val language: String? = null, val format: String? = null)
 
-data class HGCelebrity(val id: String = "", val name: String = "", val avatar: String = "", val role: String = "", val intro: String = "")
+data class HGCelebrity(val id: String = "", val name: String = "", val avatar: String = "", val role: String = "", val intro: String = "", val pluginId: String? = null)
 
 data class HGActorProfile(val actor: HGCelebrity, val related: List<HGCelebrity>)
 data class HGActorWorks(val items: List<HGSeries>, val total: Int)

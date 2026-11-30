@@ -112,15 +112,22 @@ object MusicRoutes {
 fun MusicSettingsScreen(onBack: () -> Unit) {
     val store = IdjApp.instance.musicStore
     val lxStore = IdjApp.instance.lxMusicStore
+    val mfStore = IdjApp.instance.musicFreeStore
     val player = IdjApp.instance.musicPlayer
+    val pluginsStore = IdjApp.instance.plugins
+    val accounts = IdjApp.instance.pluginAccounts
+    val go = LocalNavigate.current
     val metrics = LocalLayoutMetrics.current
     val scope = rememberCoroutineScope()
 
-    var loginPref by remember { mutableStateOf<MusicSourcePref?>(null) }
+    var loginPluginId by remember { mutableStateOf<String?>(null) }
     var showAddNAS by remember { mutableStateOf(false) }
     var showImportLX by remember { mutableStateOf(false) }
+    var showImportMF by remember { mutableStateOf(false) }
     var showEffects by remember { mutableStateOf(false) }
     var toast by remember { mutableStateOf<String?>(null) }
+
+    val musicPlugins = pluginsStore.plugins.filter { it.type == "music" }
 
     fun notify(msg: String) {
         toast = msg
@@ -143,70 +150,112 @@ fun MusicSettingsScreen(onBack: () -> Unit) {
                 item("intro") {
                     YMDashedCard(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("100% 单软件无服务端架构", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, color = YMColors.fg)
-                            Text("支持网易云（手机号 / 邮箱 / 扫码 / 桌面网页）、QQ 音乐（QQ 与微信扫码 / 手机号 / 自动续期）、酷狗（手机号 / 酷狗与微信扫码 / 无损直链）、汽水音乐（抖音扫码 / 榜单直连与歌词）与个人 NAS 原流直连，所有凭证与歌单仅保存于本机。", fontSize = 12.sp, color = YMColors.secondary, lineHeight = 17.sp)
+                            Text("100% 单软件无服务端 · 纯净本机架构", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, color = YMColors.fg)
+                            Text("App 保持纯净，不内置第三方在线音乐平台。支持通过外部音乐插件（.idjplugin）、MusicFree 插件（.js / 订阅）、洛雪自定义音源（.js）以及个人 NAS（Navidrome / Emby / 飞牛音乐）自由扩展，所有凭证与歌单仅保存于本机。", fontSize = 12.sp, color = YMColors.secondary, lineHeight = 17.sp)
                         }
                     }
                 }
 
-                // 1. Source Account Logins
-                item("login_hdr") { Text("音源账号登录（解锁无损 / 完整直链）", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = YMColors.secondary) }
-                itemsIndexed(
-                    store.sourcePrefs.filter { it.kind in setOf(MusicSourceKind.NETEASE, MusicSourceKind.QQ, MusicSourceKind.KUGOU, MusicSourceKind.QISHUI) },
-                    key = { _, p -> "login-${p.id}" },
-                ) { _, pref ->
-                    val loggedIn = !pref.customCookie.isNullOrBlank()
-                    YMDashedCard(Modifier.fillMaxWidth()) {
-                        Row(
-                            Modifier.padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            if (!pref.accountAvatarURL.isNullOrBlank()) {
-                                YMCoverImage(pref.accountAvatarURL, Modifier.size(40.dp), isCircle = true)
-                            } else {
-                                Box(
-                                    Modifier.size(40.dp).clip(CircleShape)
-                                        .background(if (loggedIn) YMColors.Lime.copy(alpha = 0.2f) else YMColors.fill),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(Icons.Filled.Person, null, tint = if (loggedIn) YMColors.accent else YMColors.secondary, modifier = Modifier.size(20.dp))
+                // 1. Installed External Music Plugins & Universal Account Login
+                item("login_hdr") {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column {
+                            Text("外部音乐插件与账号", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = YMColors.secondary)
+                            Text("通过插件管理导入 .idjplugin 音乐源", fontSize = 11.sp, color = YMColors.tertiary)
+                        }
+                        Text("插件管理 ›", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = YMColors.accent, modifier = Modifier.clickable { go("plugins") })
+                    }
+                }
+                if (musicPlugins.isEmpty()) {
+                    val hasLX = lxStore.sources.any { it.enabled }
+                    item("music_plugins_empty") {
+                        YMDashedCard(Modifier.fillMaxWidth().clickable { go("plugins") }) {
+                            Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Icon(Icons.Filled.Code, null, tint = YMColors.accent)
+                                Column(Modifier.weight(1f)) {
+                                    Text(if (hasLX) "还需安装音乐曲库插件" else "暂未安装音乐插件", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = YMColors.fg)
+                                    Text(
+                                        if (hasLX) "洛雪 .js 仅解析音频直链；前往「插件管理」导入音乐目录插件（.idjplugin）即可开启搜歌、榜单并联动下方洛雪音源"
+                                        else "前往「插件管理」导入外部 .idjplugin 音乐插件或添加订阅，支持搜歌、榜单、歌词与通用扫码登录",
+                                        fontSize = 11.5.sp,
+                                        color = YMColors.secondary,
+                                        lineHeight = 16.sp,
+                                    )
                                 }
+                                Icon(Icons.Filled.ChevronRight, null, tint = YMColors.tertiary)
                             }
-                            Column(Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(pref.kind.fullName, fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = YMColors.fg)
-                                    if (loggedIn) YMQualityPill("已登录", isLossless = true)
+                        }
+                    }
+                } else {
+                    itemsIndexed(musicPlugins, key = { _, p -> "mplg-${p.id}" }) { _, rec ->
+                        val prof = accounts.profiles[rec.id]
+                        val manifest = pluginsStore.manifest(rec.id)
+                        val allowsLogin = manifest?.login == true
+                        val isSyncing = rec.id in accounts.syncing
+                        YMDashedCard(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    if (!prof?.avatarUrl.isNullOrBlank()) {
+                                        YMCoverImage(prof!!.avatarUrl, Modifier.size(40.dp), isCircle = true)
+                                    } else {
+                                        Box(
+                                            Modifier.size(40.dp).clip(CircleShape)
+                                                .background(if (prof != null) YMColors.Lime.copy(alpha = 0.2f) else YMColors.fill),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(Icons.Filled.Person, null, tint = if (prof != null) YMColors.accent else YMColors.secondary, modifier = Modifier.size(20.dp))
+                                        }
+                                    }
+                                    Column(Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Text(rec.name, fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = YMColors.fg)
+                                            if (prof != null) YMQualityPill("已登录", isLossless = true)
+                                        }
+                                        Text(
+                                            prof?.nickname ?: (manifest?.description ?: "v${rec.version}"),
+                                            fontSize = 11.5.sp,
+                                            color = YMColors.secondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = rec.enabled,
+                                        onCheckedChange = { pluginsStore.setEnabled(rec.id, it) },
+                                        colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = YMColors.Lime),
+                                    )
                                 }
-                                Text(
-                                    if (loggedIn) pref.accountNickname ?: "已保存本机登录凭证"
-                                    else when (pref.kind) {
-                                        MusicSourceKind.NETEASE -> "手机号 / 邮箱 / 扫码 / 桌面网页"
-                                        MusicSourceKind.QQ -> "QQ与微信扫码 / 手机号 / 桌面网页"
-                                        MusicSourceKind.KUGOU -> "手机号 / 酷狗与微信扫码 / 桌面网页"
-                                        MusicSourceKind.QISHUI -> "抖音扫码 / 桌面网页（免登录也可播）"
-                                        else -> "支持内置网页登录"
-                                    },
-                                    fontSize = 11.5.sp,
-                                    color = YMColors.secondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            if (loggedIn) {
-                                TextButton(onClick = {
-                                    store.logoutSource(pref.id)
-                                    notify("已退出 ${pref.kind.fullName}")
-                                }) { Text("退出", color = YMColors.secondary, fontSize = 12.sp) }
-                            }
-                            Box(
-                                Modifier
-                                    .clip(CircleShape)
-                                    .background(if (YMColors.dark) Color.White else Color.Black)
-                                    .clickable { loginPref = pref }
-                                    .padding(horizontal = 14.dp, vertical = 7.dp),
-                            ) {
-                                Text(if (loggedIn) "重登" else "登录", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (YMColors.dark) Color.Black else Color.White)
+                                if (allowsLogin && rec.enabled) {
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (prof != null) {
+                                            TextButton(
+                                                enabled = !isSyncing,
+                                                onClick = {
+                                                    scope.launch {
+                                                        accounts.syncAccount(rec.id, force = true)
+                                                        accounts.lastSyncNote[rec.id]?.let { notify(it) }
+                                                    }
+                                                },
+                                            ) { Text(if (isSyncing) "同步中…" else "同步云歌单", color = YMColors.fg, fontSize = 12.sp) }
+                                            TextButton(onClick = {
+                                                scope.launch {
+                                                    accounts.logout(rec.id)
+                                                    notify("已退出 ${rec.name}")
+                                                }
+                                            }) { Text("退出", color = YMColors.secondary, fontSize = 12.sp) }
+                                        }
+                                        Spacer(Modifier.weight(1f))
+                                        Box(
+                                            Modifier
+                                                .clip(CircleShape)
+                                                .background(if (YMColors.dark) Color.White else Color.Black)
+                                                .clickable { loginPluginId = rec.id }
+                                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                                        ) {
+                                            Text(if (prof != null) "重新登录" else "账号登录", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (YMColors.dark) Color.Black else Color.White)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -273,31 +322,117 @@ fun MusicSettingsScreen(onBack: () -> Unit) {
                     }
                 }
 
-                // 2. Source Priority
-                item("prio_hdr") { Text("在线音源优先级（主源受限时自动换源）", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = YMColors.secondary) }
-                itemsIndexed(store.sourcePrefs, key = { _, p -> p.id }) { idx, pref ->
+                // 2. Auto-Fallback toggle (cross-plugin & personal NAS)
+                item("autofallback_card") {
                     YMDashedCard(Modifier.fillMaxWidth()) {
-                        Row(
-                            Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text("${idx + 1}", fontSize = 13.sp, fontWeight = FontWeight.ExtraBold, color = YMColors.accent, modifier = Modifier.width(18.dp))
+                        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text(pref.kind.fullName, fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = YMColors.fg)
-                                Text(if (!pref.customCookie.isNullOrBlank()) "账号直连" else "零配置直连", fontSize = 11.5.sp, color = YMColors.secondary)
-                            }
-                            IconButton(onClick = { store.moveSource(pref.id, up = true) }, enabled = idx > 0, modifier = Modifier.size(30.dp)) {
-                                Icon(Icons.Filled.ArrowUpward, "上移", tint = if (idx > 0) YMColors.fg else YMColors.tertiary, modifier = Modifier.size(16.dp))
-                            }
-                            IconButton(onClick = { store.moveSource(pref.id, up = false) }, enabled = idx < store.sourcePrefs.lastIndex, modifier = Modifier.size(30.dp)) {
-                                Icon(Icons.Filled.ArrowDownward, "下移", tint = if (idx < store.sourcePrefs.lastIndex) YMColors.fg else YMColors.tertiary, modifier = Modifier.size(16.dp))
+                                Text("失败自动换源", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = YMColors.fg)
+                                Text("优先匹配个人 NAS 原声，再在已安装的音乐插件间自动补全", fontSize = 11.5.sp, color = YMColors.secondary)
                             }
                             Switch(
-                                checked = pref.enabled,
-                                onCheckedChange = { store.setSourceEnabled(pref.id, it) },
+                                checked = store.settings.autoFallback,
+                                onCheckedChange = { enabled -> store.updateSettings { it.copy(autoFallback = enabled) } },
                                 colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = YMColors.Lime),
                             )
+                        }
+                    }
+                }
+
+                // 2.2 MusicFree Plugins & Subscriptions (.js / plugins.json)
+                item("mf_hdr") {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column {
+                            Text("MusicFree 音乐插件（.js / 订阅）", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = YMColors.secondary)
+                            Text("本机 QuickJS 沙箱 · 自带搜歌/榜单/歌单/播放", fontSize = 11.sp, color = YMColors.tertiary)
+                        }
+                        Text("导入插件", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = YMColors.accent, modifier = Modifier.clickable { showImportMF = true })
+                    }
+                }
+                if (mfStore.subscriptions.isNotEmpty()) {
+                    itemsIndexed(mfStore.subscriptions, key = { _, sub -> "mfsub-${sub.id}" }) { _, sub ->
+                        YMDashedCard(Modifier.fillMaxWidth()) {
+                            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("订阅 · ${sub.name}", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = YMColors.fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("共 ${sub.pluginCount} 个插件 · ${sub.url}", fontSize = 11.sp, color = YMColors.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                IconButton(onClick = {
+                                    scope.launch {
+                                        runCatching { mfStore.refreshSubscription(sub) }
+                                            .onSuccess { notify("订阅已更新：导入 ${it.plugins.size} 个插件") }
+                                            .onFailure { notify("订阅更新失败：${it.message}") }
+                                    }
+                                }, modifier = Modifier.size(30.dp)) {
+                                    Icon(Icons.Filled.Refresh, "更新", tint = YMColors.secondary, modifier = Modifier.size(16.dp))
+                                }
+                                IconButton(onClick = { mfStore.removeSubscription(sub.id); notify("已移除订阅") }, modifier = Modifier.size(30.dp)) {
+                                    Icon(Icons.Filled.DeleteOutline, "删除", tint = YMColors.tertiary, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+                if (mfStore.plugins.isEmpty()) {
+                    item("mf_empty") {
+                        YMDashedCard(Modifier.fillMaxWidth().clickable { showImportMF = true }) {
+                            Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Icon(Icons.Filled.Code, null, tint = YMColors.accent)
+                                Column(Modifier.weight(1f)) {
+                                    Text("导入 MusicFree 插件或订阅链接", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = YMColors.fg)
+                                    Text("支持单文件 .js 与 plugins.json 订阅，装完即可直接搜歌、看榜、播歌并联动洛雪音源", fontSize = 11.5.sp, color = YMColors.secondary, lineHeight = 16.sp)
+                                }
+                                Icon(Icons.Filled.ChevronRight, null, tint = YMColors.tertiary)
+                            }
+                        }
+                    }
+                } else {
+                    itemsIndexed(mfStore.plugins, key = { _, cfg -> "mf-${cfg.id}" }) { idx, cfg ->
+                        YMDashedCard(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Column(Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Text(cfg.name, fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = YMColors.fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            YMQualityPill("v${cfg.version}", isLossless = true)
+                                        }
+                                        Text(cfg.author.ifBlank { "MusicFree 社区插件" }, fontSize = 11.5.sp, color = YMColors.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    if (idx > 0) {
+                                        IconButton(onClick = { mfStore.promote(cfg.id) }, modifier = Modifier.size(30.dp)) {
+                                            Icon(Icons.Filled.ArrowUpward, "置顶", tint = YMColors.secondary, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                    if (!(cfg.sourceURL ?: cfg.srcUrl).isNullOrBlank()) {
+                                        IconButton(onClick = {
+                                            scope.launch {
+                                                runCatching { mfStore.refresh(cfg) }
+                                                    .onSuccess { notify("已更新 ${it.name} v${it.version}") }
+                                                    .onFailure { notify("更新失败：${it.message}") }
+                                            }
+                                        }, modifier = Modifier.size(30.dp)) {
+                                            Icon(Icons.Filled.Refresh, "更新", tint = YMColors.secondary, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                    Switch(
+                                        checked = cfg.enabled,
+                                        onCheckedChange = { mfStore.setEnabled(cfg.id, it) },
+                                        colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = YMColors.Lime),
+                                    )
+                                    IconButton(onClick = { mfStore.remove(cfg.id); notify("已移除 ${cfg.name}") }, modifier = Modifier.size(30.dp)) {
+                                        Icon(Icons.Filled.DeleteOutline, "删除", tint = YMColors.tertiary, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                                if (cfg.capabilityBadges.isNotEmpty()) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        cfg.capabilityBadges.forEach { badge ->
+                                            Box(Modifier.clip(CircleShape).background(YMColors.fill).padding(horizontal = 8.dp, vertical = 2.dp)) {
+                                                Text(badge, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = YMColors.secondary)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -438,7 +573,7 @@ fun MusicSettingsScreen(onBack: () -> Unit) {
                                 scope.launch {
                                     notify("正在直连 ${cfg.name}…")
                                     val t = MusicProviderHub.fetchNASTracks(cfg)
-                                    store.updateNASTracks(t)
+                                    store.updateNASTracks(t, cfg.id)
                                     notify(if (t.isNotEmpty()) "已直连 ${cfg.name}：加载 ${t.size} 首" else "连接失败，请核对地址与凭证")
                                 }
                             })
@@ -509,13 +644,14 @@ fun MusicSettingsScreen(onBack: () -> Unit) {
         }
     }
 
-    loginPref?.let { pref ->
-        MusicSourceLoginDialog(
-            pref = pref,
-            onDismiss = { loginPref = null },
-            onSuccess = { msg ->
-                loginPref = null
-                notify(msg)
+    loginPluginId?.let { pid ->
+        app.iduanju.ui.profile.PluginLoginDialog(
+            pluginId = pid,
+            onDismiss = { loginPluginId = null },
+            onLoggedIn = {
+                loginPluginId = null
+                notify("登录成功")
+                scope.launch { store.syncCloudPlaylists() }
             },
         )
     }
@@ -529,7 +665,7 @@ fun MusicSettingsScreen(onBack: () -> Unit) {
                 notify("已保存 ${cfg.kind.label} 直连配置")
                 scope.launch {
                     val tracks = MusicProviderHub.fetchNASTracks(cfg)
-                    store.updateNASTracks(tracks)
+                    store.updateNASTracks(tracks, cfg.id)
                     if (tracks.isNotEmpty()) notify("已直连 ${cfg.name}：加载 ${tracks.size} 首")
                 }
             },
@@ -541,6 +677,16 @@ fun MusicSettingsScreen(onBack: () -> Unit) {
             onDismiss = { showImportLX = false },
             onImported = { msg ->
                 showImportLX = false
+                notify(msg)
+            },
+        )
+    }
+
+    if (showImportMF) {
+        MusicImportMFDialog(
+            onDismiss = { showImportMF = false },
+            onImported = { msg ->
+                showImportMF = false
                 notify(msg)
             },
         )
@@ -636,6 +782,105 @@ private fun MusicImportLXDialog(
                     busy = true; errorMsg = null
                     runCatching { lxStore.importFromUrl(urlText) }
                         .onSuccess { cfg -> busy = false; onImported("已导入洛雪源「${cfg.name}」(${cfg.platformBadges.joinToString("/")})") }
+                        .onFailure { e -> busy = false; errorMsg = e.message ?: "导入失败" }
+                }
+            }) { Text("链接导入", color = YMColors.accent, fontWeight = FontWeight.Bold) }
+        },
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = onDismiss) { Text("取消", color = YMColors.secondary) }
+        },
+    )
+}
+
+@Composable
+private fun MusicImportMFDialog(
+    onDismiss: () -> Unit,
+    onImported: (String) -> Unit,
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
+    val mfStore = IdjApp.instance.musicFreeStore
+    var urlText by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            busy = true; errorMsg = null
+            runCatching {
+                val text = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) } ?: error("无法读取文件")
+                }
+                mfStore.importScript(text)
+            }.onSuccess { cfg ->
+                busy = false
+                onImported("已导入 MusicFree「${cfg.name}」(${cfg.capabilityBadges.joinToString("/")})")
+            }.onFailure { e ->
+                busy = false
+                errorMsg = e.message ?: "导入失败"
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        containerColor = YMColors.card,
+        title = { Text("导入 MusicFree 插件 / 订阅", color = YMColors.fg, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("兼容社区 MusicFree 插件（.js）与 plugins.json 订阅，内置 axios/cheerio/crypto-js/dayjs/he/qs 沙箱，支持搜歌、榜单、歌单与播放。", fontSize = 12.sp, color = YMColors.secondary, lineHeight = 17.sp)
+                OutlinedTextField(
+                    value = urlText,
+                    onValueChange = { urlText = it },
+                    placeholder = { Text("https://.../plugins.json 或 index.js", fontSize = 12.5.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(enabled = !busy, onClick = {
+                        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                        val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+                        if (clip.isEmpty()) { errorMsg = "剪贴板为空"; return@TextButton }
+                        if ((clip.startsWith("http://") || clip.startsWith("https://")) && !clip.contains('\n')) {
+                            urlText = clip
+                        } else {
+                            scope.launch {
+                                busy = true; errorMsg = null
+                                runCatching { mfStore.importScript(clip) }
+                                    .onSuccess { cfg -> busy = false; onImported("已导入 MusicFree「${cfg.name}」(${cfg.capabilityBadges.joinToString("/")})") }
+                                    .onFailure { e -> busy = false; errorMsg = e.message ?: "导入失败" }
+                            }
+                        }
+                    }) { Text("粘贴/导入剪贴板", color = YMColors.accent, fontSize = 12.5.sp, fontWeight = FontWeight.Bold) }
+                    TextButton(enabled = !busy, onClick = { filePicker.launch(arrayOf("*/*")) }) {
+                        Text("选本地 .js 文件", color = YMColors.accent, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                if (busy) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = YMColors.accent)
+                        Text("正在下载并校验 MusicFree 协议…", fontSize = 12.sp, color = YMColors.secondary)
+                    }
+                }
+                errorMsg?.let { Text(it, fontSize = 12.sp, color = YMColors.Pink) }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy && urlText.isNotBlank(), onClick = {
+                scope.launch {
+                    busy = true; errorMsg = null
+                    runCatching { mfStore.importFromURL(urlText) }
+                        .onSuccess { res ->
+                            busy = false
+                            val msg = if (res.subscription != null) {
+                                "已导入 MusicFree 订阅：成功 ${res.plugins.size} 个" + if (res.failedCount > 0) "（跳过 ${res.failedCount} 个）" else ""
+                            } else {
+                                val first = res.plugins.firstOrNull()
+                                "已导入 MusicFree「${first?.name.orEmpty()}」(${first?.capabilityBadges?.joinToString("/").orEmpty()})"
+                            }
+                            onImported(msg)
+                        }
                         .onFailure { e -> busy = false; errorMsg = e.message ?: "导入失败" }
                 }
             }) { Text("链接导入", color = YMColors.accent, fontWeight = FontWeight.Bold) }
@@ -2040,6 +2285,7 @@ fun MusicTrackListScreen(
     canClone: Boolean,
     remoteSource: MusicSourceKind? = null,
     remotePlaylistId: String? = null,
+    remotePluginId: String? = null,
     playlistId: String? = null,
     onBack: () -> Unit,
 ) {
@@ -2053,10 +2299,10 @@ fun MusicTrackListScreen(
     val displayTracks = loadedTracks.ifEmpty { tracks }
     val bottomPad = if (player.shouldShowGlobalMiniBar) 96.dp else 32.dp
 
-    LaunchedEffect(remoteSource, remotePlaylistId) {
-        if (remoteSource != null && !remotePlaylistId.isNullOrBlank() && displayTracks.isEmpty()) {
+    LaunchedEffect(remoteSource, remotePlaylistId, remotePluginId) {
+        if ((remoteSource != null || !remotePluginId.isNullOrBlank()) && !remotePlaylistId.isNullOrBlank() && displayTracks.isEmpty()) {
             loadingRemote = true
-            val fetched = MusicProviderHub.fetchRemotePlaylistTracks(remoteSource, remotePlaylistId, store.cookieMap()[remoteSource])
+            val fetched = MusicProviderHub.fetchRemotePlaylistTracks(remoteSource ?: MusicSourceKind.PLUGIN, remotePlaylistId, null, remotePluginId)
             if (fetched.isNotEmpty()) {
                 loadedTracks = fetched
                 if (playlistId != null && playlistId.startsWith("cloud:")) {

@@ -162,8 +162,6 @@ struct MusicNowPlayingView: View {
     @State private var showSleepSheet = false
     @State private var alternatives: [MusicAlternative] = []
     @State private var loadingAlts = false
-    @State private var scrubbing = false
-    @State private var scrubValue: Double = 0
 
     var body: some View {
         GeometryReader { geo in
@@ -301,7 +299,8 @@ struct MusicNowPlayingView: View {
                                         name: track.primaryArtistName,
                                         artistId: track.artistId,
                                         source: track.source,
-                                        coverURL: track.coverURL
+                                        coverURL: track.coverURL,
+                                        pluginId: track.pluginId
                                     )))
                                 }
                             } label: {
@@ -328,7 +327,8 @@ struct MusicNowPlayingView: View {
                                             artist: track.primaryArtistName,
                                             artistId: track.artistId,
                                             source: track.source,
-                                            coverURL: track.coverURL
+                                            coverURL: track.coverURL,
+                                            pluginId: track.pluginId
                                         )))
                                     }
                                 } label: {
@@ -538,31 +538,8 @@ struct MusicNowPlayingView: View {
     }
 
     private var scrubberView: some View {
-        let dur = max(1, player.duration)
-        let shown = scrubbing ? scrubValue : player.currentTime
-        return VStack(spacing: 6) {
-            Slider(
-                value: Binding(
-                    get: { shown },
-                    set: { v in scrubbing = true; scrubValue = v }
-                ),
-                in: 0...dur,
-                onEditingChanged: { editing in
-                    if !editing {
-                        player.seek(to: scrubValue)
-                        scrubbing = false
-                    }
-                }
-            )
-            .tint(.white)
-
-            HStack {
-                Text(fmtTime(shown))
-                Spacer()
-                Text("-\(fmtTime(max(0, dur - shown)))")
-            }
-            .font(.system(size: 11.5).monospacedDigit())
-            .foregroundStyle(.white.opacity(0.65))
+        NowPlayingScrubberView(clock: player.clock) { target in
+            player.seek(to: target)
         }
     }
 
@@ -892,6 +869,49 @@ struct MusicNowPlayingView: View {
                 Spacer()
             }
             .padding(18)
+        }
+    }
+
+    private func fmtTime(_ s: Double) -> String {
+        let i = max(0, Int(s.rounded()))
+        return String(format: "%d:%02d", i / 60, i % 60)
+    }
+}
+
+/// Isolated scrubber that observes `MusicPlaybackClock` directly so 0.25s progress ticks
+/// never invalidate `MusicNowPlayingView`, `MusicMiniPlayerBar`, or `RootTabView`.
+private struct NowPlayingScrubberView: View {
+    @ObservedObject var clock: MusicPlaybackClock
+    let onSeek: (Double) -> Void
+    @State private var scrubbing = false
+    @State private var scrubValue: Double = 0
+
+    var body: some View {
+        let dur = max(1, clock.duration)
+        let shown = scrubbing ? scrubValue : clock.currentTime
+        VStack(spacing: 6) {
+            Slider(
+                value: Binding(
+                    get: { shown },
+                    set: { v in scrubbing = true; scrubValue = v }
+                ),
+                in: 0...dur,
+                onEditingChanged: { editing in
+                    if !editing {
+                        onSeek(scrubValue)
+                        scrubbing = false
+                    }
+                }
+            )
+            .tint(.white)
+
+            HStack {
+                Text(fmtTime(shown))
+                Spacer()
+                Text("-\(fmtTime(max(0, dur - shown)))")
+            }
+            .font(.system(size: 11.5).monospacedDigit())
+            .foregroundStyle(.white.opacity(0.65))
         }
     }
 

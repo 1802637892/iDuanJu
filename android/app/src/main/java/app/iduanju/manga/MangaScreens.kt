@@ -116,16 +116,62 @@ internal fun MangaSourceStrip(
     }
 }
 
-/** 「漫画」 home page (iOS MangaHomeView, embedded): source chips, search, categories, 继续阅读, 3-column grid. */
+/** 「漫画」 home page (iOS MangaHomeView, embedded): plugin comic sources only, search, categories, 继续阅读, 3-column grid. */
 @Composable
 fun MangaHomePage(onOpen: (String) -> Unit) {
     val c = IdjThemeColors
     val store = IdjApp.instance.manga
-    val providers = store.providers
+    val go = app.iduanju.ui.LocalNavigate.current
+    val adult = IdjApp.instance.cms.adultUnlocked
+    val pluginSig = IdjApp.instance.plugins.plugins.joinToString(",") { "${it.id}:${it.enabled}:${it.type}" }
+    val providers = remember(pluginSig, adult) { store.providers }
+    val recent by remember { derivedStateOf { store.recent.take(10) } }
+
+    if (providers.isEmpty()) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 120.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            if (recent.isNotEmpty()) {
+                item("recent") {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("继续阅读", color = c.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            items(recent, key = { it.item.id }, contentType = { "recent" }) { r ->
+                                val headers = remember(r.item.source) { store.provider(r.item.source).imageHeaders }
+                                Column(Modifier.width(84.dp).pressClick(0.97f) { onOpen(store.put(r.item)) }) {
+                                    Cover(r.item.cover, headers, Modifier.size(84.dp, 112.dp), 8, RecentSize)
+                                    Text(r.item.title, color = c.text, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
+                                    Text(r.chapterTitle, color = c.secondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            item("empty") {
+                Column(
+                    Modifier.fillMaxWidth().padding(top = 48.dp, start = 12.dp, end = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    EmptyState(
+                        "暂未安装漫画插件",
+                        note = "App 保持纯净，不内置第三方漫画源。请前往「我的 → 插件」导入外部漫画插件（.idjplugin）或添加订阅。",
+                        icon = Icons.Filled.MenuBook,
+                    )
+                    GlassButton("前往插件管理") { go("plugins") }
+                }
+            }
+        }
+        return
+    }
+
     var source by remember { mutableStateOf(providers[0].source) }
     LaunchedEffect(providers) { if (providers.none { it.source == source }) source = providers[0].source }
-    val p = store.provider(source)
-    var cat by remember(source) { mutableStateOf(p.categories[0]) }
+    val p = store.providerOrNull(source) ?: providers[0]
+    var cat by remember(source) { mutableStateOf(p.categories.firstOrNull() ?: MangaCategory("home", "首页")) }
     var query by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf<String?>(null) }
     val items = remember(source, cat, searching) { mutableStateListOf<MangaItem>() }
@@ -146,7 +192,6 @@ fun MangaHomePage(onOpen: (String) -> Unit) {
     val nearEnd by remember { derivedStateOf { (grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= grid.layoutInfo.totalItemsCount - 6 } }
     LaunchedEffect(nearEnd, items.size) { if (nearEnd && items.isNotEmpty()) more() }
     val scope = rememberCoroutineScope()
-    val recent by remember { derivedStateOf { store.recent.take(10) } }
     val cols = LocalLayoutMetrics.current.posterCols
 
     LazyVerticalGrid(GridCells.Fixed(cols), state = grid, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 120.dp),

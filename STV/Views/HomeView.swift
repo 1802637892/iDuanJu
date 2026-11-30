@@ -33,6 +33,8 @@ enum HomeTab: Hashable {
 enum HomeSource: Hashable, Identifiable {
     case hongguo, huangguo, ai
     case site(DramaSource)
+    /// Shown when no video/shortdrama plugins or CMS sites are installed yet.
+    case discoverEmpty
     /// Telegram 频道 feed (not a drama source; its page is `ChannelFeedView`).
     case channels
     /// 漫画 (MangaHomeView).
@@ -46,6 +48,7 @@ enum HomeSource: Hashable, Identifiable {
         case .huangguo: "builtin:huangguo"
         case .ai: "builtin:ai"
         case .site(let s): "site:" + s.rawValue
+        case .discoverEmpty: "builtin:discover-empty"
         case .channels: "builtin:channels"
         case .manga: "builtin:manga"
         case .novel: "builtin:novel"
@@ -58,6 +61,7 @@ enum HomeSource: Hashable, Identifiable {
         case .huangguo: "黄果"
         case .ai: "AI剧"
         case .site(let s): s.label
+        case .discoverEmpty: "发现"
         case .channels: "频道"
         case .manga: "漫画"
         case .novel: "小说"
@@ -69,7 +73,7 @@ enum HomeSource: Hashable, Identifiable {
         case .huangguo: [.huangguo(.video), .huangguo(.legacy)]
         case .ai: SourceGate.shared.showHuangguo ? [.hongguo(.ai), .huangguo(.ai)] : [.hongguo(.ai)]
         case .site(let s): [.site(s)]
-        case .channels, .manga, .novel: []
+        case .discoverEmpty, .channels, .manga, .novel: []
         }
     }
     var isImported: Bool {
@@ -79,24 +83,21 @@ enum HomeSource: Hashable, Identifiable {
     var categoryTag: String {
         switch self {
         case .hongguo, .huangguo, .ai: return "内置"
-        case .channels, .manga, .novel: return "功能"
+        case .discoverEmpty, .channels, .manga, .novel: return "功能"
         case .site(let s):
             if s.pluginID != nil { return "插件" }
             if s.cmsKey != nil { return "采集站" }
             return "内置"
         }
     }
-    var canHideFromHome: Bool { self != .hongguo }
+    var canHideFromHome: Bool { self != .discoverEmpty }
     @MainActor static var defaultAll: [HomeSource] {
         let g = SourceGate.shared
         let nonTVBoxSites = g.visibleSites.filter { src in
             if let k = src.cmsKey, let s = CMSStore.site(k), s.origin == "TVBox" || s.origin.hasPrefix("TVBox") { return false }
             return true
         }
-        var list: [HomeSource] = [.hongguo]
-            + (g.showHuangguo ? [.huangguo] : [])
-            + [.ai]
-            + nonTVBoxSites.map { .site($0) }
+        var list: [HomeSource] = nonTVBoxSites.isEmpty ? [.discoverEmpty] : nonTVBoxSites.map { .site($0) }
         if g.showChannelsTab { list.append(.channels) }
         if g.showMangaTab { list.append(.manga) }
         if g.showNovelTab { list.append(.novel) }
@@ -111,8 +112,10 @@ enum HomeSource: Hashable, Identifiable {
     /// Active tabs actually pinned on the Home top bar & horizontal pager.
     @MainActor static var all: [HomeSource] {
         let g = SourceGate.shared
-        let visible = allManageable.filter { !g.isHiddenOnHome($0.key) }
-        return visible.isEmpty ? [.hongguo] : visible
+        let manageable = allManageable
+        let visible = manageable.filter { !g.isHiddenOnHome($0.key) }
+        if !visible.isEmpty { return visible }
+        return manageable.first.map { [$0] } ?? [.discoverEmpty]
     }
 }
 
@@ -279,7 +282,7 @@ struct HomeView: View {
 
     init() {
         let e = ProcessInfo.processInfo.environment["STV_HOME_TAB"] ?? ""
-        var src = HomeSource.all.first ?? .hongguo, sub: [HomeSource: HomeTab] = [:]
+        var src = HomeSource.all.first ?? .discoverEmpty, sub: [HomeSource: HomeTab] = [:]
         if e == "actorRank" { src = .hongguo; sub[.hongguo] = .actorRank }
         #if DEBUG
         if let s = DramaSource(rawValue: e), s.isLongVideo { src = .site(s) }
@@ -414,13 +417,8 @@ struct HomeView: View {
     /// Use the currently visible home source as the initial search provider.
     private var activeSearchSource: DramaSource {
         switch source {
-        case .hongguo: return .hongguo
-        case .huangguo: return .huangguo
         case .site(let site): return site
-        case .ai:
-            if case .some(.huangguo(.ai)) = subs[.ai] { return .huangguo }
-            return .hongguo
-        case .channels, .manga, .novel: return .hongguo
+        default: return SourceGate.shared.searchSources.first ?? .hongguo
         }
     }
 
@@ -649,6 +647,8 @@ struct HomeView: View {
                                 homeFeatureChip("漫画", on: gate.showMangaTab) { gate.setShowMangaTab(!gate.showMangaTab) }
                                 homeFeatureChip("小说", on: gate.showNovelTab) { gate.setShowNovelTab(!gate.showNovelTab) }
                                 homeFeatureChip("底部音乐", on: gate.showMusicTab) { gate.setShowMusicTab(!gate.showMusicTab) }
+                                homeFeatureChip("底部 TVBox", on: gate.showTVBoxTab) { gate.setShowTVBoxTab(!gate.showTVBoxTab) }
+                                homeFeatureChip("苹果 CMS", on: gate.enableCMS) { gate.setEnableCMS(!gate.enableCMS) }
                             }
                         }
 
@@ -1063,11 +1063,36 @@ private struct HomePage: View {
     @Binding var tab: HomeTab
     var body: some View {
         switch source {
+        case .discoverEmpty: HomePluginsEmptyPage()
         case .channels: ChannelFeedView(embedded: true)
         case .manga: MangaHomeView(embedded: true)
         case .novel: NovelHomeView(embedded: true)
         default: HomeFeedPage(source: source, tab: $tab)
         }
+    }
+}
+
+private struct HomePluginsEmptyPage: View {
+    @Environment(\.homeHeader) private var header
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 18) {
+                DSEmptyState(
+                    "暂未安装片源插件",
+                    systemImage: "puzzlepiece.extension",
+                    message: "App 保持纯净，不内置第三方片源与插件。你可以导入外部 .idjplugin 插件包、添加订阅，或向右滑动使用频道、漫画与小说。"
+                )
+                NavigationLink(value: Route.plugins) {
+                    PillButtonLabel(title: "前往安装插件")
+                }
+                .buttonStyle(PressScale())
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, max(header.rest?.inset ?? 110, 110) + 48)
+            .padding(.horizontal, 24)
+            .padding(.bottom, max(header.tabBar, 80) + 24)
+        }
+        .scrollIndicators(.hidden)
     }
 }
 

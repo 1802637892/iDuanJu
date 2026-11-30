@@ -189,15 +189,23 @@ final class MusicModuleTests: XCTestCase {
     @MainActor
     func testHomeFeatureTabsCanBeToggledAndRestored() {
         let gate = SourceGate.shared
-        let orig = (gate.showChannelsTab, gate.showMangaTab, gate.showNovelTab, gate.showMusicTab)
+        let orig = (gate.showChannelsTab, gate.showMangaTab, gate.showNovelTab, gate.showMusicTab, gate.showTVBoxTab, gate.enableCMS)
         defer {
             gate.setShowChannelsTab(orig.0)
             gate.setShowMangaTab(orig.1)
             gate.setShowNovelTab(orig.2)
             gate.setShowMusicTab(orig.3)
+            gate.setShowTVBoxTab(orig.4)
+            gate.setEnableCMS(orig.5)
         }
         // Music now lives in the bottom TabBar (not Home's top strip).
         XCTAssertFalse(HomeSource.defaultAll.contains { $0.label == "音乐" })
+
+        // TVBox & CMS are opt-in and default OFF
+        gate.setShowTVBoxTab(false)
+        gate.setEnableCMS(false)
+        XCTAssertFalse(gate.showTVBoxTab)
+        XCTAssertFalse(gate.enableCMS)
 
         gate.setShowMangaTab(false)
         XCTAssertFalse(HomeSource.defaultAll.contains(.manga))
@@ -205,11 +213,15 @@ final class MusicModuleTests: XCTestCase {
         XCTAssertTrue(HomeSource.defaultAll.contains(.manga))
 
         gate.setShowMusicTab(false)
-        XCTAssertEqual(RootTabView.visibleItems(showMusic: gate.showMusicTab).count, 4)
-        XCTAssertFalse(RootTabView.visibleItems(showMusic: gate.showMusicTab).contains { $0.id == RootTabView.musicTabId })
+        XCTAssertEqual(RootTabView.visibleItems(showTVBox: false, showMusic: gate.showMusicTab).count, 3)
+        XCTAssertFalse(RootTabView.visibleItems(showTVBox: false, showMusic: gate.showMusicTab).contains { $0.id == RootTabView.musicTabId })
+        XCTAssertFalse(RootTabView.visibleItems(showTVBox: false, showMusic: gate.showMusicTab).contains { $0.id == RootTabView.tvboxTabId })
         gate.setShowMusicTab(true)
-        XCTAssertEqual(RootTabView.visibleItems(showMusic: gate.showMusicTab).count, 5)
-        XCTAssertTrue(RootTabView.visibleItems(showMusic: gate.showMusicTab).contains { $0.id == RootTabView.musicTabId })
+        XCTAssertEqual(RootTabView.visibleItems(showTVBox: false, showMusic: gate.showMusicTab).count, 4)
+        XCTAssertTrue(RootTabView.visibleItems(showTVBox: false, showMusic: gate.showMusicTab).contains { $0.id == RootTabView.musicTabId })
+        gate.setShowTVBoxTab(true)
+        XCTAssertEqual(RootTabView.visibleItems(showTVBox: true, showMusic: gate.showMusicTab).count, 5)
+        XCTAssertTrue(RootTabView.visibleItems(showTVBox: true, showMusic: gate.showMusicTab).contains { $0.id == RootTabView.tvboxTabId })
 
         // Verify direct no-proxy configuration (zero HTTP/HTTPS/SOCKS system proxy).
         let proxyDict = MusicDirectNet.session.configuration.connectionProxyDictionary
@@ -241,7 +253,10 @@ final class MusicModuleTests: XCTestCase {
     // MARK: - Live AVPlayer Playback Progress (Zero 0:00 Stall Proof) & Artist/Album/QR APIs
 
     @MainActor
-    func testLiveAudioPlaybackAdvancesPastZeroAndFetchesArtistAlbumAndQR() async {
+    func testLiveAudioPlaybackAdvancesPastZeroAndFetchesArtistAlbumAndQR() async throws {
+        guard ProcessInfo.processInfo.environment["STV_LIVE_MUSIC"] == "1" else {
+            throw XCTSkip("Built-in third-party music sources are stripped; set STV_LIVE_MUSIC=1 with music plugin installed to run live playback test")
+        }
         let engine = MusicPlayerEngine.shared
         let track = MusicTrack(
             id: "netease:1973665667",
@@ -333,29 +348,32 @@ final class MusicModuleTests: XCTestCase {
     }
 
     @MainActor
-    func testHomeSourceFoldingPreservesHongguoAndSearchVisibility() {
+    func testHomeSourceFoldingPreservesNonEmptyHomeAndReversibility() {
         let gate = SourceGate.shared
         let prevHidden = gate.homeHidden
+        let prevNovel = gate.showNovelTab
         defer {
             gate.clearHomeHidden()
             if !prevHidden.isEmpty { gate.setHomeHiddenBatch(Array(prevHidden), hidden: true) }
+            gate.setShowNovelTab(prevNovel)
         }
         gate.clearHomeHidden()
+        gate.setShowNovelTab(true)
 
-        // Hongguo cannot be hidden so Home never becomes empty.
-        gate.setHomeHidden("builtin:hongguo", hidden: true)
-        XCTAssertFalse(gate.isHiddenOnHome("builtin:hongguo"))
-        XCTAssertTrue(HomeSource.all.contains(.hongguo))
+        // Built-in third-party video tabs are removed; Home still exposes built-in tools like 小说.
+        XCTAssertFalse(HomeSource.allManageable.contains(.hongguo))
+        XCTAssertFalse(HomeSource.allManageable.contains(.ai))
+        XCTAssertTrue(HomeSource.all.contains(.novel))
 
-        // Folding AI剧 removes it from Home top bar while keeping it manageable and reversible.
-        gate.setHomeHidden("builtin:ai", hidden: true)
-        XCTAssertTrue(gate.isHiddenOnHome("builtin:ai"))
-        XCTAssertFalse(HomeSource.all.contains(.ai))
-        XCTAssertTrue(HomeSource.allManageable.contains(.ai))
+        // Folding 小说 removes it from Home top bar while keeping it manageable and reversible.
+        gate.setHomeHidden("builtin:novel", hidden: true)
+        XCTAssertTrue(gate.isHiddenOnHome("builtin:novel"))
+        XCTAssertFalse(HomeSource.all.contains(.novel))
+        XCTAssertTrue(HomeSource.allManageable.contains(.novel))
 
         // Restoring brings it right back.
-        gate.setHomeHidden("builtin:ai", hidden: false)
-        XCTAssertTrue(HomeSource.all.contains(.ai))
+        gate.setHomeHidden("builtin:novel", hidden: false)
+        XCTAssertTrue(HomeSource.all.contains(.novel))
     }
 
     @MainActor
@@ -536,7 +554,8 @@ final class MusicModuleTests: XCTestCase {
         XCTAssertNotNil(rsaHex)
         XCTAssertEqual(rsaHex?.count, 256, "Raw textbook RSA-1024 output must be 128 bytes (256 hex chars)")
 
-        // 2. Live direct no-proxy checks across all 4 sources concurrently
+        // 2. Live direct no-proxy checks across third-party platforms (opt-in only; pure shell has zero built-in platforms)
+        guard ProcessInfo.processInfo.environment["STV_LIVE_MUSIC"] == "1" else { return }
         async let kgPhone = MusicProviderHub.shared.loginKugouByPhone(phone: "13800138000", countryCode: "86", code: "000000")
         async let kgWX = MusicProviderHub.shared.createKugouWeChatQR()
         async let neAnon = MusicProviderHub.shared.ensureNetEaseAnonCookie()
@@ -646,6 +665,12 @@ final class MusicModuleTests: XCTestCase {
         async let hotCharts = MusicProviderHub.shared.fetchCharts(for: .netease, forceRefresh: false)
         async let daily = MusicProviderHub.shared.fetchDailyRecommendations(cookies: [:], enabledSources: [.netease, .qq, .kugou, .qishui], forceRefresh: true)
         let (charts, dailyRes) = await (hotCharts, daily)
+        if PluginStore.musicPlugins().isEmpty {
+            XCTAssertTrue(charts.isEmpty, "Pure shell with 0 music plugins must not leak built-in charts")
+            XCTAssertTrue(dailyRes.tracks.isEmpty, "Pure shell with 0 music plugins must not leak built-in daily recommendations")
+            return
+        }
+        guard ProcessInfo.processInfo.environment["STV_LIVE_MUSIC"] == "1" else { return }
         XCTAssertGreaterThanOrEqual(dailyRes.tracks.count, 10, "Daily recommendations should return a rich mix of tracks")
         if let hot = charts.first(where: { $0.id == "ne-3778678" || $0.name.contains("热歌") }) {
             let hotTop10 = hot.tracks.prefix(10).map(\.id)
@@ -666,6 +691,16 @@ final class MusicModuleTests: XCTestCase {
         XCTAssertEqual(parsedKRC[0].text, "You ain't been blue")
         XCTAssertEqual(parsedKRC[1].timeSec, 31.84, accuracy: 0.01)
         XCTAssertEqual(parsedKRC[1].text, "You ain't been blue & gold")
+
+        // Pure shell check: zero built-in music sources when no music plugins are installed
+        if PluginStore.musicPlugins().isEmpty {
+            let emptyKg = await MusicProviderHub.shared.fetchCharts(for: .kugou, forceRefresh: false)
+            let emptyQs = await MusicProviderHub.shared.fetchCharts(for: .qishui, forceRefresh: false)
+            XCTAssertTrue(emptyKg.isEmpty, "Pure shell must not return built-in Kugou charts")
+            XCTAssertTrue(emptyQs.isEmpty, "Pure shell must not return built-in Qishui charts")
+            return
+        }
+        guard ProcessInfo.processInfo.environment["STV_LIVE_MUSIC"] == "1" else { return }
 
         // 2. Live direct no-proxy synced lyrics across QQ Music, Kugou, and Qishui
         let qqTrack = MusicTrack(id: "qq:0039MnYb0qxYhV", source: .qq, sourceId: "0039MnYb0qxYhV", title: "晴天", artist: "周杰伦", album: "叶惠美", coverURL: "", durationSec: 269, qualityLabel: "HQ", entitlement: .full)
@@ -694,6 +729,16 @@ final class MusicModuleTests: XCTestCase {
         let decoded = try JSONDecoder().decode(MusicPlaylist.self, from: Data(legacyPlJSON.utf8))
         XCTAssertEqual(decoded.id, "local-1")
         XCTAssertFalse(decoded.isCloud)
+
+        // Pure shell check: zero built-in playlists or charts when no music plugins are installed
+        if PluginStore.musicPlugins().isEmpty {
+            let emptyRec = await MusicProviderHub.shared.fetchRecommendedPlaylists(cookies: [:], enabledSources: [.netease, .qq, .qishui], forceRefresh: true)
+            let emptyCharts = await MusicProviderHub.shared.fetchCharts(for: nil, enabledSources: [.netease], forceRefresh: false)
+            XCTAssertTrue(emptyRec.playlists.isEmpty, "Pure shell with 0 music plugins must not leak built-in recommended playlists")
+            XCTAssertTrue(emptyCharts.isEmpty, "Pure shell with 0 music plugins must not leak built-in charts")
+            return
+        }
+        guard ProcessInfo.processInfo.environment["STV_LIVE_MUSIC"] == "1" else { return }
 
         // 2. Live direct zero-proxy recommended playlists across NetEase, QQ, Qishui
         let rec = await MusicProviderHub.shared.fetchRecommendedPlaylists(cookies: [:], enabledSources: [.netease, .qq, .qishui], forceRefresh: true)
@@ -987,5 +1032,230 @@ final class MusicModuleTests: XCTestCase {
         let normS1 = HongguoClient.normalizeSeasonEpisodes(rawS1)
         XCTAssertEqual(normS1.map(\.ep), [1, 2])
         XCTAssertEqual(normS1.map(\.title), ["第1集", "第2集"])
+    }
+
+    func testLXMusicXinghaiQualityMappingQsAndPostInitGuard() async throws {
+        // 1. Qishui `qs` mapping, `hires`/`master` quality ranking, and badges
+        XCTAssertEqual(LXMusicRuntime.lxSourceKey(for: .qishui), "qs")
+        let qsTrack = MusicTrack(
+            id: "plugin:com.iduanju.music.catalog:7089913034272933890",
+            source: .plugin,
+            sourceId: "7089913034272933890",
+            title: "测试汽水",
+            artist: "歌手",
+            album: "",
+            coverURL: "",
+            durationSec: 210,
+            qualityLabel: "洛雪解析",
+            entitlement: .preview,
+            pluginId: "com.iduanju.music.catalog",
+            lxPlatform: "qs"
+        )
+        XCTAssertEqual(LXMusicRuntime.lxSourceKey(for: qsTrack), "qs")
+        XCTAssertEqual(
+            LXMusicRuntime.qualityCandidates(for: .hires, declared: ["128k", "320k", "flac", "hires", "master"]),
+            ["hires", "master", "flac", "320k", "128k"]
+        )
+
+        // 2. Post-inited background probe requests (like Xinghai probeDomains/checkUpdate) must skip cleanly without blocking
+        let bgScript = """
+        /*!
+         * @name 星海模拟源
+         * @version 3.2.22
+         */
+        const { EVENT_NAMES, request, on, send } = globalThis.lx;
+        let bgSkipped = false;
+        on(EVENT_NAMES.request, async ({ source, action, info }) => {
+          if (action === 'musicUrl') {
+            return 'https://cdn.example.com/' + source + '/' + info.musicInfo.songmid + '/' + info.type + '?aid=' + (info.musicInfo.albumId || '') + '&bg=' + bgSkipped;
+          }
+          return null;
+        });
+        send(EVENT_NAMES.inited, {
+          status: true,
+          sources: {
+            qs: { name: '汽水音乐', type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac', 'hires'] },
+            kg: { name: '酷狗音乐', type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac', 'hires', 'master'] }
+          }
+        });
+        request('https://unreachable.invalid/probe', { method: 'GET' }, (err) => { if (err) bgSkipped = true; });
+        """
+        let meta = LXScriptHeaderMeta.parse(from: bgScript)
+        let declared = try await LXMusicRuntime.probe(script: bgScript, meta: meta)
+        let cfg = LXMusicSourceConfig(
+            id: "test-xh-sim", name: meta.name, description: "", version: meta.version,
+            author: "", homepage: "", sourceURL: nil, script: bgScript, enabled: true,
+            sources: declared, addedAt: Date(), lastError: nil
+        )
+        XCTAssertTrue(cfg.platformBadges.contains("汽水"))
+        XCTAssertTrue(cfg.qualitySummary.contains("master") && cfg.qualitySummary.contains("hires"))
+
+        let kgTrack = MusicTrack(
+            id: "plugin:com.iduanju.music.catalog:ABCDEF0123456789ABCDEF0123456789",
+            source: .plugin,
+            sourceId: "ABCDEF0123456789ABCDEF0123456789",
+            title: "酷狗测试",
+            artist: "歌手",
+            album: "专辑",
+            coverURL: "",
+            durationSec: 200,
+            qualityLabel: "试听",
+            entitlement: .preview,
+            pluginId: "com.iduanju.music.catalog",
+            extraHash: "ABCDEF0123456789ABCDEF0123456789",
+            albumId: "998877",
+            lxPlatform: "kg"
+        )
+        let resolvedKG = await LXMusicRuntime.resolveAudio(for: kgTrack, preferredQuality: .hires, sources: [cfg])
+        XCTAssertEqual(resolvedKG?.url.absoluteString, "https://cdn.example.com/kg/ABCDEF0123456789ABCDEF0123456789/hires?aid=998877&bg=true")
+        XCTAssertEqual(resolvedKG?.qualityLabel, "Hi-Res 24bit · 星海模拟源")
+
+        let resolvedQS = await LXMusicRuntime.resolveAudio(for: qsTrack, preferredQuality: .hires, sources: [cfg])
+        XCTAssertEqual(resolvedQS?.url.absoluteString, "https://cdn.example.com/qs/7089913034272933890/hires?aid=&bg=true")
+
+        // 3. Optional live test against real Xinghai v3.2.22 script
+        if ProcessInfo.processInfo.environment["STV_LIVE_XINGHAI"] == "1" {
+            let liveCfg = try await LXMusicSourceStore.shared.importFromURL("https://zrcdy.dpdns.org/lx/xinghai-music-sourcev3.2.22.js")
+            defer { Task { @MainActor in LXMusicSourceStore.shared.remove(liveCfg.id) } }
+            XCTAssertTrue(liveCfg.sources.keys.contains("wy"))
+            XCTAssertTrue(liveCfg.sources.keys.contains("qs"))
+            let neTrack = MusicTrack(
+                id: "plugin:com.iduanju.music.catalog:1973665667",
+                source: .plugin,
+                sourceId: "1973665667",
+                title: "海屿你",
+                artist: "马也_Crabbit",
+                album: "海屿你",
+                coverURL: "",
+                durationSec: 210,
+                qualityLabel: "试听",
+                entitlement: .preview,
+                pluginId: "com.iduanju.music.catalog",
+                lxPlatform: "wy"
+            )
+            let liveResolved = await LXMusicRuntime.resolveAudio(for: neTrack, preferredQuality: .lossless, sources: [liveCfg])
+            XCTAssertNotNil(liveResolved, "Live Xinghai script should resolve a playable URL for wy:1973665667")
+            print("[LIVE XINGHAI OK] quality=\(liveResolved?.qualityLabel ?? "nil") url=\(liveResolved?.url.host ?? "nil")")
+        }
+    }
+
+    func testMusicFreeSandboxShimsAndRealCommunityPlugin() async throws {
+        // 1. Offline MusicFree CommonJS plugin exercising cheerio, crypto-js, dayjs, he, qs, big-integer, search, charts, sheets, mediaSource, lyric
+        let mfScript = """
+        const cheerio = require('cheerio');
+        const CryptoJS = require('crypto-js');
+        const dayjs = require('dayjs');
+        const he = require('he');
+        const qs = require('qs');
+        const bigInt = require('big-integer');
+
+        module.exports = {
+          platform: '网易云测试源',
+          version: '1.2.3',
+          author: 'iDuanJuTest',
+          supportedSearchType: ['music'],
+          async search(query, page, type) {
+            const $ = cheerio.load('<div class="song"><a href="/id/42"><b>' + he.encode('晴天 &amp; 彩虹') + '</b></a></div>');
+            const title = he.decode($('.song a b').text());
+            const md5 = CryptoJS.MD5(query).toString();
+            const key = CryptoJS.enc.Utf8.parse('1234567890123456');
+            const iv = CryptoJS.enc.Utf8.parse('abcdef1234567890');
+            const enc = CryptoJS.AES.encrypt('ok', key, { iv, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7 }).toString();
+            const dec = CryptoJS.AES.decrypt(enc, key, { iv, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7 }).toString(CryptoJS.enc.Utf8);
+            const dt = dayjs.unix(1700000000).format('YYYY-MM-DD');
+            const bi = bigInt('9007199254740993').add(2).toString();
+            const q = qs.stringify({ a: 1, b: dec });
+            return {
+              isEnd: true,
+              data: [{
+                id: '42',
+                title,
+                artist: '周杰伦',
+                album: dt,
+                artwork: 'https://img.example.com/c.jpg',
+                duration: 245,
+                customSig: md5.slice(0, 8) + '|' + bi + '|' + q
+              }]
+            };
+          },
+          async getTopLists() {
+            return [{ title: '精选', data: [{ id: 'hot1', title: '测试热歌榜', coverImg: 'https://img.example.com/b.jpg' }] }];
+          },
+          async getTopListDetail(board) {
+            return { topListItem: board, musicList: [{ id: '99', title: '热榜曲目', artist: '歌手A', duration: 200 }] };
+          },
+          async getRecommendSheetsByTag() {
+            return { isEnd: true, data: [{ id: 'sh1', title: '深夜歌单', artist: '编辑', worksNum: 20 }] };
+          },
+          async getMusicSheetInfo(sheet) {
+            return { isEnd: true, musicList: [{ id: '77', title: '歌单曲目-' + sheet.id, artist: '歌手B', duration: 180 }] };
+          },
+          async getMediaSource(musicItem, quality) {
+            return { url: 'https://cdn.example.com/mf/' + musicItem.id + '/' + quality + '.flac?sig=' + encodeURIComponent(musicItem.customSig || ''), headers: { Referer: 'https://example.com/' } };
+          },
+          async getLyric(musicItem) {
+            return { rawLrc: '[00:01.00]MusicFree 第一句\\n[00:04.00]第二句', translation: '[00:01.00]Line 1' };
+          }
+        };
+        """
+
+        let probe = try await MusicFreeRuntime.probe(script: mfScript)
+        XCTAssertEqual(probe.platform, "网易云测试源")
+        XCTAssertEqual(probe.version, "1.2.3")
+        XCTAssertEqual(Set(probe.capabilities), Set(["search", "topLists", "recommendSheets", "mediaSource", "lyric"]))
+
+        let cfg = MusicFreePluginConfig(
+            id: "test-mf-1", name: probe.platform, version: probe.version, author: probe.author,
+            srcUrl: nil, sourceURL: nil, script: mfScript, enabled: true,
+            capabilities: probe.capabilities, supportedSearchType: probe.supportedSearchType,
+            addedAt: Date(), lastError: nil
+        )
+        let hits = await MusicFreeRuntime.search(cfg: cfg, query: "晴天")
+        XCTAssertEqual(hits.count, 1)
+        let t = try XCTUnwrap(hits.first)
+        XCTAssertEqual(t.title, "晴天 & 彩虹")
+        XCTAssertEqual(t.album, "2023-11-14")
+        XCTAssertEqual(t.lxPlatform, "wy", "NetEase-named MusicFree plugin should infer wy for LX synergy")
+
+        let audio = await MusicFreeRuntime.resolveAudio(cfg: cfg, track: t, preferredQuality: .hires)
+        XCTAssertNotNil(audio)
+        XCTAssertTrue(audio?.url.absoluteString.contains("/mf/42/super.flac") == true)
+        XCTAssertTrue(audio?.url.absoluteString.contains("9007199254740995") == true, "BigInt + raw musicItem round-trip must preserve customSig, got: \(audio?.url.absoluteString ?? "nil")")
+        XCTAssertTrue(audio?.url.absoluteString.contains("b%3Dok") == true)
+        XCTAssertEqual(audio?.headers["Referer"], "https://example.com/")
+
+        let lrc = await MusicFreeRuntime.resolveLyrics(cfg: cfg, track: t)
+        XCTAssertEqual(lrc.count, 2)
+        XCTAssertEqual(lrc[0].text, "MusicFree 第一句")
+        XCTAssertEqual(lrc[0].translation, "Line 1")
+
+        let charts = await MusicFreeRuntime.fetchCharts(cfg: cfg)
+        XCTAssertEqual(charts.first?.name, "测试热歌榜")
+        XCTAssertEqual(charts.first?.tracks.first?.title, "热榜曲目")
+
+        let sheets = await MusicFreeRuntime.fetchRecommendedPlaylists(cfg: cfg)
+        XCTAssertEqual(sheets.first?.name, "深夜歌单")
+        if let rid = sheets.first?.remoteId {
+            let sheetTracks = await MusicFreeRuntime.fetchPlaylistTracks(cfg: cfg, sheetPayload: rid)
+            XCTAssertEqual(sheetTracks.first?.title, "歌单曲目-sh1")
+        } else {
+            XCTFail("Expected sheet remoteId")
+        }
+
+        // 2. Optional live test with real official MusicFree bilibili plugin
+        if ProcessInfo.processInfo.environment["STV_LIVE_MUSICFREE"] == "1" {
+            let summary = try await MusicFreePluginStore.shared.importFromURL("https://raw.githubusercontent.com/maotoumao/MusicFreePlugins/v0.1/dist/bilibili/index.js")
+            let bili = try XCTUnwrap(summary.plugins.first)
+            defer { Task { @MainActor in MusicFreePluginStore.shared.remove(bili.id) } }
+            XCTAssertEqual(bili.name.lowercased(), "bilibili")
+            XCTAssertTrue(bili.supports("search") && bili.supports("topLists") && bili.supports("mediaSource"))
+            let liveSearch = await MusicFreeRuntime.search(cfg: bili, query: "周杰伦", page: 1, limit: 5)
+            XCTAssertFalse(liveSearch.isEmpty, "Real MusicFree bilibili plugin search should return tracks")
+            if let first = liveSearch.first {
+                let liveStream = await MusicFreeRuntime.resolveAudio(cfg: bili, track: first, preferredQuality: .exhigh)
+                XCTAssertNotNil(liveStream, "Real MusicFree bilibili plugin getMediaSource should return playable URL")
+                print("[LIVE MUSICFREE BILI OK] tracks=\(liveSearch.count) title=\(first.title) host=\(liveStream?.url.host ?? "nil")")
+            }
+        }
     }
 }

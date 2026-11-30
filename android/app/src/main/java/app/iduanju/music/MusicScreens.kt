@@ -141,6 +141,8 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+private data class MusicCatalogSource(val id: String, val name: String, val version: String)
+
 private enum class MusicSubTab(val label: String) {
     DISCOVER("发现"),
     CHARTS("排行"),
@@ -166,7 +168,7 @@ fun MusicHomePage(
     val bottomInset = if (isRootTab) rootBottomInset() else 24.dp
 
     var subTab by remember { mutableStateOf(MusicSubTab.DISCOVER) }
-    var chartPlatform by remember { mutableStateOf<MusicSourceKind?>(MusicSourceKind.NETEASE) }
+    var chartPluginId by remember { mutableStateOf<String?>(null) }
     var charts by remember { mutableStateOf<List<MusicChart>>(emptyList()) }
     var dailyTracks by remember { mutableStateOf<List<MusicTrack>>(emptyList()) }
     var dailyIsPersonalized by remember { mutableStateOf(false) }
@@ -196,13 +198,15 @@ fun MusicHomePage(
         }
     }
 
-    val enabledChartSources = store.enabledOnlineSources.filter {
-        it == MusicSourceKind.NETEASE || it == MusicSourceKind.QQ || it == MusicSourceKind.KUGOU || it == MusicSourceKind.QISHUI
-    }
-    val enabledSourcesKey = enabledChartSources.joinToString(",") { it.id }
+    val installedMusicPlugins = IdjApp.instance.plugins.plugins
+        .filter { it.enabled && it.type == "music" }
+        .map { MusicCatalogSource(it.id, it.name, it.version) } +
+        IdjApp.instance.musicFreeStore.enabledPlugins()
+            .map { MusicCatalogSource(it.pluginID, it.name, it.version) }
+    val enabledSourcesKey = installedMusicPlugins.joinToString(",") { "${it.id}:${it.version}" }
 
     suspend fun reloadCharts(force: Boolean) {
-        if (enabledChartSources.isEmpty()) {
+        if (installedMusicPlugins.isEmpty()) {
             charts = emptyList()
             dailyTracks = emptyList()
             dailyIsPersonalized = false
@@ -213,18 +217,17 @@ fun MusicHomePage(
             return
         }
         loadingCharts = true
-        val cookies = store.cookieMap()
-        val allowSet = enabledChartSources.toSet()
-        val res = MusicProviderHub.fetchCharts(enabledChartSources, cookies, force)
-        charts = res.filter { it.source in allowSet }
-        val dailyRes = MusicProviderHub.fetchDailyRecommendations(enabledChartSources, cookies, force)
-        dailyTracks = dailyRes.tracks.filter { it.source in allowSet }
+        val allowSet = installedMusicPlugins.mapTo(HashSet()) { it.id }
+        val res = MusicProviderHub.fetchCharts(listOf(MusicSourceKind.PLUGIN), emptyMap(), force)
+        charts = res.filter { it.pluginId in allowSet }
+        val dailyRes = MusicProviderHub.fetchDailyRecommendations(listOf(MusicSourceKind.PLUGIN), emptyMap(), force)
+        dailyTracks = dailyRes.tracks.filter { it.pluginId in allowSet }
         dailyIsPersonalized = dailyRes.isPersonalized && dailyTracks.isNotEmpty()
-        val recRes = MusicProviderHub.fetchRecommendedPlaylists(enabledChartSources, cookies, force)
-        recommendedPlaylists = recRes.playlists.filter { it.source == null || it.source in allowSet }
+        val recRes = MusicProviderHub.fetchRecommendedPlaylists(listOf(MusicSourceKind.PLUGIN), emptyMap(), force)
+        recommendedPlaylists = recRes.playlists.filter { it.pluginId in allowSet }
         recPlaylistsPersonalized = recRes.isPersonalized && recommendedPlaylists.isNotEmpty()
-        val fmRes = MusicProviderHub.fetchPersonalFM(enabledChartSources, cookies)
-        fmTracks = fmRes.tracks.filter { it.source in allowSet }
+        val fmRes = MusicProviderHub.fetchPersonalFM(listOf(MusicSourceKind.PLUGIN), emptyMap())
+        fmTracks = fmRes.tracks.filter { it.pluginId in allowSet }
         fmIsPersonalized = fmRes.isPersonalized && fmTracks.isNotEmpty()
         fmSourceLabel = fmRes.sourceLabel
         loadingCharts = false
@@ -233,16 +236,17 @@ fun MusicHomePage(
         }
         val firstTrack = dailyTracks.firstOrNull() ?: charts.firstOrNull()?.tracks?.firstOrNull()
         if (firstTrack != null) {
-            val lrc = MusicProviderHub.fetchLyrics(firstTrack, store.settings.lrclibEnabled, cookies)
+            val lrc = MusicProviderHub.fetchLyrics(firstTrack, store.settings.lrclibEnabled, emptyMap())
             MusicLyricsParser.pickYueqianHook(lrc)?.let { yueqianHook = it }
         }
     }
 
     LaunchedEffect(Unit) {
-        if (chartPlatform != null && chartPlatform !in enabledChartSources) {
-            chartPlatform = enabledChartSources.firstOrNull()
-        } else if (chartPlatform == null && enabledChartSources.size == 1) {
-            chartPlatform = enabledChartSources.first()
+        val ids = installedMusicPlugins.map { it.id }
+        if (chartPluginId != null && chartPluginId !in ids) {
+            chartPluginId = ids.singleOrNull()
+        } else if (chartPluginId == null && ids.size == 1) {
+            chartPluginId = ids.first()
         }
         if (charts.isEmpty() || recommendedPlaylists.isEmpty()) reloadCharts(false)
         if (store.hasAnyLoggedInSource && store.cloudPlaylists.isEmpty()) {
@@ -251,46 +255,46 @@ fun MusicHomePage(
     }
 
     LaunchedEffect(enabledSourcesKey) {
-        if (chartPlatform != null && chartPlatform !in enabledChartSources) {
-            chartPlatform = enabledChartSources.firstOrNull()
-        } else if (chartPlatform == null && enabledChartSources.size == 1) {
-            chartPlatform = enabledChartSources.first()
+        val ids = installedMusicPlugins.map { it.id }
+        if (chartPluginId != null && chartPluginId !in ids) {
+            chartPluginId = ids.singleOrNull()
+        } else if (chartPluginId == null && ids.size == 1) {
+            chartPluginId = ids.first()
         }
-        val allowSet = enabledChartSources.toSet()
-        charts = charts.filter { it.source in allowSet }
-        recommendedPlaylists = recommendedPlaylists.filter { it.source == null || it.source in allowSet }
-        dailyTracks = dailyTracks.filter { it.source in allowSet }
-        fmTracks = fmTracks.filter { it.source in allowSet }
+        val allowSet = ids.toSet()
+        charts = charts.filter { it.pluginId in allowSet }
+        recommendedPlaylists = recommendedPlaylists.filter { it.pluginId in allowSet }
+        dailyTracks = dailyTracks.filter { it.pluginId in allowSet }
+        fmTracks = fmTracks.filter { it.pluginId in allowSet }
         reloadCharts(true)
     }
 
     LaunchedEffect(store.loginFingerprint) {
-        if (charts.isNotEmpty()) {
+        if (installedMusicPlugins.isNotEmpty()) {
             reloadCharts(true)
         }
     }
 
     val visibleCharts = remember(charts, enabledSourcesKey) {
-        val allow = enabledChartSources.toSet()
-        charts.filter { it.source in allow }
+        val allow = installedMusicPlugins.mapTo(HashSet()) { it.id }
+        charts.filter { it.pluginId in allow }
     }
     val visibleRecPlaylists = remember(recommendedPlaylists, enabledSourcesKey) {
-        val allow = enabledChartSources.toSet()
-        recommendedPlaylists.filter { it.source == null || it.source in allow }
+        val allow = installedMusicPlugins.mapTo(HashSet()) { it.id }
+        recommendedPlaylists.filter { it.pluginId in allow }
     }
     val allChartTracks = remember(visibleCharts) { visibleCharts.flatMap { it.tracks }.distinctBy { it.id } }
     val heroTracks = remember(dailyTracks, allChartTracks, store.recents, enabledSourcesKey) {
-        val allow = enabledChartSources.toSet()
-        (dailyTracks.filter { it.source in allow } + allChartTracks + store.recents)
+        (dailyTracks + allChartTracks + store.recents)
             .distinctBy { it.id }
             .filter { it.coverURL.isNotBlank() }
             .take(5)
     }
     val searchPlaceholder = remember(enabledSourcesKey, store.nasConfigs.size) {
-        val names = enabledChartSources.map { it.label }.toMutableList()
-        if (store.nasConfigs.isNotEmpty()) names += "NAS"
+        val names = installedMusicPlugins.map { it.name }.toMutableList()
+        if (store.nasConfigs.isNotEmpty()) names += "个人 NAS"
         when {
-            names.isEmpty() -> "请先在设置中启用音乐源"
+            names.isEmpty() -> "请先安装音乐插件或导入 MusicFree"
             names.size == 1 -> "搜歌（${names[0]}）"
             else -> "聚合搜歌（${names.joinToString(" / ")}）"
         }
@@ -371,13 +375,18 @@ fun MusicHomePage(
                     onOpenPlaylist = { go(MusicRoutes.playlist(it.id)) },
                     onPlayTrack = { t, list -> player.play(t, list) },
                     onPlayDaily = { go("music/daily") },
+                    hasPlugins = installedMusicPlugins.isNotEmpty(),
+                    nasTracks = store.nasTracks,
+                    recents = store.recents,
+                    onOpenPlugins = { go("plugins") },
+                    onOpenSettings = { go("music/settings") },
                     onPlayFM = {
                         scope.launch {
                             if (fmTracks.isNotEmpty()) {
                                 val list = fmTracks
                                 player.play(list.first(), list)
                                 showToast("$fmSourceLabel 已开启（共 ${list.size} 首）")
-                                val fresh = MusicProviderHub.fetchPersonalFM(enabledChartSources, store.cookieMap())
+                                val fresh = MusicProviderHub.fetchPersonalFM(listOf(MusicSourceKind.PLUGIN), emptyMap())
                                 if (fresh.tracks.isNotEmpty()) {
                                     fmTracks = fresh.tracks
                                     fmIsPersonalized = fresh.isPersonalized
@@ -385,7 +394,7 @@ fun MusicHomePage(
                                 }
                             } else {
                                 loadingFM = true
-                                val res = MusicProviderHub.fetchPersonalFM(enabledChartSources, store.cookieMap())
+                                val res = MusicProviderHub.fetchPersonalFM(listOf(MusicSourceKind.PLUGIN), emptyMap())
                                 loadingFM = false
                                 val pool = res.tracks.ifEmpty { allChartTracks.shuffled() }
                                 if (pool.isNotEmpty()) {
@@ -404,14 +413,14 @@ fun MusicHomePage(
                 MusicSubTab.CHARTS -> ChartsTab(
                     pad = metrics.pagePadding,
                     bottomPad = extraBottom,
-                    enabledPlatforms = enabledChartSources,
-                    selectedPlatform = chartPlatform,
-                    onSelectPlatform = { chartPlatform = it },
+                    enabledPlugins = installedMusicPlugins.map { it.id to it.name },
+                    selectedPluginId = chartPluginId,
+                    onSelectPluginId = { chartPluginId = it },
                     charts = visibleCharts,
                     loading = loadingCharts,
                     onRefresh = { scope.launch { reloadCharts(true) } },
                     onOpenChart = { go(MusicRoutes.chart(it.id)) },
-                    onOpenSettings = { go("music/settings") },
+                    onOpenPlugins = { go("plugins") },
                     onCloneChart = { c ->
                         val (added, skipped) = store.cloneChartAsPlaylist(c.name, c.tracks)
                         showToast("已克隆到曲库：导入 $added 首" + if (skipped > 0) "，跳过 $skipped 首重复" else "")
@@ -567,6 +576,11 @@ private fun DiscoverTab(
     onOpenPlaylist: (MusicPlaylist) -> Unit,
     onPlayTrack: (MusicTrack, List<MusicTrack>) -> Unit,
     onPlayDaily: () -> Unit,
+    hasPlugins: Boolean,
+    nasTracks: List<MusicTrack>,
+    recents: List<MusicTrack>,
+    onOpenPlugins: () -> Unit,
+    onOpenSettings: () -> Unit,
     onPlayFM: () -> Unit,
     onRefresh: () -> Unit,
 ) {
@@ -628,6 +642,71 @@ private fun DiscoverTab(
             }
             itemsIndexed(searchResults, key = { _, t -> t.id }) { idx, track ->
                 TrackRowItem(rank = idx + 1, track = track, onClick = { onPlayTrack(track, searchResults) })
+            }
+        } else if (!hasPlugins) {
+            item("empty_music_plugins") {
+                val activeLX = IdjApp.instance.lxMusicStore.sources.filter { it.enabled }
+                YMDashedCard(Modifier.fillMaxWidth()) {
+                    Column(
+                        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            if (activeLX.isEmpty()) "暂未安装音乐插件" else "已导入洛雪音源，还需曲库插件",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = fg,
+                        )
+                        Text(
+                            if (activeLX.isEmpty()) {
+                                "App 保持纯净，不内置第三方在线音乐平台。可导入外部音乐插件（.idjplugin）、社区 MusicFree 插件（.js / 订阅），或在音乐设置中连接个人 NAS 与洛雪音源。"
+                            } else {
+                                "已启用「${activeLX.joinToString("、") { it.name }}」。洛雪 .js 仅负责音频直链解析，不含搜索与榜单；导入任意 .idjplugin 或 MusicFree 插件即可搜歌看榜并自动联动。"
+                            },
+                            fontSize = 12.5.sp,
+                            color = sec,
+                            textAlign = TextAlign.Center,
+                            lineHeight = 18.sp,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Box(
+                                Modifier
+                                    .clip(CircleShape)
+                                    .background(if (YMColors.dark) Color.White else Color.Black)
+                                    .clickable { onOpenPlugins() }
+                                    .padding(horizontal = 18.dp, vertical = 9.dp),
+                            ) {
+                                Text("前往安装插件", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = if (YMColors.dark) Color.Black else Color.White)
+                            }
+                            Box(
+                                Modifier
+                                    .clip(CircleShape)
+                                    .background(YMColors.fill)
+                                    .clickable { onOpenSettings() }
+                                    .padding(horizontal = 16.dp, vertical = 9.dp),
+                            ) {
+                                Text("连接个人 NAS", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = fg)
+                            }
+                        }
+                    }
+                }
+            }
+            if (nasTracks.isNotEmpty()) {
+                item("nas_preview_hdr") {
+                    Text("个人 NAS 曲库（${nasTracks.size}）", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = fg)
+                }
+                itemsIndexed(nasTracks.take(6), key = { _, t -> "nas-disc-${t.id}" }) { idx, t ->
+                    TrackRowItem(rank = idx + 1, track = t, onClick = { onPlayTrack(t, nasTracks) })
+                }
+            }
+            if (recents.isNotEmpty()) {
+                item("recents_preview_hdr") {
+                    Text("最近播放", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = fg)
+                }
+                itemsIndexed(recents.take(6), key = { _, t -> "rec-disc-${t.id}" }) { idx, t ->
+                    TrackRowItem(rank = idx + 1, track = t, onClick = { onPlayTrack(t, recents) })
+                }
             }
         } else {
             // Swipeable Ambient Vinyl Sleeve Hero Carousel (synced 1:1 with iOS & Home PosterHero)
@@ -889,6 +968,7 @@ private fun DiscoverTab(
                                 waves = 4,
                                 strokeWidth = 2.dp,
                                 durationMs = if (isPlayingFm) 1400 else 2800,
+                                active = !IdjApp.instance.musicPlayer.showFullPlayer,
                                 modifier = Modifier.fillMaxWidth().height(12.dp),
                             )
                             Text(fmPreview, fontSize = 11.5.sp, color = sec, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1031,33 +1111,33 @@ private fun DiscoverTab(
 private fun ChartsTab(
     pad: androidx.compose.ui.unit.Dp,
     bottomPad: androidx.compose.ui.unit.Dp,
-    enabledPlatforms: List<MusicSourceKind>,
-    selectedPlatform: MusicSourceKind?,
-    onSelectPlatform: (MusicSourceKind?) -> Unit,
+    enabledPlugins: List<Pair<String, String>>,
+    selectedPluginId: String?,
+    onSelectPluginId: (String?) -> Unit,
     charts: List<MusicChart>,
     loading: Boolean,
     onRefresh: () -> Unit,
     onOpenChart: (MusicChart) -> Unit,
-    onOpenSettings: () -> Unit,
+    onOpenPlugins: () -> Unit,
     onCloneChart: (MusicChart) -> Unit,
 ) {
-    val platforms = remember(enabledPlatforms) {
-        buildList<MusicSourceKind?> {
-            if (enabledPlatforms.size > 1) add(null)
-            addAll(enabledPlatforms)
+    val platforms = remember(enabledPlugins) {
+        buildList<Pair<String?, String>> {
+            if (enabledPlugins.size > 1) add(null to "全源聚合")
+            enabledPlugins.forEach { add(it.first to it.second) }
         }
     }
-    val effectivePlatform = remember(selectedPlatform, enabledPlatforms) {
+    val pluginIds = remember(enabledPlugins) { enabledPlugins.map { it.first }.toSet() }
+    val effectiveId = remember(selectedPluginId, enabledPlugins) {
         when {
-            enabledPlatforms.isEmpty() -> null
-            selectedPlatform != null && selectedPlatform in enabledPlatforms -> selectedPlatform
-            enabledPlatforms.size == 1 -> enabledPlatforms.first()
+            enabledPlugins.isEmpty() -> null
+            selectedPluginId != null && selectedPluginId in pluginIds -> selectedPluginId
+            enabledPlugins.size == 1 -> enabledPlugins.first().first
             else -> null
         }
     }
-    val filtered = remember(charts, effectivePlatform, enabledPlatforms) {
-        val allow = enabledPlatforms.toSet()
-        charts.filter { it.source in allow && (effectivePlatform == null || it.source == effectivePlatform) }
+    val filtered = remember(charts, effectiveId, pluginIds) {
+        charts.filter { it.pluginId in pluginIds && (effectiveId == null || it.pluginId == effectiveId) }
     }
 
     LazyColumn(
@@ -1072,17 +1152,17 @@ private fun ChartsTab(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    platforms.forEach { p ->
-                        val on = p == effectivePlatform
+                    platforms.forEach { (pid, label) ->
+                        val on = pid == effectiveId
                         Box(
                             Modifier
                                 .clip(CircleShape)
                                 .background(if (on) (if (YMColors.dark) Color.White else Color.Black) else YMColors.fill)
-                                .clickable { onSelectPlatform(p) }
+                                .clickable { onSelectPluginId(pid) }
                                 .padding(horizontal = 14.dp, vertical = 7.dp),
                         ) {
                             Text(
-                                text = p?.label ?: "全部平台",
+                                text = label,
                                 fontSize = 12.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = if (on) (if (YMColors.dark) Color.Black else Color.White) else YMColors.secondary,
@@ -1097,23 +1177,38 @@ private fun ChartsTab(
             }
         }
 
-        if (enabledPlatforms.isEmpty()) {
+        if (enabledPlugins.isEmpty()) {
             item("no_sources") {
+                val activeLX = IdjApp.instance.lxMusicStore.sources.filter { it.enabled }
                 Column(
-                    Modifier.fillMaxWidth().padding(vertical = 48.dp),
+                    Modifier.fillMaxWidth().padding(vertical = 48.dp, horizontal = 20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("已关闭全部在线音乐源", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = YMColors.fg)
-                    Text("在「音乐与音源设置」中开启任意音源即可查看对应榜单", fontSize = 12.5.sp, color = YMColors.secondary)
+                    Text(
+                        if (activeLX.isEmpty()) "暂未安装音乐插件" else "洛雪音源不含榜单，请搭配音乐插件",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = YMColors.fg,
+                    )
+                    Text(
+                        if (activeLX.isEmpty()) {
+                            "App 不内置第三方音乐榜单，请在「插件管理」导入外部音乐插件后查看"
+                        } else {
+                            "已启用「${activeLX.joinToString("、") { it.name }}」，但它仅负责音频直链解析。请在「插件管理」导入任意音乐目录插件以查看排行榜并联动播放。"
+                        },
+                        fontSize = 12.5.sp,
+                        color = YMColors.secondary,
+                        textAlign = TextAlign.Center,
+                    )
                     Box(
                         Modifier
                             .clip(CircleShape)
                             .background(if (YMColors.dark) Color.White else Color.Black)
-                            .clickable { onOpenSettings() }
+                            .clickable { onOpenPlugins() }
                             .padding(horizontal = 18.dp, vertical = 9.dp),
                     ) {
-                        Text("前往音源设置", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = if (YMColors.dark) Color.Black else Color.White)
+                        Text("前往安装插件", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = if (YMColors.dark) Color.Black else Color.White)
                     }
                 }
             }
@@ -1132,7 +1227,7 @@ private fun ChartsTab(
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(chart.name, fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = YMColors.fg)
-                                    YMQualityPill(chart.source.label)
+                                    YMQualityPill(chart.displaySourceLabel)
                                 }
                                 Text(chart.subtitle, fontSize = 12.sp, color = YMColors.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1489,7 +1584,7 @@ private fun LibraryTab(
                 if (store.cloudPlaylists.isEmpty()) {
                     item("cloud_empty") {
                         Text(
-                            if (store.hasAnyLoggedInSource) "点击右上角「立即同步」拉取已登录账号的云端歌单" else "登录后自动同步网易云 / QQ 音乐 / 酷狗 / 汽水云端歌单",
+                            if (store.hasAnyLoggedInSource) "点击右上角「立即同步」拉取已登录音乐插件的云端歌单" else "在已安装的音乐插件中登录账号后自动同步云端歌单",
                             fontSize = 12.5.sp,
                             color = YMColors.secondary,
                             modifier = Modifier.padding(vertical = 6.dp),
@@ -1909,7 +2004,7 @@ fun MusicNowPlayingOverlay() {
                             contentAlignment = Alignment.Center,
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(18.dp)) {
-                                YMDoodleCoverHalo(coverURL = track.coverURL, isPlaying = player.isPlaying, size = 248.dp)
+                                YMDoodleCoverHalo(coverURL = track.coverURL, isPlaying = player.isPlaying && !showLyricsOnly, size = 248.dp)
                                 val activeLine = player.lyrics.getOrNull(player.activeLyricIndex)
                                 if (activeLine != null) {
                                     Text(
@@ -2078,7 +2173,7 @@ fun MusicNowPlayingOverlay() {
                             Text("正在直连检索其他可用音源…", color = Color.White.copy(alpha = 0.75f), fontSize = 13.sp)
                         }
                     } else if (alts.isEmpty()) {
-                        Text("暂未匹配到其他可播线路，可在「音源」页配置网易云 Cookie 或添加 NAS。", color = Color.White.copy(alpha = 0.75f), fontSize = 13.sp)
+                        Text("暂未匹配到其他可播线路，可在「插件管理」安装更多音乐插件、导入洛雪音源或添加个人 NAS。", color = Color.White.copy(alpha = 0.75f), fontSize = 13.sp)
                     } else {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             alts.forEach { alt ->
@@ -2285,20 +2380,7 @@ private fun NowPlayingMetaAndTransport(
             Text(msg, fontSize = 11.5.sp, color = YMColors.Lime, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
 
-        val dur = player.duration.coerceAtLeast(1.0)
-        Slider(
-            value = (player.currentTime / dur).toFloat().coerceIn(0f, 1f),
-            onValueChange = { frac -> player.seekTo(frac * dur) },
-            colors = SliderDefaults.colors(
-                thumbColor = Color.White,
-                activeTrackColor = YMColors.Lime,
-                inactiveTrackColor = Color.White.copy(alpha = 0.22f),
-            ),
-        )
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(fmtSec(player.currentTime), fontSize = 11.sp, color = Color.White.copy(alpha = 0.6f))
-            Text(fmtSec(dur), fontSize = 11.sp, color = Color.White.copy(alpha = 0.6f))
-        }
+        NowPlayingScrubber(player = player)
 
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { player.playMode = player.playMode.next }) {
@@ -2478,4 +2560,39 @@ private fun LiveLyricsPanel(
 private fun fmtSec(sec: Double): String {
     val s = sec.toInt().coerceAtLeast(0)
     return String.format(Locale.US, "%d:%02d", s / 60, s % 60)
+}
+
+/**
+ * Isolated scrubber scope: reads `player.currentTime` / `player.duration` inside its own Composable
+ * so 4 Hz progress updates never recompose `NowPlayingMetaAndTransport` or `MusicNowPlayingOverlay`.
+ */
+@Composable
+private fun NowPlayingScrubber(player: MusicPlayerController) {
+    val dur = player.duration.coerceAtLeast(1.0)
+    var dragging by remember { mutableStateOf(false) }
+    var dragFrac by remember { mutableFloatStateOf(0f) }
+    val shownFrac = if (dragging) dragFrac else (player.currentTime / dur).toFloat().coerceIn(0f, 1f)
+    val shownSec = if (dragging) dragFrac.toDouble() * dur else player.currentTime
+    Column(Modifier.fillMaxWidth()) {
+        Slider(
+            value = shownFrac,
+            onValueChange = { frac ->
+                dragging = true
+                dragFrac = frac.coerceIn(0f, 1f)
+            },
+            onValueChangeFinished = {
+                player.seekTo(dragFrac.toDouble() * dur)
+                dragging = false
+            },
+            colors = SliderDefaults.colors(
+                thumbColor = Color.White,
+                activeTrackColor = YMColors.Lime,
+                inactiveTrackColor = Color.White.copy(alpha = 0.22f),
+            ),
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(fmtSec(shownSec), fontSize = 11.sp, color = Color.White.copy(alpha = 0.6f))
+            Text(fmtSec(dur), fontSize = 11.sp, color = Color.White.copy(alpha = 0.6f))
+        }
+    }
 }

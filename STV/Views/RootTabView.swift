@@ -16,16 +16,19 @@ struct RootTabView: View {
     @State private var mountedTabs: Set<Int>
     @State private var paths = [NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath()]
 
+    static let tvboxTabId = 1
     static let musicTabId = 3
     static let profileTabId = 4
     static let searchTabId = 5
 
-    static func visibleItems(showMusic: Bool) -> [TabItem] {
+    static func visibleItems(showTVBox: Bool = false, showMusic: Bool) -> [TabItem] {
         var list: [TabItem] = [
             TabItem(id: 0, title: "首页", symbol: "house.fill"),
-            TabItem(id: 1, title: "TVBox", symbol: "tv.fill"),
-            TabItem(id: 2, title: "找剧", symbol: "square.grid.2x2.fill"),
         ]
+        if showTVBox {
+            list.append(TabItem(id: tvboxTabId, title: "TVBox", symbol: "tv.fill"))
+        }
+        list.append(TabItem(id: 2, title: "找剧", symbol: "square.grid.2x2.fill"))
         if showMusic {
             list.append(TabItem(id: musicTabId, title: "音乐", symbol: "music.note"))
         }
@@ -49,7 +52,7 @@ struct RootTabView: View {
     var body: some View {
         GeometryReader { geo in
             let metrics = LayoutMetrics(width: geo.size.width, height: geo.size.height)
-            let navItems = Self.visibleItems(showMusic: gate.showMusicTab)
+            let navItems = Self.visibleItems(showTVBox: gate.showTVBoxTab, showMusic: gate.showMusicTab)
             let showNav = paths[tab].isEmpty
             let showRail = showNav && metrics.useRail
             let showBottomBar = showNav && !metrics.useRail
@@ -60,7 +63,9 @@ struct RootTabView: View {
                 ZStack {
                     let railInset: CGFloat = metrics.useRail ? metrics.railWidth : 0
                     tabSlot(0, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { HomeView() }
-                    tabSlot(1, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { TVBoxHubView() }
+                    if gate.showTVBoxTab {
+                        tabSlot(Self.tvboxTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { TVBoxHubView() }
+                    }
                     tabSlot(2, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { CategoryView() }
                     if gate.showMusicTab {
                         tabSlot(Self.musicTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { MusicHomeView(isRootTab: true) }
@@ -103,6 +108,9 @@ struct RootTabView: View {
                 }
                 .compatOnChange(of: gate.showMusicTab) { on in
                     if !on && tab == Self.musicTabId { tab = 0 }
+                }
+                .compatOnChange(of: gate.showTVBoxTab) { on in
+                    if !on && tab == Self.tvboxTabId { tab = 0 }
                 }
                 .compatOnChange(of: colorScheme) { _ in
                     StatusBarGate.shared.refreshAppearance()

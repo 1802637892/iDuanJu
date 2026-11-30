@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import CoreImage.CIFilterBuiltins
 
 /// 我的 → 插件：已安装插件、添加（网址 / 文件 / 粘贴）、订阅、内置推荐、苹果 CMS 采集站、检查更新。
 struct PluginsView: View {
@@ -26,14 +27,14 @@ struct PluginsView: View {
             VStack(alignment: .leading, spacing: 22) {
                 DSSection("已安装（\(plugins.count)）", footer: hiddenAdult > 0 ? "另有 \(hiddenAdult) 个成人插件已隐藏：在「片源管理」解锁后显示。" : nil, separatorInset: 58) {
                     if plugins.isEmpty {
-                        Text("还没有插件。可以从下面的网址 / 文件 / 订阅添加，或安装内置推荐。").dsFont(14, relativeTo: .subheadline)
+                        Text("还没有安装任何插件。可以从下面的网址、文件或订阅导入 .idjplugin 插件包。").dsFont(14, relativeTo: .subheadline)
                             .foregroundStyle(STVTheme.secondary).dsRow(vertical: 14)
                     }
                     ForEach(plugins) { p in pluginRow(p) }
                 }
                 DSSection("添加插件", separatorInset: 58) {
                     action("从网址添加", "link", id: "plugins.add.url") { urlText = ""; showURL = true }
-                    action("从文件导入", "doc.badge.plus", subtitle: "插件 / M3U / TVBox JSON", id: "plugins.add.file") { await pickPluginFile() }
+                    action("从文件导入", "doc.badge.plus", subtitle: gate.showTVBoxTab ? "插件 / M3U / TVBox JSON" : "插件 / M3U", id: "plugins.add.file") { await pickPluginFile() }
                     action("粘贴插件内容", "doc.on.clipboard", id: "plugins.add.paste") { showPaste = true }
                     action(busy == "update" ? "正在检查更新…" : "检查更新", "arrow.triangle.2.circlepath", id: "plugins.update") { await checkUpdates() }
                 }
@@ -54,9 +55,11 @@ struct PluginsView: View {
                         }
                     }
                 }
-                DSSection("采集站（苹果 CMS）", footer: "采集站使用内置的苹果 CMS v10 适配器（?ac=list / ?ac=detail），不运行任何脚本；只播放线路里的 m3u8 / mp4 直链，接口需支持 https。", separatorInset: 58) {
-                    ForEach(cms.visibleSites) { s in cmsRow(s) }
-                    action("添加采集站", "server.rack", id: "plugins.cms.add") { showCMS = true }
+                if gate.enableCMS {
+                    DSSection("采集站（苹果 CMS）", footer: "采集站使用内置的苹果 CMS v10 适配器（?ac=list / ?ac=detail），不运行任何脚本；只播放线路里的 m3u8 / mp4 直链，接口需支持 https。", separatorInset: 58) {
+                        ForEach(cms.visibleSites) { s in cmsRow(s) }
+                        action("添加采集站", "server.rack", id: "plugins.cms.add") { showCMS = true }
+                    }
                 }
                 if !recommended.isEmpty {
                     let missingRec = recommended.filter { store.plugin($0.manifest.id) == nil }
@@ -81,7 +84,7 @@ struct PluginsView: View {
                 } else if !bundled.isEmpty {
                     note("App 内置了 \(bundled.count) 个漫画插件（成人内容），在「片源管理」打开「成人漫画源」后才会显示在这里。")
                 }
-                note("插件在独立沙箱里运行：没有 eval、不能访问未声明的域名和本机 / 局域网地址，每个插件的 cookie 与存储互相隔离，接触不到 Telegram、红果账号和钥匙串。所有插件结果都会过滤未成年人相关内容。")
+                note("插件在独立沙箱里运行：没有 eval、不能访问未声明的域名和本机 / 局域网地址，每个插件的 cookie 与存储互相隔离，接触不到其他插件和系统钥匙串。所有插件结果都会过滤未成年人相关内容。")
             }
             .padding(.top, 4).padding(.bottom, 32)
         }
@@ -339,21 +342,23 @@ struct PluginsView: View {
                 }
                 .padding(.leading, 44)
             }
-            ForEach(s.cms.filter { !($0.adult ?? false) || gate.unlocked }) { c in
-                HStack(spacing: 8) {
-                    Image(systemName: "server.rack").font(.caption).foregroundStyle(STVTheme.secondary)
-                    Text(c.name).dsFont(14, relativeTo: .subheadline).foregroundStyle(STVTheme.text)
-                    Spacer(minLength: 0)
-                    if cms.sites.contains(where: { $0.api == (try? CMSStore.normalize(c.api)) }) { Text("已添加").dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary) }
-                    else {
-                        Button {
-                            Task { do { try await cms.add(name: c.name, api: c.api, adult: c.adult ?? false, origin: "订阅：" + s.url); message = "已添加采集站 \(c.name)" }
-                                   catch { message = error.localizedDescription } }
-                        } label: { MiniButtonLabel(title: "添加") }
-                            .buttonStyle(PressScale())
+            if gate.enableCMS {
+                ForEach(s.cms.filter { !($0.adult ?? false) || gate.unlocked }) { c in
+                    HStack(spacing: 8) {
+                        Image(systemName: "server.rack").font(.caption).foregroundStyle(STVTheme.secondary)
+                        Text(c.name).dsFont(14, relativeTo: .subheadline).foregroundStyle(STVTheme.text)
+                        Spacer(minLength: 0)
+                        if cms.sites.contains(where: { $0.api == (try? CMSStore.normalize(c.api)) }) { Text("已添加").dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary) }
+                        else {
+                            Button {
+                                Task { do { try await cms.add(name: c.name, api: c.api, adult: c.adult ?? false, origin: "订阅：" + s.url); message = "已添加采集站 \(c.name)" }
+                                       catch { message = error.localizedDescription } }
+                            } label: { MiniButtonLabel(title: "添加") }
+                                .buttonStyle(PressScale())
+                        }
                     }
+                    .padding(.leading, 44)
                 }
-                .padding(.leading, 44)
             }
         }
         .dsRow(vertical: 12)
@@ -445,10 +450,14 @@ struct PluginConsentSheet: View {
                     if Set(m.mediaDomains) != Set(m.httpDomains) {
                         DSSection("图片 / 视频地址") { ForEach(m.mediaDomains, id: \.self) { line($0, "photo", STVTheme.text).dsRow() } }
                     }
-                    DSSection("额外能力", footer: "插件始终不能：eval / 动态代码、访问本机或局域网地址、读取其他插件或 Telegram / 红果 / 钥匙串数据。") {
+                    DSSection("额外能力", footer: "插件始终不能：eval / 动态代码、访问本机或局域网地址、读取其他插件或系统钥匙串数据。") {
                         capability("Cloudflare 验证（本插件独立的隐藏网页，cookie 不与其他插件共享）", m.allowsCF)
                         capability("插件私有存储（≤1MB）", m.allowsStorage)
-                        capability("请你登录该站点", m.allowsLogin)
+                        capability("支持账号登录与云同步（独立 Cookie 容器）", m.allowsLogin)
+                        if !m.cookieShareRules.isEmpty {
+                            let desc = m.cookieShareRules.map { "\($0.from) → \($0.to.joined(separator: ", "))" }.joined(separator: "；")
+                            capability("跨授权域名共享指定登录 Cookie（仅宿主转发，脚本不可读）：\(desc)", true)
+                        }
                     }
                     DSSection("脚本") {
                         VStack(alignment: .leading, spacing: 6) {
@@ -610,10 +619,11 @@ private struct AddCMSSheet: View {
     }
 }
 
-/// One installed plugin: switch, settings, domains, data, logs, uninstall.
+/// One installed plugin: switch, account, settings, domains, data, logs, uninstall.
 struct PluginDetailView: View {
     let id: String
     @ObservedObject private var store = PluginStore.shared
+    @ObservedObject private var accounts = PluginAccountManager.shared
     @Environment(\.dismiss) private var dismiss
     @State private var newDomain = ""
     @State private var askDomain = false
@@ -621,6 +631,7 @@ struct PluginDetailView: View {
     @State private var message: String?
     @State private var secretDrafts: [String: String] = [:]
     @State private var verify: URL?
+    @State private var showLogin = false
 
     var body: some View {
         Group {
@@ -643,6 +654,48 @@ struct PluginDetailView: View {
                     DSRow("来源", value: p.origin)
                     DSRow("签名", value: p.publicKey == nil ? "未签名" : "已固定作者公钥")
                 }
+                if p.manifest.allowsLogin {
+                    DSSection("账号与云同步", footer: "登录会话仅保存在本插件独立容器内，不与其他插件共享。", separatorInset: 58) {
+                        if let prof = accounts.profile(for: id) {
+                            HStack(spacing: 12) {
+                                if !prof.avatarUrl.isEmpty {
+                                    CoverView(url: prof.avatarUrl, corner: 20, maxPixelSize: CoverPixels.thumb).frame(width: 40, height: 40)
+                                } else {
+                                    Circle().fill(STVTheme.accentSoft).frame(width: 40, height: 40)
+                                        .overlay(Text(String(prof.nickname.prefix(1))).font(.subheadline.weight(.bold)).foregroundStyle(STVTheme.accent))
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(prof.nickname).dsFont(16, .semibold).foregroundStyle(STVTheme.text).lineLimit(1)
+                                    Text(accounts.lastSyncNote[id] ?? (prof.subtitle.isEmpty ? "已登录，支持云端同步" : prof.subtitle))
+                                        .dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary).lineLimit(2)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .dsRow()
+                            DSRow(accounts.syncing.contains(id) ? "正在同步…" : "立即同步历史与收藏", icon: "arrow.triangle.2.circlepath") {
+                                Task {
+                                    await accounts.syncAccount(id, force: true)
+                                    message = accounts.lastSyncNote[id] ?? "同步完成"
+                                }
+                            }
+                            DSRow("退出账号", icon: "rectangle.portrait.and.arrow.right", role: .destructive) {
+                                Task {
+                                    await accounts.logout(id)
+                                    message = "已退出 \(p.manifest.name) 账号"
+                                }
+                            }
+                        } else {
+                            DSRow("登录 \(p.manifest.name) 账号", icon: accounts.supportsQrLogin(id) ? "qrcode.viewfinder" : "person.crop.circle",
+                                  subtitle: accounts.supportsQrLogin(id) ? "支持扫码登录与云端进度/收藏同步" : "在独立浏览器中登录", chevron: true) {
+                                showLogin = true
+                            }
+                            if accounts.supportsQrLogin(id), let u = accounts.loginURL(for: id) {
+                                DSRow("使用网页登录（备用）", icon: "safari", chevron: true) { verify = u }
+                            }
+                        }
+                    }
+                    .task { if accounts.isLoggedIn(id) { _ = await accounts.refreshProfile(id, pullAfter: false) } }
+                }
                 if let settings = p.manifest.settings, !settings.isEmpty {
                     DSSection("设置") { ForEach(settings) { s in settingRow(p, s) } }
                 }
@@ -656,8 +709,9 @@ struct PluginDetailView: View {
                     DSRow("添加域名…", icon: "plus") { newDomain = ""; askDomain = true }
                 }
                 DSSection("数据", separatorInset: 58) {
-                    if p.manifest.allowsCF, let host = p.manifest.httpDomains.first(where: { !$0.hasPrefix("*") }), let u = URL(string: "https://\(host)/") {
-                        DSRow("打开验证页（Cloudflare / 登录）", icon: "shield", chevron: true) { verify = u }
+                    if (p.manifest.allowsCF || p.manifest.allowsLogin),
+                       let u = accounts.loginURL(for: id) ?? p.manifest.httpDomains.first(where: { !$0.hasPrefix("*") }).flatMap({ URL(string: "https://\($0)/") }) {
+                        DSRow("打开验证 / 网页登录页", icon: "shield", chevron: true) { verify = u }
                     }
                     DSRow("清除 cookie 与存储", icon: "eraser") { store.clearData(id); message = "已清除" }
                     NavigationLink { PluginLogView(id: id) } label: { DSRowLabel(title: "运行日志", icon: "text.alignleft", chevron: true).dsRow() }
@@ -673,8 +727,23 @@ struct PluginDetailView: View {
             DSTextField("mirror.example.com", text: $newDomain, icon: "globe").textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
         }
         .dsConfirm("卸载插件？", isPresented: $confirmUninstall, message: "卸载后会删除脚本、设置、cookie 和存储。", confirm: "卸载") { store.uninstall(id); dismiss() }
+        .sheet(isPresented: $showLogin) {
+            PluginLoginSheet(pluginID: id) {
+                if let prof = accounts.profile(for: id) { message = "已登录：\(prof.nickname)" }
+            }
+        }
         .sheet(item: Binding(get: { verify.map(VerifyTarget.init) }, set: { verify = $0?.url })) { t in
-            PluginVerifySheet(pluginID: id, url: t.url) { verify = nil; Task { await store.importWebCookies(id) } }
+            PluginVerifySheet(pluginID: id, url: t.url) {
+                verify = nil
+                Task {
+                    await store.importWebCookies(id)
+                    if p.manifest.allowsLogin {
+                        if let prof = await accounts.refreshProfile(id, pullAfter: true) {
+                            message = "已登录：\(prof.nickname)"
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -723,5 +792,192 @@ struct PluginLogView: View {
         .onReceive(NotificationCenter.default.publisher(for: PluginLog.changed)) { _ in lines = PluginLog.lines(id) }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("plugin.logview")
+    }
+}
+
+/// Universal login sheet for ANY idj1 plugin declaring `permissions.login: true`.
+/// Uses QR flow when plugin exports `authQrStart`/`authQrPoll`, or isolated WebView `loginUrl` otherwise.
+struct PluginLoginSheet: View {
+    let pluginID: String
+    var onLoggedIn: () -> Void = {}
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var accounts = PluginAccountManager.shared
+    @State private var qrSession: PluginQrSession?
+    @State private var qrImage: UIImage?
+    @State private var statusText = "正在获取登录二维码…"
+    @State private var expired = false
+    @State private var loading = false
+    @State private var errorText: String?
+    @State private var useWebView = false
+    @State private var toast: String?
+    @State private var generation = 0
+
+    private var pluginName: String { PluginStore.snapshot(pluginID)?.manifest.name ?? "插件" }
+    private var supportsQr: Bool { accounts.supportsQrLogin(pluginID) }
+    private var webURL: URL? { accounts.loginURL(for: pluginID) }
+
+    var body: some View {
+        Group {
+            if useWebView || !supportsQr, let url = webURL {
+                PluginVerifySheet(pluginID: pluginID, url: url) {
+                    Task {
+                        await PluginStore.shared.importWebCookies(pluginID)
+                        _ = await accounts.refreshProfile(pluginID, pullAfter: true)
+                        onLoggedIn()
+                        dismiss()
+                    }
+                }
+            } else {
+                qrBody
+            }
+        }
+        .dsToast($toast, icon: "checkmark.circle.fill")
+    }
+
+    private var qrBody: some View {
+        DSSheet("\(pluginName) 登录", subtitle: "使用对应官方 App 扫码确认", onClose: { dismiss() }) {
+            ScrollView {
+                VStack(spacing: 18) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .fill(Color.white)
+                            .frame(width: 236, height: 236)
+                            .shadow(color: .black.opacity(0.08), radius: 12, y: 4)
+                        if let img = qrImage {
+                            Image(uiImage: img)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 208, height: 208)
+                                .opacity(expired ? 0.25 : 1)
+                        } else if loading {
+                            DSSpinner(size: 28)
+                        } else {
+                            Image(systemName: "qrcode")
+                                .font(.system(size: 48))
+                                .foregroundStyle(STVTheme.tertiary)
+                        }
+                        if expired {
+                            Button { Task { await startQr() } } label: {
+                                PillButtonLabel(title: "刷新二维码", small: true)
+                            }
+                            .buttonStyle(PressScale())
+                        }
+                    }
+                    .padding(.top, 12)
+
+                    Text(errorText ?? statusText)
+                        .dsFont(14, .medium, relativeTo: .subheadline)
+                        .foregroundStyle(errorText != nil ? DSTone.danger : STVTheme.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+
+                    HStack(spacing: 12) {
+                        if let img = qrImage, !expired {
+                            Button {
+                                UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
+                                toast = "二维码已保存到相册"
+                            } label: { PillButtonPlain(title: "保存相册") }
+                            .buttonStyle(PressScale())
+                        }
+                        Button { Task { await startQr() } } label: {
+                            PillButtonPlain(title: "刷新")
+                        }
+                        .buttonStyle(PressScale())
+                        .disabled(loading)
+                    }
+
+                    if webURL != nil {
+                        Button { useWebView = true } label: {
+                            Text("改用网页登录")
+                                .dsFont(13, .medium, relativeTo: .footnote)
+                                .foregroundStyle(STVTheme.accent)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Text("登录 Cookie 仅保存在本插件的独立沙箱中，用于云端观看历史与收藏同步。")
+                        .dsFont(12, relativeTo: .caption)
+                        .foregroundStyle(STVTheme.tertiary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.bottom, 24)
+            }
+        }
+        .dsSheetChrome([.medium, .large])
+        .task(id: generation) {
+            guard supportsQr, !useWebView else { return }
+            await runQrFlow()
+        }
+    }
+
+    private func startQr() async {
+        generation += 1
+    }
+
+    private func runQrFlow() async {
+        loading = true
+        expired = false
+        errorText = nil
+        statusText = "正在获取登录二维码…"
+        qrImage = nil
+        qrSession = nil
+        do {
+            let s = try await accounts.startQrLogin(pluginID)
+            guard !Task.isCancelled else { return }
+            qrSession = s
+            qrImage = Self.makeQRImage(base64: s.qrImageBase64, url: s.qrUrl)
+            statusText = "请扫码并在手机上确认登录"
+            loading = false
+            let deadline = Date().addingTimeInterval(TimeInterval(s.expiresIn))
+            while !Task.isCancelled && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { return }
+                let st = await accounts.pollQrLogin(s)
+                switch st {
+                case .waiting:
+                    statusText = "请扫码并在手机上确认登录"
+                case .scanned:
+                    statusText = "已扫码，请在手机上点击确认…"
+                case .confirmed:
+                    statusText = "登录成功，正在同步账号信息…"
+                    _ = await accounts.refreshProfile(pluginID, pullAfter: true)
+                    onLoggedIn()
+                    dismiss()
+                    return
+                case .expired:
+                    expired = true
+                    statusText = "二维码已过期，请点击刷新"
+                    return
+                case .failed(let msg):
+                    statusText = msg
+                }
+            }
+            if !Task.isCancelled {
+                expired = true
+                statusText = "二维码已过期，请点击刷新"
+            }
+        } catch {
+            loading = false
+            errorText = error.localizedDescription
+        }
+    }
+
+    private static func makeQRImage(base64: String?, url: String?) -> UIImage? {
+        if let b64 = base64, let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters), let img = UIImage(data: data) {
+            return img
+        }
+        guard let url, !url.isEmpty else { return nil }
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(url.utf8)
+        filter.correctionLevel = "M"
+        guard let out = filter.outputImage else { return nil }
+        let scaled = out.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        let ctx = CIContext()
+        guard let cg = ctx.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cg)
     }
 }

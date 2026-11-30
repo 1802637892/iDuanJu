@@ -23,6 +23,8 @@ class IdjApp : Application(), coil.ImageLoaderFactory {
         private set
     lateinit var plugins: app.iduanju.plugin.PluginStore
         private set
+    lateinit var pluginAccounts: app.iduanju.plugin.PluginAccountManager
+        private set
     lateinit var tg: app.iduanju.tg.TGStore
         private set
     lateinit var manga: app.iduanju.manga.MangaStore
@@ -36,6 +38,8 @@ class IdjApp : Application(), coil.ImageLoaderFactory {
     lateinit var musicStore: app.iduanju.music.MusicStore
         private set
     lateinit var lxMusicStore: app.iduanju.music.LXMusicSourceStore
+        private set
+    lateinit var musicFreeStore: app.iduanju.music.MusicFreePluginStore
         private set
     lateinit var musicPlayer: app.iduanju.music.MusicPlayerController
         private set
@@ -67,6 +71,7 @@ class IdjApp : Application(), coil.ImageLoaderFactory {
         cms = app.iduanju.data.CMSStore(this)
         tvbox = app.iduanju.tvbox.TVBoxStore(this)
         plugins = app.iduanju.plugin.PluginStore(this)
+        pluginAccounts = app.iduanju.plugin.PluginAccountManager(this)
         tg = app.iduanju.tg.TGStore(this)
         manga = app.iduanju.manga.MangaStore(this)
         huangguo = app.iduanju.core.huangguo.HuangguoClient(filesDir, app.iduanju.huangguo.PrefsMap(this), app.iduanju.huangguo.WebViewCookieJar)
@@ -76,6 +81,7 @@ class IdjApp : Application(), coil.ImageLoaderFactory {
         app.iduanju.music.AppAudioArbiter.init(this)
         musicStore = app.iduanju.music.MusicStore(this)
         lxMusicStore = app.iduanju.music.LXMusicSourceStore(this)
+        musicFreeStore = app.iduanju.music.MusicFreePluginStore(this)
         musicPlayer = app.iduanju.music.MusicPlayerController(this, musicStore)
         app.iduanju.core.novel.LegadoWebView.backstage = app.iduanju.novel.AndroidBackstageWebView(this)
         app.iduanju.core.novel.LegadoCookies.bridge = object : app.iduanju.core.novel.LegadoCookies.PlatformBridge {

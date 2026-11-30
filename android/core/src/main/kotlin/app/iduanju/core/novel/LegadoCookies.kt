@@ -196,6 +196,29 @@ object LegadoCookies {
         bridge?.removeCookiesForDomain(url)
     }
 
+    @Synchronized fun snapshotAll(): List<Stored> {
+        val now = System.currentTimeMillis()
+        return cookies.values.filter { it.expiresMs == null || it.expiresMs >= now }
+    }
+
+    @Synchronized fun mergeStored(incoming: List<Stored>) {
+        if (incoming.isEmpty()) return
+        val now = System.currentTimeMillis()
+        var changed = false
+        for (c in incoming) {
+            if (c.name.isBlank() || c.domain.isBlank()) continue
+            if (c.expiresMs != null && c.expiresMs < now) continue
+            val normalized = c.copy(domain = c.domain.lowercase(Locale.ROOT), path = c.path.ifBlank { "/" })
+            cookies[keyOf(normalized)] = normalized
+            changed = true
+            val host = normalized.domain.trimStart('.')
+            val scheme = if (normalized.secure) "https" else "http"
+            val sec = if (normalized.secure) "; Secure" else ""
+            bridge?.setCookie("$scheme://$host/", "${normalized.name}=${normalized.value}; Domain=${normalized.domain}; Path=${normalized.path}$sec")
+        }
+        if (changed) persistLocked()
+    }
+
     @Synchronized fun clearForTest() {
         cookies.clear()
         file = null

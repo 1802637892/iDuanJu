@@ -58,98 +58,66 @@ actor MusicProviderHub {
 
     private var dailyRecCache: (key: String, fetchedAt: Date, result: DailyRecResult)?
 
-    /// Fetches personalized daily recommendations when logged into NetEase (`/eapi/v3/discovery/recommend/songs`),
-    /// otherwise builds a daily-seeded multi-source interleaved mix (distinct from NetEase Hot Chart).
+    /// Fetches daily recommendations from installed `type: "music"` plugins (or blends installed plugin charts).
     func fetchDailyRecommendations(
         cookies: [MusicSourceKind: String],
         enabledSources: [MusicSourceKind],
         forceRefresh: Bool = false
     ) async -> DailyRecResult {
+        let plugins = PluginStore.musicPlugins()
+        let mfPlugins = MusicFreePluginStore.enabledPluginsSync()
+        guard !plugins.isEmpty || !mfPlugins.isEmpty else {
+            return DailyRecResult(tracks: [], isPersonalized: false, subtitle: "暂未安装音乐插件")
+        }
         let cal = Calendar.current
         let now = Date()
         let dayKey = "\(cal.component(.year, from: now))-\(cal.component(.month, from: now))-\(cal.component(.day, from: now))"
-        let allowed = Set(enabledSources)
-        let allowNE = allowed.isEmpty || allowed.contains(.netease)
-        let allowKG = allowed.isEmpty || allowed.contains(.kugou)
-        let enabledKey = enabledSources.map(\.rawValue).joined(separator: ",")
-        let neCookie = allowNE ? (cookies[.netease]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") : ""
-        let kgCookie = allowKG ? (cookies[.kugou]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") : ""
-        let cacheKey = "\(dayKey)|\(enabledKey)|\(Self.md5Hex(neCookie).prefix(10))|\(Self.md5Hex(kgCookie).prefix(10))"
-
+        let pluginKey = plugins.map { "\($0.id):\($0.manifest.version)" }.joined(separator: ",")
+            + "|" + mfPlugins.map { "\($0.id):\($0.version)" }.joined(separator: ",")
+        let cacheKey = "plg|\(dayKey)|\(pluginKey)"
         if !forceRefresh, let hit = dailyRecCache, hit.key == cacheKey, now.timeIntervalSince(hit.fetchedAt) < 30 * 60 {
             return hit.result
         }
 
-        // 1) Real personalized NetEase account daily recommendations (only when NetEase source is enabled)
-        if allowNE, !neCookie.isEmpty,
-           let res = await postNetEaseEAPI(
-               apiPath: "/api/v3/discovery/recommend/songs",
-               payload: [:],
-               extraCookie: neCookie
-           ),
-           (res.json["code"] as? Int) == 200,
-           let dataObj = res.json["data"] as? [String: Any],
-           let dailySongs = dataObj["dailySongs"] as? [[String: Any]],
-           !dailySongs.isEmpty {
-            let tracks: [MusicTrack] = dailySongs.compactMap { t in
-                guard let idNum = t["id"] as? Int else { return nil }
-                let title = (t["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !title.isEmpty else { return nil }
-                let artists = (t["ar"] as? [[String: Any]] ?? [])
-                let artistStr = artists.compactMap { $0["name"] as? String }.joined(separator: " / ")
-                let firstArtistId = (artists.first?["id"] as? Int).map(String.init)
-                let al = t["al"] as? [String: Any]
-                let albumName = al?["name"] as? String ?? ""
-                let albumId = (al?["id"] as? Int).map(String.init)
-                let cover = Self.httpsURL(al?["picUrl"] as? String ?? "")
-                let dt = Double(t["dt"] as? Int ?? 210_000) / 1000.0
-                return MusicTrack(
-                    id: "netease:\(idNum)",
-                    source: .netease,
-                    sourceId: "\(idNum)",
-                    title: title,
-                    artist: artistStr.isEmpty ? "未知歌手" : artistStr,
-                    album: albumName,
-                    coverURL: cover,
-                    durationSec: max(dt, 30),
-                    qualityLabel: "HQ 320k",
-                    entitlement: .full,
-                    artistId: firstArtistId,
-                    albumId: albumId
-                )
-            }
-            if !tracks.isEmpty {
-                let result = DailyRecResult(
-                    tracks: tracks,
-                    isPersonalized: true,
-                    subtitle: "网易云账号私人日推 · 共 \(tracks.count) 首"
-                )
-                dailyRecCache = (cacheKey, now, result)
-                return result
+        // 1) Try plugins implementing `daily`
+        var personalTracks: [MusicTrack] = []
+        var publicTracks: [MusicTrack] = []
+        var personalName: String?
+        for rec in plugins where PluginRuntime.supportsCapability(rec.id, "daily") {
+            let res = await JSMusicProvider(pluginID: rec.id).daily(limit: 30)
+            if !res.tracks.isEmpty {
+                if res.personalized && personalTracks.isEmpty {
+                    personalTracks = res.tracks
+                    personalName = rec.manifest.name
+                } else {
+                    publicTracks.append(contentsOf: res.tracks)
+                }
             }
         }
-
-        // 2) Real personalized Kugou account daily recommendations when Kugou is enabled & logged in
-        if allowKG, !kgCookie.isEmpty {
-            let kgTracks = await fetchKugouDailyRecommendations(cookie: kgCookie)
-            if !kgTracks.isEmpty {
-                let result = DailyRecResult(
-                    tracks: kgTracks,
-                    isPersonalized: true,
-                    subtitle: "酷狗账号私人日推 · 共 \(kgTracks.count) 首"
-                )
-                dailyRecCache = (cacheKey, now, result)
-                return result
-            }
+        if !personalTracks.isEmpty {
+            let result = DailyRecResult(
+                tracks: personalTracks,
+                isPersonalized: true,
+                subtitle: "\(personalName ?? "插件")私人日推 · 共 \(personalTracks.count) 首"
+            )
+            dailyRecCache = (cacheKey, now, result)
+            return result
+        }
+        if !publicTracks.isEmpty {
+            let dedup = PluginOut.unique(publicTracks) { "\($0.title.lowercased())|\($0.primaryArtistName.lowercased())" }
+            let result = DailyRecResult(
+                tracks: Array(dedup.prefix(30)),
+                isPersonalized: false,
+                subtitle: "今日精选推荐 · 共 \(min(dedup.count, 30)) 首"
+            )
+            dailyRecCache = (cacheKey, now, result)
+            return result
         }
 
-        // 3) Logged-out / fallback: diverse daily-seeded round-robin mix strictly from enabled non-Hot charts
+        // 2) Fallback: daily-seeded round-robin mix from installed music plugin charts
         let allCharts = await fetchCharts(for: nil, enabledSources: enabledSources, forceRefresh: false)
-        let poolCharts = allCharts.filter { allowed.isEmpty || allowed.contains($0.source) }
-        let nonHot = poolCharts.filter { $0.id != "ne-3778678" && !$0.name.contains("热歌") }
-        let buckets = (nonHot.isEmpty ? poolCharts : nonHot).map(\.tracks).filter { !$0.isEmpty }
+        let buckets = allCharts.map(\.tracks).filter { !$0.isEmpty }
         let daySeed = cal.ordinality(of: .day, in: .year, for: now) ?? 1
-
         var picked: [MusicTrack] = []
         var seenKey = Set<String>()
         if !buckets.isEmpty {
@@ -159,8 +127,7 @@ actor MusicProviderHub {
                     let list = buckets[(bIdx + daySeed) % buckets.count]
                     let pos = (depth + (daySeed * 3 + bIdx * 5)) % list.count
                     let t = list[pos]
-                    let dedupKey = "\(t.title.lowercased())|\(t.primaryArtistName.lowercased())"
-                    if seenKey.insert(dedupKey).inserted {
+                    if seenKey.insert("\(t.title.lowercased())|\(t.primaryArtistName.lowercased())").inserted {
                         picked.append(t)
                     }
                 }
@@ -169,7 +136,7 @@ actor MusicProviderHub {
         let result = DailyRecResult(
             tracks: picked,
             isPersonalized: false,
-            subtitle: "多源今日混排精选 · 共 \(picked.count) 首（登录网易云或酷狗解锁私人日推）"
+            subtitle: "今日混排精选 · 共 \(picked.count) 首"
         )
         dailyRecCache = (cacheKey, now, result)
         return result
@@ -282,109 +249,60 @@ actor MusicProviderHub {
         )
     }
 
-    /// Real Personal FM: NetEase `/api/v1/radio/get` when logged in, else Kugou daily mix or multi-source discovery radio.
+    /// Personal FM routed strictly through installed `type: "music"` plugins.
     func fetchPersonalFM(
         cookies: [MusicSourceKind: String],
         enabledSources: [MusicSourceKind]
     ) async -> PersonalFMResult {
-        let allowed = Set(enabledSources)
-        let allowNE = allowed.isEmpty || allowed.contains(.netease)
-        let allowKG = allowed.isEmpty || allowed.contains(.kugou)
-
-        let neCookie = allowNE ? (cookies[.netease]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") : ""
-        if !neCookie.isEmpty, let url = URL(string: "https://music.163.com/api/v1/radio/get") {
-            var collected: [MusicTrack] = []
-            var seen = Set<String>()
-            for _ in 0..<3 {
-                var req = URLRequest(url: url)
-                req.setValue(ua, forHTTPHeaderField: "User-Agent")
-                req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
-                req.setValue(neCookie, forHTTPHeaderField: "Cookie")
-                guard let (data, resp) = try? await session.data(for: req),
-                      (resp as? HTTPURLResponse)?.statusCode == 200,
-                      let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                      let list = root["data"] as? [[String: Any]] else { break }
-                for item in list {
-                    if let track = Self.parseNetEaseSongObject(item, loggedIn: true),
-                       seen.insert(track.id).inserted {
-                        collected.append(track)
-                    }
-                }
-            }
-            if !collected.isEmpty {
-                return PersonalFMResult(tracks: collected, isPersonalized: true, sourceLabel: "网易云私人 FM")
+        let plugins = PluginStore.musicPlugins()
+        for rec in plugins where PluginRuntime.supportsCapability(rec.id, "fm") {
+            let res = await JSMusicProvider(pluginID: rec.id).fm(limit: 15)
+            if !res.tracks.isEmpty {
+                return PersonalFMResult(tracks: res.tracks, isPersonalized: res.personalized, sourceLabel: res.sourceLabel)
             }
         }
-
-        let kgCookie = allowKG ? (cookies[.kugou]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") : ""
-        if !kgCookie.isEmpty {
-            let kg = await fetchKugouDailyRecommendations(cookie: kgCookie)
-            if !kg.isEmpty {
-                return PersonalFMResult(tracks: kg.shuffled(), isPersonalized: true, sourceLabel: "酷狗私人漫游 FM")
-            }
-        }
-
         let daily = await fetchDailyRecommendations(cookies: cookies, enabledSources: enabledSources, forceRefresh: false)
-        return PersonalFMResult(tracks: daily.tracks.shuffled(), isPersonalized: daily.isPersonalized, sourceLabel: "多源探索 FM")
+        return PersonalFMResult(tracks: daily.tracks.shuffled(), isPersonalized: daily.isPersonalized, sourceLabel: "插件探索 FM")
     }
 
-    /// Curated & personalized recommended playlists across NetEase (personalized + public), QQ Music, and Qishui.
+    /// Curated & personalized recommended playlists routed strictly through installed `type: "music"` plugins.
     func fetchRecommendedPlaylists(
         cookies: [MusicSourceKind: String],
         enabledSources: [MusicSourceKind],
         forceRefresh: Bool = false
     ) async -> RecommendPlaylistsResult {
-        let neCookie = cookies[.netease]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let cacheKey = "\(Self.md5Hex(neCookie).prefix(10))|\(enabledSources.map(\.rawValue).joined(separator: ","))"
+        let plugins = PluginStore.musicPlugins(capability: "playlists")
+        let mfPlugins = MusicFreePluginStore.enabledPluginsSync(capability: "recommendSheets")
+        guard !plugins.isEmpty || !mfPlugins.isEmpty else { return RecommendPlaylistsResult(playlists: [], isPersonalized: false) }
+        let cacheKey = "plg|" + plugins.map { "\($0.id):\($0.manifest.version)" }.joined(separator: ",")
+            + "|mf:" + mfPlugins.map { "\($0.id):\($0.version)" }.joined(separator: ",")
         let now = Date()
         if !forceRefresh, let hit = recommendPlaylistsCache, hit.key == cacheKey, now.timeIntervalSince(hit.fetchedAt) < 20 * 60 {
             return hit.result
         }
 
-        let allowSet = Set(enabledSources)
-        let allowNE = allowSet.isEmpty || allowSet.contains(.netease)
-        let allowQQ = allowSet.isEmpty || allowSet.contains(.qq)
-        let allowQS = allowSet.isEmpty || allowSet.contains(.qishui)
-
-        async let nePersonalTask: [MusicPlaylist] = (allowNE && !neCookie.isEmpty) ? fetchNetEasePersonalizedPlaylists(cookie: neCookie) : []
-        async let nePublicTask: [MusicPlaylist] = allowNE ? fetchNetEasePublicRecommendPlaylists() : []
-        async let qqTask: [MusicPlaylist] = allowQQ ? fetchQQRecommendPlaylists() : []
-        async let qsTask: [MusicChart] = allowQS ? fetchQishuiCharts() : []
-
-        let (nePersonal, nePublic, qqList, qsCharts) = await (nePersonalTask, nePublicTask, qqTask, qsTask)
-
+        let buckets: [(playlists: [MusicPlaylist], personalized: Bool)] = await withTaskGroup(of: (playlists: [MusicPlaylist], personalized: Bool).self) { group in
+            for rec in plugins {
+                group.addTask { await JSMusicProvider(pluginID: rec.id).playlists(limit: 12) }
+            }
+            for mf in mfPlugins {
+                group.addTask { (await MusicFreeRuntime.fetchRecommendedPlaylists(cfg: mf, limit: 10), false) }
+            }
+            var out: [(playlists: [MusicPlaylist], personalized: Bool)] = []
+            for await r in group { if !r.playlists.isEmpty { out.append(r) } }
+            return out
+        }
         var merged: [MusicPlaylist] = []
         var seen = Set<String>()
-        func appendUnique(_ list: [MusicPlaylist]) {
-            for pl in list where seen.insert(pl.id).inserted {
-                merged.append(pl)
+        let maxLen = buckets.map(\.playlists.count).max() ?? 0
+        for i in 0..<maxLen {
+            for b in buckets where i < b.playlists.count {
+                let pl = b.playlists[i]
+                if seen.insert(pl.id).inserted { merged.append(pl) }
             }
         }
-        appendUnique(nePersonal)
-        let qsPlaylists: [MusicPlaylist] = qsCharts.map { c in
-            let rid = c.id.replacingOccurrences(of: "qishui:", with: "")
-            return MusicPlaylist(
-                id: "rec:qishui:\(rid)",
-                name: c.name,
-                subtitle: "汽水精选 · \(c.tracks.count) 首",
-                tracks: c.tracks,
-                coverURL: c.coverURLs.first,
-                source: .qishui,
-                remoteId: rid,
-                trackCountHint: c.tracks.count,
-                playCountText: "汽水精选"
-            )
-        }
-        let maxLen = max(nePublic.count, max(qqList.count, qsPlaylists.count))
-        for i in 0..<maxLen {
-            if i < nePublic.count { appendUnique([nePublic[i]]) }
-            if i < qqList.count { appendUnique([qqList[i]]) }
-            if i < qsPlaylists.count { appendUnique([qsPlaylists[i]]) }
-        }
-        let result = RecommendPlaylistsResult(playlists: Array(merged.prefix(18)), isPersonalized: !nePersonal.isEmpty)
-        if !result.playlists.isEmpty {
-            recommendPlaylistsCache = (cacheKey, now, result)
-        }
+        let result = RecommendPlaylistsResult(playlists: Array(merged.prefix(20)), isPersonalized: buckets.contains { $0.personalized })
+        if !result.playlists.isEmpty { recommendPlaylistsCache = (cacheKey, now, result) }
         return result
     }
 
@@ -686,22 +604,21 @@ actor MusicProviderHub {
         }
     }
 
-    /// Fetches full tracklist for any remote/cloud/recommended playlist across NetEase, QQ Music, Kugou, and Qishui.
-    func fetchRemotePlaylistTracks(source: MusicSourceKind, remoteId: String, cookie: String?) async -> [MusicTrack] {
+    /// Fetches full tracklist for any remote/cloud/recommended playlist via installed `type: "music"` plugins.
+    func fetchRemotePlaylistTracks(source: MusicSourceKind, remoteId: String, cookie: String?, pluginId: String? = nil) async -> [MusicTrack] {
         let rid = remoteId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rid.isEmpty else { return [] }
-        switch source {
-        case .netease:
-            return await fetchNetEasePlaylistTracks(id: rid, cookie: cookie)
-        case .qq:
-            return await fetchQQPlaylistTracks(dissid: rid, cookie: cookie)
-        case .kugou:
-            return await fetchKugouPlaylistTracks(globalCollectionId: rid, cookie: cookie)
-        case .qishui:
-            return (await fetchQishuiPlaylistChart(id: rid, title: "汽水歌单", fallbackCover: ""))?.tracks ?? []
-        default:
-            return []
+        if let pid = pluginId, !pid.isEmpty {
+            if pid.hasPrefix("mf:"), let mf = MusicFreePluginStore.pluginSync(forPluginID: pid) {
+                return await MusicFreeRuntime.fetchPlaylistTracks(cfg: mf, sheetPayload: rid)
+            }
+            return await JSMusicProvider(pluginID: pid).playlistDetail(id: rid)
         }
+        for rec in PluginStore.musicPlugins(capability: "playlistDetail") {
+            let tracks = await JSMusicProvider(pluginID: rec.id).playlistDetail(id: rid)
+            if !tracks.isEmpty { return tracks }
+        }
+        return []
     }
 
     private func fetchNetEasePlaylistTracks(id: String, cookie: String?) async -> [MusicTrack] {
@@ -852,67 +769,46 @@ actor MusicProviderHub {
         }
     }
 
-    // MARK: - Charts (榜单)
+    // MARK: - Charts (榜单 — strictly from installed `type: "music"` plugins)
 
     func fetchCharts(
         for source: MusicSourceKind?,
         enabledSources: [MusicSourceKind]? = nil,
-        forceRefresh: Bool = false
+        forceRefresh: Bool = false,
+        pluginID: String? = nil
     ) async -> [MusicChart] {
-        let allOnline: [MusicSourceKind] = [.netease, .qq, .kugou, .qishui]
-        let allowedOnline: [MusicSourceKind] = {
-            guard let enabledSources else { return allOnline }
-            return enabledSources.filter { allOnline.contains($0) }
-        }()
-        if let source {
-            if enabledSources != nil && !allowedOnline.contains(source) { return [] }
-        } else if allowedOnline.isEmpty {
-            return []
-        }
+        let allPlugins = PluginStore.musicPlugins(capability: "charts")
+        let allMF = MusicFreePluginStore.enabledPluginsSync(capability: "topLists")
+        let targetPlugins = pluginID.map { pid in allPlugins.filter { $0.id == pid } } ?? allPlugins
+        let targetMF = pluginID.map { pid in allMF.filter { $0.pluginID == pid } } ?? allMF
+        guard !targetPlugins.isEmpty || !targetMF.isEmpty else { return [] }
 
-        let cacheKey: String = {
-            if let source { return source.rawValue }
-            return "all:\(allowedOnline.map(\.rawValue).joined(separator: ","))"
-        }()
+        let cacheKey = "plg:" + targetPlugins.map { "\($0.id):\($0.manifest.version)" }.joined(separator: ",")
+            + "|mf:" + targetMF.map { "\($0.id):\($0.version)" }.joined(separator: ",")
         if !forceRefresh, let hit = chartCache[cacheKey], Date().timeIntervalSince(hit.fetchedAt) < chartTTL {
             return hit.charts
         }
 
-        let result: [MusicChart]
-        switch source {
-        case .netease:
-            result = await fetchNetEaseCharts()
-        case .qq:
-            result = await fetchQQCharts()
-        case .kugou:
-            result = await fetchKugouCharts()
-        case .qishui:
-            result = await fetchQishuiCharts()
-        case .none:
-            let allowSet = Set(allowedOnline)
-            async let ne: [MusicChart] = allowSet.contains(.netease) ? fetchNetEaseCharts() : []
-            async let qq: [MusicChart] = allowSet.contains(.qq) ? fetchQQCharts() : []
-            async let kg: [MusicChart] = allowSet.contains(.kugou) ? fetchKugouCharts() : []
-            async let qs: [MusicChart] = allowSet.contains(.qishui) ? fetchQishuiCharts() : []
-            let (a, b, c, d) = await (ne, qq, kg, qs)
-            let byKind: [MusicSourceKind: [MusicChart]] = [.netease: a, .qq: b, .kugou: c, .qishui: d]
-            let orderedBuckets = allowedOnline.compactMap { byKind[$0] }.filter { !$0.isEmpty }
-            var merged: [MusicChart] = []
-            let maxDepth = orderedBuckets.map(\.count).max() ?? 0
-            for i in 0..<maxDepth {
-                for bucket in orderedBuckets where i < bucket.count {
-                    merged.append(bucket[i])
-                }
+        let totalCount = targetPlugins.count + targetMF.count
+        let buckets: [[MusicChart]] = await withTaskGroup(of: (Int, [MusicChart]).self) { group in
+            for (idx, rec) in targetPlugins.enumerated() {
+                group.addTask { (idx, await JSMusicProvider(pluginID: rec.id).charts(limit: 10)) }
             }
-            result = merged
-        default:
-            result = []
+            for (offset, mf) in targetMF.enumerated() {
+                let idx = targetPlugins.count + offset
+                group.addTask { (idx, await MusicFreeRuntime.fetchCharts(cfg: mf, maxBoards: 4)) }
+            }
+            var ordered = Array(repeating: [MusicChart](), count: totalCount)
+            for await (idx, list) in group { ordered[idx] = list }
+            return ordered.filter { !$0.isEmpty }
         }
-
-        if !result.isEmpty {
-            chartCache[cacheKey] = (Date(), result)
+        var merged: [MusicChart] = []
+        let maxDepth = buckets.map(\.count).max() ?? 0
+        for i in 0..<maxDepth {
+            for b in buckets where i < b.count { merged.append(b[i]) }
         }
-        return result
+        if !merged.isEmpty { chartCache[cacheKey] = (Date(), merged) }
+        return merged
     }
 
     private func fetchNetEaseCharts() async -> [MusicChart] {
@@ -1163,23 +1059,15 @@ actor MusicProviderHub {
     func search(query: String, enabledSources: [MusicSourceKind], nasConfigs: [MusicNASConfig]) async -> [MusicTrack] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return [] }
+        let musicPlugins = PluginStore.musicPlugins(capability: "search")
+        let mfPlugins = MusicFreePluginStore.enabledPluginsSync(capability: "search")
 
         return await withTaskGroup(of: [MusicTrack].self) { group in
-            if enabledSources.contains(.netease) {
-                group.addTask { await self.searchNetEase(query: q, limit: 15) }
+            for rec in musicPlugins {
+                group.addTask { await JSMusicProvider(pluginID: rec.id).search(q, limit: 18) }
             }
-            if enabledSources.contains(.kugou) {
-                group.addTask { await self.searchKugou(query: q, limit: 12) }
-            }
-            if enabledSources.contains(.qq) {
-                group.addTask { await self.searchQQSmartbox(query: q) }
-            }
-            if enabledSources.contains(.qishui) {
-                let qsCookie = await MainActor.run { MusicStore.shared.cookie(for: .qishui) }
-                group.addTask { await self.searchQishui(query: q, cookie: qsCookie) }
-            }
-            if enabledSources.contains(.itunes) {
-                group.addTask { await self.searchITunes(query: q, limit: 10) }
+            for mf in mfPlugins {
+                group.addTask { await MusicFreeRuntime.search(cfg: mf, query: q, page: 1, limit: 18) }
             }
             for nas in nasConfigs where nas.enabled {
                 group.addTask { await self.searchNAS(config: nas, query: q) }
@@ -1189,7 +1077,6 @@ actor MusicProviderHub {
             for await arr in group {
                 if !arr.isEmpty { buckets.append(arr) }
             }
-            // Interleave buckets so user immediately sees multi-source coverage without clutter.
             var merged: [MusicTrack] = []
             var seen = Set<String>()
             let maxLen = buckets.map(\.count).max() ?? 0
@@ -1388,8 +1275,12 @@ actor MusicProviderHub {
             let ext = cachedFile.pathExtension.lowercased()
             let isCachedLossless = (ext == "flac" || ext == "wav")
             let wantsLossless = (preferredQuality == .hires || preferredQuality == .lossless)
-            let isLoggedInOnline = (track.source == .netease || track.source == .qq || track.source == .kugou)
-                && !(cookies[track.source]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let isLoggedInOnline: Bool = await MainActor.run {
+                if let pid = track.pluginId, !pid.isEmpty {
+                    return PluginAccountManager.shared.isLoggedIn(pid)
+                }
+                return false
+            }
             let shouldUpgradeLossyCache = isLoggedInOnline && wantsLossless && !isCachedLossless
             if !shouldUpgradeLossyCache {
                 let fileBytes = (try? FileManager.default.attributesOfItem(atPath: cachedFile.path)[.size] as? Int64) ?? 0
@@ -1408,14 +1299,14 @@ actor MusicProviderHub {
                     url: cachedFile,
                     headers: [:],
                     qualityLabel: qLabel,
-                    entitlement: track.source == .itunes ? .preview : .full,
+                    entitlement: .full,
                     actualSource: track.source,
                     isCached: true
                 )
             }
         }
 
-        // 1) Direct stream URL already attached (e.g., NAS or iTunes preview)
+        // 1) Direct stream URL already attached (e.g., NAS)
         if let direct = track.streamURL, let u = URL(string: direct) {
             return ResolvedAudio(
                 url: u,
@@ -1427,20 +1318,27 @@ actor MusicProviderHub {
             )
         }
 
-        // 2) LX Music custom JS sources (if user enabled "优先使用洛雪音源" or as automatic full-track upgrade when native fails/previews)
+        // 2) LX Music custom JS sources (priority mode)
         let (lxSources, preferLX) = await MainActor.run { LXMusicSourceStore.shared.snapshotForResolver() }
         if preferLX, !lxSources.isEmpty,
            let lxResolved = await LXMusicRuntime.resolveAudio(for: track, preferredQuality: preferredQuality, sources: lxSources) {
             return lxResolved
         }
 
-        // 2.5) Try primary native source resolver
-        let primary = await resolveSingleSource(track: track, cookies: cookies, preferredQuality: preferredQuality)
-        if let primary, primary.entitlement == .full {
-            return primary
+        // 2.5) Primary music plugin resolver (idj1 or MusicFree)
+        var primary: ResolvedAudio? = nil
+        if let pid = track.pluginId, !pid.isEmpty {
+            if pid.hasPrefix("mf:"), let mf = MusicFreePluginStore.pluginSync(forPluginID: pid) {
+                primary = await MusicFreeRuntime.resolveAudio(cfg: mf, track: track, preferredQuality: preferredQuality)
+            } else {
+                primary = await JSMusicProvider(pluginID: pid).play(track: track, quality: preferredQuality)
+            }
+            if let primary, primary.entitlement == .full {
+                return primary
+            }
         }
 
-        // Upgrade preview-only or unavailable native results via enabled LX Music custom sources
+        // Upgrade preview-only or unavailable results via enabled LX Music custom sources
         if !preferLX, !lxSources.isEmpty,
            let lxResolved = await LXMusicRuntime.resolveAudio(for: track, preferredQuality: preferredQuality, sources: lxSources) {
             return lxResolved
@@ -1448,8 +1346,8 @@ actor MusicProviderHub {
 
         guard autoFallback else { return primary }
 
-        // 3) Cross-source automatic fallback (NAS lossless first -> NetEase full -> primary preview -> iTunes preview)
-        let q = "\(track.title) \(track.artist.components(separatedBy: "/").first ?? track.artist)"
+        // 3) Cross-source automatic fallback (personal NAS first -> other installed music plugins -> primary preview)
+        let q = "\(track.title) \(track.primaryArtistName)"
         for nas in nasConfigs where nas.enabled {
             let hits = await searchNAS(config: nas, query: track.title)
             if let best = Self.bestMatch(in: hits, target: track),
@@ -1465,34 +1363,17 @@ actor MusicProviderHub {
             }
         }
 
-        if track.source != .netease && enabledSources.contains(.netease) {
-            let neHits = await searchNetEase(query: q, limit: 5)
-            if let best = Self.bestMatch(in: neHits, target: track),
-               let resolved = await resolveSingleSource(track: best, cookies: cookies, preferredQuality: preferredQuality),
+        for rec in PluginStore.musicPlugins(capability: "search") where rec.id != track.pluginId {
+            let prov = JSMusicProvider(pluginID: rec.id)
+            let hits = await prov.search(q, limit: 6)
+            if let best = Self.bestMatch(in: hits, target: track),
+               let resolved = await prov.play(track: best, quality: preferredQuality),
                resolved.entitlement == .full || primary == nil {
                 return resolved
             }
         }
 
-        if let primary {
-            return primary
-        }
-
-        if enabledSources.contains(.itunes) {
-            let itHits = await searchITunes(query: q, limit: 5)
-            if let best = Self.bestMatch(in: itHits, target: track) ?? itHits.first,
-               let direct = best.streamURL, let u = URL(string: direct) {
-                return ResolvedAudio(
-                    url: u,
-                    headers: [:],
-                    qualityLabel: "AAC 256k · 30s试听",
-                    entitlement: .preview,
-                    actualSource: .itunes,
-                    isCached: false
-                )
-            }
-        }
-        return nil
+        return primary
     }
 
     func findAlternatives(
@@ -1501,9 +1382,8 @@ actor MusicProviderHub {
         enabledSources: [MusicSourceKind],
         nasConfigs: [MusicNASConfig]
     ) async -> [MusicAlternative] {
-        let q = "\(track.title) \(track.artist.components(separatedBy: "/").first ?? track.artist)"
+        let q = "\(track.title) \(track.primaryArtistName)"
         var out: [MusicAlternative] = []
-        let t0 = Date()
 
         // NAS matches
         for nas in nasConfigs where nas.enabled {
@@ -1514,36 +1394,25 @@ actor MusicProviderHub {
                 out.append(MusicAlternative(id: m.id, track: m, latencyMs: max(8, ms), qualityLabel: m.qualityLabel, entitlement: .full, resolvedURL: m.streamURL, headers: m.streamHeaders))
             }
         }
-        // NetEase match
-        if enabledSources.contains(.netease) {
+        // Installed music plugins
+        for rec in PluginStore.musicPlugins(capability: "search") {
             let s0 = Date()
-            let neTrack: MusicTrack?
-            if track.source == .netease { neTrack = track }
-            else { neTrack = Self.bestMatch(in: await searchNetEase(query: q, limit: 5), target: track) }
-            if let cand = neTrack {
-                let res = await resolveSingleSource(track: cand, cookies: cookies)
+            let prov = JSMusicProvider(pluginID: rec.id)
+            let cand: MusicTrack? = (track.pluginId == rec.id) ? track : Self.bestMatch(in: await prov.search(q, limit: 6), target: track)
+            if let cand {
+                let res = await prov.play(track: cand, quality: .lossless)
                 let ms = Int(Date().timeIntervalSince(s0) * 1000)
                 out.append(MusicAlternative(
                     id: cand.id,
                     track: cand,
                     latencyMs: max(15, ms),
-                    qualityLabel: res?.qualityLabel ?? "需 Cookie / VIP",
+                    qualityLabel: res?.qualityLabel ?? "需登录或暂无可用直链",
                     entitlement: res?.entitlement ?? .unavailable,
                     resolvedURL: res?.url.absoluteString,
                     headers: res?.headers
                 ))
             }
         }
-        // iTunes guaranteed preview fallback
-        if enabledSources.contains(.itunes) {
-            let s0 = Date()
-            let hits = await searchITunes(query: q, limit: 4)
-            if let m = Self.bestMatch(in: hits, target: track) ?? hits.first {
-                let ms = Int(Date().timeIntervalSince(s0) * 1000)
-                out.append(MusicAlternative(id: m.id, track: m, latencyMs: max(20, ms), qualityLabel: "AAC 256k 试听", entitlement: .preview, resolvedURL: m.streamURL, headers: [:]))
-            }
-        }
-        _ = t0
         return out
     }
 
@@ -1555,19 +1424,19 @@ actor MusicProviderHub {
         nasConfigs: [MusicNASConfig]
     ) async -> ResolvedAudio? {
         let q = "\(track.title) \(track.primaryArtistName)"
-        if track.source == .netease {
-            if let outer = URL(string: "https://music.163.com/song/media/outer/url?id=\(track.sourceId).mp3"),
-               let loc = await resolveRedirectLocation(for: outer),
-               !loc.absoluteString.contains("/404"),
-               let https = URL(string: Self.httpsURL(loc.absoluteString)),
-               https != excludingURL {
-                return ResolvedAudio(url: https, headers: [:], qualityLabel: "MP3 直连", entitlement: .full, actualSource: .netease, isCached: false)
+        for nas in nasConfigs where nas.enabled {
+            let hits = await searchNAS(config: nas, query: track.title)
+            if let best = Self.bestMatch(in: hits, target: track),
+               let direct = best.streamURL, let u = URL(string: direct), u != excludingURL {
+                return ResolvedAudio(url: u, headers: best.streamHeaders ?? [:], qualityLabel: best.qualityLabel, entitlement: .full, actualSource: nas.kind, isCached: false)
             }
         }
-        let itHits = await searchITunes(query: q, limit: 5)
-        if let best = Self.bestMatch(in: itHits, target: track) ?? itHits.first,
-           let direct = best.streamURL, let u = URL(string: direct), u != excludingURL {
-            return ResolvedAudio(url: u, headers: [:], qualityLabel: "AAC 256k 试听", entitlement: .preview, actualSource: .itunes, isCached: false)
+        for rec in PluginStore.musicPlugins(capability: "search") {
+            let prov = JSMusicProvider(pluginID: rec.id)
+            let cand: MusicTrack? = (track.pluginId == rec.id) ? track : Self.bestMatch(in: await prov.search(q, limit: 5), target: track)
+            if let cand, let res = await prov.play(track: cand, quality: .exhigh), res.url != excludingURL {
+                return res
+            }
         }
         return nil
     }
@@ -3927,30 +3796,17 @@ actor MusicProviderHub {
     // MARK: - Serverless Artist Detail & Album Detail
 
     func fetchArtistDetail(ref: MusicArtistRef) async -> MusicArtistDetail {
-        var resolvedId: String? = (ref.source == .netease) ? ref.artistId : nil
-        if resolvedId == nil || resolvedId?.isEmpty == true {
-            let hits = await searchNetEase(query: ref.name, limit: 6)
-            resolvedId = hits.first(where: { $0.primaryArtistName.localizedCaseInsensitiveContains(ref.name) })?.artistId ?? hits.first?.artistId
+        var candidates: [String] = []
+        if let pid = ref.pluginId, !pid.isEmpty { candidates.append(pid) }
+        for rec in PluginStore.musicPlugins(capability: "artist") where !candidates.contains(rec.id) {
+            candidates.append(rec.id)
         }
-        if let aid = resolvedId, !aid.isEmpty {
-            async let topRes = fetchNetEaseArtistTop(artistId: aid)
-            async let albRes = fetchNetEaseArtistAlbums(artistId: aid, artistName: ref.name)
-            let (artistMeta, hotSongs) = await topRes
-            let albums = await albRes
-            if !hotSongs.isEmpty || !albums.isEmpty || !artistMeta.bio.isEmpty {
-                return MusicArtistDetail(
-                    id: aid,
-                    name: artistMeta.name.isEmpty ? ref.name : artistMeta.name,
-                    source: .netease,
-                    coverURL: artistMeta.coverURL.isEmpty ? (ref.coverURL ?? "") : artistMeta.coverURL,
-                    bio: artistMeta.bio,
-                    hotSongs: hotSongs,
-                    albums: albums
-                )
+        for pid in candidates {
+            if let d = await JSMusicProvider(pluginID: pid).artist(id: ref.artistId, name: ref.name) {
+                return d
             }
         }
-        // Fallback: multi-source search by artist name
-        let hits = await searchNetEase(query: ref.name, limit: 20)
+        let hits = await search(query: ref.name, enabledSources: [.plugin], nasConfigs: [])
         return MusicArtistDetail(
             id: ref.id,
             name: ref.name,
@@ -4036,78 +3892,17 @@ actor MusicProviderHub {
     }
 
     func fetchAlbumDetail(ref: MusicAlbumRef) async -> MusicAlbumDetail {
-        var resolvedId: String? = (ref.source == .netease) ? ref.albumId : nil
-        if resolvedId == nil || resolvedId?.isEmpty == true {
-            let hits = await searchNetEase(query: "\(ref.name) \(ref.artist)", limit: 8)
-            resolvedId = hits.first(where: { $0.album.localizedCaseInsensitiveContains(ref.name) })?.albumId ?? hits.first?.albumId
+        var candidates: [String] = []
+        if let pid = ref.pluginId, !pid.isEmpty { candidates.append(pid) }
+        for rec in PluginStore.musicPlugins(capability: "album") where !candidates.contains(rec.id) {
+            candidates.append(rec.id)
         }
-        if let alId = resolvedId, !alId.isEmpty,
-           let url = URL(string: "https://music.163.com/api/v1/album/\(alId)") {
-            var req = URLRequest(url: url)
-            req.setValue(ua, forHTTPHeaderField: "User-Agent")
-            req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
-            if let (data, resp) = try? await session.data(for: req),
-               (resp as? HTTPURLResponse)?.statusCode == 200,
-               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                let alb = root["album"] as? [String: Any]
-                let name = alb?["name"] as? String ?? ref.name
-                let cover = Self.httpsURL(alb?["picUrl"] as? String ?? ref.coverURL ?? "")
-                let artistObj = alb?["artist"] as? [String: Any]
-                let artistName = artistObj?["name"] as? String ?? ref.artist
-                let artistId = artistObj?["id"].map { String(describing: $0) } ?? ref.artistId
-                let company = alb?["company"] as? String
-                let desc = (alb?["description"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let pubMs = alb?["publishTime"] as? Double ?? Double(alb?["publishTime"] as? Int64 ?? 0)
-                let df = DateFormatter()
-                df.dateFormat = "yyyy-MM-dd"
-                let releaseDate = pubMs > 0 ? df.string(from: Date(timeIntervalSince1970: pubMs / 1000.0)) : nil
-                let rawSongs = root["songs"] as? [[String: Any]] ?? []
-                let tracks: [MusicTrack] = rawSongs.compactMap { t in
-                    guard let tid = t["id"] else { return nil }
-                    let sid = String(describing: tid)
-                    let title = (t["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !title.isEmpty else { return nil }
-                    let arList = t["ar"] as? [[String: Any]] ?? []
-                    let artists = arList.compactMap { $0["name"] as? String }.joined(separator: " / ")
-                    let arId = arList.first?["id"].map { String(describing: $0) } ?? artistId
-                    let dt = (t["dt"] as? Double ?? Double(t["dt"] as? Int ?? 210_000)) / 1000.0
-                    let fee = t["fee"] as? Int ?? 0
-                    return MusicTrack(
-                        id: "netease:\(sid)",
-                        source: .netease,
-                        sourceId: sid,
-                        title: title,
-                        artist: artists.isEmpty ? artistName : artists,
-                        album: name,
-                        coverURL: cover,
-                        durationSec: max(30, dt),
-                        qualityLabel: (fee == 1 || fee == 4) ? "320k / 自动换源" : "HQ 320k",
-                        entitlement: (fee == 1 || fee == 4) ? .preview : .full,
-                        streamURL: nil,
-                        streamHeaders: nil,
-                        pluginId: nil,
-                        extraHash: nil,
-                        artistId: arId,
-                        albumId: alId
-                    )
-                }
-                if !tracks.isEmpty {
-                    return MusicAlbumDetail(
-                        id: alId,
-                        name: name,
-                        artist: artistName,
-                        artistId: artistId,
-                        source: .netease,
-                        coverURL: cover,
-                        releaseDate: releaseDate,
-                        company: company,
-                        description: desc,
-                        tracks: tracks
-                    )
-                }
+        for pid in candidates {
+            if let d = await JSMusicProvider(pluginID: pid).album(id: ref.albumId, name: ref.name, artist: ref.artist) {
+                return d
             }
         }
-        let fallbackTracks = await searchNetEase(query: "\(ref.name) \(ref.artist)", limit: 15)
+        let fallbackTracks = await search(query: "\(ref.name) \(ref.artist)", enabledSources: [.plugin], nasConfigs: [])
         return MusicAlbumDetail(
             id: ref.id,
             name: ref.name,
@@ -4122,44 +3917,42 @@ actor MusicProviderHub {
         )
     }
 
-    // MARK: - Synced Lyrics (Qishui KRC / NetEase / QQ / Kugou -> LRCLIB -> NetEase Search)
+    // MARK: - Synced Lyrics (Installed Music Plugin -> LX JS -> LRCLIB -> Cross-Plugin Match)
 
     func fetchLyrics(for track: MusicTrack, lrclibEnabled: Bool) async -> [MusicLyricLine] {
-        // 1) Qishui native KRC / LRC directly from h5/seo_track.
-        if track.source == .qishui,
-           let seo = await fetchQishuiSEOTrack(trackId: track.sourceId, cookie: nil),
-           let lrc = seo.lyric, !lrc.isEmpty {
-            let parsed = MusicLyricsParser.parse(lrc: lrc)
-            if !parsed.isEmpty { return parsed }
+        // 1) Track's own music plugin (idj1 or MusicFree)
+        if let pid = track.pluginId, !pid.isEmpty {
+            if pid.hasPrefix("mf:"), let mf = MusicFreePluginStore.pluginSync(forPluginID: pid) {
+                let own = await MusicFreeRuntime.resolveLyrics(cfg: mf, track: track)
+                if !own.isEmpty { return own }
+            } else {
+                let own = await JSMusicProvider(pluginID: pid).lyrics(for: track)
+                if !own.isEmpty { return own }
+            }
         }
 
-        // 2) NetEase native LRC + translation + romaji directly.
-        if track.source == .netease {
-            let ne = await fetchNetEaseLyrics(songId: track.sourceId)
-            if !ne.isEmpty { return ne }
+        // 1.5) Dedicated MusicFree lyric plugins (e.g. 歌词千寻 / 歌词网)
+        for mf in MusicFreePluginStore.enabledPluginsSync(capability: "lyric") where mf.pluginID != track.pluginId {
+            if mf.supports("search") {
+                let hits = await MusicFreeRuntime.search(cfg: mf, query: "\(track.title) \(track.primaryArtistName)", page: 1, limit: 5)
+                if let match = Self.bestMatch(in: hits, target: track) {
+                    let res = await MusicFreeRuntime.resolveLyrics(cfg: mf, track: match)
+                    if !res.isEmpty { return res }
+                }
+            } else {
+                let res = await MusicFreeRuntime.resolveLyrics(cfg: mf, track: track)
+                if !res.isEmpty { return res }
+            }
         }
 
-        // 3) QQ Music native LRC + translation directly (zero-auth HTTPS).
-        if track.source == .qq {
-            let qq = await fetchQQLyrics(songMid: track.sourceId)
-            if !qq.isEmpty { return qq }
-        }
-
-        // 4) Kugou native LRC directly via lyrics.kugou.com search + base64 download (zero-auth HTTPS).
-        if track.source == .kugou {
-            let hash = track.extraHash?.nilIfEmpty ?? track.sourceId
-            let kg = await fetchKugouLyrics(hash: hash, title: track.title, artist: track.primaryArtistName, durationSec: track.durationSec)
-            if !kg.isEmpty { return kg }
-        }
-
-        // 4.5) Enabled LX Music custom JS sources (when script declares `lyric` action)
+        // 2) Enabled LX Music custom JS sources (when script declares `lyric` action)
         let lxSources = await MainActor.run { LXMusicSourceStore.shared.enabledSources }
         if !lxSources.isEmpty {
             let lxLyrics = await LXMusicRuntime.resolveLyrics(for: track, sources: lxSources)
             if !lxLyrics.isEmpty { return lxLyrics }
         }
 
-        // 5) Public zero-auth LRCLIB fallback (ported from yimeng).
+        // 3) Public zero-auth LRCLIB (open-source community lyrics database, user-toggleable)
         if lrclibEnabled {
             let primaryArtist = track.artist.components(separatedBy: "/").first?.trimmingCharacters(in: .whitespaces) ?? track.artist
             var comps = URLComponents(string: "https://lrclib.net/api/get")
@@ -4186,12 +3979,13 @@ actor MusicProviderHub {
             }
         }
 
-        // 6) Cross-source synced lyrics fallback via NetEase match (parity with Android, covers NAS/iTunes/rare misses).
-        if track.source != .netease {
-            let hits = await searchNetEase(query: "\(track.title) \(track.primaryArtistName)", limit: 5)
+        // 4) Cross-plugin lyrics fallback (covers NAS tracks using any installed music plugin)
+        for rec in PluginStore.musicPlugins(capability: "lyrics") where rec.id != track.pluginId {
+            let prov = JSMusicProvider(pluginID: rec.id)
+            let hits = await prov.search("\(track.title) \(track.primaryArtistName)", limit: 5)
             if let match = Self.bestMatch(in: hits, target: track) {
-                let ne = await fetchNetEaseLyrics(songId: match.sourceId)
-                if !ne.isEmpty { return ne }
+                let res = await prov.lyrics(for: match)
+                if !res.isEmpty { return res }
             }
         }
         return []
@@ -4278,6 +4072,9 @@ actor MusicProviderHub {
         }
     }
 
+    private static let nasPageSize = 200
+    private static let nasMaxTracks = 10_000
+
     private func fetchNavidromeTracks(config: MusicNASConfig, query: String?) async -> [MusicTrack] {
         let base = config.serverURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard !base.isEmpty, !config.username.isEmpty else { return [] }
@@ -4285,101 +4082,184 @@ actor MusicProviderHub {
         let md5Input = Data((config.password + salt).utf8)
         let token = Insecure.MD5.hash(data: md5Input).map { String(format: "%02x", $0) }.joined()
         let authQ = "u=\(Self.urlEnc(config.username))&t=\(token)&s=\(salt)&v=1.16.1&c=iduanju&f=json"
-        let endpoint = (query?.isEmpty == false)
-            ? "\(base)/rest/search3.view?\(authQ)&query=\(Self.urlEnc(query!))&songCount=30&albumCount=0&artistCount=0"
-            : "\(base)/rest/getRandomSongs.view?\(authQ)&size=40"
-        guard let url = URL(string: endpoint),
-              let (data, resp) = try? await session.data(from: url),
-              (resp as? HTTPURLResponse)?.statusCode == 200,
-              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let sub = root["subsonic-response"] as? [String: Any] else { return [] }
 
-        let rawSongs: [[String: Any]]
-        if let sr = sub["searchResult3"] as? [String: Any], let arr = sr["song"] as? [[String: Any]] {
-            rawSongs = arr
-        } else if let rs = sub["randomSongs"] as? [String: Any], let arr = rs["song"] as? [[String: Any]] {
-            rawSongs = arr
-        } else {
+        func parseSongs(_ rawSongs: [[String: Any]]) -> [MusicTrack] {
+            rawSongs.compactMap { s in
+                guard let id = s["id"] as? String, let title = s["title"] as? String else { return nil }
+                let artist = s["artist"] as? String ?? "未知歌手"
+                let album = s["album"] as? String ?? ""
+                let dur = Double(s["duration"] as? Int ?? 210)
+                let suffix = (s["suffix"] as? String ?? "FLAC").uppercased()
+                let br = s["bitRate"] as? Int ?? 0
+                let coverId = s["coverArt"] as? String ?? id
+                let coverURL = "\(base)/rest/getCoverArt.view?\(authQ)&id=\(Self.urlEnc(coverId))&size=500"
+                let streamURL = "\(base)/rest/stream.view?\(authQ)&id=\(Self.urlEnc(id))&format=raw"
+                return MusicTrack(
+                    id: "navidrome:\(id)",
+                    source: .navidrome,
+                    sourceId: id,
+                    title: title,
+                    artist: artist,
+                    album: album,
+                    coverURL: coverURL,
+                    durationSec: max(10, dur),
+                    qualityLabel: br > 0 ? "\(suffix) \(br)k" : "\(suffix) 无损",
+                    entitlement: .full,
+                    streamURL: streamURL,
+                    streamHeaders: nil,
+                    pluginId: nil,
+                    extraHash: nil
+                )
+            }
+        }
+
+        func fetchSubsonicSongs(_ endpoint: String) async -> [[String: Any]] {
+            guard let url = URL(string: endpoint),
+                  let (data, resp) = try? await session.data(from: url),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let sub = root["subsonic-response"] as? [String: Any] else { return [] }
+            if let sr = sub["searchResult3"] as? [String: Any], let arr = sr["song"] as? [[String: Any]] {
+                return arr
+            }
+            if let rs = sub["randomSongs"] as? [String: Any], let arr = rs["song"] as? [[String: Any]] {
+                return arr
+            }
             return []
         }
 
-        return rawSongs.compactMap { s in
-            guard let id = s["id"] as? String, let title = s["title"] as? String else { return nil }
-            let artist = s["artist"] as? String ?? "未知歌手"
-            let album = s["album"] as? String ?? ""
-            let dur = Double(s["duration"] as? Int ?? 210)
-            let suffix = (s["suffix"] as? String ?? "FLAC").uppercased()
-            let br = s["bitRate"] as? Int ?? 0
-            let coverId = s["coverArt"] as? String ?? id
-            let coverURL = "\(base)/rest/getCoverArt.view?\(authQ)&id=\(Self.urlEnc(coverId))&size=500"
-            let streamURL = "\(base)/rest/stream.view?\(authQ)&id=\(Self.urlEnc(id))&format=raw"
-            return MusicTrack(
-                id: "navidrome:\(id)",
-                source: .navidrome,
-                sourceId: id,
-                title: title,
-                artist: artist,
-                album: album,
-                coverURL: coverURL,
-                durationSec: max(10, dur),
-                qualityLabel: br > 0 ? "\(suffix) \(br)k" : "\(suffix) 无损",
-                entitlement: .full,
-                streamURL: streamURL,
-                streamHeaders: nil,
-                pluginId: nil,
-                extraHash: nil
-            )
+        if let q = query, !q.isEmpty {
+            let endpoint = "\(base)/rest/search3.view?\(authQ)&query=\(Self.urlEnc(q))&songCount=50&albumCount=0&artistCount=0"
+            return parseSongs(await fetchSubsonicSongs(endpoint))
         }
+
+        // OpenSubsonic full-library pagination via search3 with empty query; fallback to getRandomSongs if server rejects empty query.
+        var collected: [MusicTrack] = []
+        var seen = Set<String>()
+        var offset = 0
+        while collected.count < Self.nasMaxTracks {
+            let endpoint = "\(base)/rest/search3.view?\(authQ)&query=&songCount=\(Self.nasPageSize)&songOffset=\(offset)&albumCount=0&artistCount=0"
+            let raw = await fetchSubsonicSongs(endpoint)
+            if raw.isEmpty { break }
+            var added = 0
+            for t in parseSongs(raw) where seen.insert(t.id).inserted {
+                collected.append(t)
+                added += 1
+            }
+            offset += raw.count
+            if raw.count < Self.nasPageSize || added == 0 { break }
+        }
+        if !collected.isEmpty { return collected }
+
+        let fallback = "\(base)/rest/getRandomSongs.view?\(authQ)&size=200"
+        return parseSongs(await fetchSubsonicSongs(fallback))
     }
 
     private func fetchEmbyTracks(config: MusicNASConfig, query: String?) async -> [MusicTrack] {
         let base = config.serverURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard !base.isEmpty, let authURL = URL(string: "\(base)/Users/AuthenticateByName") else { return [] }
-        var authReq = URLRequest(url: authURL)
-        authReq.httpMethod = "POST"
-        authReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        authReq.setValue("Emby Client=\"iDuanJu\", Device=\"iOS\", DeviceId=\"idj-ios\", Version=\"1.6\"", forHTTPHeaderField: "X-Emby-Authorization")
-        authReq.httpBody = try? JSONSerialization.data(withJSONObject: ["Username": config.username, "Pw": config.password])
-        guard let (aData, aResp) = try? await session.data(for: authReq),
-              (aResp as? HTTPURLResponse)?.statusCode == 200,
-              let aRoot = (try? JSONSerialization.jsonObject(with: aData)) as? [String: Any],
-              let token = aRoot["AccessToken"] as? String,
-              let uid = (aRoot["User"] as? [String: Any])?["Id"] as? String else { return [] }
+        guard !base.isEmpty else { return [] }
 
-        let qPart = (query?.isEmpty == false) ? "&SearchTerm=\(Self.urlEnc(query!))" : ""
-        guard let listURL = URL(string: "\(base)/Users/\(uid)/Items?IncludeItemTypes=Audio&Recursive=true&Limit=40&Fields=MediaSources\(qPart)") else { return [] }
-        var listReq = URLRequest(url: listURL)
-        listReq.setValue(token, forHTTPHeaderField: "X-Emby-Token")
-        guard let (data, resp) = try? await session.data(for: listReq),
-              (resp as? HTTPURLResponse)?.statusCode == 200,
-              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let items = root["Items"] as? [[String: Any]] else { return [] }
-
-        return items.compactMap { it in
-            guard let id = it["Id"] as? String, let name = it["Name"] as? String else { return nil }
-            let artists = (it["Artists"] as? [String])?.joined(separator: " / ") ?? "未知歌手"
-            let album = it["Album"] as? String ?? ""
-            let ticks = it["RunTimeTicks"] as? Int64 ?? 2_100_000_000
-            let dur = Double(ticks) / 10_000_000.0
-            let cover = "\(base)/Items/\(id)/Images/Primary?maxWidth=500&api_key=\(token)"
-            let stream = "\(base)/Audio/\(id)/stream?static=true&api_key=\(token)"
-            return MusicTrack(
-                id: "emby:\(id)",
-                source: .emby,
-                sourceId: id,
-                title: name,
-                artist: artists,
-                album: album,
-                coverURL: cover,
-                durationSec: max(10, dur),
-                qualityLabel: "NAS 原流",
-                entitlement: .full,
-                streamURL: stream,
-                streamHeaders: ["X-Emby-Token": token],
-                pluginId: nil,
-                extraHash: nil
-            )
+        var token = ""
+        var uid = ""
+        if !config.username.isEmpty, let authURL = URL(string: "\(base)/Users/AuthenticateByName") {
+            var authReq = URLRequest(url: authURL)
+            authReq.httpMethod = "POST"
+            authReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            authReq.setValue("Emby Client=\"iDuanJu\", Device=\"iOS\", DeviceId=\"idj-ios\", Version=\"1.6\"", forHTTPHeaderField: "X-Emby-Authorization")
+            authReq.httpBody = try? JSONSerialization.data(withJSONObject: ["Username": config.username, "Pw": config.password])
+            if let (aData, aResp) = try? await session.data(for: authReq),
+               (aResp as? HTTPURLResponse)?.statusCode == 200,
+               let aRoot = (try? JSONSerialization.jsonObject(with: aData)) as? [String: Any],
+               let t = aRoot["AccessToken"] as? String, !t.isEmpty {
+                token = t
+                uid = (aRoot["User"] as? [String: Any])?["Id"] as? String ?? ""
+            }
         }
+        if token.isEmpty {
+            let rawKey = config.password.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawKey.isEmpty else { return [] }
+            token = rawKey
+        }
+
+        func parseItems(_ items: [[String: Any]]) -> [MusicTrack] {
+            items.compactMap { it in
+                guard let id = it["Id"] as? String, let name = it["Name"] as? String else { return nil }
+                let artistsArr = (it["Artists"] as? [String])?.filter { !$0.isEmpty } ?? []
+                let albumArtist = (it["AlbumArtist"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let artists = !artistsArr.isEmpty ? artistsArr.joined(separator: " / ") : (!albumArtist.isEmpty ? albumArtist : "未知歌手")
+                let album = it["Album"] as? String ?? ""
+                let ticks = it["RunTimeTicks"] as? Int64 ?? 2_100_000_000
+                let dur = Double(ticks) / 10_000_000.0
+                var qLabel = "NAS 原流"
+                if let sources = it["MediaSources"] as? [[String: Any]], let first = sources.first {
+                    let container = (first["Container"] as? String ?? "").uppercased()
+                    let br = (first["Bitrate"] as? Int ?? 0) / 1000
+                    if !container.isEmpty && br > 0 { qLabel = "\(container) \(br)k" }
+                    else if !container.isEmpty { qLabel = "\(container) 原流" }
+                }
+                let cover = "\(base)/Items/\(id)/Images/Primary?maxWidth=500&api_key=\(Self.urlEnc(token))"
+                let stream = "\(base)/Audio/\(id)/stream?static=true&api_key=\(Self.urlEnc(token))"
+                return MusicTrack(
+                    id: "emby:\(id)",
+                    source: .emby,
+                    sourceId: id,
+                    title: name,
+                    artist: artists,
+                    album: album,
+                    coverURL: cover,
+                    durationSec: max(10, dur),
+                    qualityLabel: qLabel,
+                    entitlement: .full,
+                    streamURL: stream,
+                    streamHeaders: ["X-Emby-Token": token],
+                    pluginId: nil,
+                    extraHash: nil
+                )
+            }
+        }
+
+        let pathPrefix = uid.isEmpty ? "\(base)/Items" : "\(base)/Users/\(uid)/Items"
+        let encToken = Self.urlEnc(token)
+
+        if let q = query, !q.isEmpty {
+            let endpoint = "\(pathPrefix)?IncludeItemTypes=Audio&Recursive=true&Limit=50&Fields=MediaSources&SearchTerm=\(Self.urlEnc(q))&api_key=\(encToken)"
+            guard let listURL = URL(string: endpoint) else { return [] }
+            var listReq = URLRequest(url: listURL)
+            listReq.setValue(token, forHTTPHeaderField: "X-Emby-Token")
+            guard let (data, resp) = try? await session.data(for: listReq),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let items = root["Items"] as? [[String: Any]] else { return [] }
+            return parseItems(items)
+        }
+
+        // Full-library pagination via StartIndex + Limit=200 until TotalRecordCount is reached.
+        var collected: [MusicTrack] = []
+        var seen = Set<String>()
+        var startIndex = 0
+        var totalExpected = Int.max
+        while collected.count < Self.nasMaxTracks && startIndex < totalExpected {
+            let endpoint = "\(pathPrefix)?IncludeItemTypes=Audio&Recursive=true&SortBy=Album,ParentIndexNumber,IndexNumber,SortName&SortOrder=Ascending&StartIndex=\(startIndex)&Limit=\(Self.nasPageSize)&Fields=MediaSources&api_key=\(encToken)"
+            guard let listURL = URL(string: endpoint) else { break }
+            var listReq = URLRequest(url: listURL)
+            listReq.setValue(token, forHTTPHeaderField: "X-Emby-Token")
+            guard let (data, resp) = try? await session.data(for: listReq),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let items = root["Items"] as? [[String: Any]], !items.isEmpty else { break }
+            if let total = root["TotalRecordCount"] as? Int, total > 0 {
+                totalExpected = min(total, Self.nasMaxTracks)
+            }
+            var added = 0
+            for t in parseItems(items) where seen.insert(t.id).inserted {
+                collected.append(t)
+                added += 1
+            }
+            startIndex += items.count
+            if items.count < Self.nasPageSize && totalExpected == Int.max { break }
+            if added == 0 { break }
+        }
+        return collected
     }
 
     private func fetchFnosTracks(config: MusicNASConfig, query: String?) async -> [MusicTrack] {
@@ -4400,44 +4280,71 @@ actor MusicProviderHub {
               let lRoot = (try? JSONSerialization.jsonObject(with: lData)) as? [String: Any],
               let token = (lRoot["data"] as? [String: Any])?["userToken"] as? String else { return [] }
 
-        let endpoint = (query?.isEmpty == false)
-            ? "\(base)/music/api/v1/search/track?q=\(Self.urlEnc(query!))&page=1&pageSize=30"
-            : "\(base)/music/api/v1/track/list?page=1&pageSize=40"
-        guard let url = URL(string: endpoint) else { return [] }
-        var req = URLRequest(url: url)
-        req.setValue("music-token=\(token)", forHTTPHeaderField: "Cookie")
-        req.setValue("v1", forHTTPHeaderField: "X-Music-API")
-        guard let (data, resp) = try? await session.data(for: req),
-              (resp as? HTTPURLResponse)?.statusCode == 200,
-              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let d = root["data"] as? [String: Any],
-              let list = (d["list"] as? [[String: Any]]) ?? (d["tracks"] as? [[String: Any]]) else { return [] }
-
-        return list.compactMap { it in
-            guard let guid = it["guid"] as? String, let title = it["title"] as? String else { return nil }
-            let artist = (it["artists"] as? [[String: Any]])?.compactMap { $0["name"] as? String }.joined(separator: " / ") ?? (it["artist"] as? String ?? "未知歌手")
-            let album = it["albumTitle"] as? String ?? ""
-            let dur = Double(it["duration"] as? Int ?? 210)
-            let coverId = it["coverId"] as? String ?? ""
-            let cover = coverId.isEmpty ? "" : "\(base)/music/api/v1/static/cover?coverId=\(Self.urlEnc(coverId))&size=500"
-            let stream = "\(base)/music/api/v1/track/stream?guid=\(Self.urlEnc(guid))"
-            return MusicTrack(
-                id: "fnos:\(guid)",
-                source: .fnos,
-                sourceId: guid,
-                title: title,
-                artist: artist,
-                album: album,
-                coverURL: cover,
-                durationSec: max(10, dur),
-                qualityLabel: "飞牛无损",
-                entitlement: .full,
-                streamURL: stream,
-                streamHeaders: ["Cookie": "music-token=\(token)", "X-Music-API": "v1"],
-                pluginId: nil,
-                extraHash: nil
-            )
+        func parseFnos(_ list: [[String: Any]]) -> [MusicTrack] {
+            list.compactMap { it in
+                guard let guid = it["guid"] as? String, let title = it["title"] as? String else { return nil }
+                let artist = (it["artists"] as? [[String: Any]])?.compactMap { $0["name"] as? String }.joined(separator: " / ") ?? (it["artist"] as? String ?? "未知歌手")
+                let album = it["albumTitle"] as? String ?? ""
+                let dur = Double(it["duration"] as? Int ?? 210)
+                let coverId = it["coverId"] as? String ?? ""
+                let cover = coverId.isEmpty ? "" : "\(base)/music/api/v1/static/cover?coverId=\(Self.urlEnc(coverId))&size=500"
+                let stream = "\(base)/music/api/v1/track/stream?guid=\(Self.urlEnc(guid))"
+                return MusicTrack(
+                    id: "fnos:\(guid)",
+                    source: .fnos,
+                    sourceId: guid,
+                    title: title,
+                    artist: artist,
+                    album: album,
+                    coverURL: cover,
+                    durationSec: max(10, dur),
+                    qualityLabel: "飞牛无损",
+                    entitlement: .full,
+                    streamURL: stream,
+                    streamHeaders: ["Cookie": "music-token=\(token)", "X-Music-API": "v1"],
+                    pluginId: nil,
+                    extraHash: nil
+                )
+            }
         }
+
+        if let q = query, !q.isEmpty {
+            guard let url = URL(string: "\(base)/music/api/v1/search/track?q=\(Self.urlEnc(q))&page=1&pageSize=50") else { return [] }
+            var req = URLRequest(url: url)
+            req.setValue("music-token=\(token)", forHTTPHeaderField: "Cookie")
+            req.setValue("v1", forHTTPHeaderField: "X-Music-API")
+            guard let (data, resp) = try? await session.data(for: req),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let d = root["data"] as? [String: Any],
+                  let list = (d["list"] as? [[String: Any]]) ?? (d["tracks"] as? [[String: Any]]) else { return [] }
+            return parseFnos(list)
+        }
+
+        var collected: [MusicTrack] = []
+        var seen = Set<String>()
+        var page = 1
+        while collected.count < Self.nasMaxTracks {
+            guard let url = URL(string: "\(base)/music/api/v1/track/list?page=\(page)&pageSize=\(Self.nasPageSize)") else { break }
+            var req = URLRequest(url: url)
+            req.setValue("music-token=\(token)", forHTTPHeaderField: "Cookie")
+            req.setValue("v1", forHTTPHeaderField: "X-Music-API")
+            guard let (data, resp) = try? await session.data(for: req),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let d = root["data"] as? [String: Any],
+                  let list = (d["list"] as? [[String: Any]]) ?? (d["tracks"] as? [[String: Any]]),
+                  !list.isEmpty else { break }
+            var added = 0
+            for t in parseFnos(list) where seen.insert(t.id).inserted {
+                collected.append(t)
+                added += 1
+            }
+            let total = (d["total"] as? Int) ?? (d["totalCount"] as? Int) ?? 0
+            if list.count < Self.nasPageSize || (total > 0 && collected.count >= total) || added == 0 { break }
+            page += 1
+        }
+        return collected
     }
 
     // MARK: - Helpers

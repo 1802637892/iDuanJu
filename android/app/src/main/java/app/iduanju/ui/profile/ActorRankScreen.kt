@@ -54,19 +54,36 @@ private object ActorRanking {
     var busy by mutableStateOf(false)
     var more by mutableStateOf(true)
     var error by mutableStateOf<String?>(null)
+    var activePluginId by mutableStateOf<String?>(null)
     private var offset = 0
     private var session = ""
     private var loadedAt = 0L
     val stale get() = actors.isEmpty() || SystemClock.elapsedRealtime() - loadedAt > 900_000
 
+    fun availablePlugins(): List<app.iduanju.plugin.PluginStore.Installed> {
+        val ia = IdjApp.instance
+        return ia.plugins.videoPlugins(ia.cms.adultUnlocked, "peopleRank")
+    }
+
+    fun resolvedPluginId(): String? {
+        val list = availablePlugins()
+        val cur = activePluginId
+        return if (cur != null && list.any { it.id == cur }) cur else list.firstOrNull()?.id
+    }
+
     suspend fun load(refresh: Boolean = false) {
+        val pid = resolvedPluginId() ?: run {
+            more = false; error = null; return
+        }
         if (busy || (!refresh && !more)) return
+        activePluginId = pid
         busy = true
         error = null
         try {
             val page = withContext(Dispatchers.IO) {
-                if (refresh) HGActorRank.fetch(IdjApp.instance.hongguo)
-                else HGActorRank.fetch(IdjApp.instance.hongguo, offset, session, actors.size)
+                val prov = IdjApp.instance.plugins.video(pid)
+                if (refresh) prov.peopleRank(0, "", 20, 0)
+                else prov.peopleRank(offset, session, 20, actors.size)
             }
             if (refresh) actors.clear()
             val seen = actors.mapTo(hashSetOf()) { it.id }
@@ -83,7 +100,7 @@ private object ActorRanking {
     }
 }
 
-internal fun actorRoute(actor: HGCelebrity) = "actor/${Uri.encode(actor.id)}?name=${Uri.encode(actor.name)}&avatar=${Uri.encode(actor.avatar)}&role=${Uri.encode(actor.role)}&intro=${Uri.encode(actor.intro)}"
+internal fun actorRoute(actor: HGCelebrity) = "actor/${Uri.encode(actor.id)}?name=${Uri.encode(actor.name)}&avatar=${Uri.encode(actor.avatar)}&role=${Uri.encode(actor.role)}&intro=${Uri.encode(actor.intro)}&pluginId=${Uri.encode(actor.pluginId.orEmpty())}"
 
 @Composable
 fun ActorRankScreen(onBack: () -> Unit) {
@@ -99,14 +116,27 @@ fun ActorRankList(bottomPadding: Dp = 24.dp, state: LazyListState = rememberLazy
     var gender by rememberSaveable { mutableStateOf(ActorGender.All) }
     val scope = rememberCoroutineScope()
     val navigate = LocalNavigate.current
+    val plugins = store.availablePlugins()
+    val resolvedPid = store.resolvedPluginId()
     val open = { a: HGRankedActor ->
         val role = listOf("剧星榜 No.${a.rank}", a.score).filter(String::isNotEmpty).joinToString(" · ")
-        navigate(actorRoute(HGCelebrity(a.id, a.name, a.avatar, role, a.intro)))
+        navigate(actorRoute(HGCelebrity(a.id, a.name, a.avatar, role, a.intro, pluginId = resolvedPid)))
     }
-    LaunchedEffect(Unit) { if (store.stale) store.load(refresh = true) }
+    LaunchedEffect(resolvedPid) {
+        if (resolvedPid != null && (store.stale || store.activePluginId != resolvedPid)) {
+            store.load(refresh = true)
+        }
+    }
     val list by remember { derivedStateOf { if (gender == ActorGender.All) store.actors.toList() else store.actors.filter { it.gender == gender } } }
-    LaunchedEffect(gender, list.size, store.busy, store.more, store.error) {
-        if (list.size < 20 && store.more && !store.busy && store.error == null) scope.launch { store.load() }
+    LaunchedEffect(gender, list.size, store.busy, store.more, store.error, resolvedPid) {
+        if (resolvedPid != null && list.size < 20 && store.more && !store.busy && store.error == null) scope.launch { store.load() }
+    }
+    if (plugins.isEmpty()) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 56.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            EmptyState("暂无演员榜插件", note = "安装支持演员榜（peopleRank）的插件后即可查看剧星榜。", icon = Icons.Rounded.PersonOff)
+            GlassButton("前往插件管理") { navigate("plugins") }
+        }
+        return
     }
     var refreshing by remember { mutableStateOf(false) }
     GlassPullToRefresh(refreshing, {

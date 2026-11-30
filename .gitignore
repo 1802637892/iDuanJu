@@ -24,5 +24,6 @@ xcuserdata/
 /third_party/python-ios/
 /third_party/python-ios.tmp.*
 
-# Local scratch plugin output directory
+# Local scratch plugin output directory and unpacked plugin sources
 /local-plugins/
+/PluginsSrc/

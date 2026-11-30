@@ -18,9 +18,13 @@ struct MusicHomeView: View {
     @ObservedObject private var store = MusicStore.shared
     @ObservedObject private var player = MusicPlayerEngine.shared
     @ObservedObject private var arbiter = AppAudioArbiter.shared
+    @ObservedObject private var pluginStore = PluginStore.shared
+    @ObservedObject private var accounts = PluginAccountManager.shared
+    @ObservedObject private var lxStore = LXMusicSourceStore.shared
+    @ObservedObject private var mfStore = MusicFreePluginStore.shared
 
     @State private var subTab: SubTab = .discover
-    @State private var chartPlatform: MusicSourceKind? = .netease
+    @State private var chartPluginID: String? = nil
     @State private var charts: [MusicChart] = []
     @State private var dailyTracks: [MusicTrack] = []
     @State private var dailyIsPersonalized = false
@@ -51,6 +55,7 @@ struct MusicHomeView: View {
     @State private var archiveLastIdx: Int = 0
     @State private var librarySegment = 0
     @State private var showAddNASSheet = false
+    @State private var showImportMF = false
     @State private var showNewPlaylistAlert = false
     @State private var newPlaylistName = ""
     @State private var editingCookieSource: MusicSourcePref?
@@ -142,11 +147,11 @@ struct MusicHomeView: View {
         }
         .compatOnChange(of: enabledSourcesFingerprint) { _ in
             syncChartPlatformWithEnabledSources()
-            let allowSet = Set(enabledChartSources)
-            charts = charts.filter { allowSet.contains($0.source) }
-            recommendedPlaylists = recommendedPlaylists.filter { $0.source.map { allowSet.contains($0) } ?? true }
-            dailyTracks = dailyTracks.filter { allowSet.contains($0.source) }
-            fmTracks = fmTracks.filter { allowSet.contains($0.source) }
+            let allowSet = Set(catalogSources.map(\.id))
+            charts = charts.filter { $0.pluginId.map { allowSet.contains($0) } ?? false }
+            recommendedPlaylists = recommendedPlaylists.filter { $0.pluginId.map { allowSet.contains($0) } ?? false }
+            dailyTracks = dailyTracks.filter { $0.pluginId.map { allowSet.contains($0) } ?? false }
+            fmTracks = fmTracks.filter { $0.pluginId.map { allowSet.contains($0) } ?? false }
             heroIndex = 0
             Task { await reloadCharts(force: true) }
         }
@@ -168,14 +173,14 @@ struct MusicHomeView: View {
                 yueqianHook = hook
             }
         }
-        .compatOnChange(of: chartPlatform) { _ in
+        .compatOnChange(of: chartPluginID) { _ in
             Task { await reloadCharts(force: false) }
         }
         .sheet(item: $openedChart) { chart in
             MusicTrackListSheet(
                 title: chart.name,
                 subtitle: chart.updatedLabel,
-                sourceLabel: chart.source.label,
+                sourceLabel: chart.displaySourceLabel,
                 tracks: chart.tracks,
                 canClone: true,
                 onClone: {
@@ -203,9 +208,15 @@ struct MusicHomeView: View {
                 showToast("已保存 \(cfg.kind.label) 直连配置")
                 Task {
                     let tracks = await MusicProviderHub.shared.fetchNASTracks(config: cfg)
-                    store.setNASTracks(tracks)
+                    store.setNASTracks(tracks, for: cfg.id)
                     if !tracks.isEmpty { showToast("已直连 \(cfg.name)：加载 \(tracks.count) 首曲目") }
                 }
+            }
+        }
+        .sheet(isPresented: $showImportMF) {
+            MusicImportMFSheet { msg in
+                showToast(msg)
+                Task { await reloadCharts(force: true) }
             }
         }
         .sheet(item: $editingCookieSource) { src in
@@ -252,34 +263,44 @@ struct MusicHomeView: View {
 
     // MARK: - 1. 发现 (Discover: Quick Search + Hero + 今日乐签 + 每日推荐 + 私人 FM + 最近常听)
 
-    private var enabledChartSources: [MusicSourceKind] {
-        store.enabledOnlineSources.filter { $0 == .netease || $0 == .qq || $0 == .kugou || $0 == .qishui }
+    private struct MusicCatalogEntry: Identifiable, Hashable {
+        let id: String
+        let name: String
+        let version: String
+    }
+
+    private var installedMusicPlugins: [InstalledPlugin] {
+        pluginStore.plugins.filter { $0.enabled && $0.manifest.type == .music }
+    }
+
+    private var catalogSources: [MusicCatalogEntry] {
+        installedMusicPlugins.map { MusicCatalogEntry(id: $0.id, name: $0.manifest.name, version: $0.manifest.version) }
+            + mfStore.enabledPlugins().map { MusicCatalogEntry(id: $0.pluginID, name: $0.name, version: $0.version) }
     }
 
     private var enabledSourcesFingerprint: String {
-        enabledChartSources.map(\.rawValue).joined(separator: ",")
+        catalogSources.map { "\($0.id):\($0.version)" }.joined(separator: ",")
     }
 
     private var visibleCharts: [MusicChart] {
-        let allow = Set(enabledChartSources)
-        return charts.filter { allow.contains($0.source) }
+        let allow = Set(catalogSources.map(\.id))
+        return charts.filter { $0.pluginId.map { allow.contains($0) } ?? false }
     }
 
     private var visibleRecommendedPlaylists: [MusicPlaylist] {
-        let allow = Set(enabledChartSources)
-        return recommendedPlaylists.filter { $0.source.map { allow.contains($0) } ?? true }
+        let allow = Set(catalogSources.map(\.id))
+        return recommendedPlaylists.filter { $0.pluginId.map { allow.contains($0) } ?? false }
     }
 
     private var searchPlaceholderText: String {
-        var names = enabledChartSources.map(\.label)
-        if !store.nasConfigs.isEmpty { names.append("NAS") }
-        if names.isEmpty { return "请先在设置中启用音乐源" }
+        var names = catalogSources.map(\.name)
+        if !store.nasConfigs.isEmpty { names.append("个人 NAS") }
+        if names.isEmpty { return "请先安装音乐插件或导入 MusicFree" }
         return names.count > 1 ? "聚合搜歌（\(names.joined(separator: " / "))）" : "搜歌（\(names[0])）"
     }
 
     private var heroTracks: [MusicTrack] {
-        let allow = Set(enabledChartSources)
-        let pool = dailyTracks.filter { allow.isEmpty || allow.contains($0.source) }
+        let pool = dailyTracks
             + visibleCharts.flatMap(\.tracks)
             + store.recents
         var seen = Set<String>()
@@ -293,13 +314,13 @@ struct MusicHomeView: View {
     }
 
     private func syncChartPlatformWithEnabledSources() {
-        let enabled = enabledChartSources
-        if enabled.isEmpty {
-            chartPlatform = nil
-        } else if let cur = chartPlatform {
-            if !enabled.contains(cur) { chartPlatform = enabled.first }
-        } else if enabled.count == 1 {
-            chartPlatform = enabled.first
+        let ids = catalogSources.map(\.id)
+        if ids.isEmpty {
+            chartPluginID = nil
+        } else if let cur = chartPluginID {
+            if !ids.contains(cur) { chartPluginID = ids.count == 1 ? ids.first : nil }
+        } else if ids.count == 1 {
+            chartPluginID = ids.first
         }
     }
 
@@ -385,6 +406,118 @@ struct MusicHomeView: View {
                         ForEach(searchResults.prefix(20)) { t in
                             MusicTrackRow(track: t, isCurrent: player.currentTrack?.id == t.id) {
                                 player.play(track: t, in: searchResults, openFull: false)
+                            }
+                        }
+                    }
+                } else if catalogSources.isEmpty {
+                    let activeLX = lxStore.sources.filter(\.enabled)
+                    VStack(spacing: 16) {
+                        Image(systemName: activeLX.isEmpty ? "music.note.list" : "waveform.badge.magnifyingglass")
+                            .font(.system(size: 34, weight: .semibold))
+                            .foregroundStyle(YMTheme.accent(scheme))
+                            .frame(width: 68, height: 68)
+                            .background(Circle().fill(YMTheme.fill(scheme)))
+                        VStack(spacing: 6) {
+                            Text(activeLX.isEmpty ? "暂未安装音乐插件" : "已导入洛雪音源，还需曲库插件")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(YMTheme.fg(scheme))
+                            Text(
+                                activeLX.isEmpty
+                                    ? "App 保持纯净，不内置第三方在线音乐平台。可导入外部音乐插件（.idjplugin）、社区 MusicFree 插件（.js / 订阅），或连接个人 NAS 与洛雪音源。"
+                                    : "已启用「\(activeLX.map(\.name).joined(separator: "、"))」。洛雪 .js 仅负责音频直链解析，不含搜索与榜单；导入任意 .idjplugin 或 MusicFree 插件即可搜歌看榜并自动联动。"
+                            )
+                                .font(.system(size: 13))
+                                .foregroundStyle(YMTheme.secondary(scheme))
+                                .multilineTextAlignment(.center)
+                                .lineSpacing(4)
+                        }
+                        HStack(spacing: 8) {
+                            Button {
+                                Router.push(.plugins)
+                            } label: {
+                                Text("插件管理")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(scheme == .dark ? .black : .white)
+                                    .padding(.horizontal, 14)
+                                    .frame(height: 36)
+                                    .background(Capsule().fill(YMTheme.fg(scheme)))
+                            }
+                            .buttonStyle(GlassPress())
+                            Button {
+                                showImportMF = true
+                            } label: {
+                                Text("导入 MusicFree")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(YMTheme.fg(scheme))
+                                    .padding(.horizontal, 14)
+                                    .frame(height: 36)
+                                    .background(Capsule().fill(YMTheme.fill(scheme)))
+                            }
+                            .buttonStyle(GlassPress())
+                            Button {
+                                showAddNASSheet = true
+                            } label: {
+                                Text("连接 NAS")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(YMTheme.fg(scheme))
+                                    .padding(.horizontal, 14)
+                                    .frame(height: 36)
+                                    .background(Capsule().fill(YMTheme.fill(scheme)))
+                            }
+                            .buttonStyle(GlassPress())
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 32)
+                    .padding(.horizontal, 20)
+                    .ymCard(radius: 22)
+
+                    if !store.nasTracks.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("个人 NAS 曲库（\(store.nasTracks.count)）")
+                                    .font(.system(size: 17, weight: .bold))
+                                Spacer()
+                                Button("查看全部 ›") { subTab = .library; librarySegment = 2 }
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(YMTheme.secondary(scheme))
+                            }
+                            VStack(spacing: 4) {
+                                ForEach(Array(store.nasTracks.prefix(6).enumerated()), id: \.element.id) { idx, t in
+                                    MusicTrackRow(rank: idx + 1, track: t, list: store.nasTracks)
+                                }
+                            }
+                        }
+                    }
+
+                    if !store.recents.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("最近播放")
+                                .font(.system(size: 19, weight: .bold))
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 12) {
+                                    ForEach(store.recents.prefix(10)) { t in
+                                        Button {
+                                            player.play(track: t, in: store.recents)
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 6) {
+                                                YMCoverImage(url: t.coverURL, corner: 12)
+                                                    .frame(width: 124, height: 124)
+                                                Text(t.title)
+                                                    .font(.system(size: 13.5, weight: .semibold))
+                                                    .foregroundStyle(YMTheme.fg(scheme))
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                                Text(t.artist)
+                                                    .font(.system(size: 12))
+                                                    .foregroundStyle(YMTheme.secondary(scheme))
+                                                    .lineLimit(1)
+                                            }
+                                            .frame(width: 124)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
                             }
                         }
                     }
@@ -544,7 +677,7 @@ struct MusicHomeView: View {
                                         .fill(YMTheme.accent(scheme))
                                         .frame(width: 11, height: 11)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(enabledChartSources.count > 1 ? "权威多源榜单" : "\(enabledChartSources.first?.label ?? "音乐")实时榜单")
+                                        Text(catalogSources.count > 1 ? "权威多源榜单" : "\(catalogSources.first?.name ?? "音乐")实时榜单")
                                             .font(.system(size: 19, weight: .bold))
                                         YMScribbleUnderline()
                                             .stroke(YMTheme.accent(scheme).opacity(0.68), style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
@@ -734,7 +867,8 @@ struct MusicHomeView: View {
                         name: track.primaryArtistName,
                         artistId: track.artistId,
                         source: track.source,
-                        coverURL: track.coverURL
+                        coverURL: track.coverURL,
+                        pluginId: track.pluginId
                     )))
                 } label: {
                     HStack(spacing: 4) {
@@ -853,7 +987,7 @@ struct MusicHomeView: View {
         let previewLine: String = {
             let names = previewTracks.prefix(2).map(\.title).joined(separator: " / ")
             if !names.isEmpty { return names }
-            return store.isSourceLoggedIn(.netease) ? "网易云私人日推 · 30 首" : "多源今日混排精选 · 30 首"
+            return store.hasAnyLoggedInSource ? "账号私人日推 · 30 首" : "今日精选混排 · 30 首"
         }()
         return Button {
             Router.push(.musicDailyRec(previewTracks))
@@ -895,7 +1029,7 @@ struct MusicHomeView: View {
     private var fmCard: some View {
         let subtitle: String = {
             if let first = fmTracks.first { return "\(first.title) · \(first.primaryArtistName)" }
-            return store.isSourceLoggedIn(.netease) ? "网易云私人 FM · 直连漫游" : "多源无限漫游 · 自动换源"
+            return store.hasAnyLoggedInSource ? "账号私人 FM · 直连漫游" : "多源探索漫游 · 自动换源"
         }()
         return Button {
             Task {
@@ -952,7 +1086,13 @@ struct MusicHomeView: View {
                             .background(Circle().fill(YMTheme.fg(scheme)))
                     }
                 }
-                YMAnimatedWave(waves: 4, color: YMTheme.accent(scheme), lineWidth: 2.2, speed: player.isPlaying ? 3.4 : 1.6)
+                YMAnimatedWave(
+                    waves: 4,
+                    color: YMTheme.accent(scheme),
+                    lineWidth: 2.2,
+                    speed: player.isPlaying ? 3.4 : 1.6,
+                    active: !player.showFullPlayer && subTab == .discover
+                )
                     .frame(height: 16)
                 Text(subtitle)
                     .font(.system(size: 11.5))
@@ -969,21 +1109,21 @@ struct MusicHomeView: View {
     // MARK: - 2. 排行 (ChartsView)
 
     private var chartsScroll: some View {
-        let enabled = enabledChartSources
-        var platforms: [(id: MusicSourceKind?, label: String)] = enabled.map { ($0, $0.label) }
-        if enabled.count > 1 {
+        let plugins = catalogSources
+        var platforms: [(id: String?, label: String)] = plugins.map { ($0.id, $0.name) }
+        if plugins.count > 1 {
             platforms.append((nil, "全源聚合"))
         }
-        let shownCharts = visibleCharts.filter { chartPlatform == nil || $0.source == chartPlatform }
+        let shownCharts = visibleCharts.filter { chartPluginID == nil || $0.pluginId == chartPluginID }
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if !platforms.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(platforms, id: \.label) { item in
-                                let on = chartPlatform == item.id
+                                let on = chartPluginID == item.id
                                 Button {
-                                    chartPlatform = item.id
+                                    chartPluginID = item.id
                                 } label: {
                                     Text(item.label)
                                         .font(.system(size: 13, weight: on ? .bold : .medium))
@@ -998,14 +1138,20 @@ struct MusicHomeView: View {
                     }
                 }
 
-                if enabled.isEmpty {
+                if plugins.isEmpty {
+                    let activeLX = lxStore.sources.filter(\.enabled)
                     VStack(spacing: 12) {
-                        Text("已关闭全部在线音乐源")
+                        Text(activeLX.isEmpty ? "暂未安装音乐插件" : "洛雪音源不含榜单，请搭配音乐插件")
                             .font(.system(size: 15, weight: .semibold))
-                        Text("在「音乐与音源设置」中开启任意音源即可查看对应榜单")
+                        Text(
+                            activeLX.isEmpty
+                                ? "App 不内置第三方音乐榜单，请在「插件管理」导入外部音乐插件后查看"
+                                : "已启用「\(activeLX.map(\.name).joined(separator: "、"))」，但它仅负责音频直链解析。请在「插件管理」导入任意音乐目录插件以查看排行榜并联动播放。"
+                        )
                             .font(.system(size: 12.5))
                             .foregroundStyle(YMTheme.secondary(scheme))
-                        Button("前往音源设置") { Router.push(.musicSettings) }
+                            .multilineTextAlignment(.center)
+                        Button("前往安装插件") { Router.push(.plugins) }
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(scheme == .dark ? .black : .white)
                             .padding(.horizontal, 18)
@@ -1064,7 +1210,7 @@ struct MusicHomeView: View {
                             .foregroundStyle(YMTheme.fg(scheme))
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        Text(chart.source.label)
+                        Text(chart.displaySourceLabel)
                             .font(.system(size: 11))
                             .foregroundStyle(YMTheme.secondary(scheme))
                     }
@@ -1397,9 +1543,11 @@ struct MusicHomeView: View {
                                 .padding(.vertical, 20)
                         }
                     } else {
-                        ForEach(store.favorites) { t in
-                            MusicTrackRow(track: t, isCurrent: player.currentTrack?.id == t.id) {
-                                player.play(track: t, in: store.favorites)
+                        LazyVStack(spacing: 4) {
+                            ForEach(store.favorites) { t in
+                                MusicTrackRow(track: t, isCurrent: player.currentTrack?.id == t.id) {
+                                    player.play(track: t, in: store.favorites)
+                                }
                             }
                         }
                     }
@@ -1433,7 +1581,7 @@ struct MusicHomeView: View {
                         if store.cloudPlaylists.isEmpty {
                             Text(store.hasAnyLoggedInSource
                                 ? (store.syncingCloudPlaylists ? "正在直连同步你的云端歌单…" : "点右上角「立即同步」拉取已登录账号的云端歌单")
-                                : "登录后自动同步网易云 / QQ 音乐 / 酷狗 / 汽水云端歌单")
+                                : "在已安装的音乐插件中登录账号后自动同步云端歌单")
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(YMTheme.secondary(scheme))
                                 .padding(.vertical, 8)
@@ -1521,9 +1669,11 @@ struct MusicHomeView: View {
                                 .background(Capsule().fill(YMTheme.fg(scheme)))
                         }
                     } else {
-                        ForEach(store.nasTracks) { t in
-                            MusicTrackRow(track: t, isCurrent: player.currentTrack?.id == t.id) {
-                                player.play(track: t, in: store.nasTracks)
+                        LazyVStack(spacing: 4) {
+                            ForEach(store.nasTracks) { t in
+                                MusicTrackRow(track: t, isCurrent: player.currentTrack?.id == t.id) {
+                                    player.play(track: t, in: store.nasTracks)
+                                }
                             }
                         }
                     }
@@ -1531,9 +1681,11 @@ struct MusicHomeView: View {
                     if store.recents.isEmpty {
                         emptyHint("还没有听歌记录")
                     } else {
-                        ForEach(store.recents) { t in
-                            MusicTrackRow(track: t, isCurrent: player.currentTrack?.id == t.id) {
-                                player.play(track: t, in: store.recents)
+                        LazyVStack(spacing: 4) {
+                            ForEach(store.recents) { t in
+                                MusicTrackRow(track: t, isCurrent: player.currentTrack?.id == t.id) {
+                                    player.play(track: t, in: store.recents)
+                                }
                             }
                         }
                     }
@@ -1673,7 +1825,7 @@ struct MusicHomeView: View {
                                 Button("同步") {
                                     Task {
                                         let tracks = await MusicProviderHub.shared.fetchNASTracks(config: cfg)
-                                        store.setNASTracks(tracks)
+                                        store.setNASTracks(tracks, for: cfg.id)
                                         showToast(tracks.isEmpty ? "未能连接 \(cfg.name)，请检查地址与账号" : "已加载 \(tracks.count) 首 NAS 曲目")
                                     }
                                 }
@@ -1728,8 +1880,8 @@ struct MusicHomeView: View {
 
     private func reloadCharts(force: Bool) async {
         syncChartPlatformWithEnabledSources()
-        let enabled = enabledChartSources
-        if enabled.isEmpty {
+        let plugins = catalogSources
+        if plugins.isEmpty {
             charts = []
             dailyTracks = []
             dailyIsPersonalized = false
@@ -1741,20 +1893,19 @@ struct MusicHomeView: View {
         }
         loadingCharts = true
         defer { loadingCharts = false }
-        let cookies = store.cookieMap
-        let targetPlatform = (chartPlatform != nil && enabled.contains(chartPlatform!)) ? chartPlatform : (enabled.count == 1 ? enabled.first : nil)
-        async let chartsTask = MusicProviderHub.shared.fetchCharts(for: targetPlatform, enabledSources: enabled, forceRefresh: force)
-        async let dailyTask = MusicProviderHub.shared.fetchDailyRecommendations(cookies: cookies, enabledSources: enabled, forceRefresh: force)
-        async let recPlTask = MusicProviderHub.shared.fetchRecommendedPlaylists(cookies: cookies, enabledSources: enabled, forceRefresh: force)
-        async let fmTask = MusicProviderHub.shared.fetchPersonalFM(cookies: cookies, enabledSources: enabled)
+        let targetPID = (chartPluginID != nil && plugins.contains { $0.id == chartPluginID }) ? chartPluginID : (plugins.count == 1 ? plugins.first?.id : nil)
+        async let chartsTask = MusicProviderHub.shared.fetchCharts(for: nil, enabledSources: [.plugin], forceRefresh: force, pluginID: targetPID)
+        async let dailyTask = MusicProviderHub.shared.fetchDailyRecommendations(cookies: [:], enabledSources: [.plugin], forceRefresh: force)
+        async let recPlTask = MusicProviderHub.shared.fetchRecommendedPlaylists(cookies: [:], enabledSources: [.plugin], forceRefresh: force)
+        async let fmTask = MusicProviderHub.shared.fetchPersonalFM(cookies: [:], enabledSources: [.plugin])
         let (fetched, dailyRes, recRes, fmRes) = await (chartsTask, dailyTask, recPlTask, fmTask)
-        let allowSet = Set(enabled)
-        charts = fetched.filter { allowSet.contains($0.source) }
-        dailyTracks = dailyRes.tracks.filter { allowSet.contains($0.source) }
+        let allowSet = Set(plugins.map(\.id))
+        charts = fetched.filter { $0.pluginId.map { allowSet.contains($0) } ?? false }
+        dailyTracks = dailyRes.tracks.filter { $0.pluginId.map { allowSet.contains($0) } ?? false }
         dailyIsPersonalized = dailyRes.isPersonalized && !dailyTracks.isEmpty
-        recommendedPlaylists = recRes.playlists.filter { $0.source.map { allowSet.contains($0) } ?? true }
+        recommendedPlaylists = recRes.playlists.filter { $0.pluginId.map { allowSet.contains($0) } ?? false }
         recPlaylistsPersonalized = recRes.isPersonalized && !recommendedPlaylists.isEmpty
-        fmTracks = fmRes.tracks.filter { allowSet.contains($0.source) }
+        fmTracks = fmRes.tracks.filter { $0.pluginId.map { allowSet.contains($0) } ?? false }
         fmIsPersonalized = fmRes.isPersonalized && !fmTracks.isEmpty
         fmSourceLabel = fmRes.sourceLabel
         if store.hasAnyLoggedInSource && (force || store.cloudPlaylists.isEmpty) {
@@ -1859,7 +2010,8 @@ struct MusicTrackRow: View {
                         name: track.primaryArtistName,
                         artistId: track.artistId,
                         source: track.source,
-                        coverURL: track.coverURL
+                        coverURL: track.coverURL,
+                        pluginId: track.pluginId
                     )))
                 } label: {
                     Label("查看歌手：\(track.primaryArtistName)", systemImage: "person.wave.2")
@@ -1873,7 +2025,8 @@ struct MusicTrackRow: View {
                             artist: track.primaryArtistName,
                             artistId: track.artistId,
                             source: track.source,
-                            coverURL: track.coverURL
+                            coverURL: track.coverURL,
+                            pluginId: track.pluginId
                         )))
                     } label: {
                         Label("查看专辑：\(track.album)", systemImage: "opticaldisc")
@@ -1955,18 +2108,20 @@ struct MusicTrackListSheet: View {
                         }
                     }
 
-                    ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, t in
-                        HStack(spacing: 10) {
-                            if idx < 3 {
-                                YMRankBadge(rank: idx + 1)
-                            } else {
-                                Text("\(idx + 1)")
-                                    .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(YMTheme.secondary(scheme))
-                                    .frame(width: 22)
-                            }
-                            MusicTrackRow(track: t, isCurrent: player.currentTrack?.id == t.id) {
-                                player.play(track: t, in: tracks, openFull: false)
+                    LazyVStack(spacing: 4) {
+                        ForEach(Array(tracks.enumerated()), id: \.element.id) { idx, t in
+                            HStack(spacing: 10) {
+                                if idx < 3 {
+                                    YMRankBadge(rank: idx + 1)
+                                } else {
+                                    Text("\(idx + 1)")
+                                        .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                                        .foregroundStyle(YMTheme.secondary(scheme))
+                                        .frame(width: 22)
+                                }
+                                MusicTrackRow(track: t, isCurrent: player.currentTrack?.id == t.id) {
+                                    player.play(track: t, in: tracks, openFull: false)
+                                }
                             }
                         }
                     }

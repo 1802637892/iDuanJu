@@ -289,14 +289,32 @@ class MusicPlayerController(
             while (isActive) {
                 val p = exo
                 if (p != null && currentTrack != null) {
+                    val playing = p.isPlaying
                     val posSec = (p.currentPosition.coerceAtLeast(0L)) / 1000.0
-                    currentTime = posSec
-                    val durMs = p.duration
-                    if (durMs > 1000L) duration = durMs / 1000.0
-                    updateActiveLyric(posSec)
-                    maybePreResolveNext(posSec)
+                    if (playing) {
+                        if (kotlin.math.abs(currentTime - posSec) >= 0.05) {
+                            currentTime = posSec
+                        }
+                        val durMs = p.duration
+                        if (durMs > 1000L) {
+                            val durSec = durMs / 1000.0
+                            if (kotlin.math.abs(duration - durSec) >= 0.25) {
+                                duration = durSec
+                            }
+                        }
+                        updateActiveLyric(posSec)
+                        maybePreResolveNext(posSec)
+                        delay(250)
+                    } else {
+                        if (kotlin.math.abs(currentTime - posSec) >= 0.25) {
+                            currentTime = posSec
+                            updateActiveLyric(posSec)
+                        }
+                        delay(500)
+                    }
+                } else {
+                    delay(500)
                 }
-                delay(250)
             }
         }
     }
@@ -765,9 +783,7 @@ class MusicPlayerController(
                     if (len > 45L * 1024L * 1024L) return@launch
                     val bytes = body.bytes()
                     if (bytes.size <= 45 * 1024 * 1024) {
-                        withContext(Dispatchers.Main) {
-                            store.cacheAudioBytes(bytes, track)
-                        }
+                        store.cacheAudioBytesOffMain(bytes, track, url)
                     }
                 }
             }

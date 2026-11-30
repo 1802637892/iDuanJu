@@ -36,6 +36,21 @@ enum AppBackup {
         var androidPrefsBase64: String? = nil
     }
 
+    /// Peer-platform native blobs carried over during cross-platform WebDAV two-way sync so iOS and Android
+    /// never wipe each other's native snapshots when taking turns uploading `sync.idjbackup`.
+    struct RemoteCarryover: Sendable {
+        var androidPrefsBase64: String? = nil
+        var extraNovelFiles: [String: String] = [:]
+    }
+
+    nonisolated static func extractCarryover(from rawData: Data) -> RemoteCarryover? {
+        guard let archive = try? decodeArchive(rawData) else { return nil }
+        return RemoteCarryover(
+            androidPrefsBase64: archive.androidPrefsBase64,
+            extraNovelFiles: archive.novelFiles
+        )
+    }
+
     struct PortableData: Codable {
         struct Progress: Codable {
             var sid: String
@@ -63,6 +78,10 @@ enum AppBackup {
             var enabled: Bool? = nil
             var origin: String? = nil
         }
+        struct PluginSubItem: Codable {
+            var url: String
+            var name: String? = nil
+        }
         struct PluginBundleItem: Codable {
             var id: String
             var enabled: Bool? = nil
@@ -75,14 +94,156 @@ enum AppBackup {
             var title: String? = nil
             var isAdult: Bool? = nil
         }
+        struct MangaProgressItem: Codable {
+            var item: MangaItem
+            var chapterId: String
+            var chapterTitle: String
+            var chapterIndex: Int? = nil
+            var page: Int
+            var pages: Int
+            var updatedAtMs: Int64
+        }
+        struct NovelChapterItem: Codable {
+            var title: String
+            var url: String
+        }
+        struct NovelBookItem: Codable {
+            var key: String
+            var id: String? = nil
+            var title: String
+            var author: String? = nil
+            var coverURL: String? = nil
+            var format: String? = nil
+            var sourceURL: String? = nil
+            var bookURL: String? = nil
+            var tocURL: String? = nil
+            var addedAtMs: Int64
+            var chapters: [NovelChapterItem]? = nil
+        }
+        struct NovelProgressItem: Codable {
+            var key: String
+            var chapter: Int
+            var offset: Int
+            var chapterTitle: String? = nil
+            var readTimeSec: Double? = nil
+            var updatedAtMs: Int64
+        }
+        struct PortableCookie: Codable {
+            var name: String
+            var value: String
+            var domain: String
+            var path: String
+            var secure: Bool
+            var expiresMs: Int64? = nil
+        }
+        struct LegadoSourceAuthItem: Codable {
+            var loginInfo: String? = nil
+            var loginHeader: String? = nil
+            var webLogin: String? = nil
+            var updatedAtMs: Int64? = nil
+            var loggedOutAtMs: Int64? = nil
+        }
+        struct LegadoAuthData: Codable {
+            var states: [String: LegadoSourceAuthItem]? = nil
+            var cookies: [PortableCookie]? = nil
+        }
+        struct MusicTrackItem: Codable {
+            var id: String
+            var source: String
+            var sourceTrackId: String
+            var title: String
+            var artist: String
+            var album: String
+            var coverURL: String
+            var durationSec: Double
+            var qualityLabel: String? = nil
+            var entitlement: String? = nil
+            var streamURL: String? = nil
+            var artistId: String? = nil
+            var albumId: String? = nil
+            var pluginId: String? = nil
+            var extraHash: String? = nil
+        }
+        struct MusicPlaylistItem: Codable {
+            var id: String
+            var name: String
+            var subtitle: String
+            var createdAtMs: Int64
+            var coverURL: String? = nil
+            var tracks: [MusicTrackItem]
+        }
+        struct MusicNASItem: Codable {
+            var id: String
+            var kind: String
+            var name: String
+            var serverURL: String
+            var username: String
+            var password: String
+            var enabled: Bool
+        }
+        struct MusicSourceItem: Codable {
+            var id: String
+            var kind: String
+            var enabled: Bool
+            var customCookie: String? = nil
+            var accountNickname: String? = nil
+            var accountAvatarURL: String? = nil
+            var updatedAtMs: Int64? = nil
+            var loggedOutAtMs: Int64? = nil
+        }
+        struct LXSourceItem: Codable {
+            var id: String
+            var name: String
+            var description: String? = nil
+            var version: String? = nil
+            var author: String? = nil
+            var homepage: String? = nil
+            var sourceURL: String? = nil
+            var script: String
+            var enabled: Bool
+            var sources: [String: LXDeclaredPlatform]? = nil
+            var addedAtMs: Int64
+        }
+        struct MusicData: Codable {
+            var favorites: [MusicTrackItem]? = nil
+            var recents: [MusicTrackItem]? = nil
+            var playlists: [MusicPlaylistItem]? = nil
+            var nasConfigs: [MusicNASItem]? = nil
+            var sources: [MusicSourceItem]? = nil
+            var syncMeta: MusicSyncMeta? = nil
+            var lxSources: [LXSourceItem]? = nil
+            var preferLXSource: Bool? = nil
+        }
+        struct ContentFilterData: Codable {
+            var cjk: [String]
+            var latin: [String]
+            var nonConsent: [String]
+            var updatedAtMs: Int64
+        }
+
         var progress: [Progress]? = nil
+        var progressMeta: WatchHistoryMeta? = nil
         var favorites: [Favorite]? = nil
+        var favoritesMeta: FavoritesMeta? = nil
         var searchHistory: [String]? = nil
         var searchHistoryMeta: SearchHistoryMeta? = nil
         var cmsSites: [CMSSiteItem]? = nil
+        var pluginSubscriptions: [PluginSubItem]? = nil
         var pluginBundles: [PluginBundleItem]? = nil
         var tgChannels: [TGChannelItem]? = nil
+        var mangaFavorites: [MangaItem]? = nil
+        var mangaProgress: [MangaProgressItem]? = nil
+        var mangaFavMeta: MangaFavMeta? = nil
+        var novelBooks: [NovelBookItem]? = nil
+        var novelProgress: [NovelProgressItem]? = nil
+        var novelMeta: NovelShelfMeta? = nil
+        var legadoReplaceRulesJson: String? = nil
+        var legadoAuth: LegadoAuthData? = nil
+        var music: MusicData? = nil
+        var hongguoAccount: HongguoWebAccount.PortableAuth? = nil
+        var contentFilter: ContentFilterData? = nil
         var adultUnlocked: Bool? = nil
+        var adStripEnabled: Bool? = nil
     }
 
     struct RestoreSummary: Equatable {
@@ -128,7 +289,7 @@ enum AppBackup {
 
     // MARK: Export
 
-    static func createBackupData() async throws -> Data {
+    static func createBackupData(preserving carryover: RemoteCarryover? = nil) async throws -> Data {
         await MainActor.run { LibraryStore.shared.flush() }
         await TVBoxStore.shared.flushForBackup()
 
@@ -150,12 +311,14 @@ enum AppBackup {
             return "\(s) (\(b))"
         }
 
-        let portableSnap: PortableData = await MainActor.run { buildPortableSnapshot() }
+        let hgAuth = await HongguoWebAccount.shared.exportPortableAuth()
+        let portableSnap: PortableData = await MainActor.run { buildPortableSnapshot(hongguoAccount: hgAuth) }
 
         return try await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
             var archive = Archive(appVersion: appVer)
             archive.portable = portableSnap
+            archive.androidPrefsBase64 = carryover?.androidPrefsBase64
 
             if !defaultsSnap.isEmpty {
                 let plist = try PropertyListSerialization.data(fromPropertyList: defaultsSnap, format: .binary, options: 0)
@@ -234,6 +397,14 @@ enum AppBackup {
                               let d = try? Data(contentsOf: f) else { continue }
                         archive.novelFiles["\(bookID)/\(leaf)"] = d.base64EncodedString()
                         novelBytes += d.count
+                    }
+                }
+            }
+            // Carry over Android-only novel metadata/files (e.g. `android-books/*`, `novel-local.txt`) untouched.
+            if let extra = carryover?.extraNovelFiles {
+                for (rel, b64) in extra where archive.novelFiles[rel] == nil && isSafeRelativePath(rel) {
+                    if rel == "novel-local.txt" || rel.hasPrefix("android-books/") {
+                        archive.novelFiles[rel] = b64
                     }
                 }
             }
@@ -316,6 +487,11 @@ enum AppBackup {
                         let incDepotIDs = Set(incState.depots.map(\.id))
                         incState.depots += curState.depots.filter { !incDepotIDs.contains($0.id) }
                         if incState.active.isEmpty { incState.active = curState.active }
+                        incState.favorites = unionByID(incState.favorites, curState.favorites, id: { $0 })
+                        for (k, v) in curState.lastSite where incState.lastSite[k] == nil { incState.lastSite[k] = v }
+                        for (k, v) in curState.lastLive where incState.lastLive[k] == nil { incState.lastLive[k] = v }
+                        for (k, v) in curState.aliases where incState.aliases[k] == nil { incState.aliases[k] = v }
+                        for (k, v) in curState.unlocked { incState.unlocked[k, default: []].formUnion(v) }
                         curState = incState
                         try? Data(curState.toJSON().toString().utf8).write(to: stateFile, options: .atomic)
                     } else {
@@ -324,10 +500,10 @@ enum AppBackup {
                 }
             }
 
-            // 3. Restore local novel files
+            // 3. Restore local novel files (skip Android-specific layout entries)
             if !archive.novelFiles.isEmpty {
                 let novelsRoot = NovelStore.root
-                for (rel, b64) in archive.novelFiles where isSafeRelativePath(rel) {
+                for (rel, b64) in archive.novelFiles where isSafeRelativePath(rel) && rel != "novel-local.txt" && !rel.hasPrefix("android-books/") {
                     guard let bytes = Data(base64Encoded: b64) else { continue }
                     let dest = novelsRoot.appendingPathComponent(rel)
                     if !fm.fileExists(atPath: dest.path) {
@@ -367,11 +543,19 @@ enum AppBackup {
             NovelPrefs.shared.reloadFromDefaults()
             TGStore.shared.reloadFromDefaults()
             MusicStore.shared.reloadFromDefaults()
+            LXMusicSourceStore.shared.reloadFromDisk()
+            ContentFilterStore.shared.reloadFromDefaults()
+            LegadoSourceState.reloadFromDefaults()
+            LegadoCookies.reloadFromDefaults()
+            LegadoVars.reloadFromDefaults()
             if !decoded.legadoSources.isEmpty {
                 _ = LegadoSourceStore.shared.add(decoded.legadoSources)
             } else {
                 LegadoSourceStore.shared.reloadFromDisk()
             }
+        }
+        if let hgAuth = decoded.archive.portable?.hongguoAccount {
+            await HongguoWebAccount.shared.applyPortableAuth(hgAuth)
         }
         await TVBoxStore.shared.reloadFromDisk()
 
@@ -477,7 +661,7 @@ enum AppBackup {
 
     private nonisolated static func shouldBackupDefaultsKey(_ k: String) -> Bool {
         guard k.hasPrefix("stv.") || k.hasPrefix("novel.") || k.hasPrefix("legado.") else { return false }
-        // WebKit HttpOnly session cookies & private WebDAV server credentials never go into backup archives.
+        // Private WebDAV server credentials never go into backup archives; Hongguo auth syncs via `portable.hongguoAccount`.
         if k.hasPrefix("stv.hg.web.") || k.hasPrefix("stv.webdav.") { return false }
         return true
     }
@@ -486,21 +670,14 @@ enum AppBackup {
     private static func mergeDefaults(_ incoming: [String: Any], into d: UserDefaults) {
         for (key, value) in incoming where shouldBackupDefaultsKey(key) {
             switch key {
-            case "stv.progress":
-                if let incData = value as? Data,
-                   let incMap = try? JSONDecoder().decode([String: WatchProgress].self, from: incData) {
-                    let curMap = d.data(forKey: key).flatMap { try? JSONDecoder().decode([String: WatchProgress].self, from: $0) } ?? [:]
-                    let merged = curMap.merging(incMap) { cur, inc in inc.updatedAt >= cur.updatedAt ? inc : cur }
-                    if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: key) }
-                }
-            case "stv.favorites":
-                if let incData = value as? Data,
-                   let incList = try? JSONDecoder().decode([HGSeries].self, from: incData) {
-                    let curList = d.data(forKey: key).flatMap { try? JSONDecoder().decode([HGSeries].self, from: $0) } ?? []
-                    if let out = try? JSONEncoder().encode(unionByID(incList, curList, id: \.id)) { d.set(out, forKey: key) }
-                }
-            case "stv.searchHistory", "stv.searchHistoryMeta":
-                // Handled atomically right after the loop so items and tombstones always merge together.
+            case "stv.progress", "stv.progressMeta",
+                 "stv.favorites", "stv.favoritesMeta",
+                 "stv.searchHistory", "stv.searchHistoryMeta",
+                 "stv.manga.favorites", "stv.manga.favMeta",
+                 "stv.novel.books", "stv.novel.progress", "stv.novel.readTime", "stv.novel.meta",
+                 "stv.music.favorites", "stv.music.recents", "stv.music.playlists", "stv.music.nas", "stv.music.sources", "stv.music.syncMeta",
+                 "stv.contentFilter.cjk", "stv.contentFilter.latin", "stv.contentFilter.nonConsent", "stv.contentFilter.updatedAt":
+                // Handled atomically right after the loop so collections and their LWW tombstones always merge together.
                 break
             case "stv.plugins.subscriptions":
                 if let incData = value as? Data,
@@ -514,12 +691,6 @@ enum AppBackup {
                     let curList = d.data(forKey: key).flatMap { try? JSONDecoder().decode([CMSSite].self, from: $0) } ?? []
                     if let out = try? JSONEncoder().encode(unionByID(incList, curList, id: \.key)) { d.set(out, forKey: key) }
                 }
-            case "stv.manga.favorites":
-                if let incData = value as? Data,
-                   let incList = try? JSONDecoder().decode([MangaItem].self, from: incData) {
-                    let curList = d.data(forKey: key).flatMap { try? JSONDecoder().decode([MangaItem].self, from: $0) } ?? []
-                    if let out = try? JSONEncoder().encode(unionByID(incList, curList, id: \.id)) { d.set(out, forKey: key) }
-                }
             case "stv.manga.progress":
                 if let incData = value as? Data,
                    let incMap = try? JSONDecoder().decode([String: MangaProgress].self, from: incData) {
@@ -527,24 +698,18 @@ enum AppBackup {
                     let merged = curMap.merging(incMap) { cur, inc in inc.updatedAt >= cur.updatedAt ? inc : cur }
                     if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: key) }
                 }
-            case "stv.novel.books":
-                if let incData = value as? Data,
-                   let incList = try? JSONDecoder().decode([NovelBook].self, from: incData) {
-                    let curList = d.data(forKey: key).flatMap { try? JSONDecoder().decode([NovelBook].self, from: $0) } ?? []
-                    if let out = try? JSONEncoder().encode(unionByID(incList, curList, id: \.id)) { d.set(out, forKey: key) }
+            case "stv.legado.state":
+                if let incMap = value as? [String: [String: String]] {
+                    LegadoSourceState.mergeAll(incMap)
                 }
-            case "stv.novel.progress":
+            case "stv.legado.cookies.v1":
                 if let incData = value as? Data,
-                   let incMap = try? JSONDecoder().decode([String: NovelProgress].self, from: incData) {
-                    let curMap = d.data(forKey: key).flatMap { try? JSONDecoder().decode([String: NovelProgress].self, from: $0) } ?? [:]
-                    let merged = curMap.merging(incMap) { cur, inc in inc.updatedAt >= cur.updatedAt ? inc : cur }
-                    if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: key) }
+                   let incList = try? JSONDecoder().decode([LegadoCookies.Stored].self, from: incData) {
+                    LegadoCookies.mergeStored(incList)
                 }
-            case "stv.novel.readTime":
-                if let incDict = value as? [String: Double] {
-                    let curDict = (d.dictionary(forKey: key) as? [String: Double]) ?? [:]
-                    let merged = curDict.merging(incDict) { max($0, $1) }
-                    d.set(merged, forKey: key)
+            case "stv.legado.vars":
+                if let incMap = value as? [String: [String: String]] {
+                    LegadoVars.mergeAll(incMap)
                 }
             case "stv.tg.channels":
                 if let incData = value as? Data,
@@ -575,6 +740,40 @@ enum AppBackup {
                 d.set(value, forKey: key)
             }
         }
+
+        // Atomic tombstone-aware merge: watch history
+        if incoming["stv.progress"] != nil || incoming["stv.progressMeta"] != nil {
+            let curMap = d.data(forKey: "stv.progress").flatMap { try? JSONDecoder().decode([String: WatchProgress].self, from: $0) } ?? [:]
+            let curMeta = d.data(forKey: "stv.progressMeta").flatMap { try? JSONDecoder().decode(WatchHistoryMeta.self, from: $0) } ?? WatchHistoryMeta()
+            let incMap = (incoming["stv.progress"] as? Data).flatMap { try? JSONDecoder().decode([String: WatchProgress].self, from: $0) } ?? [:]
+            let incMeta = (incoming["stv.progressMeta"] as? Data).flatMap { try? JSONDecoder().decode(WatchHistoryMeta.self, from: $0) } ?? WatchHistoryMeta()
+            let (merged, mergedMeta) = LibraryStore.mergeWatchHistory(
+                localItems: curMap,
+                localMeta: curMeta,
+                incomingItems: incMap,
+                incomingMeta: incMeta
+            )
+            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.progress") }
+            if let outMeta = try? JSONEncoder().encode(mergedMeta) { d.set(outMeta, forKey: "stv.progressMeta") }
+        }
+
+        // Atomic tombstone-aware merge: favorites
+        if incoming["stv.favorites"] != nil || incoming["stv.favoritesMeta"] != nil {
+            let curList = d.data(forKey: "stv.favorites").flatMap { try? JSONDecoder().decode([HGSeries].self, from: $0) } ?? []
+            let curMeta = d.data(forKey: "stv.favoritesMeta").flatMap { try? JSONDecoder().decode(FavoritesMeta.self, from: $0) } ?? FavoritesMeta()
+            let incList = (incoming["stv.favorites"] as? Data).flatMap { try? JSONDecoder().decode([HGSeries].self, from: $0) } ?? []
+            let incMeta = (incoming["stv.favoritesMeta"] as? Data).flatMap { try? JSONDecoder().decode(FavoritesMeta.self, from: $0) } ?? FavoritesMeta()
+            let (merged, mergedMeta) = LibraryStore.mergeFavorites(
+                localItems: curList,
+                localMeta: curMeta,
+                incomingItems: incList,
+                incomingMeta: incMeta
+            )
+            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.favorites") }
+            if let outMeta = try? JSONEncoder().encode(mergedMeta) { d.set(outMeta, forKey: "stv.favoritesMeta") }
+        }
+
+        // Atomic tombstone-aware merge: search history
         if incoming["stv.searchHistory"] != nil || incoming["stv.searchHistoryMeta"] != nil {
             let curList = d.data(forKey: "stv.searchHistory").flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? []
             let curMeta = d.data(forKey: "stv.searchHistoryMeta").flatMap { try? JSONDecoder().decode(SearchHistoryMeta.self, from: $0) } ?? SearchHistoryMeta()
@@ -589,6 +788,89 @@ enum AppBackup {
             )
             if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.searchHistory") }
             if let outMeta = try? JSONEncoder().encode(mergedMeta) { d.set(outMeta, forKey: "stv.searchHistoryMeta") }
+        }
+
+        // Atomic tombstone-aware merge: manga favorites
+        if incoming["stv.manga.favorites"] != nil || incoming["stv.manga.favMeta"] != nil {
+            let curList = d.data(forKey: "stv.manga.favorites").flatMap { try? JSONDecoder().decode([MangaItem].self, from: $0) } ?? []
+            let curMeta = d.data(forKey: "stv.manga.favMeta").flatMap { try? JSONDecoder().decode(MangaFavMeta.self, from: $0) } ?? MangaFavMeta()
+            let incList = (incoming["stv.manga.favorites"] as? Data).flatMap { try? JSONDecoder().decode([MangaItem].self, from: $0) } ?? []
+            let incMeta = (incoming["stv.manga.favMeta"] as? Data).flatMap { try? JSONDecoder().decode(MangaFavMeta.self, from: $0) } ?? MangaFavMeta()
+            let (merged, mergedMeta) = MangaStore.mergeFavorites(
+                localItems: curList,
+                localMeta: curMeta,
+                incomingItems: incList,
+                incomingMeta: incMeta
+            )
+            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.manga.favorites") }
+            if let outMeta = try? JSONEncoder().encode(mergedMeta) { d.set(outMeta, forKey: "stv.manga.favMeta") }
+        }
+
+        // Atomic canonical-key & tombstone merge: novel shelf + progress + readTime
+        if incoming["stv.novel.books"] != nil || incoming["stv.novel.progress"] != nil || incoming["stv.novel.readTime"] != nil || incoming["stv.novel.meta"] != nil {
+            let curBooks = d.data(forKey: "stv.novel.books").flatMap { try? JSONDecoder().decode([NovelBook].self, from: $0) } ?? []
+            let curProg = d.data(forKey: "stv.novel.progress").flatMap { try? JSONDecoder().decode([String: NovelProgress].self, from: $0) } ?? [:]
+            let curTime = (d.dictionary(forKey: "stv.novel.readTime") as? [String: Double]) ?? [:]
+            let curMeta = d.data(forKey: "stv.novel.meta").flatMap { try? JSONDecoder().decode(NovelShelfMeta.self, from: $0) } ?? NovelShelfMeta()
+            let incBooks = (incoming["stv.novel.books"] as? Data).flatMap { try? JSONDecoder().decode([NovelBook].self, from: $0) } ?? []
+            let incProg = (incoming["stv.novel.progress"] as? Data).flatMap { try? JSONDecoder().decode([String: NovelProgress].self, from: $0) } ?? [:]
+            let incTime = (incoming["stv.novel.readTime"] as? [String: Double]) ?? [:]
+            let incMeta = (incoming["stv.novel.meta"] as? Data).flatMap { try? JSONDecoder().decode(NovelShelfMeta.self, from: $0) } ?? NovelShelfMeta()
+            let merged = NovelStore.mergeState(
+                localBooks: curBooks,
+                localProgress: curProg,
+                localReadTime: curTime,
+                localMeta: curMeta,
+                incomingBooks: incBooks,
+                incomingProgress: incProg,
+                incomingReadTime: incTime,
+                incomingMeta: incMeta
+            )
+            if let outB = try? JSONEncoder().encode(merged.books) { d.set(outB, forKey: "stv.novel.books") }
+            if let outP = try? JSONEncoder().encode(merged.progress) { d.set(outP, forKey: "stv.novel.progress") }
+            d.set(merged.readTime, forKey: "stv.novel.readTime")
+            if let outM = try? JSONEncoder().encode(merged.meta) { d.set(outM, forKey: "stv.novel.meta") }
+        }
+
+        // Atomic smart-merge: music collections & source login cookies (never blind overwrite!)
+        if incoming["stv.music.favorites"] != nil || incoming["stv.music.recents"] != nil || incoming["stv.music.playlists"] != nil
+            || incoming["stv.music.nas"] != nil || incoming["stv.music.sources"] != nil || incoming["stv.music.syncMeta"] != nil {
+            let curFavs = d.data(forKey: MusicStore.favoritesKey).flatMap { try? JSONDecoder().decode([MusicTrack].self, from: $0) } ?? []
+            let curRecs = d.data(forKey: MusicStore.recentsKey).flatMap { try? JSONDecoder().decode([MusicTrack].self, from: $0) } ?? []
+            let curPls = d.data(forKey: MusicStore.playlistsKey).flatMap { try? JSONDecoder().decode([MusicPlaylist].self, from: $0) } ?? []
+            let curNas = d.data(forKey: MusicStore.nasKey).flatMap { try? JSONDecoder().decode([MusicNASConfig].self, from: $0) } ?? []
+            let curSrcs = d.data(forKey: MusicStore.sourcesKey).flatMap { try? JSONDecoder().decode([MusicSourcePref].self, from: $0) } ?? MusicStore.shared.sourcePrefs
+            let curMeta = d.data(forKey: MusicStore.syncMetaKey).flatMap { try? JSONDecoder().decode(MusicSyncMeta.self, from: $0) } ?? MusicSyncMeta()
+
+            let incFavs = (incoming[MusicStore.favoritesKey] as? Data).flatMap { try? JSONDecoder().decode([MusicTrack].self, from: $0) } ?? []
+            let incRecs = (incoming[MusicStore.recentsKey] as? Data).flatMap { try? JSONDecoder().decode([MusicTrack].self, from: $0) } ?? []
+            let incPls = (incoming[MusicStore.playlistsKey] as? Data).flatMap { try? JSONDecoder().decode([MusicPlaylist].self, from: $0) } ?? []
+            let incNas = (incoming[MusicStore.nasKey] as? Data).flatMap { try? JSONDecoder().decode([MusicNASConfig].self, from: $0) } ?? []
+            let incSrcs = (incoming[MusicStore.sourcesKey] as? Data).flatMap { try? JSONDecoder().decode([MusicSourcePref].self, from: $0) } ?? []
+            let incMeta = (incoming[MusicStore.syncMetaKey] as? Data).flatMap { try? JSONDecoder().decode(MusicSyncMeta.self, from: $0) } ?? MusicSyncMeta()
+
+            let merged = MusicStore.mergeState(
+                localFavs: curFavs, localRecents: curRecs, localPlaylists: curPls, localNas: curNas, localSources: curSrcs, localMeta: curMeta,
+                incomingFavs: incFavs, incomingRecents: incRecs, incomingPlaylists: incPls, incomingNas: incNas, incomingSources: incSrcs, incomingMeta: incMeta
+            )
+            if let out = try? JSONEncoder().encode(merged.favorites) { d.set(out, forKey: MusicStore.favoritesKey) }
+            if let out = try? JSONEncoder().encode(merged.recents) { d.set(out, forKey: MusicStore.recentsKey) }
+            if let out = try? JSONEncoder().encode(merged.playlists) { d.set(out, forKey: MusicStore.playlistsKey) }
+            if let out = try? JSONEncoder().encode(merged.nas) { d.set(out, forKey: MusicStore.nasKey) }
+            if let out = try? JSONEncoder().encode(merged.sources) { d.set(out, forKey: MusicStore.sourcesKey) }
+            if let out = try? JSONEncoder().encode(merged.meta) { d.set(out, forKey: MusicStore.syncMetaKey) }
+        }
+
+        // LWW merge: content filter word lists
+        if incoming["stv.contentFilter.cjk"] != nil || incoming["stv.contentFilter.latin"] != nil || incoming["stv.contentFilter.nonConsent"] != nil {
+            let curTs = Int64(d.double(forKey: "stv.contentFilter.updatedAt"))
+            let incTs = Int64((incoming["stv.contentFilter.updatedAt"] as? Double) ?? 0)
+            if incTs >= curTs {
+                for k in ["stv.contentFilter.cjk", "stv.contentFilter.latin", "stv.contentFilter.nonConsent"] {
+                    if let v = incoming[k] { d.set(v, forKey: k) }
+                }
+                if incTs > 0 { d.set(Double(incTs), forKey: "stv.contentFilter.updatedAt") }
+            }
         }
     }
 
@@ -617,64 +899,64 @@ enum AppBackup {
 
     // MARK: Cross-Platform Portable Bridge (iOS <-> Android)
 
-    private nonisolated static func encodeBase64URL(_ s: String) -> String {
-        Data(s.utf8).base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-    }
-
-    private nonisolated static func decodeBase64URL(_ s: String) -> String? {
-        var b = s.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-        let rem = b.count % 4
-        if rem > 0 { b += String(repeating: "=", count: 4 - rem) }
-        guard let d = Data(base64Encoded: b) else { return nil }
-        return String(data: d, encoding: .utf8)
-    }
-
     private nonisolated static func portableSid(for series: HGSeries) -> String {
-        let src = series.source
-        if src == .hongguo { return series.seriesId }
-        if let k = src.cmsKey { return "cms:\(k):\(series.seriesId)" }
-        if let p = src.pluginID { return "plugin:\(p):\(encodeBase64URL(series.seriesId))" }
-        if let u = src.tvboxUID { return "tvb:\(u):\(series.seriesId)" }
-        if let u = src.tvboxLiveUID { return "tvl:\(u)" }
-        if src == .huangguo { return "hg:\(series.seriesId)" }
-        if src == .telegram { return "tg:\(series.seriesId)" }
-        return "\(src.rawValue):\(series.seriesId)"
+        LibraryStore.portableSid(for: series)
     }
 
     private nonisolated static func parsePortableSid(_ sid: String) -> (DramaSource, String) {
-        if sid.hasPrefix("cms:") {
-            let rest = String(sid.dropFirst(4))
-            if let i = rest.firstIndex(of: ":") {
-                let k = String(rest[..<i])
-                let id = String(rest[rest.index(after: i)...]).components(separatedBy: "#").first ?? ""
-                return (.cms(k), id)
-            }
-        } else if sid.hasPrefix("plugin:") {
-            let parts = sid.split(separator: ":", maxSplits: 2).map(String.init)
-            if parts.count == 3, let decoded = decodeBase64URL(parts[2]) {
-                return (.plugin(parts[1]), decoded)
-            }
-        } else if sid.hasPrefix("tvb:") {
-            let rest = String(sid.dropFirst(4))
-            if let i = rest.firstIndex(of: ":") {
-                return (.tvbox(String(rest[..<i])), String(rest[rest.index(after: i)...]))
-            }
-        } else if sid.hasPrefix("tvl:") {
-            let uid = String(sid.dropFirst(4))
-            return (.tvboxLive(uid), uid)
-        } else if sid.hasPrefix("hg:") {
-            return (.huangguo, String(sid.dropFirst(3)))
-        } else if sid.hasPrefix("tg:") {
-            return (.telegram, String(sid.dropFirst(3)))
+        LibraryStore.parsePortableSid(sid)
+    }
+
+    private nonisolated static func toPortableTrack(_ t: MusicTrack) -> PortableData.MusicTrackItem {
+        PortableData.MusicTrackItem(
+            id: t.id,
+            source: t.source.rawValue,
+            sourceTrackId: t.sourceId,
+            title: t.title,
+            artist: t.artist,
+            album: t.album,
+            coverURL: t.coverURL,
+            durationSec: t.durationSec,
+            qualityLabel: t.qualityLabel,
+            entitlement: t.entitlement.rawValue,
+            streamURL: t.streamURL,
+            artistId: t.artistId,
+            albumId: t.albumId,
+            pluginId: t.pluginId,
+            extraHash: t.extraHash
+        )
+    }
+
+    private nonisolated static func fromPortableTrack(_ item: PortableData.MusicTrackItem) -> MusicTrack {
+        let kind = MusicSourceKind(rawValue: item.source.lowercased()) ?? .netease
+        let ent: MusicEntitlement
+        switch (item.entitlement ?? "").lowercased() {
+        case "preview": ent = .preview
+        case "unavailable": ent = .unavailable
+        default: ent = .full
         }
-        return (.hongguo, sid)
+        return MusicTrack(
+            id: item.id,
+            source: kind,
+            sourceId: item.sourceTrackId,
+            title: item.title,
+            artist: item.artist,
+            album: item.album,
+            coverURL: item.coverURL,
+            durationSec: item.durationSec,
+            qualityLabel: item.qualityLabel ?? "SQ",
+            entitlement: ent,
+            streamURL: item.streamURL,
+            streamHeaders: nil,
+            pluginId: item.pluginId,
+            extraHash: item.extraHash,
+            artistId: item.artistId,
+            albumId: item.albumId
+        )
     }
 
     @MainActor
-    private static func buildPortableSnapshot() -> PortableData {
+    private static func buildPortableSnapshot(hongguoAccount: HongguoWebAccount.PortableAuth?) -> PortableData {
         let lib = LibraryStore.shared
         let progs = lib.progress.values.map { p in
             PortableData.Progress(
@@ -685,20 +967,24 @@ enum AppBackup {
                 ep: p.episodeNumber,
                 sec: p.seconds,
                 dur: p.duration,
-                updatedAtMs: Int64(p.updatedAt.timeIntervalSince1970 * 1000)
+                updatedAtMs: Int64((p.updatedAt.timeIntervalSince1970 * 1000.0).rounded())
             )
         }
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        let favs = lib.allFavorites.enumerated().map { idx, s in
-            PortableData.Favorite(
-                sid: portableSid(for: s),
+        let favs = lib.allFavorites.enumerated().map { idx, s -> PortableData.Favorite in
+            let psid = portableSid(for: s)
+            let ts = lib.favoritesMeta.added[psid] ?? max(1, Int64(lib.allFavorites.count - idx))
+            return PortableData.Favorite(
+                sid: psid,
                 title: s.title,
                 cover: s.cover,
-                updatedAtMs: nowMs - Int64(idx)
+                updatedAtMs: ts
             )
         }
         let cmsList = CMSStore.shared.sites.map { s in
             PortableData.CMSSiteItem(key: s.key, name: s.name, api: s.api, adult: s.adult, enabled: s.enabled, origin: s.origin)
+        }
+        let pluginSubs = PluginStore.shared.subscriptions.map { sub in
+            PortableData.PluginSubItem(url: sub.url, name: sub.name)
         }
         var bundles: [PortableData.PluginBundleItem] = []
         let pluginsRoot = PluginPaths.root
@@ -716,43 +1002,222 @@ enum AppBackup {
         let tgs = TGStore.shared.channels.map { c in
             PortableData.TGChannelItem(username: c.username, title: c.title, isAdult: c.isAdult)
         }
+
+        // Manga
+        let mangaStore = MangaStore.shared
+        let mangaProg = mangaStore.recent.prefix(100).map { p in
+            PortableData.MangaProgressItem(
+                item: p.item,
+                chapterId: p.chapterId,
+                chapterTitle: p.chapterTitle,
+                chapterIndex: p.chapterIndex,
+                page: p.page,
+                pages: p.pageCount,
+                updatedAtMs: Int64((p.updatedAt.timeIntervalSince1970 * 1000.0).rounded())
+            )
+        }
+
+        // Novels (books + per-book progress + readTime + deletion tombstones)
+        let novelStore = NovelStore.shared
+        var chapterBudget = 24000
+        let novelBooks: [PortableData.NovelBookItem] = novelStore.books.map { b in
+            let ck = NovelStore.canonicalKey(for: b)
+            var chItems: [PortableData.NovelChapterItem]? = nil
+            if b.isWeb, let urls = b.chapterURLs, !urls.isEmpty, chapterBudget > 0 {
+                let count = min(b.chapters.count, urls.count, chapterBudget)
+                chapterBudget -= count
+                chItems = (0..<count).map { idx in
+                    PortableData.NovelChapterItem(title: b.chapters[idx].title, url: urls[idx])
+                }
+            }
+            return PortableData.NovelBookItem(
+                key: ck,
+                id: b.id,
+                title: b.title,
+                author: b.author,
+                coverURL: b.coverURL,
+                format: b.format,
+                sourceURL: b.sourceURL,
+                bookURL: b.bookURL,
+                tocURL: b.tocURL,
+                addedAtMs: Int64((b.addedAt.timeIntervalSince1970 * 1000.0).rounded()),
+                chapters: chItems
+            )
+        }
+        var novelProg: [PortableData.NovelProgressItem] = []
+        for b in novelStore.books {
+            let ck = NovelStore.canonicalKey(for: b)
+            let p = novelStore.progress[b.id]
+            let rt = novelStore.readTime[b.id]
+            if p != nil || (rt ?? 0) > 0 {
+                let chIdx = p?.chapter ?? 0
+                let chTitle = b.chapters.indices.contains(chIdx) ? b.chapters[chIdx].title : nil
+                novelProg.append(PortableData.NovelProgressItem(
+                    key: ck,
+                    chapter: chIdx,
+                    offset: p?.offset ?? 0,
+                    chapterTitle: chTitle,
+                    readTimeSec: rt,
+                    updatedAtMs: Int64(((p?.updatedAt ?? b.addedAt).timeIntervalSince1970 * 1000.0).rounded())
+                ))
+            }
+        }
+        let replaceRulesJson: String? = {
+            let s = LegadoReplaceStore.shared.snapshot()
+            return s.isEmpty ? nil : LegadoReplaceStore.shared.exportJSON()
+        }()
+
+        // Legado source login state + cookies
+        let rawLegadoStates = LegadoSourceState.snapshotAll()
+        var legadoAuthStates: [String: PortableData.LegadoSourceAuthItem] = [:]
+        for (src, map) in rawLegadoStates {
+            let li = map["loginInfo"]
+            let lh = map["loginHeader"]
+            let wl = map["webLogin"]
+            let upd = Int64(map["_updatedAtMs"] ?? "0") ?? 0
+            let out = Int64(map["_loggedOutAtMs"] ?? "0") ?? 0
+            if !(li ?? "").isEmpty || !(lh ?? "").isEmpty || wl == "1" || out > 0 {
+                legadoAuthStates[src] = PortableData.LegadoSourceAuthItem(
+                    loginInfo: li, loginHeader: lh, webLogin: wl,
+                    updatedAtMs: upd > 0 ? upd : nil,
+                    loggedOutAtMs: out > 0 ? out : nil
+                )
+            }
+        }
+        let legadoCookies = LegadoCookies.snapshotAll().map { c in
+            PortableData.PortableCookie(
+                name: c.name, value: c.value, domain: c.domain, path: c.path, secure: c.secure,
+                expiresMs: c.expires.map { Int64(($0 * 1000.0).rounded()) }
+            )
+        }
+        let legadoAuth: PortableData.LegadoAuthData? = (!legadoAuthStates.isEmpty || !legadoCookies.isEmpty)
+            ? PortableData.LegadoAuthData(states: legadoAuthStates.isEmpty ? nil : legadoAuthStates, cookies: legadoCookies.isEmpty ? nil : legadoCookies)
+            : nil
+
+        // Music (favorites, recents, playlists, NAS, account logins/cookies, LX custom sources)
+        let musicStore = MusicStore.shared
+        let lxStore = LXMusicSourceStore.shared
+        let musicData = PortableData.MusicData(
+            favorites: musicStore.favorites.map(toPortableTrack),
+            recents: musicStore.recents.map(toPortableTrack),
+            playlists: musicStore.playlists.map { pl in
+                PortableData.MusicPlaylistItem(
+                    id: pl.id, name: pl.name, subtitle: pl.subtitle,
+                    createdAtMs: Int64((pl.createdAt.timeIntervalSince1970 * 1000.0).rounded()),
+                    coverURL: pl.coverURL, tracks: pl.tracks.map(toPortableTrack)
+                )
+            },
+            nasConfigs: musicStore.nasConfigs.map { n in
+                PortableData.MusicNASItem(
+                    id: n.id, kind: n.kind.rawValue, name: n.name,
+                    serverURL: n.serverURL, username: n.username, password: n.password, enabled: n.enabled
+                )
+            },
+            sources: musicStore.sourcePrefs.map { s in
+                PortableData.MusicSourceItem(
+                    id: s.id, kind: s.kind.rawValue, enabled: s.enabled,
+                    customCookie: s.customCookie, accountNickname: s.accountNickname, accountAvatarURL: s.accountAvatarURL,
+                    updatedAtMs: musicStore.syncMeta.sourceUpdatedAt[s.kind.rawValue],
+                    loggedOutAtMs: musicStore.syncMeta.sourceLoggedOutAt[s.kind.rawValue]
+                )
+            },
+            syncMeta: musicStore.syncMeta,
+            lxSources: lxStore.sources.map { lx in
+                PortableData.LXSourceItem(
+                    id: lx.id, name: lx.name, description: lx.description, version: lx.version,
+                    author: lx.author, homepage: lx.homepage, sourceURL: lx.sourceURL,
+                    script: lx.script, enabled: lx.enabled, sources: lx.sources,
+                    addedAtMs: Int64((lx.addedAt.timeIntervalSince1970 * 1000.0).rounded())
+                )
+            },
+            preferLXSource: lxStore.preferLXSource
+        )
+
+        // Content filter
+        let cf = ContentFilterStore.shared
+        let cfData: PortableData.ContentFilterData? = cf.updatedAtMs > 0
+            ? PortableData.ContentFilterData(cjk: cf.cjk, latin: cf.latin, nonConsent: cf.nonConsent, updatedAtMs: cf.updatedAtMs)
+            : nil
+
         return PortableData(
             progress: progs,
+            progressMeta: lib.progressMeta,
             favorites: favs,
+            favoritesMeta: lib.favoritesMeta,
             searchHistory: lib.searchHistory,
             searchHistoryMeta: lib.searchHistoryMeta,
             cmsSites: cmsList,
+            pluginSubscriptions: pluginSubs,
             pluginBundles: bundles,
             tgChannels: tgs,
-            adultUnlocked: SourceGate.shared.showHuangguo
+            mangaFavorites: mangaStore.favorites,
+            mangaProgress: mangaProg,
+            mangaFavMeta: mangaStore.favMeta,
+            novelBooks: novelBooks,
+            novelProgress: novelProg,
+            novelMeta: novelStore.shelfMeta,
+            legadoReplaceRulesJson: replaceRulesJson,
+            legadoAuth: legadoAuth,
+            music: musicData,
+            hongguoAccount: hongguoAccount,
+            contentFilter: cfData,
+            adultUnlocked: SourceGate.shared.showHuangguo,
+            adStripEnabled: HLSAdFilter.enabled
         )
     }
 
     @MainActor
     private static func applyPortable(_ portable: PortableData) {
         let d = UserDefaults.standard
-        if let incProgs = portable.progress, !incProgs.isEmpty {
-            var map = d.data(forKey: "stv.progress").flatMap { try? JSONDecoder().decode([String: WatchProgress].self, from: $0) } ?? [:]
+
+        // 1. Watch progress + LWW deletion tombstones
+        let incProgs = portable.progress ?? []
+        let incProgMeta = portable.progressMeta ?? WatchHistoryMeta()
+        if !incProgs.isEmpty || incProgMeta.clearedAt > 0 || !incProgMeta.deleted.isEmpty {
+            let curMap = d.data(forKey: "stv.progress").flatMap { try? JSONDecoder().decode([String: WatchProgress].self, from: $0) } ?? [:]
+            let curMeta = d.data(forKey: "stv.progressMeta").flatMap { try? JSONDecoder().decode(WatchHistoryMeta.self, from: $0) } ?? WatchHistoryMeta()
+            var incMap: [String: WatchProgress] = [:]
             for p in incProgs {
                 let (src, sid) = parsePortableSid(p.sid)
                 let series = HGSeries(source: src, seriesId: sid, title: p.title, cover: p.cover)
                 let wp = WatchProgress(series: series, episodeIndex: p.epIndex, episodeNumber: p.ep, seconds: p.sec, duration: p.dur, updatedAt: Date(timeIntervalSince1970: Double(p.updatedAtMs) / 1000.0))
-                if let cur = map[series.id] {
-                    if wp.updatedAt >= cur.updatedAt { map[series.id] = wp }
-                } else {
-                    map[series.id] = wp
-                }
+                if let prev = incMap[series.id], prev.updatedAt > wp.updatedAt { continue }
+                incMap[series.id] = wp
             }
-            if let out = try? JSONEncoder().encode(map) { d.set(out, forKey: "stv.progress") }
+            let (merged, mergedMeta) = LibraryStore.mergeWatchHistory(
+                localItems: curMap,
+                localMeta: curMeta,
+                incomingItems: incMap,
+                incomingMeta: incProgMeta
+            )
+            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.progress") }
+            if let outMeta = try? JSONEncoder().encode(mergedMeta) { d.set(outMeta, forKey: "stv.progressMeta") }
         }
-        if let incFavs = portable.favorites, !incFavs.isEmpty {
+
+        // 2. Favorites + LWW deletion tombstones
+        let incFavs = portable.favorites ?? []
+        var incFavMeta = portable.favoritesMeta ?? FavoritesMeta()
+        if !incFavs.isEmpty || incFavMeta.clearedAt > 0 || !incFavMeta.deleted.isEmpty {
             let cur = d.data(forKey: "stv.favorites").flatMap { try? JSONDecoder().decode([HGSeries].self, from: $0) } ?? []
+            let curMeta = d.data(forKey: "stv.favoritesMeta").flatMap { try? JSONDecoder().decode(FavoritesMeta.self, from: $0) } ?? FavoritesMeta()
             let incomingSeries = incFavs.sorted { $0.updatedAtMs > $1.updatedAtMs }.map { f -> HGSeries in
                 let (src, sid) = parsePortableSid(f.sid)
-                return HGSeries(source: src, seriesId: sid, title: f.title, cover: f.cover)
+                let series = HGSeries(source: src, seriesId: sid, title: f.title, cover: f.cover)
+                let ck = LibraryStore.portableSid(for: series)
+                if f.updatedAtMs > (incFavMeta.added[ck] ?? 0) { incFavMeta.added[ck] = f.updatedAtMs }
+                return series
             }
-            if let out = try? JSONEncoder().encode(unionByID(incomingSeries, cur, id: \.id)) { d.set(out, forKey: "stv.favorites") }
+            let (merged, mergedMeta) = LibraryStore.mergeFavorites(
+                localItems: cur,
+                localMeta: curMeta,
+                incomingItems: incomingSeries,
+                incomingMeta: incFavMeta
+            )
+            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.favorites") }
+            if let outMeta = try? JSONEncoder().encode(mergedMeta) { d.set(outMeta, forKey: "stv.favoritesMeta") }
         }
+
+        // 3. Search history + tombstones
         let incSearch = portable.searchHistory ?? []
         let incSearchMeta = portable.searchHistoryMeta ?? SearchHistoryMeta()
         if !incSearch.isEmpty || incSearchMeta.clearedAt > 0 || !incSearchMeta.deleted.isEmpty {
@@ -768,16 +1233,224 @@ enum AppBackup {
             if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.searchHistory") }
             if let outMeta = try? JSONEncoder().encode(mergedMeta) { d.set(outMeta, forKey: "stv.searchHistoryMeta") }
         }
+
+        // 4. CMS sites & Plugin subscriptions
         if let incCms = portable.cmsSites, !incCms.isEmpty {
             let cur = d.data(forKey: "stv.cms.sites").flatMap { try? JSONDecoder().decode([CMSSite].self, from: $0) } ?? []
             let incSites = incCms.map { CMSSite(key: $0.key, name: $0.name, api: $0.api, adult: $0.adult ?? false, enabled: $0.enabled ?? true, origin: $0.origin ?? "同步") }
             if let out = try? JSONEncoder().encode(unionByID(incSites, cur, id: \.key)) { d.set(out, forKey: "stv.cms.sites") }
         }
+        if let incSubs = portable.pluginSubscriptions, !incSubs.isEmpty {
+            let cur = d.data(forKey: "stv.plugins.subscriptions").flatMap { try? JSONDecoder().decode([PluginSubscription].self, from: $0) } ?? []
+            let mapped = incSubs.filter { !$0.url.isEmpty }.map { PluginSubscription(url: $0.url, name: $0.name ?? "") }
+            if let out = try? JSONEncoder().encode(unionByID(cur, mapped, id: \.url)) { d.set(out, forKey: "stv.plugins.subscriptions") }
+        }
+
+        // 5. TG channels
         if let incTgs = portable.tgChannels, !incTgs.isEmpty {
             let cur = d.data(forKey: "stv.tg.channels").flatMap { try? JSONDecoder().decode([TGChannel].self, from: $0) } ?? []
             let mapped = incTgs.map { TGChannel(username: $0.username, title: $0.title ?? "", isAdult: $0.isAdult ?? false) }
             if let out = try? JSONEncoder().encode(unionByID(mapped, cur, id: \.id)) { d.set(out, forKey: "stv.tg.channels") }
         }
+
+        // 6. Manga favorites (with tombstones) & reading progress
+        let incMangaFavs = portable.mangaFavorites ?? []
+        let incMangaMeta = portable.mangaFavMeta ?? MangaFavMeta()
+        if !incMangaFavs.isEmpty || !incMangaMeta.deleted.isEmpty {
+            let curFavs = d.data(forKey: "stv.manga.favorites").flatMap { try? JSONDecoder().decode([MangaItem].self, from: $0) } ?? []
+            let curMeta = d.data(forKey: "stv.manga.favMeta").flatMap { try? JSONDecoder().decode(MangaFavMeta.self, from: $0) } ?? MangaFavMeta()
+            let (merged, mergedMeta) = MangaStore.mergeFavorites(localItems: curFavs, localMeta: curMeta, incomingItems: incMangaFavs, incomingMeta: incMangaMeta)
+            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.manga.favorites") }
+            if let outM = try? JSONEncoder().encode(mergedMeta) { d.set(outM, forKey: "stv.manga.favMeta") }
+        }
+        if let incMangaProg = portable.mangaProgress, !incMangaProg.isEmpty {
+            var map = d.data(forKey: "stv.manga.progress").flatMap { try? JSONDecoder().decode([String: MangaProgress].self, from: $0) } ?? [:]
+            for p in incMangaProg {
+                let mp = MangaProgress(
+                    item: p.item,
+                    chapterId: p.chapterId,
+                    chapterTitle: p.chapterTitle,
+                    chapterIndex: p.chapterIndex ?? 0,
+                    page: p.page,
+                    pageCount: p.pages,
+                    updatedAt: Date(timeIntervalSince1970: Double(p.updatedAtMs) / 1000.0)
+                )
+                if let cur = map[p.item.id] {
+                    if mp.updatedAt >= cur.updatedAt { map[p.item.id] = mp }
+                } else {
+                    map[p.item.id] = mp
+                }
+            }
+            if let out = try? JSONEncoder().encode(map) { d.set(out, forKey: "stv.manga.progress") }
+        }
+
+        // 7. Novels: shelf books + per-book reading progress + readTime + deletion tombstones
+        let incNovelBooks = portable.novelBooks ?? []
+        let incNovelProg = portable.novelProgress ?? []
+        let incNovelMeta = portable.novelMeta ?? NovelShelfMeta()
+        if !incNovelBooks.isEmpty || !incNovelProg.isEmpty || !incNovelMeta.deletedBooks.isEmpty {
+            let curBooks = d.data(forKey: "stv.novel.books").flatMap { try? JSONDecoder().decode([NovelBook].self, from: $0) } ?? []
+            let curProg = d.data(forKey: "stv.novel.progress").flatMap { try? JSONDecoder().decode([String: NovelProgress].self, from: $0) } ?? [:]
+            let curTime = (d.dictionary(forKey: "stv.novel.readTime") as? [String: Double]) ?? [:]
+            let curMeta = d.data(forKey: "stv.novel.meta").flatMap { try? JSONDecoder().decode(NovelShelfMeta.self, from: $0) } ?? NovelShelfMeta()
+
+            var keyToExistingId: [String: String] = [:]
+            for b in curBooks { keyToExistingId[NovelStore.canonicalKey(for: b)] = b.id }
+
+            var mappedBooks: [NovelBook] = []
+            var keyToIncomingId: [String: String] = [:]
+            for nb in incNovelBooks {
+                let targetId = keyToExistingId[nb.key] ?? nb.id ?? UUID().uuidString
+                keyToIncomingId[nb.key] = targetId
+                let isWeb = !(nb.sourceURL ?? "").isEmpty && !(nb.bookURL ?? "").isEmpty
+                if !isWeb && keyToExistingId[nb.key] == nil {
+                    // Only import local book metadata if its text file exists on disk.
+                    let localFile = NovelStore.dir(targetId).appendingPathComponent("book.txt")
+                    if !FileManager.default.fileExists(atPath: localFile.path) { continue }
+                }
+                let chList: [NovelChapter] = (nb.chapters ?? []).enumerated().map { idx, ch in
+                    NovelChapter(title: ch.title, start: idx * 1000, end: (idx + 1) * 1000)
+                }
+                var b = NovelBook(
+                    id: targetId,
+                    title: nb.title,
+                    author: nb.author,
+                    format: nb.format ?? (isWeb ? "web" : "txt"),
+                    chapters: chList,
+                    hasCover: false,
+                    addedAt: Date(timeIntervalSince1970: Double(nb.addedAtMs) / 1000.0)
+                )
+                b.sourceURL = nb.sourceURL
+                b.bookURL = nb.bookURL
+                b.tocURL = nb.tocURL ?? nb.bookURL
+                b.coverURL = nb.coverURL
+                b.chapterURLs = nb.chapters?.map(\.url)
+                mappedBooks.append(b)
+            }
+            var mappedProg: [String: NovelProgress] = [:]
+            var mappedTime: [String: Double] = [:]
+            for np in incNovelProg {
+                guard let targetId = keyToExistingId[np.key] ?? keyToIncomingId[np.key] else { continue }
+                mappedProg[targetId] = NovelProgress(
+                    chapter: max(0, np.chapter),
+                    offset: max(0, np.offset),
+                    updatedAt: Date(timeIntervalSince1970: Double(np.updatedAtMs) / 1000.0)
+                )
+                if let sec = np.readTimeSec, sec > 0 {
+                    mappedTime[targetId] = max(mappedTime[targetId] ?? 0, sec)
+                }
+            }
+            let merged = NovelStore.mergeState(
+                localBooks: curBooks,
+                localProgress: curProg,
+                localReadTime: curTime,
+                localMeta: curMeta,
+                incomingBooks: mappedBooks,
+                incomingProgress: mappedProg,
+                incomingReadTime: mappedTime,
+                incomingMeta: incNovelMeta
+            )
+            if let outB = try? JSONEncoder().encode(merged.books) { d.set(outB, forKey: "stv.novel.books") }
+            if let outP = try? JSONEncoder().encode(merged.progress) { d.set(outP, forKey: "stv.novel.progress") }
+            d.set(merged.readTime, forKey: "stv.novel.readTime")
+            if let outM = try? JSONEncoder().encode(merged.meta) { d.set(outM, forKey: "stv.novel.meta") }
+        }
+
+        // 8. Legado replace rules & source login auth/cookies
+        if let rrJson = portable.legadoReplaceRulesJson, !rrJson.isEmpty {
+            _ = try? LegadoReplaceStore.shared.importJSON(rrJson)
+        }
+        if let auth = portable.legadoAuth {
+            if let states = auth.states, !states.isEmpty {
+                var mapped: [String: [String: String]] = [:]
+                for (src, st) in states {
+                    var m: [String: String] = [:]
+                    if let v = st.loginInfo, !v.isEmpty { m["loginInfo"] = v }
+                    if let v = st.loginHeader, !v.isEmpty { m["loginHeader"] = v }
+                    if let v = st.webLogin, !v.isEmpty { m["webLogin"] = v }
+                    if let v = st.updatedAtMs, v > 0 { m["_updatedAtMs"] = String(v) }
+                    if let v = st.loggedOutAtMs, v > 0 { m["_loggedOutAtMs"] = String(v) }
+                    mapped[src] = m
+                }
+                LegadoSourceState.mergeAll(mapped)
+            }
+            if let cookies = auth.cookies, !cookies.isEmpty {
+                let mapped = cookies.map { c in
+                    LegadoCookies.Stored(
+                        name: c.name, value: c.value, domain: c.domain, path: c.path, secure: c.secure,
+                        expires: c.expiresMs.map { Double($0) / 1000.0 }
+                    )
+                }
+                LegadoCookies.mergeStored(mapped)
+            }
+        }
+
+        // 9. Music (recents, favorites, playlists, NAS, account logins/cookies, LX sources)
+        if let music = portable.music {
+            let curFavs = d.data(forKey: MusicStore.favoritesKey).flatMap { try? JSONDecoder().decode([MusicTrack].self, from: $0) } ?? []
+            let curRecs = d.data(forKey: MusicStore.recentsKey).flatMap { try? JSONDecoder().decode([MusicTrack].self, from: $0) } ?? []
+            let curPls = d.data(forKey: MusicStore.playlistsKey).flatMap { try? JSONDecoder().decode([MusicPlaylist].self, from: $0) } ?? []
+            let curNas = d.data(forKey: MusicStore.nasKey).flatMap { try? JSONDecoder().decode([MusicNASConfig].self, from: $0) } ?? []
+            let curSrcs = d.data(forKey: MusicStore.sourcesKey).flatMap { try? JSONDecoder().decode([MusicSourcePref].self, from: $0) } ?? MusicStore.shared.sourcePrefs
+            let curMeta = d.data(forKey: MusicStore.syncMetaKey).flatMap { try? JSONDecoder().decode(MusicSyncMeta.self, from: $0) } ?? MusicSyncMeta()
+
+            let incFavs = (music.favorites ?? []).map(fromPortableTrack)
+            let incRecs = (music.recents ?? []).map(fromPortableTrack)
+            let incPls = (music.playlists ?? []).map { pl in
+                MusicPlaylist(
+                    id: pl.id, name: pl.name, subtitle: pl.subtitle,
+                    createdAt: Date(timeIntervalSince1970: Double(pl.createdAtMs) / 1000.0),
+                    tracks: pl.tracks.map(fromPortableTrack), coverURL: pl.coverURL
+                )
+            }
+            let incNas = (music.nasConfigs ?? []).map { n in
+                MusicNASConfig(
+                    id: n.id, kind: MusicSourceKind(rawValue: n.kind.lowercased()) ?? .navidrome,
+                    name: n.name, serverURL: n.serverURL, username: n.username, password: n.password, enabled: n.enabled
+                )
+            }
+            var incMeta = music.syncMeta ?? MusicSyncMeta()
+            let incSrcs = (music.sources ?? []).map { s -> MusicSourcePref in
+                let kind = MusicSourceKind(rawValue: s.kind.lowercased()) ?? .netease
+                if let u = s.updatedAtMs, u > (incMeta.sourceUpdatedAt[kind.rawValue] ?? 0) { incMeta.sourceUpdatedAt[kind.rawValue] = u }
+                if let o = s.loggedOutAtMs, o > (incMeta.sourceLoggedOutAt[kind.rawValue] ?? 0) { incMeta.sourceLoggedOutAt[kind.rawValue] = o }
+                return MusicSourcePref(
+                    id: s.id, kind: kind, enabled: s.enabled,
+                    customCookie: s.customCookie, accountNickname: s.accountNickname, accountAvatarURL: s.accountAvatarURL
+                )
+            }
+            let merged = MusicStore.mergeState(
+                localFavs: curFavs, localRecents: curRecs, localPlaylists: curPls, localNas: curNas, localSources: curSrcs, localMeta: curMeta,
+                incomingFavs: incFavs, incomingRecents: incRecs, incomingPlaylists: incPls, incomingNas: incNas, incomingSources: incSrcs, incomingMeta: incMeta
+            )
+            if let out = try? JSONEncoder().encode(merged.favorites) { d.set(out, forKey: MusicStore.favoritesKey) }
+            if let out = try? JSONEncoder().encode(merged.recents) { d.set(out, forKey: MusicStore.recentsKey) }
+            if let out = try? JSONEncoder().encode(merged.playlists) { d.set(out, forKey: MusicStore.playlistsKey) }
+            if let out = try? JSONEncoder().encode(merged.nas) { d.set(out, forKey: MusicStore.nasKey) }
+            if let out = try? JSONEncoder().encode(merged.sources) { d.set(out, forKey: MusicStore.sourcesKey) }
+            if let out = try? JSONEncoder().encode(merged.meta) { d.set(out, forKey: MusicStore.syncMetaKey) }
+
+            if let lxList = music.lxSources {
+                let mappedLx = lxList.map { lx in
+                    LXMusicSourceConfig(
+                        id: lx.id, name: lx.name, description: lx.description ?? "", version: lx.version ?? "1.0.0",
+                        author: lx.author ?? "", homepage: lx.homepage ?? "", sourceURL: lx.sourceURL,
+                        script: lx.script, enabled: lx.enabled, sources: lx.sources ?? [:],
+                        addedAt: Date(timeIntervalSince1970: Double(lx.addedAtMs) / 1000.0), lastError: nil
+                    )
+                }
+                LXMusicSourceStore.shared.mergeFromSync(mappedLx, prefer: music.preferLXSource)
+            } else if let prefer = music.preferLXSource {
+                LXMusicSourceStore.shared.mergeFromSync([], prefer: prefer)
+            }
+        }
+
+        // 10. Content filter word lists (LWW)
+        if let cf = portable.contentFilter {
+            ContentFilterStore.shared.mergeFromSync(cjk: cf.cjk, latin: cf.latin, nonConsent: cf.nonConsent, updatedAtMs: cf.updatedAtMs)
+        }
+
+        // 11. Plugin bundles
         if let incBundles = portable.pluginBundles, !incBundles.isEmpty {
             let fm = FileManager.default
             let pluginsRoot = PluginPaths.root
@@ -820,6 +1493,9 @@ enum AppBackup {
         }
         if portable.adultUnlocked == true {
             d.set(true, forKey: "stv.sources.huangguo")
+        }
+        if let adStrip = portable.adStripEnabled {
+            HLSAdFilter.enabled = adStrip
         }
     }
 }

@@ -2002,11 +2002,30 @@ enum SeasonParser {
 
     private static let digits: [Character: Int] = ["零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9]
     private static let patterns = [
-        #"[（(【\s]*第\s*([0-9零一二两三四五六七八九十]+)\s*(?:季|部|期|辑)[）)】\s]*$"#,
-        #"[（(【\s]*([0-9零一二两三四五六七八九十]+)\s*(?:季|部|期|辑)[）)】\s]*$"#,
-        #"[（(【\s]*(?:Season|S)\s*([0-9]+)[）)】\s]*$"#,
-        #"[（(【]\s*([0-9]+)\s*[）)】]$"#
+        // Exact-tail explicit forms (highest priority)
+        #"[（(【\s:：·—-]*第\s*([0-9零一二两三四五六七八九十]+)\s*(?:季|部|期|辑)[）)】\s]*$"#,
+        // Explicit "第N季" followed by subtitle/edition suffix (e.g. "第三季完结篇", "第三季·大结局", "第三季之魔尊归来")
+        #"[（(【\s:：·—-]*第\s*([0-9零一二两三四五六七八九十]+)\s*季(?!度).*$"#,
+        // Explicit "第N部/期/辑" followed by delimiter or common edition/part suffix
+        #"[（(【\s:：·—-]*第\s*([0-9零一二两三四五六七八九十]+)\s*(?:部|期|辑)(?:[（(【）)】\s:：·—-]|完结|结局|大结局|终|上|中|下|篇|版|番外|特别|前|后|续|之|$).*$"#,
+        // Bare ASCII "N季/部/期/辑" (e.g. "3季完结篇", "2部") or delimited CJK "三季完结篇" (avoids matching "四季")
+        #"[（(【\s:：·—-]*([0-9]+)\s*(?:季(?!度)|部|期|辑)(?:[（(【）)】\s:：·—-]|完结|结局|大结局|终|上|中|下|篇|版|番外|特别|前|后|续|之|$).*$"#,
+        #"[（(【\s:：·—-]+([零一二两三四五六七八九十]+)\s*(?:季(?!度)|部|期|辑)(?:[（(【）)】\s:：·—-]|完结|结局|大结局|终|上|中|下|篇|版|番外|特别|前|后|续|之|$).*$"#,
+        // "Season N" / "S N" (with optional trailing suffix)
+        #"[（(【\s:：·—-]*(?<![A-Za-z])(?:Season|S)\s*([0-9]+)(?:[（(【）)】\s:：·—-]|完结|结局|大结局|终|上|中|下|篇|版|番外|特别|Finale|Final|Part|$).*$"#,
+        // "(N)" / "（N）" / "【N】" at end or before edition suffix
+        #"[（(【]\s*([0-9]+)\s*[）)】](?:\s*(?:完结篇|完结|大结局|番外篇?|特别篇|精编版|全集))?\s*$"#
     ]
+
+    static func spinoffTag(_ title: String) -> String? {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.contains("番外") { return "番外" }
+        if t.contains("特别篇") { return "特别篇" }
+        if t.contains("前传") { return "前传" }
+        if t.contains("彩蛋") { return "彩蛋" }
+        if t.contains("合集") || t.contains("精编") { return "合集" }
+        return nil
+    }
 
     static func number(_ s: String) -> Int? {
         if let n = Int(s) { return n }
@@ -2038,12 +2057,35 @@ enum SeasonParser {
 
     static func label(_ s: HGSeries) -> String {
         let i = parse(s.title)
+        if !i.explicit, let tag = spinoffTag(s.title) { return tag }
         return "第\(i.number)季"
     }
 
-    /// Strict 1 → N; explicit markers before implicit at the same number, then more episodes first.
+    /// Context-aware season badge that never prints duplicate implicit "第1季" labels.
+    static func label(_ s: HGSeries, in list: [HGSeries]) -> String? {
+        let parsed = list.map { ($0, parse($0.title)) }
+        guard parsed.contains(where: { $0.1.explicit }) else { return nil }
+        let i = parse(s.title)
+        if i.explicit { return "第\(i.number)季" }
+        if let tag = spinoffTag(s.title) { return tag }
+        // If an explicit "第1季" already exists, don't label another unnumbered item as "第1季".
+        if parsed.contains(where: { $0.1.explicit && $0.1.number == 1 }) { return nil }
+        // Among non-spinoff unnumbered items, only the primary season-1 candidate gets "第1季".
+        let implicitOnes = parsed
+            .filter { !$0.1.explicit && spinoffTag($0.0.title) == nil }
+            .sorted { a, b in
+                if a.0.title.count != b.0.title.count { return a.0.title.count < b.0.title.count }
+                return a.0.episodeCount > b.0.episodeCount
+            }
+        return implicitOnes.first?.0.seriesId == s.seriesId ? "第1季" : nil
+    }
+
+    /// Strict 1 → N; explicit markers before implicit at the same number, spinoffs last, then more episodes first.
     static func sorted(_ items: [HGSeries]) -> [HGSeries] {
         items.map { ($0, parse($0.title)) }.sorted { a, b in
+            let aSpin = !a.1.explicit && spinoffTag(a.0.title) != nil
+            let bSpin = !b.1.explicit && spinoffTag(b.0.title) != nil
+            if aSpin != bSpin { return !aSpin }
             if a.1.number != b.1.number { return a.1.number < b.1.number }
             if a.1.explicit != b.1.explicit { return a.1.explicit }
             return a.0.episodeCount > b.0.episodeCount

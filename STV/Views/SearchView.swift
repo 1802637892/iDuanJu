@@ -32,19 +32,26 @@ struct SearchView: View {
             #if DEBUG
             if let s = DramaSource(rawValue: ProcessInfo.processInfo.environment["STV_SEARCH_SOURCE"] ?? "") { return s }
             #endif
-            return .hongguo
+            return SourceGate.shared.searchSources.first ?? .hongguo
         }()
         _source = State(initialValue: resolved)
     }
 
     private var searchPlaceholder: String {
-        "搜索\(source.label)"
+        gate.searchSources.isEmpty ? "请先安装片源插件" : "搜索\(source.label)"
     }
 
     var body: some View {
         ScrollView {
-            if submitted.isEmpty {
-                if source == .hongguo && !suggestions.isEmpty {
+            if gate.searchSources.isEmpty {
+                VStack(spacing: 16) {
+                    DSEmptyState("暂未安装片源插件", systemImage: "puzzlepiece.extension", message: "请前往「我的 → 插件」安装视频或短剧插件后再进行搜索。")
+                    NavigationLink(value: Route.plugins) { PillButtonLabel(title: "前往插件管理") }.buttonStyle(PressScale())
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 72)
+            } else if submitted.isEmpty {
+                if !suggestions.isEmpty {
                     suggestionList
                 } else {
                     landing
@@ -87,7 +94,7 @@ struct SearchView: View {
             else if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { submit() }
         }
         .compatOnChange(of: gate.searchSources) {
-            if !gate.searchSources.contains(source) { source = .hongguo }
+            if let first = gate.searchSources.first, !gate.searchSources.contains(source) { source = first }
         }
         .compatOnChange(of: hot.count) { reshuffle() }
         .compatOnChange(of: discoverSeed) { reshuffle() }
@@ -173,34 +180,41 @@ struct SearchView: View {
         suggestionTask?.cancel()
         suggestions = []
         let q = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard source == .hongguo, submitted.isEmpty, !q.isEmpty else { return }
+        guard submitted.isEmpty, !q.isEmpty, let pid = source.pluginID, PluginRuntime.supportsCapability(pid, "suggestions") else { return }
+        let currentSource = source
         suggestionTask = Task {
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard !Task.isCancelled else { return }
-            let result = try? await HongguoClient.shared.suggestions(q)
+            let result = try? await JSVideoProvider(source: currentSource).suggestions(q)
             guard !Task.isCancelled,
                   query.trimmingCharacters(in: .whitespacesAndNewlines) == q,
-                  submitted.isEmpty, source == .hongguo else { return }
+                  submitted.isEmpty, source == currentSource else { return }
             suggestions = result ?? []
         }
     }
 
     private func pick(_ t: String) { query = t; submit() }
     private func submit() {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines); guard !q.isEmpty else { return }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines); guard !q.isEmpty, !gate.searchSources.isEmpty else { return }
         suggestionTask?.cancel(); suggestions = []
         LibraryStore.shared.addSearch(q); submitted = q; run()
     }
     private func run() {
         let q = submitted; guard !q.isEmpty else { return }
-        if source == .hongguo { pager.reset { prev, _ in try await HongguoClient.shared.search(q, cursor: prev.nextCursor) } }
-        else if source == .huangguo { pager.reset { _, _ in HGPage(items: try await HuangguoClient.shared.search(q), hasMore: false) } }
-        else if let p = Sites.provider(source) { pager.reset { prev, _ in try await p.search(q, page: max(1, prev.nextOffset ?? 1)) } }
+        if let p = Sites.provider(source) {
+            pager.reset { prev, _ in try await p.search(q, page: max(1, prev.nextOffset ?? 1)) }
+        }
     }
     private func loadHot() async {
+        guard let firstPlugin = PluginStore.shared.visiblePlugins.first(where: { $0.enabled && [.video, .shortdrama].contains($0.manifest.type) }) else {
+            hot = []; hotError = nil; return
+        }
+        let prov = JSVideoProvider(source: .plugin(firstPlugin.id))
         do {
-            var p = try await HongguoClient.shared.rank(sub: .hotSearch, genre: .all)
-            if p.hasMore, let more = try? await HongguoClient.shared.rank(sub: .hotSearch, genre: .all, offset: p.nextOffset ?? 0, seenIds: p.items.map(\.seriesId)) { p.items += more.items }
+            let hotCat = firstPlugin.cachedCategories.first(where: { $0.id.contains("hot_search") || $0.isRank })
+            let cat = hotCat.map { SiteCategory(id: $0.id, title: $0.name, path: $0.id, isRank: $0.isRank) }
+                ?? SiteCategory(id: JSVideoProvider.homeID, title: "推荐", path: JSVideoProvider.homeID)
+            let p = try await prov.list(cat, page: 1)
             hot = Array(p.items.prefix(23)); hotError = nil
         } catch { hotError = error }
     }

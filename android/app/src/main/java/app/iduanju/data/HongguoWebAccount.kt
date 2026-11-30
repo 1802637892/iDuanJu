@@ -35,14 +35,18 @@ class HongguoWebAccount(ctx: Context) {
 
     companion object {
         const val WEB_ORIGIN = "https://hongguoduanju.com"
+        const val WEB_AID = "8662"
         const val PC_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
         private const val PREF_NAME = "idj"
         private const val PREF_PROFILE_KEY = "stv.hg.web.profile"
+        private const val PREF_UPDATED_AT_KEY = "stv.hg.web.updatedAt"
+        private const val PREF_LOGGED_OUT_AT_KEY = "stv.hg.web.loggedOutAt"
         private const val TAG = "IDJ-HGWeb"
         private const val SESSION_TAG_TTL_MS = 15 * 60_000L
         private const val REPORT_THROTTLE_MS = 30_000L
+        private const val CLOUD_PULL_THROTTLE_MS = 120_000L
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val TAG_RE_PLAIN = Regex(""""pcHistorySessionTag"\s*:\s*"([^"]+)"""")
@@ -87,6 +91,7 @@ class HongguoWebAccount(ctx: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sessionTags = ConcurrentHashMap<String, Pair<String, Long>>()
     private val lastReportedAt = ConcurrentHashMap<String, Long>()
+    @Volatile private var lastCloudPullAt: Long = 0L
 
     var profile by mutableStateOf<Profile?>(null)
         private set
@@ -204,7 +209,7 @@ class HongguoWebAccount(ctx: Context) {
         }
     }
 
-    private suspend fun saveProfile(next: Profile?) {
+    private suspend fun saveProfile(next: Profile?, stampLogin: Boolean = false) {
         if (next == null) {
             sp.edit().remove(PREF_PROFILE_KEY).apply()
         } else {
@@ -212,11 +217,134 @@ class HongguoWebAccount(ctx: Context) {
                 .put("nickname", next.nickname)
                 .put("avatarUrl", next.avatarUrl)
                 .toString()
-            sp.edit().putString(PREF_PROFILE_KEY, json).apply()
+            val ed = sp.edit().putString(PREF_PROFILE_KEY, json)
+            if (stampLogin) {
+                val prevOut = sp.getLong(PREF_LOGGED_OUT_AT_KEY, 0L)
+                ed.putLong(PREF_UPDATED_AT_KEY, maxOf(System.currentTimeMillis(), prevOut + 1L))
+            }
+            ed.apply()
         }
         withContext(Dispatchers.Main + NonCancellable) {
             profile = next
         }
+    }
+
+    private fun authUpdatedAtMs(): Long {
+        val v = sp.getLong(PREF_UPDATED_AT_KEY, 0L)
+        return if (v > 0L) v else if (profile != null) 1L else 0L
+    }
+
+    private fun authLoggedOutAtMs(): Long = sp.getLong(PREF_LOGGED_OUT_AT_KEY, 0L)
+
+    /** Exports Hongguo web login state + CookieManager session for cross-device WebDAV/.idjbackup sync. */
+    fun exportPortableAuthJson(): JSONObject? {
+        val upd = authUpdatedAtMs()
+        val out = authLoggedOutAtMs()
+        val prof = profile
+        if (prof == null && out <= 0L) return null
+        val cookieHeader = cookies()
+        val cookiesArr = org.json.JSONArray()
+        if (!cookieHeader.isNullOrBlank()) {
+            cookieHeader.split(";").forEach { part ->
+                val trimmed = part.trim()
+                val eq = trimmed.indexOf('=')
+                if (eq > 0) {
+                    val name = trimmed.substring(0, eq).trim()
+                    val value = trimmed.substring(eq + 1).trim()
+                    if (name.isNotEmpty()) {
+                        cookiesArr.put(
+                            JSONObject()
+                                .put("name", name)
+                                .put("value", value)
+                                .put("domain", ".hongguoduanju.com")
+                                .put("path", "/")
+                                .put("secure", true),
+                        )
+                    }
+                }
+            }
+        }
+        return JSONObject().apply {
+            if (prof != null) {
+                put("nickname", prof.nickname)
+                put("avatarUrl", prof.avatarUrl)
+            }
+            if (!cookieHeader.isNullOrBlank()) put("cookieHeader", cookieHeader)
+            if (cookiesArr.length() > 0) put("cookies", cookiesArr)
+            put("updatedAtMs", upd)
+            put("loggedOutAtMs", out)
+        }
+    }
+
+    /** Applies cross-device Hongguo login/logout state using LWW timestamps and installs cookies into WebView CookieManager. */
+    fun applyPortableAuthJson(incoming: JSONObject) {
+        val locUpd = authUpdatedAtMs()
+        val locOut = authLoggedOutAtMs()
+        val incUpd = incoming.optLong("updatedAtMs", 0L)
+        val incOut = incoming.optLong("loggedOutAtMs", 0L)
+
+        val bestOut = maxOf(locOut, incOut)
+        val bestUpd = maxOf(locUpd, incUpd)
+        if (bestOut > bestUpd) {
+            sp.edit().putLong(PREF_LOGGED_OUT_AT_KEY, bestOut).apply()
+            if (isLoggedIn) logout(stampLogout = false)
+            return
+        }
+
+        val nick = incoming.optString("nickname").trim()
+        val avatar = incoming.optString("avatarUrl").trim()
+        val cookiesArr = incoming.optJSONArray("cookies")
+        val cookieHeader = incoming.optString("cookieHeader").trim()
+        val hasIncCookies = (cookiesArr != null && cookiesArr.length() > 0) || cookieHeader.isNotEmpty()
+        if (nick.isEmpty() || !hasIncCookies) return
+        if (isLoggedIn && incUpd < locUpd) return
+
+        runCatching {
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            val now = System.currentTimeMillis()
+            if (cookiesArr != null && cookiesArr.length() > 0) {
+                for (i in 0 until cookiesArr.length()) {
+                    val c = cookiesArr.optJSONObject(i) ?: continue
+                    val name = c.optString("name").trim()
+                    val value = c.optString("value")
+                    if (name.isEmpty()) continue
+                    val exp = if (c.has("expiresMs") && !c.isNull("expiresMs")) c.optLong("expiresMs", 0L) else 0L
+                    if (exp > 0L && exp <= now) continue
+                    val dom = c.optString("domain", ".hongguoduanju.com").ifBlank { ".hongguoduanju.com" }
+                    val path = c.optString("path", "/").ifBlank { "/" }
+                    val secure = if (c.optBoolean("secure", true)) "; Secure" else ""
+                    cm.setCookie(WEB_ORIGIN, "$name=$value; Domain=$dom; Path=$path$secure")
+                    cm.setCookie(WEB_ORIGIN, "$name=$value; Path=$path$secure")
+                }
+            } else if (cookieHeader.isNotEmpty()) {
+                cookieHeader.split(";").forEach { part ->
+                    val trimmed = part.trim()
+                    val eq = trimmed.indexOf('=')
+                    if (eq > 0) {
+                        val name = trimmed.substring(0, eq).trim()
+                        val value = trimmed.substring(eq + 1).trim()
+                        if (name.isNotEmpty()) {
+                            cm.setCookie(WEB_ORIGIN, "$name=$value; Domain=.hongguoduanju.com; Path=/; Secure")
+                            cm.setCookie(WEB_ORIGIN, "$name=$value; Path=/; Secure")
+                        }
+                    }
+                }
+            }
+            cm.flush()
+        }.onFailure {
+            Log.w(TAG, "applyPortableAuthJson cookie install failed", it)
+        }
+
+        sessionTags.clear()
+        val next = Profile(nick, avatar)
+        val json = JSONObject().put("nickname", next.nickname).put("avatarUrl", next.avatarUrl).toString()
+        sp.edit()
+            .putString(PREF_PROFILE_KEY, json)
+            .putLong(PREF_UPDATED_AT_KEY, maxOf(incUpd, 1L))
+            .apply()
+        profile = next
+        lastSyncNote = "已同步红果账号登录态"
     }
 
     suspend fun refreshProfile(): Profile? = withContext(Dispatchers.IO) {
@@ -230,11 +358,12 @@ class HongguoWebAccount(ctx: Context) {
             }
 
             val req = Request.Builder()
-                .url("$WEB_ORIGIN/api/pc/profile")
+                .url("$WEB_ORIGIN/api/pc/profile?aid=$WEB_AID")
                 .header("Cookie", cookie)
                 .header("User-Agent", PC_USER_AGENT)
                 .header("Referer", "$WEB_ORIGIN/")
                 .header("Accept", "application/json")
+                .header("X-Xs-From-Web", "1")
                 .get()
                 .build()
 
@@ -253,7 +382,8 @@ class HongguoWebAccount(ctx: Context) {
                         return@withContext null
                     }
                     val next = Profile(nickname, avatarUrl)
-                    saveProfile(next)
+                    saveProfile(next, stampLogin = true)
+                    scope.launch { pullCloudHistory(force = false) }
                     return@withContext next
                 }
             }
@@ -268,7 +398,11 @@ class HongguoWebAccount(ctx: Context) {
         }
     }
 
-    fun logout() {
+    fun logout(stampLogout: Boolean = true) {
+        if (stampLogout) {
+            val prevUpd = authUpdatedAtMs()
+            sp.edit().putLong(PREF_LOGGED_OUT_AT_KEY, maxOf(System.currentTimeMillis(), prevUpd + 1L)).apply()
+        }
         runCatching {
             val cm = CookieManager.getInstance()
             val raw = cm.getCookie(WEB_ORIGIN)
@@ -287,9 +421,82 @@ class HongguoWebAccount(ctx: Context) {
         }
         sessionTags.clear()
         lastReportedAt.clear()
+        lastCloudPullAt = 0L
         profile = null
         lastSyncNote = null
         sp.edit().remove(PREF_PROFILE_KEY).apply()
+    }
+
+    private fun formatSyncReason(raw: String): String = when (raw.lowercase()) {
+        "unauthenticated", "identity_mismatch", "http 401" -> "登录已失效，请重新扫码登录"
+        "invalid_request", "http 400" -> "请求校验未通过，请重试"
+        "session_invalid", "invalid_session", "http 403" -> "网页会话已过期，请稍后重试"
+        "rate_limited", "http 429" -> "上报过于频繁，稍后自动重试"
+        "upstream_failed", "unavailable" -> "红果服务端暂不可用，稍后自动重试"
+        else -> raw
+    }
+
+    /** Pulls watch history from Hongguo cloud (`GET /api/pc/watch-history?aid=8662`) and merges into LibraryStore. */
+    suspend fun pullCloudHistory(force: Boolean = false) = withContext(Dispatchers.IO) {
+        if (!isLoggedIn) return@withContext
+        val now = System.currentTimeMillis()
+        if (!force && now - lastCloudPullAt < CLOUD_PULL_THROTTLE_MS) return@withContext
+        lastCloudPullAt = now
+        val cookie = cookies() ?: return@withContext
+        val req = Request.Builder()
+            .url("$WEB_ORIGIN/api/pc/watch-history?aid=$WEB_AID")
+            .header("Cookie", cookie)
+            .header("User-Agent", PC_USER_AGENT)
+            .header("Referer", "$WEB_ORIGIN/")
+            .header("Accept", "application/json")
+            .header("X-Xs-From-Web", "1")
+            .get()
+            .build()
+        val parsed = runCatching {
+            http.newCall(req).execute().use { resp ->
+                if (resp.code != 200) return@use emptyList<WatchProgress>()
+                val body = resp.body?.string().orEmpty()
+                parseCloudHistoryItems(body)
+            }
+        }.getOrDefault(emptyList())
+        if (parsed.isNotEmpty()) {
+            withContext(Dispatchers.Main + NonCancellable) {
+                app.iduanju.IdjApp.instance.library.mergeCloudWatchHistory(parsed)
+            }
+        }
+    }
+
+    private fun parseCloudHistoryItems(raw: String): List<WatchProgress> {
+        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyList()
+        val dataObj = root.optJSONObject("data")
+        val arr = root.optJSONArray("items")
+            ?: root.optJSONArray("list")
+            ?: root.optJSONArray("history")
+            ?: dataObj?.optJSONArray("items")
+            ?: dataObj?.optJSONArray("list")
+            ?: dataObj?.optJSONArray("history")
+            ?: return emptyList()
+        val out = ArrayList<WatchProgress>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val sid = listOf("seriesId", "series_id", "book_id", "bookId").firstNotNullOfOrNull { o.optString(it).trim().takeIf { v -> v.isNotEmpty() } } ?: continue
+            if (!sid.all { it.isDigit() }) continue
+            val title = listOf("seriesTitle", "series_name", "book_name", "title").firstNotNullOfOrNull { o.optString(it).trim().takeIf { v -> v.isNotEmpty() } }.orEmpty()
+            val cover = listOf("seriesCover", "series_cover", "thumb_url", "cover").firstNotNullOfOrNull { o.optString(it).trim().takeIf { v -> v.isNotEmpty() } }.orEmpty()
+            val ep = listOf("episode", "vid_index", "episode_number", "ep").firstNotNullOfOrNull { o.optString(it).toIntOrNull() }?.coerceAtLeast(1) ?: 1
+            val posRaw = listOf("positionMs", "current_play_position", "play_position", "progress_ms").firstNotNullOfOrNull { o.optString(it).toDoubleOrNull() } ?: 0.0
+            val durRaw = listOf("durationMs", "duration_ms", "duration").firstNotNullOfOrNull { o.optString(it).toDoubleOrNull() } ?: 0.0
+            val updRaw = listOf("updatedAtMs", "read_timestamp_ms", "update_time_ms", "read_time").firstNotNullOfOrNull { o.optString(it).toLongOrNull() } ?: 0L
+            val sec = if (posRaw > 1000.0) posRaw / 1000.0 else posRaw
+            val dur = if (durRaw > 1000.0) durRaw / 1000.0 else durRaw
+            val updatedAt = when {
+                updRaw > 1_000_000_000_000L -> updRaw
+                updRaw > 1_000_000_000L -> updRaw * 1000L
+                else -> System.currentTimeMillis()
+            }
+            out += WatchProgress(sid, title, cover, (ep - 1).coerceAtLeast(0), ep, sec.coerceAtLeast(0.0), dur.coerceAtLeast(0.0), updatedAt)
+        }
+        return out
     }
 
     fun reportProgressAsync(
@@ -339,10 +546,11 @@ class HongguoWebAccount(ctx: Context) {
                     }
 
                     val req = Request.Builder()
-                        .url("$WEB_ORIGIN/api/pc/watch-history")
+                        .url("$WEB_ORIGIN/api/pc/watch-history?aid=$WEB_AID")
                         .header("Cookie", cookie)
                         .header("User-Agent", PC_USER_AGENT)
                         .header("Accept", "application/json")
+                        .header("X-Xs-From-Web", "1")
                         .header("Origin", WEB_ORIGIN)
                         .header("Referer", "$WEB_ORIGIN/player/$seriesId/$vid")
                         .header("X-PC-History-Session", sessionTag)
@@ -369,7 +577,7 @@ class HongguoWebAccount(ctx: Context) {
                 }
                 lastReason?.let { reason ->
                     withContext(Dispatchers.Main + NonCancellable) {
-                        lastSyncNote = "同步未生效（$reason）"
+                        lastSyncNote = "同步未生效（${formatSyncReason(reason)}）"
                     }
                 }
             } catch (e: Exception) {

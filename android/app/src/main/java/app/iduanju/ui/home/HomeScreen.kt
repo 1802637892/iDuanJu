@@ -178,22 +178,25 @@ private enum class HomePageKind(val label: String) {
 
 /** One home page: a built-in source, a 采集站 or a plugin. [key] is stable across label / order changes. */
 private data class HomePageRef(val key: String, val label: String, val target: Any, val kind: HomePageKind) {
-    val canHideFromHome: Boolean get() = key != HomeSource.hongguo.name
+    val canHideFromHome: Boolean get() = key != "empty-plugins"
 }
 
 /** All enabled sources/features eligible for Home, including folded ones, in user's persisted custom order. */
 private fun allManageableHomePages(): List<HomePageRef> {
     val app = IdjApp.instance
     val adult = app.cms.adultUnlocked
-    fun built(s: HomeSource, kind: HomePageKind = HomePageKind.BUILTIN) = HomePageRef(s.name, s.label, s, kind)
-    val raw = buildList {
-        add(built(HomeSource.hongguo))
-        if (adult) add(built(HomeSource.huangguo))
-        add(built(HomeSource.ai))
-        app.cms.visibleSites.filterNot { it.origin.equals("TVBox", ignoreCase = true) || it.origin.startsWith("TVBox") }
-            .forEach { add(HomePageRef("cms:" + it.key, it.name, it, HomePageKind.CMS)) }
+    fun built(s: HomeSource, kind: HomePageKind = HomePageKind.FEATURE) = HomePageRef(s.name, s.label, s, kind)
+    val dynamicSources = buildList {
         app.plugins.visible(adult).filter { it.type == "video" || it.type == "shortdrama" }
             .forEach { add(HomePageRef("plugin:" + it.id, it.name, it, HomePageKind.PLUGIN)) }
+        if (app.settings.enableCMS) {
+            app.cms.visibleSites.filterNot { it.origin.equals("TVBox", ignoreCase = true) || it.origin.startsWith("TVBox") }
+                .forEach { add(HomePageRef("cms:" + it.key, it.name, it, HomePageKind.CMS)) }
+        }
+    }
+    val raw = buildList {
+        if (dynamicSources.isEmpty()) add(HomePageRef("empty-plugins", "发现", "empty-plugins", HomePageKind.FEATURE))
+        else addAll(dynamicSources)
         if (app.settings.showChannelsTab) add(built(HomeSource.channels, HomePageKind.FEATURE))
         if (app.settings.showMangaTab) add(built(HomeSource.manga, HomePageKind.FEATURE))
         if (app.settings.showNovelTab) add(built(HomeSource.novel, HomePageKind.FEATURE))
@@ -388,6 +391,7 @@ fun HomeScreen(onOpenDetail: (String) -> Unit, onSearch: () -> Unit = {}, onPlay
                 val report = remember(page.key) { { on: Boolean -> if ((scrolled[page.key] == true) != on) scrolled[page.key] = on } }
                 CompositionLocalProvider(LocalFeedScrolled provides report) {
                     when (val target = page.target) {
+                        "empty-plugins" -> HomePluginsEmptyPage()
                         is CMSSite -> SiteFeedPage(target, onOpenDetail)
                         is PluginStore.Installed -> PluginFeedPage(target, onOpenDetail)
                         HomeSource.huangguo -> app.iduanju.huangguo.HuangguoFeedPage(onOpenDetail)
@@ -399,6 +403,22 @@ fun HomeScreen(onOpenDetail: (String) -> Unit, onSearch: () -> Unit = {}, onPlay
                     }
                 }
             }
+        }
+    }
+}
+
+/** Empty onboarding page shown on 发现 when no video/shortdrama plugins or CMS sites are installed yet. */
+@Composable
+private fun HomePluginsEmptyPage() {
+    val go = app.iduanju.ui.LocalNavigate.current
+    Box(Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            EmptyState(
+                "暂未安装片源插件",
+                note = "App 保持纯净，不内置第三方片源与插件。请前往「我的 → 插件」导入 .idjplugin 插件包或添加订阅，也可向右滑动使用频道、漫画与小说。",
+                icon = Icons.Filled.FilterList,
+            )
+            GlassButton("前往安装插件") { go("plugins") }
         }
     }
 }
@@ -537,6 +557,10 @@ private fun ChannelSheet(
                         SheetTile("漫画", settings.showMangaTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowMangaTab(!settings.showMangaTab) }
                         SheetTile("小说", settings.showNovelTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowNovelTab(!settings.showNovelTab) }
                         SheetTile("底部音乐", settings.showMusicTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowMusicTab(!settings.showMusicTab) }
+                    }
+                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SheetTile("底部 TVBox", settings.showTVBoxTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowTVBoxTab(!settings.showTVBoxTab) }
+                        SheetTile("苹果 CMS", settings.enableCMS, Modifier.weight(1f).fillMaxHeight()) { settings.updateEnableCMS(!settings.enableCMS) }
                     }
                 }
 
