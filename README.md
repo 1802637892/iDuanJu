@@ -6,7 +6,7 @@
 
 ## 这是什么
 
-**i短剧** 是一款面向 **iOS / iPadOS（16.0+）** 与 **Android（8.0+ / 平板）** 的跨端**播放与阅读框架**。
+**i短剧** 是一款面向 **iOS / iPadOS（16.0+）**、**Android（8.0+ / 平板）** 与 **PC 桌面端（macOS / Windows，Rust + Flutter）** 的跨端**播放与阅读框架**。
 
 > [!IMPORTANT]
 > **App 本身只是一个空壳，不内置任何片源、书源、漫画源或频道，也不附带任何插件。**
@@ -39,11 +39,17 @@
 
 - **iOS / iPadOS（16.0+）**：按片源格式自动选择 **AVPlayer**（HLS、MP4 等）或 **MPVKit**（LGPL，`libmpv` + `FFmpeg` + `libdovi` + `libplacebo` + `libass`；FLV、MKV、TS、RTMP 等），失败时自动切换内核，也可在设置中固定；支持 VideoToolbox 硬解、Dolby Vision / HDR10 / HLG、DTS / TrueHD / AC3 / E-AC3 与 ASS 字幕。
 - **Android（8.0+）**：**Media3 ExoPlayer** + FFmpeg 音频扩展解码器 + OpenGL ES CAS 实时锐化着色器。
+- **PC 桌面端（macOS / Windows）**：Rust 本地沙箱核心（`idj_core`）+ Flutter 桌面端 + `libmpv` 硬解（macOS 独立置顶双窗口支持原生 `AVPlayer` + 非抢焦游戏超置顶），精简无小说模块。
 - 第三方开源组件许可全文见 App 内「开源许可」及 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 ## 下载
 
-请前往 [Releases 页面](https://github.com/my-name-is-alan/iDuanJu/releases) 下载（iOS 提供未签名 IPA，需自签或巨魔安装；Android 提供已签名 APK）。
+请前往 [Releases 页面](https://github.com/my-name-is-alan/iDuanJu/releases) 下载对应平台的安装包（**在 Assets 中选择，不要下载 Source code**）：
+
+- **iOS**：未签名 `.ipa`（最低 iOS 16，需巨魔 TrollStore 或自签工具侧载）。
+- **Android**：已签名 `.apk`（位于对应版本的 `*-android` Release，支持应用内检查更新与覆盖安装）。
+- **macOS (Apple Silicon)**：`.dmg` 镜像，拖入「应用程序」即可；首次运行如遇未公证提示，在终端执行一次 `xattr -cr /Applications/i短剧.app`。
+- **Windows (x64)**：绿色便携 `.zip`，解压后直接双击 `iduanju_desktop.exe` 运行。
 
 安装后请在「我的 → 插件 / TVBox 配置 / 小说 / Telegram 频道」中导入你自己的内容。**本仓库与 Releases 均不提供任何插件或源。**
 

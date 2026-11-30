@@ -1,0 +1,1058 @@
+class InstalledPlugin {
+  final String id;
+  final String name;
+  final String version;
+  final String author;
+  final String description;
+  final String type; // video | shortdrama | comic | live | music
+  final bool adult;
+  final bool enabled;
+  final bool allowsLogin;
+  final List<String> capabilities;
+  final List<String> httpDomains;
+  final List<CategoryDef> cachedCategories;
+  final int? lastLatencyMs;
+  final String? lastError;
+
+  const InstalledPlugin({
+    required this.id,
+    required this.name,
+    required this.version,
+    required this.author,
+    required this.description,
+    required this.type,
+    required this.adult,
+    required this.enabled,
+    this.allowsLogin = false,
+    required this.capabilities,
+    required this.httpDomains,
+    this.cachedCategories = const [],
+    this.lastLatencyMs,
+    this.lastError,
+  });
+
+  bool hasCap(String cap) => capabilities.contains(cap);
+  bool get supportsQrLogin => allowsLogin && hasCap('authQrStart') && hasCap('authQrPoll');
+
+  factory InstalledPlugin.fromJson(Map<String, dynamic> j) {
+    final m = (j['manifest'] as Map<String, dynamic>?) ?? const {};
+    final auth = (m['author'] as Map<String, dynamic>?) ?? const {};
+    final perms = (m['permissions'] as Map<String, dynamic>?) ?? const {};
+    return InstalledPlugin(
+      id: (j['id'] ?? m['id'] ?? '').toString(),
+      name: (m['name'] ?? j['id'] ?? '').toString(),
+      version: (m['version'] ?? '1.0.0').toString(),
+      author: (auth['name'] ?? '').toString(),
+      description: (m['description'] ?? '').toString(),
+      type: (m['type'] ?? 'video').toString(),
+      adult: m['adult'] == true,
+      enabled: j['enabled'] != false,
+      allowsLogin: perms['login'] == true,
+      capabilities: ((m['capabilities'] as List?) ?? const []).map((e) => e.toString()).toList(),
+      httpDomains: ((perms['http'] as List?) ?? const []).map((e) => e.toString()).toList(),
+      cachedCategories: ((j['cachedCategories'] as List?) ?? const [])
+          .map((e) => CategoryDef.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList(),
+      lastLatencyMs: (j['lastLatencyMs'] as num?)?.toInt(),
+      lastError: j['lastError']?.toString(),
+    );
+  }
+
+  String get typeLabel => switch (type) {
+        'shortdrama' => '短剧',
+        'comic' => '漫画',
+        'live' => '直播',
+        'music' => '音乐',
+        _ => '影视',
+      };
+}
+
+class PluginSubscription {
+  final String url;
+  final String name;
+  final int updatedAtMs;
+  final int pluginCount;
+  final int cmsCount;
+
+  const PluginSubscription({
+    required this.url,
+    required this.name,
+    required this.updatedAtMs,
+    required this.pluginCount,
+    this.cmsCount = 0,
+  });
+
+  factory PluginSubscription.fromJson(Map<String, dynamic> j) => PluginSubscription(
+        url: (j['url'] ?? '').toString(),
+        name: (j['name'] ?? '插件订阅').toString(),
+        updatedAtMs: (j['updatedAtMs'] as num?)?.toInt() ?? 0,
+        pluginCount: (j['pluginCount'] as num?)?.toInt() ?? 0,
+        cmsCount: (j['cmsCount'] as num?)?.toInt() ?? 0,
+      );
+}
+
+class PluginAccountProfile {
+  final String id;
+  final String nickname;
+  final String avatarUrl;
+  final String subtitle;
+
+  const PluginAccountProfile({
+    this.id = '',
+    required this.nickname,
+    this.avatarUrl = '',
+    this.subtitle = '',
+  });
+
+  factory PluginAccountProfile.fromJson(Map<String, dynamic> j) => PluginAccountProfile(
+        id: (j['id'] ?? '').toString(),
+        nickname: (j['nickname'] ?? '').toString(),
+        avatarUrl: (j['avatarUrl'] ?? '').toString(),
+        subtitle: (j['subtitle'] ?? '').toString(),
+      );
+}
+
+class QrLoginSession {
+  final String pluginId;
+  final String token;
+  final String? qrImageBase64;
+  final String? qrUrl;
+  final int expiresIn;
+  final Map<String, dynamic> extra;
+
+  const QrLoginSession({
+    required this.pluginId,
+    required this.token,
+    this.qrImageBase64,
+    this.qrUrl,
+    this.expiresIn = 180,
+    this.extra = const {},
+  });
+
+  factory QrLoginSession.fromJson(Map<String, dynamic> j) => QrLoginSession(
+        pluginId: (j['pluginId'] ?? '').toString(),
+        token: (j['token'] ?? '').toString(),
+        qrImageBase64: j['qrImageBase64']?.toString(),
+        qrUrl: j['qrUrl']?.toString(),
+        expiresIn: (j['expiresIn'] as num?)?.toInt() ?? 180,
+        extra: j['extra'] is Map ? Map<String, dynamic>.from(j['extra'] as Map) : const {},
+      );
+}
+
+class CategoryDef {
+  final String id;
+  final String name;
+  final bool isRank;
+  final String? group;
+
+  const CategoryDef({
+    required this.id,
+    required this.name,
+    this.isRank = false,
+    this.group,
+  });
+
+  String? get resolvedGroup {
+    final g = group?.trim();
+    if (g != null && g.isNotEmpty) return g;
+    final dot = name.indexOf('·');
+    if (dot > 0) return name.substring(0, dot);
+    return null;
+  }
+
+  String get shortDisplayName {
+    if (group != null && group!.trim().isNotEmpty) return name;
+    final dot = name.indexOf('·');
+    return dot >= 0 ? name.substring(dot + 1) : name;
+  }
+
+  factory CategoryDef.fromJson(Map<String, dynamic> j) => CategoryDef(
+        id: (j['id'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+        isRank: j['isRank'] == true,
+        group: j['group']?.toString(),
+      );
+}
+
+class MediaItem {
+  final String id;
+  final String pluginId;
+  final String title;
+  final String cover;
+  final String remarks;
+  final String? subtitle;
+  final String? score;
+  final String? year;
+  final int? rank;
+  final String? playCount;
+  final int? episodeCount;
+  final bool isNew;
+  final String? orientation;
+  final List<String> tags;
+  final List<String> actors;
+  final List<String> badges;
+  final String? kind;
+
+  const MediaItem({
+    required this.id,
+    required this.pluginId,
+    required this.title,
+    required this.cover,
+    this.remarks = '',
+    this.subtitle,
+    this.score,
+    this.year,
+    this.rank,
+    this.playCount,
+    this.episodeCount,
+    this.isNew = false,
+    this.orientation,
+    this.tags = const [],
+    this.actors = const [],
+    this.badges = const [],
+    this.kind,
+  });
+
+  String get sid => '$pluginId:$id';
+  bool get isLandscape => orientation == 'landscape';
+
+  String get displayMeta {
+    final parts = <String>[];
+    if (playCount != null && playCount!.isNotEmpty) parts.add(playCount!);
+    if (episodeCount != null && episodeCount! > 0) parts.add('$episodeCount集');
+    if (parts.isEmpty && remarks.isNotEmpty) parts.add(remarks);
+    if (parts.isEmpty && tags.isNotEmpty) parts.add(tags.take(2).join(' · '));
+    return parts.join(' · ');
+  }
+
+  factory MediaItem.fromJson(Map<String, dynamic> j) => MediaItem(
+        id: (j['id'] ?? '').toString(),
+        pluginId: (j['pluginId'] ?? '').toString(),
+        title: (j['title'] ?? '').toString(),
+        cover: (j['cover'] ?? '').toString(),
+        remarks: (j['remarks'] ?? '').toString(),
+        subtitle: j['subtitle']?.toString(),
+        score: j['score']?.toString(),
+        year: j['year']?.toString(),
+        rank: (j['rank'] as num?)?.toInt(),
+        playCount: j['playCount']?.toString(),
+        episodeCount: (j['episodeCount'] as num?)?.toInt(),
+        isNew: j['isNew'] == true,
+        orientation: j['orientation']?.toString(),
+        tags: ((j['tags'] as List?) ?? const []).map((e) => e.toString()).toList(),
+        actors: ((j['actors'] as List?) ?? const []).map((e) => e.toString()).toList(),
+        badges: ((j['badges'] as List?) ?? const []).map((e) => e.toString()).toList(),
+        kind: j['kind']?.toString(),
+      );
+}
+
+class FilterOption {
+  final String id;
+  final String name;
+
+  const FilterOption({required this.id, required this.name});
+
+  factory FilterOption.fromJson(Map<String, dynamic> j) => FilterOption(
+        id: (j['id'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+      );
+}
+
+class FilterRow {
+  final String type;
+  final String name;
+  final int? selectType;
+  final List<FilterOption> items;
+
+  const FilterRow({
+    required this.type,
+    required this.name,
+    this.selectType,
+    required this.items,
+  });
+
+  factory FilterRow.fromJson(Map<String, dynamic> j) => FilterRow(
+        type: (j['type'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+        selectType: (j['selectType'] as num?)?.toInt(),
+        items: ((j['items'] as List?) ?? const [])
+            .map((e) => FilterOption.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+      );
+}
+
+class CelebrityItem {
+  final String id;
+  final String name;
+  final String avatar;
+  final String role;
+  final String intro;
+  final String pluginId;
+
+  const CelebrityItem({
+    required this.id,
+    required this.name,
+    this.avatar = '',
+    this.role = '',
+    this.intro = '',
+    this.pluginId = '',
+  });
+
+  factory CelebrityItem.fromJson(Map<String, dynamic> j) => CelebrityItem(
+        id: (j['id'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+        avatar: (j['avatar'] ?? '').toString(),
+        role: (j['role'] ?? '').toString(),
+        intro: (j['intro'] ?? '').toString(),
+        pluginId: (j['pluginId'] ?? '').toString(),
+      );
+}
+
+class RankedActorItem {
+  final int rank;
+  final String id;
+  final String name;
+  final String avatar;
+  final String score;
+  final String intro;
+  final List<String> subTitles;
+  final int change; // 1 up, 2 down, 3 flat
+  final int changeNum;
+  final String gender; // all | male | female
+  final String pluginId;
+
+  const RankedActorItem({
+    required this.rank,
+    required this.id,
+    required this.name,
+    this.avatar = '',
+    this.score = '',
+    this.intro = '',
+    this.subTitles = const [],
+    this.change = 3,
+    this.changeNum = 0,
+    this.gender = 'all',
+    this.pluginId = '',
+  });
+
+  factory RankedActorItem.fromJson(Map<String, dynamic> j) => RankedActorItem(
+        rank: (j['rank'] as num?)?.toInt() ?? 0,
+        id: (j['id'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+        avatar: (j['avatar'] ?? '').toString(),
+        score: (j['score'] ?? '').toString(),
+        intro: (j['intro'] ?? '').toString(),
+        subTitles: ((j['subTitles'] as List?) ?? const []).map((e) => e.toString()).toList(),
+        change: (j['change'] as num?)?.toInt() ?? 3,
+        changeNum: (j['changeNum'] as num?)?.toInt() ?? 0,
+        gender: (j['gender'] ?? 'all').toString(),
+        pluginId: (j['pluginId'] ?? '').toString(),
+      );
+}
+
+class ActorProfileResult {
+  final CelebrityItem actor;
+  final List<CelebrityItem> related;
+  final List<MediaItem> works;
+  final int total;
+
+  const ActorProfileResult({
+    required this.actor,
+    this.related = const [],
+    this.works = const [],
+    this.total = 0,
+  });
+
+  factory ActorProfileResult.fromJson(Map<String, dynamic> j) => ActorProfileResult(
+        actor: CelebrityItem.fromJson(Map<String, dynamic>.from((j['actor'] as Map?) ?? const {})),
+        related: ((j['related'] as List?) ?? const [])
+            .map((e) => CelebrityItem.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+        works: ((j['works'] as List?) ?? const [])
+            .map((e) => MediaItem.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+        total: (j['total'] as num?)?.toInt() ?? 0,
+      );
+}
+
+class EpisodeItem {
+  final String id;
+  final String name;
+  final int duration;
+
+  const EpisodeItem({required this.id, required this.name, this.duration = 0});
+
+  factory EpisodeItem.fromJson(Map<String, dynamic> j) => EpisodeItem(
+        id: (j['id'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+        duration: (j['duration'] as num?)?.toInt() ?? 0,
+      );
+}
+
+class PlayLine {
+  final String name;
+  final List<EpisodeItem> episodes;
+
+  const PlayLine({required this.name, required this.episodes});
+
+  factory PlayLine.fromJson(Map<String, dynamic> j) => PlayLine(
+        name: (j['name'] ?? '默认线路').toString(),
+        episodes: ((j['episodes'] as List?) ?? const [])
+            .map((e) => EpisodeItem.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+      );
+}
+
+class ComicChapter {
+  final String id;
+  final String name;
+
+  const ComicChapter({required this.id, required this.name});
+
+  factory ComicChapter.fromJson(Map<String, dynamic> j) => ComicChapter(
+        id: (j['id'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+      );
+}
+
+class MediaDetail {
+  final String id;
+  final String pluginId;
+  final String title;
+  final String cover;
+  final String desc;
+  final String? author;
+  final double rating;
+  final String ratingCount;
+  final String hotText;
+  final int favoriteCount;
+  final String episodeLabel;
+  final int totalEps;
+  final List<String> tags;
+  final List<String> actors;
+  final List<CelebrityItem> cast;
+  final List<MediaItem> seasons;
+  final List<PlayLine> lines;
+  final List<ComicChapter> chapters;
+
+  const MediaDetail({
+    required this.id,
+    required this.pluginId,
+    required this.title,
+    required this.cover,
+    required this.desc,
+    this.author,
+    this.rating = 0,
+    this.ratingCount = '',
+    this.hotText = '',
+    this.favoriteCount = 0,
+    this.episodeLabel = '',
+    this.totalEps = 0,
+    required this.tags,
+    required this.actors,
+    this.cast = const [],
+    this.seasons = const [],
+    required this.lines,
+    required this.chapters,
+  });
+
+  String get sid => '$pluginId:$id';
+
+  factory MediaDetail.fromJson(Map<String, dynamic> j) => MediaDetail(
+        id: (j['id'] ?? '').toString(),
+        pluginId: (j['pluginId'] ?? '').toString(),
+        title: (j['title'] ?? '').toString(),
+        cover: (j['cover'] ?? '').toString(),
+        desc: (j['desc'] ?? '').toString(),
+        author: j['author']?.toString(),
+        rating: (j['rating'] as num?)?.toDouble() ?? 0,
+        ratingCount: (j['ratingCount'] ?? '').toString(),
+        hotText: (j['hotText'] ?? '').toString(),
+        favoriteCount: (j['favoriteCount'] as num?)?.toInt() ?? 0,
+        episodeLabel: (j['episodeLabel'] ?? '').toString(),
+        totalEps: (j['totalEps'] as num?)?.toInt() ?? 0,
+        tags: ((j['tags'] as List?) ?? const []).map((e) => e.toString()).toList(),
+        actors: ((j['actors'] as List?) ?? const []).map((e) => e.toString()).toList(),
+        cast: ((j['cast'] as List?) ?? const [])
+            .map((e) => CelebrityItem.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+        seasons: ((j['seasons'] as List?) ?? const [])
+            .map((e) => MediaItem.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+        lines: ((j['lines'] as List?) ?? const [])
+            .map((e) => PlayLine.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+        chapters: ((j['chapters'] as List?) ?? const [])
+            .map((e) => ComicChapter.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+      );
+}
+
+class StreamItem {
+  final String name;
+  final String url;
+  final String? proxiedUrl;
+  final String format;
+  final Map<String, String> headers;
+
+  const StreamItem({
+    required this.name,
+    required this.url,
+    this.proxiedUrl,
+    required this.format,
+    required this.headers,
+  });
+
+  String get playableUrl => (proxiedUrl != null && proxiedUrl!.isNotEmpty) ? proxiedUrl! : url;
+
+  factory StreamItem.fromJson(Map<String, dynamic> j) => StreamItem(
+        name: (j['name'] ?? '默认').toString(),
+        url: (j['url'] ?? '').toString(),
+        proxiedUrl: j['proxiedUrl']?.toString(),
+        format: (j['format'] ?? 'mp4').toString(),
+        headers: ((j['headers'] as Map?) ?? const {}).map((k, v) => MapEntry(k.toString(), v.toString())),
+      );
+}
+
+class DanmakuItem {
+  final double time;
+  final String text;
+  final String color;
+  final String mode;
+  final int likes;
+
+  const DanmakuItem({
+    required this.time,
+    required this.text,
+    this.color = '#FFFFFF',
+    this.mode = 'scroll',
+    this.likes = 0,
+  });
+
+  factory DanmakuItem.fromJson(Map<String, dynamic> j) => DanmakuItem(
+        time: (j['time'] as num?)?.toDouble() ?? 0,
+        text: (j['text'] ?? '').toString(),
+        color: (j['color'] ?? '#FFFFFF').toString(),
+        mode: (j['mode'] ?? 'scroll').toString(),
+        likes: (j['likes'] as num?)?.toInt() ?? 0,
+      );
+}
+
+class PlayResult {
+  final List<StreamItem> streams;
+  final List<DanmakuItem> danmaku;
+
+  const PlayResult({required this.streams, required this.danmaku});
+
+  factory PlayResult.fromJson(Map<String, dynamic> j) => PlayResult(
+        streams: ((j['streams'] as List?) ?? const [])
+            .map((e) => StreamItem.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+        danmaku: ((j['danmaku'] as List?) ?? const [])
+            .map((e) => DanmakuItem.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+      );
+}
+
+class ComicImageItem {
+  final String url;
+  final String? proxiedUrl;
+
+  const ComicImageItem({required this.url, this.proxiedUrl});
+
+  String get displayUrl => (proxiedUrl != null && proxiedUrl!.isNotEmpty) ? proxiedUrl! : url;
+
+  factory ComicImageItem.fromJson(Map<String, dynamic> j) => ComicImageItem(
+        url: (j['url'] ?? '').toString(),
+        proxiedUrl: j['proxiedUrl']?.toString(),
+      );
+}
+
+class MusicPluginConfig {
+  final String id;
+  final String protocol;
+  final String name;
+  final String version;
+  final String author;
+  final bool enabled;
+  final List<String> capabilities;
+
+  const MusicPluginConfig({
+    required this.id,
+    required this.protocol,
+    required this.name,
+    required this.version,
+    required this.author,
+    required this.enabled,
+    required this.capabilities,
+  });
+
+  factory MusicPluginConfig.fromJson(Map<String, dynamic> j) => MusicPluginConfig(
+        id: (j['id'] ?? '').toString(),
+        protocol: (j['protocol'] ?? 'musicfree').toString(),
+        name: (j['name'] ?? '').toString(),
+        version: (j['version'] ?? '1.0.0').toString(),
+        author: (j['author'] ?? '').toString(),
+        enabled: j['enabled'] != false,
+        capabilities: ((j['capabilities'] as List?) ?? const []).map((e) => e.toString()).toList(),
+      );
+}
+
+class UnifiedMusicSource {
+  final String id;
+  final String name;
+  final String protocol; // idj1 | musicfree | lx | nas
+  final String version;
+  final String author;
+  final bool enabled;
+  final List<String> capabilities;
+  final bool allowsLogin;
+  final bool supportsQrLogin;
+  final PluginAccountProfile? profile;
+
+  const UnifiedMusicSource({
+    required this.id,
+    required this.name,
+    required this.protocol,
+    required this.version,
+    required this.author,
+    required this.enabled,
+    required this.capabilities,
+    this.allowsLogin = false,
+    this.supportsQrLogin = false,
+    this.profile,
+  });
+
+  String get protocolLabel => switch (protocol) {
+        'idj1' => '订阅音源',
+        'lx' => '洛雪源',
+        'nas' => 'NAS',
+        _ => 'MusicFree',
+      };
+}
+
+class MusicTrack {
+  final String id;
+  final String pluginId;
+  final String platform;
+  final String title;
+  final String artist;
+  final String album;
+  final String cover;
+  final int durationMs;
+  final String qualityLabel;
+  final String entitlement;
+  final String? extraHash;
+  final String? artistId;
+  final String? albumId;
+  final String? lxPlatform;
+  final String? streamUrl;
+  final Map<String, String> streamHeaders;
+  final Map<String, dynamic>? raw;
+
+  const MusicTrack({
+    required this.id,
+    required this.pluginId,
+    required this.platform,
+    required this.title,
+    required this.artist,
+    required this.album,
+    required this.cover,
+    required this.durationMs,
+    this.qualityLabel = '标准',
+    this.entitlement = 'full',
+    this.extraHash,
+    this.artistId,
+    this.albumId,
+    this.lxPlatform,
+    this.streamUrl,
+    this.streamHeaders = const {},
+    this.raw,
+  });
+
+  String get uid => '$pluginId:$id';
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'pluginId': pluginId,
+        'platform': platform,
+        'title': title,
+        'artist': artist,
+        'album': album,
+        'cover': cover,
+        'durationMs': durationMs,
+        'qualityLabel': qualityLabel,
+        'entitlement': entitlement,
+        'extraHash': extraHash,
+        'artistId': artistId,
+        'albumId': albumId,
+        'lxPlatform': lxPlatform,
+        'streamUrl': streamUrl,
+        'streamHeaders': streamHeaders,
+        'raw': raw,
+      };
+
+  factory MusicTrack.fromJson(Map<String, dynamic> j) => MusicTrack(
+        id: (j['id'] ?? '').toString(),
+        pluginId: (j['pluginId'] ?? '').toString(),
+        platform: (j['platform'] ?? '').toString(),
+        title: (j['title'] ?? '').toString(),
+        artist: (j['artist'] ?? '').toString(),
+        album: (j['album'] ?? '').toString(),
+        cover: (j['cover'] ?? '').toString(),
+        durationMs: (j['durationMs'] as num?)?.toInt() ?? 0,
+        qualityLabel: (j['qualityLabel'] ?? '标准').toString(),
+        entitlement: (j['entitlement'] ?? 'full').toString(),
+        extraHash: j['extraHash']?.toString(),
+        artistId: j['artistId']?.toString(),
+        albumId: j['albumId']?.toString(),
+        lxPlatform: j['lxPlatform']?.toString(),
+        streamUrl: j['streamUrl']?.toString(),
+        streamHeaders: ((j['streamHeaders'] as Map?) ?? const {})
+            .map((k, v) => MapEntry(k.toString(), v.toString())),
+        raw: j['raw'] is Map ? Map<String, dynamic>.from(j['raw'] as Map) : null,
+      );
+}
+
+class MusicChart {
+  final String id;
+  final String pluginId;
+  final String pluginName;
+  final String name;
+  final String subtitle;
+  final String updatedLabel;
+  final List<String> covers;
+  final List<MusicTrack> tracks;
+
+  const MusicChart({
+    required this.id,
+    required this.pluginId,
+    required this.pluginName,
+    required this.name,
+    required this.subtitle,
+    required this.updatedLabel,
+    required this.covers,
+    required this.tracks,
+  });
+
+  factory MusicChart.fromJson(Map<String, dynamic> j) => MusicChart(
+        id: (j['id'] ?? '').toString(),
+        pluginId: (j['pluginId'] ?? '').toString(),
+        pluginName: (j['pluginName'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+        subtitle: (j['subtitle'] ?? '').toString(),
+        updatedLabel: (j['updatedLabel'] ?? '').toString(),
+        covers: ((j['covers'] as List?) ?? const []).map((e) => e.toString()).toList(),
+        tracks: ((j['tracks'] as List?) ?? const [])
+            .map((e) => MusicTrack.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+      );
+}
+
+class MusicPlaylist {
+  final String id;
+  final String pluginId;
+  final String pluginName;
+  final String name;
+  final String subtitle;
+  final String cover;
+  final int trackCount;
+  final String playCountText;
+  final bool isSubscribed;
+  final List<MusicTrack> tracks;
+
+  const MusicPlaylist({
+    required this.id,
+    required this.pluginId,
+    required this.pluginName,
+    required this.name,
+    required this.subtitle,
+    required this.cover,
+    required this.trackCount,
+    required this.playCountText,
+    this.isSubscribed = false,
+    required this.tracks,
+  });
+
+  factory MusicPlaylist.fromJson(Map<String, dynamic> j) => MusicPlaylist(
+        id: (j['id'] ?? '').toString(),
+        pluginId: (j['pluginId'] ?? '').toString(),
+        pluginName: (j['pluginName'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+        subtitle: (j['subtitle'] ?? '').toString(),
+        cover: (j['cover'] ?? '').toString(),
+        trackCount: (j['trackCount'] as num?)?.toInt() ?? 0,
+        playCountText: (j['playCountText'] ?? '').toString(),
+        isSubscribed: j['isSubscribed'] == true,
+        tracks: ((j['tracks'] as List?) ?? const [])
+            .map((e) => MusicTrack.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+      );
+}
+
+class MacCmsSite {
+  final String key;
+  final String name;
+  final String api;
+  final bool adult;
+  final bool enabled;
+
+  const MacCmsSite({
+    required this.key,
+    required this.name,
+    required this.api,
+    this.adult = false,
+    required this.enabled,
+  });
+
+  factory MacCmsSite.fromJson(Map<String, dynamic> j) => MacCmsSite(
+        key: (j['key'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+        api: (j['api'] ?? '').toString(),
+        adult: j['adult'] == true,
+        enabled: j['enabled'] != false,
+      );
+}
+
+class TvChannel {
+  final String id;
+  final String group;
+  final String name;
+  final String url;
+  final String? logo;
+  final int? latencyMs;
+
+  const TvChannel({
+    required this.id,
+    required this.group,
+    required this.name,
+    required this.url,
+    this.logo,
+    this.latencyMs,
+  });
+
+  factory TvChannel.fromJson(Map<String, dynamic> j) => TvChannel(
+        id: (j['id'] ?? '').toString(),
+        group: (j['group'] ?? '默认频道').toString(),
+        name: (j['name'] ?? '').toString(),
+        url: (j['url'] ?? '').toString(),
+        logo: j['logo']?.toString(),
+        latencyMs: (j['latencyMs'] as num?)?.toInt(),
+      );
+}
+
+class LivePlaylistSource {
+  final String id;
+  final String name;
+  final List<TvChannel> channels;
+
+  const LivePlaylistSource({
+    required this.id,
+    required this.name,
+    required this.channels,
+  });
+
+  factory LivePlaylistSource.fromJson(Map<String, dynamic> j) => LivePlaylistSource(
+        id: (j['id'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+        channels: ((j['channels'] as List?) ?? const [])
+            .map((e) => TvChannel.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+      );
+}
+
+class WatchProgress {
+  final String sid;
+  final String pluginId;
+  final String title;
+  final String cover;
+  final int epIndex;
+  final int ep;
+  final double sec;
+  final double dur;
+  final int updatedAtMs;
+  final String? epTitle;
+
+  const WatchProgress({
+    required this.sid,
+    required this.pluginId,
+    required this.title,
+    required this.cover,
+    required this.epIndex,
+    required this.ep,
+    required this.sec,
+    required this.dur,
+    required this.updatedAtMs,
+    this.epTitle,
+  });
+
+  double get ratio => dur > 0 ? (sec / dur).clamp(0.0, 1.0) : 0.0;
+
+  Map<String, dynamic> toJson() => {
+        'sid': sid,
+        'pluginId': pluginId,
+        'title': title,
+        'cover': cover,
+        'epIndex': epIndex,
+        'ep': ep,
+        'sec': sec,
+        'dur': dur,
+        'updatedAtMs': updatedAtMs,
+        'epTitle': epTitle,
+      };
+
+  factory WatchProgress.fromJson(Map<String, dynamic> j) => WatchProgress(
+        sid: (j['sid'] ?? '').toString(),
+        pluginId: (j['pluginId'] ?? '').toString(),
+        title: (j['title'] ?? '').toString(),
+        cover: (j['cover'] ?? '').toString(),
+        epIndex: (j['epIndex'] as num?)?.toInt() ?? 0,
+        ep: (j['ep'] as num?)?.toInt() ?? 1,
+        sec: (j['sec'] as num?)?.toDouble() ?? 0,
+        dur: (j['dur'] as num?)?.toDouble() ?? 0,
+        updatedAtMs: (j['updatedAtMs'] as num?)?.toInt() ?? 0,
+        epTitle: j['epTitle']?.toString(),
+      );
+}
+
+class FavoriteMedia {
+  final String sid;
+  final String pluginId;
+  final String title;
+  final String cover;
+  final int updatedAtMs;
+
+  const FavoriteMedia({
+    required this.sid,
+    required this.pluginId,
+    required this.title,
+    required this.cover,
+    required this.updatedAtMs,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'sid': sid,
+        'pluginId': pluginId,
+        'title': title,
+        'cover': cover,
+        'updatedAtMs': updatedAtMs,
+      };
+
+  factory FavoriteMedia.fromJson(Map<String, dynamic> j) => FavoriteMedia(
+        sid: (j['sid'] ?? '').toString(),
+        pluginId: (j['pluginId'] ?? '').toString(),
+        title: (j['title'] ?? '').toString(),
+        cover: (j['cover'] ?? '').toString(),
+        updatedAtMs: (j['updatedAtMs'] as num?)?.toInt() ?? 0,
+      );
+}
+
+class AppSettings {
+  final bool darkMode;
+  final bool enableTvbox;
+  final bool enableMaccms;
+  final bool showAdult;
+  final String casSharpen;
+  final bool hdrToneMapping;
+  final bool hardwareDecode;
+  final bool danmakuEnabled;
+  final double danmakuOpacity;
+  final double danmakuTopRatio;
+  final String musicResumePolicy;
+  final Map<String, dynamic>? webdav;
+
+  const AppSettings({
+    this.darkMode = true,
+    this.enableTvbox = false,
+    this.enableMaccms = false,
+    this.showAdult = false,
+    this.casSharpen = 'standard',
+    this.hdrToneMapping = true,
+    this.hardwareDecode = true,
+    this.danmakuEnabled = true,
+    this.danmakuOpacity = 0.82,
+    this.danmakuTopRatio = 0.18,
+    this.musicResumePolicy = 'smart',
+    this.webdav,
+  });
+
+  AppSettings copyWith({
+    bool? darkMode,
+    bool? enableTvbox,
+    bool? enableMaccms,
+    bool? showAdult,
+    String? casSharpen,
+    bool? hdrToneMapping,
+    bool? hardwareDecode,
+    bool? danmakuEnabled,
+    double? danmakuOpacity,
+    double? danmakuTopRatio,
+    String? musicResumePolicy,
+    Map<String, dynamic>? webdav,
+  }) =>
+      AppSettings(
+        darkMode: darkMode ?? this.darkMode,
+        enableTvbox: enableTvbox ?? this.enableTvbox,
+        enableMaccms: enableMaccms ?? this.enableMaccms,
+        showAdult: showAdult ?? this.showAdult,
+        casSharpen: casSharpen ?? this.casSharpen,
+        hdrToneMapping: hdrToneMapping ?? this.hdrToneMapping,
+        hardwareDecode: hardwareDecode ?? this.hardwareDecode,
+        danmakuEnabled: danmakuEnabled ?? this.danmakuEnabled,
+        danmakuOpacity: danmakuOpacity ?? this.danmakuOpacity,
+        danmakuTopRatio: danmakuTopRatio ?? this.danmakuTopRatio,
+        musicResumePolicy: musicResumePolicy ?? this.musicResumePolicy,
+        webdav: webdav ?? this.webdav,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'darkMode': darkMode,
+        'enableTvbox': enableTvbox,
+        'enableMaccms': enableMaccms,
+        'showAdult': showAdult,
+        'casSharpen': casSharpen,
+        'hdrToneMapping': hdrToneMapping,
+        'hardwareDecode': hardwareDecode,
+        'danmakuEnabled': danmakuEnabled,
+        'danmakuOpacity': danmakuOpacity,
+        'danmakuTopRatio': danmakuTopRatio,
+        'musicResumePolicy': musicResumePolicy,
+        'webdav': webdav,
+      };
+
+  factory AppSettings.fromJson(Map<String, dynamic> j) => AppSettings(
+        darkMode: j['darkMode'] != false,
+        enableTvbox: j['enableTvbox'] == true,
+        enableMaccms: j['enableMaccms'] == true,
+        showAdult: j['showAdult'] == true,
+        casSharpen: (j['casSharpen'] ?? 'standard').toString(),
+        hdrToneMapping: j['hdrToneMapping'] != false,
+        hardwareDecode: j['hardwareDecode'] != false,
+        danmakuEnabled: j['danmakuEnabled'] != false,
+        danmakuOpacity: (j['danmakuOpacity'] as num?)?.toDouble() ?? 0.82,
+        danmakuTopRatio: (j['danmakuTopRatio'] as num?)?.toDouble() ?? 0.18,
+        musicResumePolicy: (j['musicResumePolicy'] ?? 'smart').toString(),
+        webdav: j['webdav'] is Map ? Map<String, dynamic>.from(j['webdav'] as Map) : null,
+      );
+}
+
+class CoreLogEntry {
+  final int tsMs;
+  final String scope;
+  final String level;
+  final String message;
+
+  const CoreLogEntry({
+    required this.tsMs,
+    required this.scope,
+    required this.level,
+    required this.message,
+  });
+
+  factory CoreLogEntry.fromJson(Map<String, dynamic> j) => CoreLogEntry(
+        tsMs: (j['tsMs'] as num?)?.toInt() ?? 0,
+        scope: (j['scope'] ?? '').toString(),
+        level: (j['level'] ?? 'INFO').toString(),
+        message: (j['message'] ?? '').toString(),
+      );
+}

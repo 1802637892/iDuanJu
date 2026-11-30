@@ -1,8 +1,9 @@
 name: release on tag
 
-# Pushing a release tag (e.g. v1.5b15-novel-ui or v1.5.15) builds both iOS unsigned IPA and signed
-# Android APK in parallel, verifies signatures/manifests/checksums, and publishes both GitHub Releases
-# (iOS on the pushed tag + companion *-android tag for the Android in-app AppUpdater).
+# Pushing a release tag (e.g. v1.0.3-release) builds iOS unsigned IPA, signed Android APK,
+# macOS Apple Silicon DMG, and Windows x64 portable ZIP in parallel, verifies signatures/manifests/
+# checksums, and publishes GitHub Releases (main tag with iOS + macOS + Windows + companion *-android
+# tag for the Android in-app AppUpdater).
 on:
   push:
     tags:
@@ -109,9 +110,74 @@ jobs:
           path: android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
 
+  desktop-macos:
+    name: build PC macOS DMG
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/rust
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Run Rust & Flutter desktop checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd desktop/rust && cargo test)
+          (cd desktop && flutter pub get && flutter analyze && flutter test test/widget_test.dart)
+      - name: Build macOS release DMG
+        env:
+          PUSHED_TAG: ${{ inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x desktop/scripts/build_macos.sh
+          desktop/scripts/build_macos.sh --dmg "$RUNNER_TEMP/dist-macos" "${PUSHED_TAG#v}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos
+          path: ${{ runner.temp }}/dist-macos/*.dmg
+          if-no-files-found: error
+
+  desktop-windows:
+    name: build PC Windows x64 ZIP
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/rust
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Build Windows release portable ZIP
+        env:
+          PUSHED_TAG: ${{ inputs.tag || github.ref_name }}
+        shell: pwsh
+        run: |
+          $ver = $env:PUSHED_TAG.TrimStart('v')
+          .\desktop\scripts\build_windows.ps1 -OutDir "$env:RUNNER_TEMP\dist-windows" -VersionLabel $ver
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows
+          path: ${{ runner.temp }}/dist-windows/*.zip
+          if-no-files-found: error
+
   publish:
     name: verify and publish GitHub Releases
-    needs: [ios, apk]
+    needs: [ios, apk, desktop-macos, desktop-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -127,6 +193,14 @@ jobs:
         with:
           name: ios-unsigned
           path: dist/ios
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-macos
+          path: dist/desktop-macos
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-windows
+          path: dist/desktop-windows
       - uses: actions/download-artifact@v4
         with:
           name: android-apk
@@ -180,10 +254,34 @@ jobs:
           apk = pathlib.Path('dist/android/app-release.apk')
           apk = apk.rename(apk.with_name(f'iDuanJu-{android_version}{suffix_dash}-android.apk'))
 
-          for package in (apk, ipa):
+          dmg_files = list(pathlib.Path('dist/desktop-macos').glob('*.dmg'))
+          assert len(dmg_files) == 1, f'Expected one macOS DMG, found {dmg_files}'
+          dmg = dmg_files[0]
+          assert dmg.stat().st_size > 5 * 1024 * 1024, f'Unexpectedly small DMG: {dmg.stat().st_size}'
+          dmg_dest = pathlib.Path('dist/ios') / dmg.name
+          dmg.rename(dmg_dest)
+
+          win_zips = list(pathlib.Path('dist/desktop-windows').glob('*.zip'))
+          assert len(win_zips) == 1, f'Expected one Windows ZIP, found {win_zips}'
+          win_zip = win_zips[0]
+          with zipfile.ZipFile(win_zip) as wz:
+              assert wz.testzip() is None, 'Corrupt Windows ZIP'
+              names = wz.namelist()
+              assert any(n.endswith('iduanju_desktop.exe') for n in names), 'Missing iduanju_desktop.exe in Windows ZIP'
+              assert any(n.endswith('idj_core.dll') for n in names), 'Missing idj_core.dll in Windows ZIP'
+          win_dest = pathlib.Path('dist/ios') / win_zip.name
+          win_zip.rename(win_dest)
+
+          apk_digest = hashlib.sha256(apk.read_bytes()).hexdigest()
+          apk.with_name('SHA256SUMS.txt').write_text(f'{apk_digest}  {apk.name}\n')
+          print(f'Verified {apk.name}: SHA256 {apk_digest}')
+
+          main_sums = []
+          for package in (ipa, dmg_dest, win_dest):
               digest = hashlib.sha256(package.read_bytes()).hexdigest()
-              package.with_name('SHA256SUMS.txt').write_text(f'{digest}  {package.name}\n')
+              main_sums.append(f'{digest}  {package.name}\n')
               print(f'Verified {package.name}: SHA256 {digest}')
+          pathlib.Path('dist/ios/SHA256SUMS.txt').write_text(''.join(main_sums))
 
           with open(os.environ['GITHUB_ENV'], 'a') as out:
               out.write(f'ANDROID_VERSION={android_version}\nANDROID_CODE={android_code}\n')
@@ -216,20 +314,23 @@ jobs:
               install="包内版本为 ${ANDROID_VERSION}-android（versionCode ${ANDROID_CODE}）。使用统一分发证书签名，可直接覆盖同签名旧版。"
             else
               tag="$IOS_TAG"
-              title="i短剧 iOS ${IOS_VERSION}b${IOS_BUILD} (${tag})"
-              install="包内版本为 ${IOS_VERSION} build ${IOS_BUILD}。IPA 未签名（最低 iOS 16），请自行重签侧载。"
+              title="i短剧 ${IOS_VERSION} (iOS / macOS / Windows · ${tag})"
+              install=$(printf '%s\n%s\n%s' \
+                "- **iOS**：包内版本 ${IOS_VERSION} build ${IOS_BUILD}（IPA 未签名，最低 iOS 16，请自签或巨魔安装）。" \
+                '- **macOS (Apple Silicon)**：下载 `.dmg` 后将「i短剧」拖入「应用程序」；首次启动如提示已损坏，在终端运行一次 `xattr -cr /Applications/i短剧.app`。' \
+                '- **Windows (x64)**：下载 `.zip` 解压后直接双击 `iduanju_desktop.exe` 运行（绿色便携包，内置 Rust 核心 `idj_core.dll` 与 `libmpv`）。')
             fi
 
             if [ -n "$NOTES_SRC" ]; then
               cp -- "$NOTES_SRC" "$platform-notes.md"
-              printf '\n---\n%s\n\n请选择 Assets 中的 APK / IPA，不要下载 Source code。SHA-256 见附件。\n构建源码：%s\n自动构建：%s\n' "$install" "$BUILD_SHA" "$RUN_URL" >> "$platform-notes.md"
+              printf '\n---\n%s\n\n请选择 Assets 中的对应平台安装包（APK / IPA / DMG / ZIP），不要下载 Source code。SHA-256 见附件。\n构建源码：%s\n自动构建：%s\n' "$install" "$BUILD_SHA" "$RUN_URL" >> "$platform-notes.md"
             else
               cat > "$platform-notes.md" <<EOF
           $title
 
           $install
 
-          请选择 Assets 中的 APK / IPA，不要下载 Source code。SHA-256 见附件。
+          请选择 Assets 中的对应平台安装包（APK / IPA / DMG / ZIP），不要下载 Source code。SHA-256 见附件。
           构建源码：$BUILD_SHA
           自动构建：$RUN_URL
           EOF

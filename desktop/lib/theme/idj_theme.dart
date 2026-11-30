@@ -1,0 +1,138 @@
+import 'package:material_ui/material_ui.dart';
+
+/// Pixel-matched to STV/Views/Theme.swift & android/.../Theme.kt.
+/// Deep Obsidian (#0A0A0C) / Warm Paper (#F6F5F1) + Acid Lime (#C8F542 / #4F6B00) + Heart Pink (#FF5FA8).
+@immutable
+class IdjColors {
+  final bool dark;
+  final Color bg;
+  final Color surface;
+  final Color elevated;
+  final Color text;
+  final Color secondary;
+  final Color tertiary;
+  final Color accent;
+  final Color onAccent;
+  final Color accentSoft;
+  final Color accentLine;
+  final Color accentWarm;
+  final Color favorite;
+  final Color ok;
+  final Color danger;
+  final Color hairline;
+  final Color dockBg;
+  final Color controlBg;
+  final Color controlBgOnMedia;
+  final Color sketchRim;
+  final Color sketchRimOnMedia;
+  final Color ambientStart;
+  final Color ambientMid;
+  final Color paper;
+  final Color paperInk;
+
+  const IdjColors({
+    required this.dark,
+    required this.bg,
+    required this.surface,
+    required this.elevated,
+    required this.text,
+    required this.secondary,
+    required this.tertiary,
+    required this.accent,
+    required this.onAccent,
+    required this.accentSoft,
+    required this.accentLine,
+    required this.accentWarm,
+    required this.favorite,
+    required this.ok,
+    required this.danger,
+    required this.hairline,
+    required this.dockBg,
+    required this.controlBg,
+    required this.controlBgOnMedia,
+    required this.sketchRim,
+    required this.sketchRimOnMedia,
+    required this.ambientStart,
+    required this.ambientMid,
+    required this.paper,
+    required this.paperInk,
+  });
+
+  static const IdjColors darkPalette = IdjColors(
+    dark: true,
+    bg: Color(0xFF0A0A0C),
+    surface: Color(0xFF141418),
+    elevated: Color(0xFF26272D),
+    text: Color(0xFFF4F4F6),
+    secondary: Color(0xFF9A9CA6),
+    tertiary: Color(0xA39A9CA6),
+    accent: Color(0xFFC8F542),
+    onAccent: Color(0xFF0A0A0C),
+    accentSoft: Color(0x26C8F542),
+    accentLine: Color(0x75C8F542),
+    accentWarm: Color(0xFFF2B55C),
+    favorite: Color(0xFFFF5FA8),
+    ok: Color(0xFF5FD08A),
+    danger: Color(0xFFFF6B6B),
+    hairline: Color(0x1AFFFFFF),
+    dockBg: Color(0xC70E0E12),
+    controlBg: Color(0xCC121216),
+    controlBgOnMedia: Color(0x8F0B0B0F),
+    sketchRim: Color(0x24FFFFFF),
+    sketchRimOnMedia: Color(0x38FFFFFF),
+    ambientStart: Color(0x21C8F542),
+    ambientMid: Color(0x0B6E9130),
+    paper: Color(0xFFF7F1E6),
+    paperInk: Color(0xFF1A1A1A),
+  );
+
+  static const IdjColors lightPalette = IdjColors(
+    dark: false,
+    bg: Color(0xFFF6F5F1),
+    surface: Color(0xFFFFFFFF),
+    elevated: Color(0xFFEBEAE6),
+    text: Color(0xFF141416),
+    secondary: Color(0xFF64666E),
+    tertiary: Color(0xAD64666E),
+    accent: Color(0xFF4F6B00),
+    onAccent: Color(0xFFFFFFFF),
+    accentSoft: Color(0x1C4F6B00),
+    accentLine: Color(0x664F6B00),
+    accentWarm: Color(0xFFD58514),
+    favorite: Color(0xFFE63984),
+    ok: Color(0xFF1E9E57),
+    danger: Color(0xFFE5484D),
+    hairline: Color(0x17141416),
+    dockBg: Color(0xE8FAF9F5),
+    controlBg: Color(0xE6FDFCF9),
+    controlBgOnMedia: Color(0x960B0B0F),
+    sketchRim: Color(0x1F141416),
+    sketchRimOnMedia: Color(0x38FFFFFF),
+    ambientStart: Color(0x164F6B00),
+    ambientMid: Color(0x0AD5B96E),
+    paper: Color(0xFFF7F1E6),
+    paperInk: Color(0xFF1A1A1A),
+  );
+}
+
+class IdjThemeScope extends InheritedWidget {
+  final IdjColors colors;
+
+  const IdjThemeScope({
+    super.key,
+    required this.colors,
+    required super.child,
+  });
+
+  static IdjColors of(BuildContext context) {
+    final scope = context.dependOnInheritedWidgetOfExactType<IdjThemeScope>();
+    return scope?.colors ?? IdjColors.darkPalette;
+  }
+
+  @override
+  bool updateShouldNotify(IdjThemeScope oldWidget) => colors.dark != oldWidget.colors.dark;
+}
+
+extension IdjThemeContext on BuildContext {
+  IdjColors get idj => IdjThemeScope.of(this);
+}

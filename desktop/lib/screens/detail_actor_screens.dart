@@ -1,0 +1,1247 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:ui';
+import 'package:material_ui/material_ui.dart';
+import 'package:qr_flutter/qr_flutter.dart';
+import '../core/app_controller.dart';
+import '../core/models.dart';
+import '../theme/doodle_kit.dart';
+import '../theme/idj_theme.dart';
+import '../theme/skeleton_kit.dart';
+
+/// Shared frameless 2:3 Obsidian Doodle Poster Card (zero box borders, optional top-left rank badge).
+class MediaPosterCard extends StatefulWidget {
+  final MediaItem item;
+  final int? rank;
+  final VoidCallback onTap;
+
+  const MediaPosterCard({
+    super.key,
+    required this.item,
+    this.rank,
+    required this.onTap,
+  });
+
+  @override
+  State<MediaPosterCard> createState() => _MediaPosterCardState();
+}
+
+class _MediaPosterCardState extends State<MediaPosterCard> {
+  bool _hovered = false;
+
+  Color _rankColor(int r, IdjColors c) => switch (r) {
+        1 => const Color(0xFFFFD166),
+        2 => const Color(0xFFD0D5DD),
+        3 => const Color(0xFFE08E5A),
+        _ => c.text.withValues(alpha: 0.85),
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.idj;
+    final it = widget.item;
+    final meta = it.displayMeta;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        onTap: widget.onTap,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 160),
+                curve: Curves.easeOutCubic,
+                transform: Matrix4.diagonal3Values(_hovered ? 1.03 : 1.0, _hovered ? 1.03 : 1.0, 1.0),
+                transformAlignment: Alignment.center,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(14),
+                  boxShadow: _hovered
+                      ? [
+                          BoxShadow(
+                            color: c.accent.withValues(alpha: 0.16),
+                            blurRadius: 20,
+                            offset: const Offset(0, 8),
+                          ),
+                        ]
+                      : null,
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      if (it.cover.isNotEmpty)
+                        Image.network(
+                          it.cover,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, _, _) => Container(
+                            color: c.surface,
+                            alignment: Alignment.center,
+                            child: Icon(Icons.movie_outlined, color: c.tertiary, size: 28),
+                          ),
+                        )
+                      else
+                        Container(
+                          color: c.surface,
+                          alignment: Alignment.center,
+                          child: Icon(Icons.movie_outlined, color: c.tertiary, size: 28),
+                        ),
+                      // Subtle bottom shadow for legibility of score/remarks
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        height: 46,
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [Colors.transparent, Colors.black.withValues(alpha: 0.78)],
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (widget.rank != null)
+                        Positioned(
+                          top: 8,
+                          left: 8,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.72),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: _rankColor(widget.rank!, c).withValues(alpha: 0.65),
+                                width: 1,
+                              ),
+                            ),
+                            child: Text(
+                              '#${widget.rank}',
+                              style: TextStyle(
+                                color: _rankColor(widget.rank!, c),
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w800,
+                                fontFamily: 'Menlo',
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (it.isNew)
+                        Positioned(
+                          top: 8,
+                          right: 8,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: c.accent,
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              '新剧',
+                              style: TextStyle(
+                                color: c.onAccent,
+                                fontSize: 10,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (meta.isNotEmpty || (it.score != null && it.score!.isNotEmpty))
+                        Positioned(
+                          left: 8,
+                          right: 8,
+                          bottom: 7,
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  meta,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: Color(0xFFE6E6EC),
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                              if (it.score != null && it.score!.isNotEmpty) ...[
+                                const SizedBox(width: 4),
+                                Text(
+                                  it.score!,
+                                  style: TextStyle(
+                                    color: c.accentWarm,
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w800,
+                                    fontFamily: 'Menlo',
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            SizedBox(
+              height: 36,
+              child: Text(
+                it.title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: _hovered ? c.accent : c.text,
+                  fontSize: 13,
+                  height: 1.32,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            if (it.tags.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  it.tags.take(2).join(' · '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: c.tertiary, fontSize: 11.5),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 42:58 Cinema Detail Page matching Direction 1 Obsidian Doodle & STV/Views/DramaDetailView.swift.
+class DramaDetailScreen extends StatefulWidget {
+  final AppController ctrl;
+  const DramaDetailScreen({super.key, required this.ctrl});
+
+  @override
+  State<DramaDetailScreen> createState() => _DramaDetailScreenState();
+}
+
+class _DramaDetailScreenState extends State<DramaDetailScreen> {
+  int _selectedLine = 0;
+  int _selectedGroup = 0;
+  static const int _groupSize = 30;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.idj;
+    final ctrl = widget.ctrl;
+    final detail = ctrl.inspectingDetail;
+    if (detail == null) return const SizedBox.shrink();
+
+    final lines = detail.lines;
+    final safeLine = _selectedLine < lines.length ? _selectedLine : 0;
+    final eps = lines.isNotEmpty ? lines[safeLine].episodes : const <EpisodeItem>[];
+    final groupCount = eps.isEmpty ? 0 : ((eps.length + _groupSize - 1) ~/ _groupSize);
+    final safeGroup = _selectedGroup < groupCount ? _selectedGroup : 0;
+    final startIdx = safeGroup * _groupSize;
+    final endIdx = (startIdx + _groupSize).clamp(0, eps.length);
+    final historyItem = ctrl.history.where((h) => h.sid == detail.sid).firstOrNull;
+    final isFav = ctrl.isFavorited(detail.sid);
+
+    return Container(
+      color: c.bg,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          // Diffused full-bleed ambient poster aura
+          if (detail.cover.isNotEmpty)
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              height: 460,
+              child: ImageFiltered(
+                imageFilter: ImageFilter.blur(sigmaX: 52, sigmaY: 52),
+                child: Opacity(
+                  opacity: ctrl.settings.darkMode ? 0.24 : 0.14,
+                  child: Image.network(
+                    detail.cover,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                  ),
+                ),
+              ),
+            ),
+          Positioned.fill(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    c.bg.withValues(alpha: 0.45),
+                    c.bg.withValues(alpha: 0.92),
+                    c.bg,
+                  ],
+                  stops: const [0.0, 0.48, 0.78],
+                ),
+              ),
+            ),
+          ),
+
+          // Main 42:58 Split Layout
+          Padding(
+            padding: const EdgeInsets.fromLTRB(92, 64, 36, 28),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // Top Back Bar
+                Row(
+                  children: [
+                    YMControlSurface(
+                      radius: 999,
+                      height: 36,
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      onTap: ctrl.closeOverlays,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.arrow_back_rounded, size: 16, color: c.text),
+                          const SizedBox(width: 6),
+                          Text('返回', style: TextStyle(color: c.text, fontSize: 13, fontWeight: FontWeight.w600)),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    if (ctrl.loadingDetail)
+                      const YMCrayonWave(active: true, width: 20, height: 10),
+                    const Spacer(),
+                    if (detail.episodeLabel.isNotEmpty)
+                      Text(
+                        detail.episodeLabel,
+                        style: TextStyle(color: c.secondary, fontSize: 12.5, fontFamily: 'Menlo'),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 22),
+
+                // 42:58 Body
+                Expanded(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // Left 42% Sticky Poster + Play CTA + Stats
+                      SizedBox(
+                        width: 310,
+                        child: SingleChildScrollView(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              AspectRatio(
+                                aspectRatio: 2 / 3,
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(18),
+                                  child: detail.cover.isNotEmpty
+                                      ? Image.network(
+                                          detail.cover,
+                                          fit: BoxFit.cover,
+                                          errorBuilder: (_, _, _) => Container(color: c.surface),
+                                        )
+                                      : Container(
+                                          color: c.surface,
+                                          alignment: Alignment.center,
+                                          child: Icon(Icons.movie_outlined, color: c.tertiary, size: 42),
+                                        ),
+                                ),
+                              ),
+                              const SizedBox(height: 18),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: MouseRegion(
+                                      cursor: SystemMouseCursors.click,
+                                      child: GestureDetector(
+                                        onTap: eps.isEmpty
+                                            ? null
+                                            : () => ctrl.playFromDetail(
+                                                  detail,
+                                                  lineIndex: safeLine,
+                                                  episodeIndex: historyItem?.epIndex ?? 0,
+                                                ),
+                                        child: ClipRRect(
+                                          borderRadius: BorderRadius.circular(999),
+                                          child: Container(
+                                            height: 46,
+                                            color: eps.isEmpty ? c.surface : c.text,
+                                            child: Stack(
+                                              alignment: Alignment.center,
+                                              children: [
+                                                Row(
+                                                  mainAxisAlignment: MainAxisAlignment.center,
+                                                  children: [
+                                                    Icon(Icons.play_arrow_rounded,
+                                                        color: eps.isEmpty ? c.tertiary : c.bg, size: 22),
+                                                    const SizedBox(width: 6),
+                                                    Text(
+                                                      historyItem != null
+                                                          ? '继续第 ${historyItem.ep} 集'
+                                                          : (eps.isEmpty ? '正在获取分集…' : '立即播放'),
+                                                      style: TextStyle(
+                                                        color: eps.isEmpty ? c.tertiary : c.bg,
+                                                        fontSize: 14.5,
+                                                        fontWeight: FontWeight.w800,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                                if (historyItem != null && historyItem.ratio > 0)
+                                                  Positioned(
+                                                    left: 0,
+                                                    right: 0,
+                                                    bottom: 0,
+                                                    height: 3.5,
+                                                    child: FractionallySizedBox(
+                                                      alignment: Alignment.centerLeft,
+                                                      widthFactor: historyItem.ratio.clamp(0.08, 1.0),
+                                                      child: Container(color: c.accent),
+                                                    ),
+                                                  ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  YMControlSurface(
+                                    circle: true,
+                                    width: 46,
+                                    height: 46,
+                                    tooltip: isFav ? '取消收藏' : '加入收藏',
+                                    onTap: () => ctrl.toggleFavorite(detail),
+                                    child: Icon(
+                                      isFav ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+                                      color: isFav ? c.favorite : c.text,
+                                      size: 20,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 16),
+                              // Inline Metrics Row
+                              Wrap(
+                                spacing: 14,
+                                runSpacing: 8,
+                                children: [
+                                  if (detail.rating > 0)
+                                    _StatBadge(
+                                      label: '评分',
+                                      value: detail.rating.toStringAsFixed(1),
+                                      valueColor: c.accentWarm,
+                                    ),
+                                  if (detail.hotText.isNotEmpty)
+                                    _StatBadge(
+                                      label: '热度',
+                                      value: detail.hotText,
+                                      valueColor: c.accent,
+                                    ),
+                                  if (detail.totalEps > 0)
+                                    _StatBadge(
+                                      label: '集数',
+                                      value: '${detail.totalEps} 集',
+                                      valueColor: c.text,
+                                    ),
+                                  if (detail.favoriteCount > 0)
+                                    _StatBadge(
+                                      label: '追剧',
+                                      value: '${detail.favoriteCount}',
+                                      valueColor: c.text,
+                                    ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 36),
+
+                      // Right 58% Scrollable Metadata, Cast, Seasons & Episode Matrix
+                      Expanded(
+                        child: ListView(
+                          padding: const EdgeInsets.only(bottom: 72),
+                          children: [
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    detail.title,
+                                    style: TextStyle(
+                                      color: c.text,
+                                      fontSize: 30,
+                                      fontWeight: FontWeight.w800,
+                                      letterSpacing: -0.5,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                YMControlSurface(
+                                  radius: 999,
+                                  height: 32,
+                                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                                  tooltip: '搜索同名/同系列剧集',
+                                  onTap: () => ctrl.openSearch(detail.title, pluginId: detail.pluginId),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(Icons.search_rounded, size: 14, color: c.accent),
+                                      const SizedBox(width: 4),
+                                      Text('搜全系列', style: TextStyle(color: c.text, fontSize: 12, fontWeight: FontWeight.w600)),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                            if (detail.tags.isNotEmpty || (detail.author != null && detail.author!.isNotEmpty)) ...[
+                              const SizedBox(height: 10),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 6,
+                                children: [
+                                  if (detail.author != null && detail.author!.isNotEmpty)
+                                    Text(
+                                      detail.author!,
+                                      style: TextStyle(color: c.accent, fontSize: 13, fontWeight: FontWeight.w700),
+                                    ),
+                                  ...detail.tags.map((t) => Text(
+                                        '#$t',
+                                        style: TextStyle(color: c.secondary, fontSize: 13),
+                                      )),
+                                ],
+                              ),
+                            ],
+                            if (detail.desc.isNotEmpty) ...[
+                              const SizedBox(height: 16),
+                              Text(
+                                detail.desc,
+                                style: TextStyle(color: c.secondary, fontSize: 14, height: 1.72),
+                              ),
+                            ],
+                            if (ctrl.detailError != null) ...[
+                              const SizedBox(height: 16),
+                              Text(
+                                '详情加载异常：${ctrl.detailError}',
+                                style: TextStyle(color: c.danger, fontSize: 13),
+                              ),
+                            ],
+
+                            // Multi-Season Switcher
+                            if (detail.seasons.length > 1) ...[
+                              const SizedBox(height: 24),
+                              const YMDoodleSectionHeader(title: '系列与多季'),
+                              const SizedBox(height: 12),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                children: detail.seasons.map((s) {
+                                  final isCurrent = s.id == detail.id;
+                                  return YMControlSurface(
+                                    radius: 999,
+                                    focused: isCurrent,
+                                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                                    onTap: isCurrent ? null : () => ctrl.openDetail(s),
+                                    child: Text(
+                                      s.title,
+                                      style: TextStyle(
+                                        color: isCurrent ? c.accent : c.text,
+                                        fontSize: 13,
+                                        fontWeight: isCurrent ? FontWeight.w700 : FontWeight.w500,
+                                      ),
+                                    ),
+                                  );
+                                }).toList(),
+                              ),
+                            ],
+
+                            // Clickable Cast Row (`cast`) -> ActorProfileScreen if `person` supported, else source-scoped search!
+                            if (detail.cast.isNotEmpty) ...[
+                              const SizedBox(height: 24),
+                              YMDoodleSectionHeader(title: '主演阵容', note: '${detail.cast.length} 位'),
+                              const SizedBox(height: 12),
+                              SizedBox(
+                                height: 108,
+                                child: ListView.separated(
+                                  scrollDirection: Axis.horizontal,
+                                  itemCount: detail.cast.length,
+                                  separatorBuilder: (_, _) => const SizedBox(width: 14),
+                                  itemBuilder: (_, i) {
+                                    final actor = detail.cast[i];
+                                    final canPerson =
+                                        actor.id.isNotEmpty && ctrl.pluginSupportsPerson(detail.pluginId);
+                                    return MouseRegion(
+                                      cursor: SystemMouseCursors.click,
+                                      child: Tooltip(
+                                        message: canPerson ? '查看演员主页' : '搜索「${actor.name}」相关作品',
+                                        child: GestureDetector(
+                                          onTap: () {
+                                            if (canPerson) {
+                                              ctrl.openActorProfile(
+                                                detail.pluginId,
+                                                actor.id,
+                                                fallbackName: actor.name,
+                                              );
+                                            } else {
+                                              ctrl.openSearch(actor.name, pluginId: detail.pluginId);
+                                            }
+                                          },
+                                          child: SizedBox(
+                                            width: 76,
+                                            child: Column(
+                                              children: [
+                                                Container(
+                                                  width: 60,
+                                                  height: 60,
+                                                  decoration: BoxDecoration(
+                                                    shape: BoxShape.circle,
+                                                    border: Border.all(
+                                                      color: c.text.withValues(alpha: 0.16),
+                                                      width: 1.5,
+                                                    ),
+                                                  ),
+                                                  child: ClipOval(
+                                                    child: actor.avatar.isNotEmpty
+                                                        ? Image.network(
+                                                            actor.avatar,
+                                                            fit: BoxFit.cover,
+                                                            errorBuilder: (_, _, _) => _AvatarInitial(actor.name),
+                                                          )
+                                                        : _AvatarInitial(actor.name),
+                                                  ),
+                                                ),
+                                                const SizedBox(height: 6),
+                                                Text(
+                                                  actor.name,
+                                                  maxLines: 1,
+                                                  overflow: TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                    color: c.text,
+                                                    fontSize: 12,
+                                                    fontWeight: FontWeight.w600,
+                                                  ),
+                                                ),
+                                                if (actor.role.isNotEmpty)
+                                                  Text(
+                                                    actor.role,
+                                                    maxLines: 1,
+                                                    overflow: TextOverflow.ellipsis,
+                                                    style: TextStyle(color: c.tertiary, fontSize: 10.5),
+                                                  ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
+                            ] else if (detail.actors.isNotEmpty) ...[
+                              const SizedBox(height: 22),
+                              YMDoodleSectionHeader(title: '演员表', note: '点击搜作品'),
+                              const SizedBox(height: 10),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                children: detail.actors.take(16).map((name) {
+                                  return YMControlSurface(
+                                    radius: 999,
+                                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                                    onTap: () => ctrl.openSearch(name, pluginId: detail.pluginId),
+                                    child: Text(name, style: TextStyle(color: c.text, fontSize: 12.5)),
+                                  );
+                                }).toList(),
+                              ),
+                            ],
+
+                            // Play Lines & Grouped Episode Matrix
+                            if (ctrl.loadingDetail && lines.isEmpty)
+                              const YMDetailBodySkeleton()
+                            else if (lines.isNotEmpty) ...[
+                              const SizedBox(height: 24),
+                              YMDoodleSectionHeader(title: '选集播放', note: '共 ${eps.length} 集'),
+                              if (lines.length > 1) ...[
+                                const SizedBox(height: 12),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 8,
+                                  children: List.generate(lines.length, (i) {
+                                    final on = i == safeLine;
+                                    return YMControlSurface(
+                                      radius: 999,
+                                      focused: on,
+                                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                                      onTap: () => setState(() {
+                                        _selectedLine = i;
+                                        _selectedGroup = 0;
+                                      }),
+                                      child: Text(
+                                        lines[i].name,
+                                        style: TextStyle(
+                                          color: on ? c.accent : c.secondary,
+                                          fontSize: 12.5,
+                                          fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                                        ),
+                                      ),
+                                    );
+                                  }),
+                                ),
+                              ],
+                              if (groupCount > 1) ...[
+                                const SizedBox(height: 12),
+                                SizedBox(
+                                  height: 34,
+                                  child: ListView.separated(
+                                    scrollDirection: Axis.horizontal,
+                                    itemCount: groupCount,
+                                    separatorBuilder: (_, _) => const SizedBox(width: 8),
+                                    itemBuilder: (_, g) {
+                                      final lo = g * _groupSize + 1;
+                                      final hi = ((g + 1) * _groupSize).clamp(1, eps.length);
+                                      final on = g == safeGroup;
+                                      return YMControlSurface(
+                                        radius: 999,
+                                        focused: on,
+                                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                                        onTap: () => setState(() => _selectedGroup = g),
+                                        child: Text(
+                                          '$lo-$hi',
+                                          style: TextStyle(
+                                            color: on ? c.accent : c.secondary,
+                                            fontSize: 12,
+                                            fontFamily: 'Menlo',
+                                            fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ),
+                              ],
+                              const SizedBox(height: 14),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                children: List.generate(endIdx - startIdx, (offset) {
+                                  final idx = startIdx + offset;
+                                  final ep = eps[idx];
+                                  final watched = historyItem != null && historyItem.epIndex == idx;
+                                  return YMControlSurface(
+                                    radius: 10,
+                                    focused: watched,
+                                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                                    onTap: () => ctrl.playFromDetail(
+                                      detail,
+                                      lineIndex: safeLine,
+                                      episodeIndex: idx,
+                                    ),
+                                    child: Text(
+                                      ep.name,
+                                      style: TextStyle(
+                                        color: watched ? c.accent : c.text,
+                                        fontSize: 12.5,
+                                        fontWeight: watched ? FontWeight.w800 : FontWeight.w500,
+                                      ),
+                                    ),
+                                  );
+                                }),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _StatBadge extends StatelessWidget {
+  final String label;
+  final String value;
+  final Color valueColor;
+
+  const _StatBadge({required this.label, required this.value, required this.valueColor});
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.idj;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(label, style: TextStyle(color: c.tertiary, fontSize: 11)),
+        const SizedBox(height: 2),
+        Text(
+          value,
+          style: TextStyle(color: valueColor, fontSize: 14.5, fontWeight: FontWeight.w800, fontFamily: 'Menlo'),
+        ),
+      ],
+    );
+  }
+}
+
+class _AvatarInitial extends StatelessWidget {
+  final String name;
+  const _AvatarInitial(this.name);
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.idj;
+    return Container(
+      color: c.accentSoft,
+      alignment: Alignment.center,
+      child: Text(
+        name.isNotEmpty ? name.substring(0, 1) : '?',
+        style: TextStyle(color: c.accent, fontSize: 20, fontWeight: FontWeight.w800),
+      ),
+    );
+  }
+}
+
+/// Actor Profile & Filmography Page (`person({ id })`).
+class ActorProfileScreen extends StatelessWidget {
+  final AppController ctrl;
+  const ActorProfileScreen({super.key, required this.ctrl});
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.idj;
+    final profile = ctrl.inspectingActor;
+    if (profile == null) return const SizedBox.shrink();
+    final actor = profile.actor;
+
+    return Container(
+      color: c.bg,
+      child: LayoutBuilder(
+        builder: (context, box) {
+          final cols = box.maxWidth >= 1360 ? 6 : (box.maxWidth >= 1040 ? 5 : 4);
+          return CustomScrollView(
+            slivers: [
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(92, 64, 36, 20),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          YMControlSurface(
+                            radius: 999,
+                            height: 36,
+                            padding: const EdgeInsets.symmetric(horizontal: 14),
+                            onTap: ctrl.closeOverlays,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.arrow_back_rounded, size: 16, color: c.text),
+                                const SizedBox(width: 6),
+                                Text('返回', style: TextStyle(color: c.text, fontSize: 13, fontWeight: FontWeight.w600)),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          if (ctrl.loadingActor)
+                            const YMCrayonWave(active: true, width: 20, height: 10),
+                        ],
+                      ),
+                      const SizedBox(height: 24),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Container(
+                            width: 108,
+                            height: 108,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              border: Border.all(color: c.accent.withValues(alpha: 0.7), width: 2.5),
+                            ),
+                            child: ClipOval(
+                              child: actor.avatar.isNotEmpty
+                                  ? Image.network(
+                                      actor.avatar,
+                                      fit: BoxFit.cover,
+                                      errorBuilder: (_, _, _) => _AvatarInitial(actor.name),
+                                    )
+                                  : _AvatarInitial(actor.name),
+                            ),
+                          ),
+                          const SizedBox(width: 24),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  actor.name,
+                                  style: TextStyle(
+                                    color: c.text,
+                                    fontSize: 28,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                                if (actor.role.isNotEmpty) ...[
+                                  const SizedBox(height: 4),
+                                  Text(actor.role, style: TextStyle(color: c.accent, fontSize: 13.5, fontWeight: FontWeight.w600)),
+                                ],
+                                if (ctrl.loadingActor && actor.intro.isEmpty)
+                                  const YMActorBioSkeleton()
+                                else if (actor.intro.isNotEmpty) ...[
+                                  const SizedBox(height: 10),
+                                  ConstrainedBox(
+                                    constraints: const BoxConstraints(maxWidth: 720),
+                                    child: Text(
+                                      actor.intro,
+                                      maxLines: 4,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(color: c.secondary, fontSize: 13.5, height: 1.65),
+                                    ),
+                                  ),
+                                ],
+                                const SizedBox(height: 12),
+                                Row(
+                                  children: [
+                                    YMControlSurface(
+                                      radius: 999,
+                                      focused: true,
+                                      height: 34,
+                                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                                      onTap: () {
+                                        ctrl.closeOverlays();
+                                        ctrl.openSearch(actor.name, pluginId: actor.pluginId);
+                                      },
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(Icons.search_rounded, size: 15, color: c.accent),
+                                          const SizedBox(width: 6),
+                                          Text(
+                                            '搜索全站作品',
+                                            style: TextStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (profile.related.isNotEmpty) ...[
+                        const SizedBox(height: 24),
+                        const YMDoodleSectionHeader(title: '常合作演员'),
+                        const SizedBox(height: 12),
+                        SizedBox(
+                          height: 86,
+                          child: ListView.separated(
+                            scrollDirection: Axis.horizontal,
+                            itemCount: profile.related.length,
+                            separatorBuilder: (_, _) => const SizedBox(width: 14),
+                            itemBuilder: (_, i) {
+                              final r = profile.related[i];
+                              return MouseRegion(
+                                cursor: SystemMouseCursors.click,
+                                child: GestureDetector(
+                                  onTap: () => ctrl.openActorProfile(r.pluginId, r.id, fallbackName: r.name),
+                                  child: SizedBox(
+                                    width: 68,
+                                    child: Column(
+                                      children: [
+                                        ClipOval(
+                                          child: r.avatar.isNotEmpty
+                                              ? Image.network(r.avatar, width: 52, height: 52, fit: BoxFit.cover,
+                                                  errorBuilder: (_, _, _) => SizedBox(width: 52, height: 52, child: _AvatarInitial(r.name)))
+                                              : SizedBox(width: 52, height: 52, child: _AvatarInitial(r.name)),
+                                        ),
+                                        const SizedBox(height: 5),
+                                        Text(
+                                          r.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(color: c.text, fontSize: 11.5),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 26),
+                      YMDoodleSectionHeader(title: '参演作品', note: '${profile.total} 部'),
+                    ],
+                  ),
+                ),
+              ),
+              if (ctrl.loadingActor && profile.works.isEmpty)
+                SliverToBoxAdapter(
+                  child: YMPosterGridSkeleton(
+                    columns: cols,
+                    count: cols * 2,
+                    aspectRatio: 0.59,
+                    padding: const EdgeInsets.fromLTRB(92, 0, 36, 96),
+                  ),
+                )
+              else if (profile.works.isEmpty)
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(92, 24, 36, 96),
+                    child: YMDockSurface(
+                      radius: 18,
+                      padding: const EdgeInsets.all(22),
+                      child: Row(
+                        children: [
+                          Icon(
+                            ctrl.actorError != null ? Icons.error_outline : Icons.movie_filter_outlined,
+                            color: ctrl.actorError != null ? c.danger : c.secondary,
+                            size: 20,
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              ctrl.actorError != null
+                                  ? '加载演员资料失败：${ctrl.actorError}'
+                                  : '当前片源暂未收录「${actor.name}」的参演作品列表',
+                              style: TextStyle(color: c.secondary, fontSize: 13.5),
+                            ),
+                          ),
+                          YMControlSurface(
+                            radius: 999,
+                            focused: true,
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                            onTap: () {
+                              ctrl.closeOverlays();
+                              ctrl.openSearch(actor.name);
+                            },
+                            child: Text(
+                              '全站搜索「${actor.name}」',
+                              style: TextStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                )
+              else
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(92, 0, 36, 96),
+                  sliver: SliverGrid(
+                    delegate: SliverChildBuilderDelegate(
+                      (_, i) => MediaPosterCard(
+                        item: profile.works[i],
+                        onTap: () => ctrl.openDetail(profile.works[i]),
+                      ),
+                      childCount: profile.works.length,
+                    ),
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: cols,
+                      crossAxisSpacing: 16,
+                      mainAxisSpacing: 22,
+                      childAspectRatio: 0.59,
+                    ),
+                  ),
+                ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// Generic Plugin QR Login Modal (works for Hongguo `qrImageBase64` & NetEase `qrUrl` alike!).
+class QrLoginDialog extends StatefulWidget {
+  final AppController ctrl;
+  final String pluginId;
+  final String pluginName;
+
+  const QrLoginDialog({
+    super.key,
+    required this.ctrl,
+    required this.pluginId,
+    required this.pluginName,
+  });
+
+  @override
+  State<QrLoginDialog> createState() => _QrLoginDialogState();
+}
+
+class _QrLoginDialogState extends State<QrLoginDialog> {
+  QrLoginSession? _session;
+  String _statusText = '正在生成登录二维码…';
+  bool _expired = false;
+  String? _error;
+  Timer? _pollTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _start();
+  }
+
+  Future<void> _start() async {
+    _pollTimer?.cancel();
+    setState(() {
+      _session = null;
+      _error = null;
+      _expired = false;
+      _statusText = '正在生成登录二维码…';
+    });
+    try {
+      final sess = await widget.ctrl.startQrLogin(widget.pluginId);
+      if (!mounted) return;
+      setState(() {
+        _session = sess;
+        _statusText = '请使用「${widget.pluginName}」手机 App 扫一扫';
+      });
+      _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) => _poll());
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = e.toString());
+    }
+  }
+
+  Future<void> _poll() async {
+    final s = _session;
+    if (s == null || !mounted) return;
+    try {
+      final res = await widget.ctrl.pollQrLogin(s);
+      if (!mounted) return;
+      final st = (res['status'] ?? '').toString();
+      if (st == 'scanned') {
+        setState(() => _statusText = '已扫码，请在手机上点击确认登录');
+      } else if (st == 'confirmed') {
+        _pollTimer?.cancel();
+        widget.ctrl.showToast('${widget.pluginName} 登录成功，正在同步云端数据');
+        Navigator.of(context).pop(true);
+      } else if (st == 'expired') {
+        _pollTimer?.cancel();
+        setState(() {
+          _expired = true;
+          _statusText = '二维码已过期，请点击刷新';
+        });
+      }
+    } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    _pollTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.idj;
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      child: YMDockSurface(
+        radius: 22,
+        padding: const EdgeInsets.all(26),
+        child: SizedBox(
+          width: 340,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Text(
+                    '${widget.pluginName} 扫码登录',
+                    style: TextStyle(color: c.text, fontSize: 17, fontWeight: FontWeight.w800),
+                  ),
+                  const Spacer(),
+                  IconButton(
+                    onPressed: () => Navigator.of(context).pop(false),
+                    icon: Icon(Icons.close_rounded, color: c.secondary, size: 20),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              Container(
+                width: 220,
+                height: 220,
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                alignment: Alignment.center,
+                child: _error != null
+                    ? Text(_error!, textAlign: TextAlign.center, style: TextStyle(color: c.danger, fontSize: 12.5))
+                    : _session == null
+                        ? const YMQrCodeSkeleton()
+                        : _buildQrWidget(_session!),
+              ),
+              const SizedBox(height: 16),
+              Text(
+                _statusText,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: _expired ? c.accentWarm : c.secondary,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              if (_expired || _error != null || _session != null) ...[
+                const SizedBox(height: 14),
+                YMControlSurface(
+                  radius: 999,
+                  focused: _expired || _error != null,
+                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
+                  onTap: _start,
+                  child: Text('刷新二维码',
+                      style: TextStyle(
+                          color: (_expired || _error != null) ? c.accent : c.secondary,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700)),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildQrWidget(QrLoginSession s) {
+    if (s.qrImageBase64 != null && s.qrImageBase64!.isNotEmpty) {
+      try {
+        final bytes = base64Decode(s.qrImageBase64!);
+        return Image.memory(bytes, fit: BoxFit.contain);
+      } catch (_) {}
+    }
+    if (s.qrUrl != null && s.qrUrl!.isNotEmpty) {
+      return QrImageView(
+        data: s.qrUrl!,
+        version: QrVersions.auto,
+        size: 192,
+        backgroundColor: Colors.white,
+      );
+    }
+    return const Text('无有效二维码', style: TextStyle(color: Colors.black54));
+  }
+}
