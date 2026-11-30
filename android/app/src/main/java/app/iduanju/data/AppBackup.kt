@@ -22,6 +22,8 @@ import app.iduanju.manga.MangaStore
 import app.iduanju.music.LXDeclaredPlatform
 import app.iduanju.music.LXMusicSourceConfig
 import app.iduanju.music.MusicEntitlement
+import app.iduanju.music.MusicFreePluginConfig
+import app.iduanju.music.MusicFreeSubscription
 import app.iduanju.music.MusicNASConfig
 import app.iduanju.music.MusicPlaylist
 import app.iduanju.music.MusicSourceKind
@@ -32,6 +34,10 @@ import app.iduanju.music.MusicTrack
 import app.iduanju.novel.NovelProgressStore
 import app.iduanju.novel.NovelSyncBus
 import app.iduanju.plugin.PluginStore
+import app.iduanju.ui.home.BoardCache
+import app.iduanju.ui.home.PluginEditorialCache
+import app.iduanju.ui.profile.invalidateActorRanking
+import app.iduanju.ui.search.clearSearchHotCache
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.Dispatchers
@@ -319,12 +325,19 @@ object AppBackup {
             if (!text.isNullOrBlank()) {
                 val storageFile = File(pluginsRoot, "${p.id}/storage.json")
                 val storage = storageFile.takeIf { it.isFile && it.length() <= (512 shl 10) }?.let { runCatching { it.readText() }.getOrNull() }
+                val cookiesFile = File(pluginsRoot, "${p.id}/cookies.json")
+                val cookiesArr = cookiesFile.takeIf { it.isFile && it.length() <= (512 shl 10) }?.let { f ->
+                    runCatching { JSONArray(f.readText()) }.getOrNull()
+                }
                 bundles.put(JSONObject()
                     .put("id", p.id)
                     .put("enabled", p.enabled)
                     .put("origin", p.origin)
                     .put("bundleText", text)
-                    .apply { if (storage != null) put("storageJson", storage) })
+                    .apply {
+                        if (storage != null) put("storageJson", storage)
+                        if (cookiesArr != null && cookiesArr.length() > 0) put("cookies", cookiesArr)
+                    })
             }
         }
         out.put("pluginBundles", bundles)
@@ -506,6 +519,35 @@ object AppBackup {
                 .put("addedAtMs", item.addedAt)
         }))
         musicObj.put("preferLXSource", lx.preferLXSource)
+        val mf = app.musicFreeStore
+        if (mf.plugins.isNotEmpty()) {
+            musicObj.put("musicFreePlugins", JSONArray(mf.plugins.map { item ->
+                JSONObject()
+                    .put("id", item.id)
+                    .put("name", item.name)
+                    .put("version", item.version)
+                    .put("author", item.author)
+                    .apply {
+                        item.srcUrl?.let { put("srcUrl", it) }
+                        item.sourceURL?.let { put("sourceURL", it) }
+                    }
+                    .put("script", item.script)
+                    .put("enabled", item.enabled)
+                    .put("capabilities", JSONArray(item.capabilities))
+                    .put("supportedSearchType", JSONArray(item.supportedSearchType))
+                    .put("addedAtMs", item.addedAt)
+            }))
+        }
+        if (mf.subscriptions.isNotEmpty()) {
+            musicObj.put("musicFreeSubscriptions", JSONArray(mf.subscriptions.map { sub ->
+                JSONObject()
+                    .put("id", sub.id)
+                    .put("url", sub.url)
+                    .put("name", sub.name)
+                    .put("updatedAtMs", sub.updatedAt)
+                    .put("pluginCount", sub.pluginCount)
+            }))
+        }
         out.put("music", musicObj)
 
         // Hongguo Web Account login state + cookies
@@ -522,6 +564,32 @@ object AppBackup {
                     .put("updatedAtMs", app.contentFilter.updatedAtMs),
             )
         }
+
+        // Generic plugin login account profiles
+        if (app.pluginAccounts.profiles.isNotEmpty()) {
+            val accts = JSONObject()
+            app.pluginAccounts.profiles.forEach { (pid, prof) ->
+                accts.put(pid, JSONObject()
+                    .put("id", prof.id)
+                    .put("nickname", prof.nickname)
+                    .put("avatarURL", prof.avatarUrl)
+                    .put("subtitle", prof.subtitle))
+            }
+            out.put("pluginAccounts", accts)
+        }
+
+        // Home ordering, folded sources & feature tab switches
+        val st = app.settings
+        out.put("homePrefs", JSONObject().apply {
+            if (st.homeOrder.isNotEmpty()) put("homeOrder", JSONArray(st.homeOrder))
+            if (st.homeHidden.isNotEmpty()) put("homeHidden", JSONArray(st.homeHidden.sorted()))
+            put("showChannelsTab", st.showChannelsTab)
+            put("showMangaTab", st.showMangaTab)
+            put("showNovelTab", st.showNovelTab)
+            put("showMusicTab", st.showMusicTab)
+            put("showTVBoxTab", st.showTVBoxTab)
+            put("enableCMS", st.enableCMS)
+        })
 
         out.put("adultUnlocked", app.cms.adultUnlocked)
         out.put("adStripEnabled", app.settings.adStripEnabled)
@@ -696,6 +764,9 @@ object AppBackup {
                         if (storageJson.isNotEmpty()) {
                             writeAtomic(File(dir, "storage.json"), storageJson.toByteArray(Charsets.UTF_8))
                         }
+                        bObj.optJSONArray("cookies")?.takeIf { it.length() > 0 }?.let { incCookies ->
+                            mergePluginCookiesFile(File(dir, "cookies.json"), incCookies)
+                        }
                         upsertPluginIndex(ctx, parsed, enabled, origin)
                     }
                 }
@@ -713,6 +784,7 @@ object AppBackup {
         // 7. Reload all live stores on Main thread and merge portable payload (handles iOS -> Android & Android -> Android sync!).
         withContext(Dispatchers.Main.immediate) {
             app.plugins.reloadFromDisk()
+            app.pluginAccounts.reloadFromPrefs()
             app.cms.reloadFromPrefs()
             app.library.reloadFromPrefs()
             app.manga.reloadFromPrefs()
@@ -720,8 +792,14 @@ object AppBackup {
             app.settings.reloadFromPrefs()
             app.musicStore.reloadFromPrefs()
             app.lxMusicStore.reloadFromDisk()
+            app.musicFreeStore.reloadFromDisk()
             app.contentFilter.reloadFromPrefs()
             root.optJSONObject("portable")?.let { mergePortable(ctx, app, it) }
+            BoardCache.clearAll()
+            PluginEditorialCache.categories.clear()
+            PluginEditorialCache.selectedTab.clear()
+            clearSearchHotCache()
+            invalidateActorRanking()
             NovelSyncBus.notifySynced()
         }
         app.tvbox.reloadFromDisk()
@@ -743,6 +821,41 @@ object AppBackup {
                 bookSources = bookSourcesCount,
                 books = booksCount,
             )
+        }
+    }
+
+    private fun mergePluginCookiesFile(file: File, incArr: JSONArray) {
+        val byKey = LinkedHashMap<String, JSONObject>()
+        val now = System.currentTimeMillis()
+        fun absorb(arr: JSONArray) {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val name = o.optString("name").trim()
+                val domain = o.optString("domain").trim().lowercase()
+                if (name.isEmpty() || domain.isEmpty()) continue
+                val exp = o.optLong("expiresMs", o.optLong("expiresAt", now + 30L * 24 * 3600_000L))
+                if (exp in 1..now) continue
+                val path = o.optString("path", "/").ifBlank { "/" }
+                val normalized = JSONObject()
+                    .put("name", name)
+                    .put("value", o.optString("value"))
+                    .put("domain", domain)
+                    .put("path", path)
+                    .put("secure", o.optBoolean("secure", false))
+                    .put("httpOnly", o.optBoolean("httpOnly", false))
+                    .put("hostOnly", o.optBoolean("hostOnly", false))
+                    .put("expiresMs", if (exp <= 0L) (now + 30L * 24 * 3600_000L) else exp)
+                byKey["$domain|$path|$name"] = normalized
+            }
+        }
+        if (file.isFile) {
+            runCatching { absorb(JSONArray(file.readText())) }
+        }
+        absorb(incArr)
+        if (byKey.isNotEmpty()) {
+            val out = JSONArray()
+            byKey.values.forEach { out.put(it) }
+            writeAtomic(file, out.toString().toByteArray(Charsets.UTF_8))
         }
     }
 
@@ -1032,11 +1145,81 @@ object AppBackup {
             if (lxList.isNotEmpty() || preferLx != null) {
                 app.lxMusicStore.mergeFromSync(lxList, preferLx)
             }
+
+            val mfPlugins = ArrayList<MusicFreePluginConfig>()
+            mObj.optJSONArray("musicFreePlugins")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val script = o.optString("script")
+                    if (script.isBlank()) continue
+                    val caps = o.optJSONArray("capabilities")?.let { a -> (0 until a.length()).mapNotNull { a.optString(it).takeIf(String::isNotBlank) } } ?: emptyList()
+                    val sTypes = o.optJSONArray("supportedSearchType")?.let { a -> (0 until a.length()).mapNotNull { a.optString(it).takeIf(String::isNotBlank) } } ?: listOf("music")
+                    mfPlugins += MusicFreePluginConfig(
+                        id = o.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
+                        name = o.optString("name", "MusicFree 插件"),
+                        version = o.optString("version", "1.0.0"),
+                        author = o.optString("author"),
+                        srcUrl = o.optString("srcUrl").takeIf { it.isNotBlank() && it != "null" },
+                        sourceURL = o.optString("sourceURL").takeIf { it.isNotBlank() && it != "null" },
+                        script = script,
+                        enabled = o.optBoolean("enabled", true),
+                        capabilities = caps,
+                        supportedSearchType = sTypes.ifEmpty { listOf("music") },
+                        addedAt = o.optLong("addedAtMs", System.currentTimeMillis()),
+                    )
+                }
+            }
+            val mfSubs = ArrayList<MusicFreeSubscription>()
+            mObj.optJSONArray("musicFreeSubscriptions")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val url = o.optString("url").trim()
+                    if (url.isEmpty()) continue
+                    mfSubs += MusicFreeSubscription(
+                        id = o.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
+                        url = url,
+                        name = o.optString("name", "MusicFree 订阅"),
+                        updatedAt = o.optLong("updatedAtMs", System.currentTimeMillis()),
+                        pluginCount = o.optInt("pluginCount", 0),
+                    )
+                }
+            }
+            if (mfPlugins.isNotEmpty() || mfSubs.isNotEmpty()) {
+                app.musicFreeStore.mergeFromSync(mfPlugins, mfSubs)
+            }
         }
 
         // Hongguo web account login state + cookies
         portable.optJSONObject("hongguoAccount")?.let { hgObj ->
             app.hgWebAccount.applyPortableAuthJson(hgObj)
+        }
+
+        // Generic plugin account profiles
+        portable.optJSONObject("pluginAccounts")?.let { acctObj ->
+            app.pluginAccounts.mergePortableProfiles(acctObj)
+        }
+
+        // Home ordering, folded sources & feature tab switches
+        portable.optJSONObject("homePrefs")?.let { hp ->
+            val st = app.settings
+            hp.optJSONArray("homeOrder")?.let { arr ->
+                val incOrder = (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
+                if (incOrder.isNotEmpty()) {
+                    val merged = LinkedHashSet<String>(incOrder)
+                    merged.addAll(st.homeOrder)
+                    st.updateHomeOrder(merged.toList())
+                }
+            }
+            hp.optJSONArray("homeHidden")?.let { arr ->
+                val incHidden = (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
+                st.setHomeHiddenBatch(incHidden, true)
+            }
+            if (hp.has("showChannelsTab")) st.updateShowChannelsTab(hp.optBoolean("showChannelsTab", true))
+            if (hp.has("showMangaTab")) st.updateShowMangaTab(hp.optBoolean("showMangaTab", true))
+            if (hp.has("showNovelTab")) st.updateShowNovelTab(hp.optBoolean("showNovelTab", true))
+            if (hp.has("showMusicTab")) st.updateShowMusicTab(hp.optBoolean("showMusicTab", true))
+            if (hp.has("showTVBoxTab")) st.updateShowTVBoxTab(hp.optBoolean("showTVBoxTab", false))
+            if (hp.has("enableCMS")) st.updateEnableCMS(hp.optBoolean("enableCMS", false))
         }
 
         // Content filter word lists (LWW)

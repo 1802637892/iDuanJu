@@ -96,7 +96,24 @@ fun SiteVerifyHostOverlay() {
     fun completeWithCurrentCookies() {
         val cm = CookieManager.getInstance()
         runCatching { cm.flush() }
-        val cookies = runCatching { cm.getCookie(req.url) }.getOrNull().orEmpty()
+        val merged = LinkedHashMap<String, String>()
+        fun collect(u: String?) {
+            if (u.isNullOrBlank()) return
+            val raw = runCatching { cm.getCookie(u) }.getOrNull().orEmpty()
+            for (seg in raw.split(';')) {
+                val t = seg.trim()
+                val eq = t.indexOf('=')
+                if (eq > 0) {
+                    val k = t.substring(0, eq).trim()
+                    val v = t.substring(eq + 1).trim()
+                    if (k.isNotEmpty()) merged[k] = v
+                }
+            }
+        }
+        collect(req.url)
+        val currentUrl = runCatching { webView?.url }.getOrNull()
+        if (!currentUrl.isNullOrBlank() && currentUrl != req.url) collect(currentUrl)
+        val cookies = merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
         val ua = runCatching { webView?.settings?.userAgentString }.getOrNull().orEmpty()
         req.finish(cookies, ua)
     }

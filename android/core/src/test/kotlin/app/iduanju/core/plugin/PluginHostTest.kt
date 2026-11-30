@@ -118,22 +118,37 @@ class PluginHostTest {
         val h1 = PluginHost(m, dir)
         assertEquals("true", h1.handle("host.has", JSONObject().put("cap", "http.direct").toString()))
         assertEquals("true", h1.handle("host.has", JSONObject().put("cap", "cookieShare").toString()))
+        assertEquals("true", h1.handle("host.has", JSONObject().put("cap", "cookie").toString()))
+        assertEquals("true", h1.handle("host.has", JSONObject().put("cap", "http.cookies").toString()))
 
         h1.importCookies("https://auth.example.com/", "sessionid=S1; uid_tt=U1; private_only=NOPE")
+        assertEquals("\"S1\"", h1.handle("cookie.get", JSONObject().put("url", "https://api.example.com/v1/user").put("name", "sessionid").toString()))
+        assertEquals("null", h1.handle("cookie.get", JSONObject().put("url", "https://api.example.com/v1/user").put("name", "private_only").toString()))
+        h1.handle("cookie.set", JSONObject().put("url", "https://api.example.com/").put("name", "os").put("value", "pc").toString())
+        assertEquals("\"pc\"", h1.handle("cookie.get", JSONObject().put("url", "https://api.example.com/").put("name", "os").toString()))
+
         val apiCookies = h1.cookiesForUrl("https://api.example.com/v1/user").associate { it.name to it.value }
-        assertEquals(mapOf("sessionid" to "S1", "uid_tt" to "U1"), apiCookies)
+        assertEquals(mapOf("sessionid" to "S1", "uid_tt" to "U1", "os" to "pc"), apiCookies)
         assertTrue("other.example.com must not receive shared cookies", h1.cookiesForUrl("https://other.example.com/v1").isEmpty())
+
+        // Non-login plugin cannot call cookie.get or cookie.set
+        try {
+            host().handle("cookie.get", JSONObject().put("url", "https://www.example.com/").put("name", "a").toString())
+            fail("expected E_PERMISSION for cookie.get without login=true")
+        } catch (e: PluginException) {
+            assertEquals("E_PERMISSION", e.code)
+        }
 
         // Reload in a fresh PluginHost instance on the same directory
         val h2 = PluginHost(m, dir)
         val reloaded = h2.cookiesForUrl("https://api.example.com/v1/user").associate { it.name to it.value }
-        assertEquals(mapOf("sessionid" to "S1", "uid_tt" to "U1"), reloaded)
+        assertEquals(mapOf("sessionid" to "S1", "uid_tt" to "U1", "os" to "pc"), reloaded)
 
         // Portable JSON export/import round-trip + clear
         val exported = h2.exportCookiesJson()
         val h3 = PluginHost(m, Files.createTempDirectory("plg-login-copy").toFile())
         h3.importCookiesJson(exported)
-        assertEquals(mapOf("sessionid" to "S1", "uid_tt" to "U1"), h3.cookiesForUrl("https://api.example.com/v1/user").associate { it.name to it.value })
+        assertEquals(mapOf("sessionid" to "S1", "uid_tt" to "U1", "os" to "pc"), h3.cookiesForUrl("https://api.example.com/v1/user").associate { it.name to it.value })
 
         h2.clearCookies()
         assertTrue(h2.cookiesForUrl("https://api.example.com/v1/user").isEmpty())

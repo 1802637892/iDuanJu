@@ -1344,9 +1344,10 @@ actor MusicProviderHub {
             return lxResolved
         }
 
-        guard autoFallback else { return primary }
+        let allowCrossFallback = autoFallback || (primary == nil && (track.pluginId == nil || track.pluginId?.isEmpty == true))
+        guard allowCrossFallback else { return primary }
 
-        // 3) Cross-source automatic fallback (personal NAS first -> other installed music plugins -> primary preview)
+        // 3) Cross-source automatic fallback (personal NAS first -> logged-in music plugins -> other plugins -> primary preview)
         let q = "\(track.title) \(track.primaryArtistName)"
         for nas in nasConfigs where nas.enabled {
             let hits = await searchNAS(config: nas, query: track.title)
@@ -1363,7 +1364,14 @@ actor MusicProviderHub {
             }
         }
 
-        for rec in PluginStore.musicPlugins(capability: "search") where rec.id != track.pluginId {
+        let loggedInSet: Set<String> = await MainActor.run {
+            Set(PluginStore.musicPlugins(capability: "search").filter { PluginAccountManager.shared.isLoggedIn($0.id) }.map(\.id))
+        }
+        let orderedPlugins = PluginStore.musicPlugins(capability: "search")
+            .filter { $0.id != track.pluginId }
+            .sorted { (loggedInSet.contains($0.id) ? 0 : 1) < (loggedInSet.contains($1.id) ? 0 : 1) }
+
+        for rec in orderedPlugins {
             let prov = JSMusicProvider(pluginID: rec.id)
             let hits = await prov.search(q, limit: 6)
             if let best = Self.bestMatch(in: hits, target: track),

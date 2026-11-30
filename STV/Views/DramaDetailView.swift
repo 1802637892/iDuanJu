@@ -513,7 +513,7 @@ struct DramaDetailView: View {
                                     .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(STVTheme.hairline, lineWidth: 0.6))
                             }
                             ForEach(actorNames, id: \.self) { name in
-                                NavigationLink(value: Route.searchFor(name)) {
+                                NavigationLink(value: Route.searchFor(name, source: series.source)) {
                                     HStack(spacing: 4) {
                                         Image(systemName: "person.fill").font(.system(size: 9.5)).foregroundStyle(STVTheme.tertiary)
                                         Text(name).font(.system(size: 11.5, weight: .medium)).foregroundStyle(STVTheme.text).lineLimit(1)
@@ -801,10 +801,17 @@ struct DramaDetailView: View {
                             Text(c.name).font(.system(size: 12, weight: .semibold)).foregroundStyle(STVTheme.text).lineLimit(1).padding(.top, 6)
                             if !c.role.isEmpty { Text(c.role).font(.system(size: 11)).foregroundStyle(STVTheme.secondary).lineLimit(1) }
                         }.frame(width: 64)
-                        if !c.id.isEmpty {
-                            NavigationLink(value: Route.actor(c)) { cell }.buttonStyle(PressScale())
+                        let pid = c.pluginID ?? series.source.pluginID
+                        let canOpenPerson = !c.id.isEmpty && (pid.map { PluginRuntime.supportsCapability($0, "person") } ?? false)
+                        if canOpenPerson {
+                            var target = c
+                            let resolvedActor: HGCelebrity = {
+                                if target.pluginID == nil { target.pluginID = pid }
+                                return target
+                            }()
+                            NavigationLink(value: Route.actor(resolvedActor)) { cell }.buttonStyle(PressScale())
                         } else if !c.name.isEmpty {
-                            NavigationLink(value: Route.searchFor(c.name)) { cell }.buttonStyle(PressScale())
+                            NavigationLink(value: Route.searchFor(c.name, source: series.source)) { cell }.buttonStyle(PressScale())
                         } else {
                             cell
                         }
@@ -879,7 +886,7 @@ struct DramaDetailView: View {
     @ViewBuilder private func relatedShelf(_ items: [HGSeries], currentId: String) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             DSSectionHeader(title: "同系列剧集", note: "共 \(items.count) 季", inset: 20) {
-                NavigationLink(value: Route.searchFor(SeasonParser.parse(detail?.title ?? series.title).base)) {
+                NavigationLink(value: Route.searchFor(SeasonParser.parse(detail?.title ?? series.title).base, source: series.source)) {
                     MoreLabel(title: "搜全系列", icon: "magnifyingglass")
                 }
                 .accessibilityIdentifier("detail.series.search")

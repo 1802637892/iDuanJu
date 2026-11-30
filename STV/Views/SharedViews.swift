@@ -83,7 +83,7 @@ enum Route: Hashable {
     case actor(HGCelebrity)
     case search
     case searchFromSource(DramaSource)
-    case searchFor(String)
+    case searchFor(String, source: DramaSource? = nil)
     case actorRank
     case favorites
     case history
@@ -134,7 +134,7 @@ extension View {
             case .actor(let a): ActorView(actor: a)
             case .search: SearchView(pushed: true)
             case .searchFromSource(let source): SearchView(pushed: true, initialSource: source)
-            case .searchFor(let q): SearchView(pushed: true, initialQuery: q)
+            case .searchFor(let q, let src): SearchView(pushed: true, initialQuery: q, initialSource: src)
             case .actorRank: ActorRankView()
             case .favorites: LibraryListView(kind: .favorites)
             case .history: LibraryListView(kind: .history)

@@ -52,7 +52,10 @@ internal object LocalQrCode {
         return rem
     }
 
-    fun encode(content: String, pixelSize: Int = 360): ImageBitmap? {
+    fun encode(content: String, pixelSize: Int = 360): ImageBitmap? =
+        encodeBitmap(content, pixelSize)?.asImageBitmap()
+
+    fun encodeBitmap(content: String, pixelSize: Int = 360): Bitmap? {
         val bytes = content.toByteArray(Charsets.UTF_8)
         val version: Int
         val size: Int
@@ -203,6 +206,6 @@ internal object LocalQrCode {
         }
         val bmp = Bitmap.createBitmap(dim, dim, Bitmap.Config.ARGB_8888)
         bmp.setPixels(pixels, 0, dim, 0, 0, dim, dim)
-        return bmp.asImageBitmap()
+        return bmp
     }
 }

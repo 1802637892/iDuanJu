@@ -170,6 +170,9 @@ final class BoardCache {
         let prefix = "site-plugin:\(pluginID)-"
         feeds = feeds.filter { !$0.key.hasPrefix(prefix) }
     }
+    func clearAll() {
+        feeds.removeAll()
+    }
 }
 
 // MARK: - Floating header plumbing
@@ -1489,9 +1492,8 @@ private struct PluginEditorialFeed: View {
                         .padding(.top, 8)
                 }
                 if case .actorRank(let pid) = current {
-                    ActorRankList()
+                    ActorRankList(preferredPluginID: pid)
                         .padding(.vertical, 16)
-                        .task(id: pid) { await ActorRankStore.shared.selectPlugin(pid) }
                 } else {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if let first = boards.first {

@@ -60,6 +60,29 @@ class PluginAccountManager(ctx: Context) {
         loadProfiles()
     }
 
+    fun reloadFromPrefs() {
+        profiles.clear()
+        loadProfiles()
+    }
+
+    fun mergePortableProfiles(obj: JSONObject) {
+        var changed = false
+        for (k in obj.keys()) {
+            val p = obj.optJSONObject(k) ?: continue
+            val nick = p.optString("nickname").trim()
+            if (nick.isNotEmpty() && profiles[k] == null) {
+                profiles[k] = PluginAccountProfile(
+                    id = p.optString("id"),
+                    nickname = nick,
+                    avatarUrl = p.optString("avatarURL").ifEmpty { p.optString("avatarUrl") },
+                    subtitle = p.optString("subtitle"),
+                )
+                changed = true
+            }
+        }
+        if (changed) saveProfiles()
+    }
+
     private fun loadProfiles() {
         val raw = sp.getString(KEY_PROFILES, null) ?: return
         val o = runCatching { JSONObject(raw) }.getOrNull() ?: return

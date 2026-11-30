@@ -11,9 +11,11 @@ final class ActorRankStore: ObservableObject {
     @Published private(set) var loading = false
     @Published private(set) var error: Error?
     @Published var activePluginID: String?
+    @Published private(set) var loadedPluginID: String?
     private var nextOffset = 0
     private var sessionId = ""
     private var loadedAt = Date.distantPast
+    private var loadGen = 0
 
     var availablePlugins: [InstalledPlugin] {
         PluginStore.shared.visiblePlugins.filter { $0.enabled && PluginRuntime.supportsCapability($0.id, "peopleRank") }
@@ -24,24 +26,40 @@ final class ActorRankStore: ObservableObject {
         return availablePlugins.first?.id
     }
 
-    var stale: Bool { actors.isEmpty || Date().timeIntervalSince(loadedAt) > 900 }
+    var stale: Bool { actors.isEmpty || loadedPluginID != resolvedPluginID || Date().timeIntervalSince(loadedAt) > 900 }
 
     func celebrity(for actor: HGRankedActor) -> HGCelebrity {
         var c = actor.celebrity
-        c.pluginID = resolvedPluginID
+        c.pluginID = loadedPluginID ?? resolvedPluginID
         return c
     }
 
     func filtered(_ g: HGRankedActor.Gender) -> [HGRankedActor] { g == .all ? actors : actors.filter { $0.gender == g } }
 
+    func invalidate() {
+        loadGen += 1
+        actors = []
+        rankDate = ""
+        nextOffset = 0
+        sessionId = ""
+        hasMore = true
+        loading = false
+        error = nil
+        loadedPluginID = nil
+        loadedAt = .distantPast
+    }
+
     func selectPlugin(_ id: String) async {
-        guard id != activePluginID else { return }
+        let changed = id != activePluginID
         activePluginID = id
-        await reload()
+        if changed || loadedPluginID != id || stale || error != nil {
+            await reload()
+        }
     }
 
     func reload() async {
-        actors = []; nextOffset = 0; sessionId = ""; hasMore = true; error = nil
+        loadGen += 1
+        actors = []; nextOffset = 0; sessionId = ""; hasMore = true; error = nil; loading = false; loadedPluginID = nil
         await loadMore()
     }
 
@@ -50,18 +68,23 @@ final class ActorRankStore: ObservableObject {
             hasMore = false; error = nil; return
         }
         guard !loading, hasMore else { return }
+        let gen = loadGen
         activePluginID = pid
         loading = true
-        defer { loading = false }
+        defer { if gen == loadGen { loading = false } }
         do {
             let p = try await JSVideoProvider(source: .plugin(pid)).peopleRank(offset: nextOffset, sessionId: sessionId, startRank: actors.count)
+            guard gen == loadGen else { return }
             let seen = Set(actors.map(\.id))
             actors += p.actors.filter { !seen.contains($0.id) }
             if !p.rankDate.isEmpty { rankDate = p.rankDate }
             hasMore = p.hasMore && !p.actors.isEmpty && actors.count < 300
             nextOffset = p.nextOffset; sessionId = p.sessionId
+            loadedPluginID = pid
             loadedAt = Date(); error = nil
-        } catch { self.error = error }
+        } catch {
+            if gen == loadGen { self.error = error }
+        }
     }
 
     /// Gender filter is client-side; keep paging until a page's worth matches (max 15 upstream pages).
@@ -76,6 +99,7 @@ final class ActorRankStore: ObservableObject {
 struct ActorRankList: View {
     /// The pushed page already carries the title in its bar.
     var showsTitle = true
+    var preferredPluginID: String? = nil
     @State private var gender: HGRankedActor.Gender = .all
     @ObservedObject private var store = ActorRankStore.shared
     @ObservedObject private var pluginStore = PluginStore.shared
@@ -114,7 +138,10 @@ struct ActorRankList: View {
                 }
             }
         }
-        .task(id: "\(gender.rawValue)-\(pluginStore.revision)") {
+        .task(id: "\(preferredPluginID ?? "")-\(gender.rawValue)-\(pluginStore.revision)") {
+            if let pref = preferredPluginID, !pref.isEmpty, store.activePluginID != pref {
+                store.activePluginID = pref
+            }
             guard store.resolvedPluginID != nil else { return }
             if store.stale { await store.reload() }
             await store.ensure(gender)

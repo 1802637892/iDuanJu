@@ -1366,7 +1366,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                     // and MPVKit can also play encrypted HLS with custom headers.
                     if LocalHLSProxy.token(of: s.url) != nil, let u = URL(string: s.url) { return .direct(u) }
                     let keyData = s.key.isEmpty ? nil : Bytes.fromHex(s.key).map { Data($0) }
-                    if let p = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: 0, hlsKey: keyData),
+                    if let p = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: 0, hlsKey: keyData, inlineManifest: s.hlsManifest),
                        let u = URL(string: p) {
                         if let tok = LocalHLSProxy.token(of: p) {
                             if let old = self?.prefetchTokens[i], old != tok { LocalHLSProxy.shared.release(old) }
@@ -1399,8 +1399,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         let keyData = s.key.isEmpty ? nil : Bytes.fromHex(s.key).map { Data($0) }
         switch s.kind {
         case _ where series.source.isTVBox: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget, lan: s.lan)
-        case .hls: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget)
-        case .hlsAES: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget, hlsKey: keyData)
+        case .hls: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget, inlineManifest: s.hlsManifest)
+        case .hlsAES: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget, hlsKey: keyData, inlineManifest: s.hlsManifest)
         case .mp4Clear: proxied = LocalHLSProxy.shared.mp4URL(s.url, headers: s.headers, budget: budget)
         default: proxied = nil
         }

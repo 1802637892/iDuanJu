@@ -32,6 +32,7 @@ import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import app.iduanju.IdjApp
 import app.iduanju.core.cms.MacCMS
+import app.iduanju.core.hls.RoUdPng
 import app.iduanju.core.hongguo.HGNet
 import app.iduanju.core.hongguo.HGStreamKind
 import app.iduanju.core.hongguo.HGSubtitle
@@ -69,9 +70,17 @@ internal object PlayerHttp {
      * never ends.
      */
     fun playlist(resp: Response): String {
-        val start = resp.peekBody(64).string().trimStart('\uFEFF', ' ', '\r', '\n', '\t')
-        if (!start.startsWith("#EXTM3U")) throw IOException("不是播放列表")
-        return String(TVBoxNet.capped(resp.body!!.byteStream(), MAX_PLAYLIST), Charsets.UTF_8)
+        val peek = resp.peekBody(64).bytes()
+        val isPng = RoUdPng.isPng(peek)
+        if (!isPng) {
+            val start = String(peek, Charsets.UTF_8).trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+            if (!start.startsWith("#EXTM3U")) throw IOException("不是播放列表")
+        }
+        val raw = TVBoxNet.capped(resp.body!!.byteStream(), MAX_PLAYLIST)
+        val decoded = if (isPng) RoUdPng.unwrap(raw, MAX_PLAYLIST) else raw
+        val text = String(decoded, Charsets.UTF_8)
+        if (!text.trimStart('\uFEFF', ' ', '\r', '\n', '\t').startsWith("#EXTM3U")) throw IOException("不是播放列表")
+        return text
     }
 
     private const val MAX_PLAYLIST = 8 shl 20
@@ -156,6 +165,21 @@ internal object MediaKinds {
             var n = 0
             val input = resp.body?.byteStream() ?: return MediaKind.Progressive
             while (n < buf.size) { val r = input.read(buf, n, buf.size - n); if (r < 0) break; n += r }
+            if (RoUdPng.isPng(buf, n)) {
+                val full = java.io.ByteArrayOutputStream(maxOf(n, 4096)).apply {
+                    write(buf, 0, n)
+                    val chunk = ByteArray(16_384)
+                    var total = n
+                    while (total < (2 shl 20)) {
+                        val r = input.read(chunk)
+                        if (r < 0) break
+                        write(chunk, 0, r)
+                        total += r
+                    }
+                }.toByteArray()
+                val unwrapped = String(RoUdPng.unwrap(full, 2 shl 20), Charsets.UTF_8).trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+                if (unwrapped.startsWith("#EXTM3U")) return MediaKind.Hls
+            }
             val text = String(buf, 0, n, Charsets.ISO_8859_1).trimStart('﻿', ' ', '\r', '\n', '\t', 'ï', '»', '¿')
             when {
                 text.startsWith("#EXTM3U") -> MediaKind.Hls
@@ -214,9 +238,10 @@ internal object PlayerSources {
                 local = { local.createDataSource() },
                 http = {
                     val c = if (live) null else MediaHeadCache.get()
-                    if (c == null) http.createDataSource()
+                    val base = if (c == null) http.createDataSource()
                     else CacheDataSource.Factory().setCache(c).setCacheWriteDataSinkFactory(null).setUpstreamDataSourceFactory(http)
                         .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR).createDataSource()
+                    RoUdUnwrappingDataSource(base)
                 },
             )
         }
@@ -284,6 +309,83 @@ private class RoutingDataSource(private val files: (Uri) -> Boolean, private val
     override fun getUri(): Uri? = current?.uri
     override fun getResponseHeaders(): Map<String, List<String>> = current?.responseHeaders ?: emptyMap()
     override fun close() { try { current?.close() } finally { current = null } }
+}
+
+/**
+ * Transparently unwraps PNG `roUd`-encapsulated HLS playlists / MPEG-TS segments while keeping zero buffering
+ * overhead for all ordinary streams (only activates when the first 8 bytes match PNG magic `\x89PNG\r\n\x1a\n`).
+ */
+private class RoUdUnwrappingDataSource(private val upstream: DataSource) : DataSource {
+    private var headBuf: ByteArray? = null
+    private var headLen = 0
+    private var headPos = 0
+    private var unwrapped: ByteArray? = null
+    private var unwrappedPos = 0
+
+    override fun addTransferListener(transferListener: TransferListener) = upstream.addTransferListener(transferListener)
+
+    override fun open(dataSpec: DataSpec): Long {
+        headBuf = null; headLen = 0; headPos = 0; unwrapped = null; unwrappedPos = 0
+        val upstreamLen = upstream.open(dataSpec)
+        if (dataSpec.position > 0L) return upstreamLen
+        val peek = ByteArray(8)
+        var got = 0
+        while (got < 8) {
+            val n = upstream.read(peek, got, 8 - got)
+            if (n == C.RESULT_END_OF_INPUT) break
+            got += n
+        }
+        if (RoUdPng.isPng(peek, got)) {
+            val maxBytes = 32 shl 20
+            val out = java.io.ByteArrayOutputStream(maxOf(65_536, if (upstreamLen > 0 && upstreamLen <= maxBytes) upstreamLen.toInt() else 65_536))
+            out.write(peek, 0, got)
+            val tmp = ByteArray(32_768)
+            var total = got
+            while (total < maxBytes) {
+                val n = upstream.read(tmp, 0, minOf(tmp.size, maxBytes - total))
+                if (n == C.RESULT_END_OF_INPUT) break
+                out.write(tmp, 0, n)
+                total += n
+            }
+            val decoded = RoUdPng.unwrap(out.toByteArray(), maxBytes)
+            unwrapped = decoded
+            unwrappedPos = 0
+            return decoded.size.toLong()
+        }
+        headBuf = peek
+        headLen = got
+        headPos = 0
+        return upstreamLen
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        unwrapped?.let { data ->
+            if (unwrappedPos >= data.size) return C.RESULT_END_OF_INPUT
+            val take = minOf(length, data.size - unwrappedPos)
+            System.arraycopy(data, unwrappedPos, buffer, offset, take)
+            unwrappedPos += take
+            return take
+        }
+        headBuf?.let { hb ->
+            if (headPos < headLen) {
+                val take = minOf(length, headLen - headPos)
+                System.arraycopy(hb, headPos, buffer, offset, take)
+                headPos += take
+                if (headPos >= headLen) headBuf = null
+                return take
+            }
+            headBuf = null
+        }
+        return upstream.read(buffer, offset, length)
+    }
+
+    override fun getUri(): Uri? = upstream.uri
+    override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
+    override fun close() {
+        headBuf = null; headLen = 0; headPos = 0; unwrapped = null; unwrappedPos = 0
+        upstream.close()
+    }
 }
 
 /** First-use costs of the player (codec lists, native FFmpeg, HTTP client), paid in the background after launch. */

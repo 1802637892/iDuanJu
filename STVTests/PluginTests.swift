@@ -412,8 +412,8 @@ final class PluginTests: XCTestCase {
         defer { p.shutdown() }
 
         // Check new host capabilities are advertised
-        let caps = try await p.evalForTest("[host.has('http.direct'), host.has('cookieShare')]") as? [Bool]
-        XCTAssertEqual(caps, [true, true])
+        let caps = try await p.evalForTest("[host.has('http.direct'), host.has('cookieShare'), host.has('cookie'), host.has('http.cookies')]") as? [Bool]
+        XCTAssertEqual(caps, [true, true, true, true])
 
         // Add session cookies (no Expires) to auth.example.com
         p.host.net.jar.add([
@@ -422,26 +422,38 @@ final class PluginTests: XCTestCase {
             HTTPCookie(properties: [.domain: "auth.example.com", .path: "/", .name: "private_only", .value: "NOPE", .secure: "TRUE"])!,
         ])
 
-        _ = try await p.evalForTest("(async () => (await host.http.get('https://api.example.com/me', { direct: true })).status)()")
+        // host.cookie.get sees shared cookies for api.example.com, never private_only; host.cookie.set persists client cookies
+        let gotSid = try await p.evalForTest("host.cookie.get('https://api.example.com/me', 'sessionid')") as? String
+        XCTAssertEqual(gotSid, "S1")
+        let gotPriv = try await p.evalForTest("host.cookie.get('https://api.example.com/me', 'private_only')")
+        XCTAssertTrue(gotPriv == nil || gotPriv is NSNull)
+        _ = try await p.evalForTest("host.cookie.set('https://api.example.com/', 'os', 'pc')")
+        let gotOs = try await p.evalForTest("host.cookie.get('https://api.example.com/', 'os')") as? String
+        XCTAssertEqual(gotOs, "pc")
+
+        _ = try await p.evalForTest("(async () => (await host.http.get('https://api.example.com/me', { direct: true, cookies: { appver: '3.1.17', sessionid: 'IGNORED' } })).status)()")
         _ = try await p.evalForTest("(async () => (await host.http.get('https://other.example.com/me')).status)()")
 
         XCTAssertEqual(seen.count, 2)
         let apiCookie = seen[0].value(forHTTPHeaderField: "Cookie") ?? ""
         XCTAssertTrue(apiCookie.contains("sessionid=S1"), "got: \(apiCookie)")
+        XCTAssertFalse(apiCookie.contains("sessionid=IGNORED"), "jar cookie must win over extra cookies: \(apiCookie)")
         XCTAssertTrue(apiCookie.contains("uid_tt=U1"), "got: \(apiCookie)")
+        XCTAssertTrue(apiCookie.contains("os=pc"), "got: \(apiCookie)")
+        XCTAssertTrue(apiCookie.contains("appver=3.1.17"), "got: \(apiCookie)")
         XCTAssertFalse(apiCookie.contains("private_only"), "must not forward unlisted cookie: \(apiCookie)")
         XCTAssertNil(seen[1].value(forHTTPHeaderField: "Cookie"), "other.example.com must receive no shared cookies")
 
         // Session cookies persist to cookies.plist when login=true, and survive reload
         let reloadedJar = PluginCookieJar(file: dir.appendingPathComponent("cookies.plist"), persistSessionCookies: true)
         let restoredNames = Set(reloadedJar.cookies(for: URL(string: "https://api.example.com/me")!, shareRules: m.cookieShareRules).map(\.name))
-        XCTAssertEqual(restoredNames, ["sessionid", "uid_tt"])
+        XCTAssertEqual(restoredNames, ["sessionid", "uid_tt", "os"])
 
         // Portable JSON export/import round-trip + clear
         let exported = try XCTUnwrap(reloadedJar.exportJSONData())
         let freshJar = PluginCookieJar(file: nil, persistSessionCookies: true)
         freshJar.importJSONData(exported)
-        XCTAssertEqual(Set(freshJar.cookies(for: URL(string: "https://api.example.com/me")!, shareRules: m.cookieShareRules).map(\.name)), ["sessionid", "uid_tt"])
+        XCTAssertEqual(Set(freshJar.cookies(for: URL(string: "https://api.example.com/me")!, shareRules: m.cookieShareRules).map(\.name)), ["sessionid", "uid_tt", "os"])
         reloadedJar.clear()
         XCTAssertTrue(reloadedJar.all.isEmpty)
     }
@@ -834,5 +846,40 @@ final class PluginTests: XCTestCase {
                    ["Minority Report".replacingOccurrences(of: "Minority", with: "Majority")], ["Jake"], ["Japanese"], ["school life"], ["女大學生"]] {
             XCTAssertFalse(ContentFilter.isBlocked(ok), "\(ok)")
         }
+    }
+
+    func testAESGCMWithAADRoundTripAndRejection() throws {
+        let key = try PluginCrypto.hash(alg: "sha256", Data("htv-insecure-handshake-v1".utf8))
+        let iv = Data([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+        let aad = Data("htv-insecure-v1".utf8)
+        let plain = Data(#"{"directive":"htv_player_handshake","slug":"test"}"#.utf8)
+        let ct = try PluginCrypto.aes(encrypt: true, mode: "gcm", key: key, iv: iv, data: plain, padding: false, aad: aad)
+        XCTAssertEqual(ct.count, plain.count + 16)
+        let dec = try PluginCrypto.aes(encrypt: false, mode: "gcm", key: key, iv: iv, data: ct, padding: false, aad: aad)
+        XCTAssertEqual(dec, plain)
+        XCTAssertThrowsError(try PluginCrypto.aes(encrypt: false, mode: "gcm", key: key, iv: iv, data: ct, padding: false, aad: Data("wrong-aad".utf8)))
+    }
+
+    func testLocalHLSProxyUnwrapRoUdPNG() throws {
+        func makeRoUdPNG(flag: UInt8, body: Data) -> Data {
+            var png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+            var payload = Data([flag])
+            payload.append(body)
+            var len = UInt32(payload.count).bigEndian
+            png.append(Data(bytes: &len, count: 4))
+            png.append(Data("roUd".utf8))
+            png.append(payload)
+            png.append(Data([0, 0, 0, 0]))
+            return png
+        }
+        // 1. Flag 0x00 raw MPEG-TS payload
+        let ts = Data([0x47, 0x40, 0x11, 0x10] + Array(repeating: UInt8(0xAA), count: 184))
+        XCTAssertEqual(LocalHLSProxy.unwrapRoUdPNG(makeRoUdPNG(flag: 0x00, body: ts)), ts)
+        // 2. Flag 0x01 raw-deflate compressed #EXTM3U playlist
+        let m3u8 = Data("#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nhttps://cdn.example.com/seg0.png\n#EXT-X-ENDLIST\n".utf8)
+        let deflated = try (m3u8 as NSData).compressed(using: .zlib) as Data
+        XCTAssertEqual(LocalHLSProxy.unwrapRoUdPNG(makeRoUdPNG(flag: 0x01, body: deflated)), m3u8)
+        // 3. Non-PNG bytes pass through untouched
+        XCTAssertEqual(LocalHLSProxy.unwrapRoUdPNG(m3u8), m3u8)
     }
 }

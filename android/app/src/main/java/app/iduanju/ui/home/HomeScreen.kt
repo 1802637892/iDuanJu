@@ -162,6 +162,11 @@ object BoardCache {
         failed.keys.filter { it.startsWith(prefix) }.forEach { failed.remove(it) }
     }
 
+    fun clearAll() {
+        items.clear()
+        failed.clear()
+    }
+
     /** The running request (null when there is nothing to load), for callers that show its progress. */
     fun load(b: BoardSpec, force: Boolean = false): kotlinx.coroutines.Job? {
         synchronized(loading) { if (b.id in loading || (!force && items.containsKey(b.id))) return null; loading.add(b.id) }

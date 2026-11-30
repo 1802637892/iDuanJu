@@ -25,7 +25,8 @@ struct SearchView: View {
     @MainActor
     init(pushed: Bool = false, initialQuery: String? = nil, initialSource: DramaSource? = nil, startEditingHistory: Bool = false) {
         self.pushed = pushed
-        self.initialQuery = initialQuery
+        let trimmedInitial = initialQuery?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.initialQuery = trimmedInitial?.isEmpty == false ? trimmedInitial : nil
         self.initialSource = initialSource
         self.startEditingHistory = startEditingHistory
         let resolved: DramaSource = {
@@ -36,6 +37,7 @@ struct SearchView: View {
             return SourceGate.shared.searchSources.first ?? .hongguo
         }()
         _source = State(initialValue: resolved)
+        _query = State(initialValue: trimmedInitial ?? "")
     }
 
     private var searchPlaceholder: String {
@@ -201,6 +203,7 @@ struct SearchView: View {
     private func pick(_ t: String) { query = t; submit() }
     private func submit() {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines); guard !q.isEmpty, !gate.searchSources.isEmpty else { return }
+        if !gate.searchSources.contains(source), let first = gate.searchSources.first { source = first }
         suggestionTask?.cancel(); suggestions = []
         LibraryStore.shared.addSearch(q); submitted = q; run()
     }

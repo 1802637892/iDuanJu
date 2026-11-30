@@ -278,25 +278,46 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
     fun resolve(ep: HGEpisode): HGResolvedVideo {
         val (_, sidRaw, eid) = parseEp(ep.vid) ?: throw ProviderException.invalid("插件剧集 id 无效")
         val o = inst.call("play", JSONObject().put("line", ep.page ?: "").put("episodeId", eid).put("id", sidRaw)) as? JSONObject ?: JSONObject()
-        val pol = media
         val streams = PluginOut.objs(o.opt("streams"), 12).mapIndexedNotNull { i, st ->
             val u = PluginOut.url(st.opt("url"))
             val url = runCatching { java.net.URI(u) }.getOrNull(); val host = url?.host
-            if (url == null || host == null || url.scheme != "https" || url.rawUserInfo != null || (url.port!=-1 && url.port!=443) || !pol.allows(host) || NetGuard.isIPLiteral(host) || (inst.host.fixture==null && NetGuard.resolvesToBlocked(host))) {
-                inst.host.log("✕ 丢弃未授权/非 https 的流地址 ${host ?: u.take(40)}"); return@mapIndexedNotNull null
+            // Session-authorized playback URLs: allow any public HTTPS-443 CDN host returned by play()
+            // while enforcing strict scheme/port/credential/non-IP/public-DNS SSRF guards.
+            if (url == null || host == null || url.scheme != "https" || url.rawUserInfo != null || (url.port!=-1 && url.port!=443) || NetGuard.isIPLiteral(host) || (inst.host.fixture==null && NetGuard.resolvesToBlocked(host))) {
+                inst.host.log("✕ 丢弃非公网 HTTPS 的流地址 ${host ?: u.take(40)}"); return@mapIndexedNotNull null
             }
             val fmt = st.optString("format").ifEmpty { if (u.contains(".m3u8")) "hls" else "mp4" }
-            val key = PluginOut.s(st.opt("key"), 64)
+            var key = PluginOut.s(st.opt("key"), 64)
+            var inlineManifest: String? = null
+            val rawM = st.optString("hlsManifest")
+            if (rawM.contains("#EXTM3U") && rawM.length <= (2 shl 20)) {
+                inlineManifest = rawM
+            } else {
+                st.optJSONObject("hls")?.let { hlsObj ->
+                    val m = hlsObj.optString("manifest")
+                    if (m.contains("#EXTM3U") && m.length <= (2 shl 20)) inlineManifest = m
+                    if (key.isEmpty()) {
+                        hlsObj.optJSONObject("keys")?.let { km ->
+                            val firstKey = km.keys().asSequence().mapNotNull { km.optString(it).takeIf(String::isNotBlank) }.firstOrNull()
+                            if (firstKey != null) {
+                                val kd = runCatching { Base64.getDecoder().decode(firstKey) }.getOrNull()
+                                if (kd != null && kd.size == 16) key = kd.joinToString("") { "%02x".format(it) }
+                            }
+                        }
+                    }
+                }
+            }
             val kind = when {
-                key.isNotEmpty() || fmt == "cenc" -> HGStreamKind.mp4Cenc
-                fmt == "hls" -> HGStreamKind.hls
+                fmt == "cenc" -> HGStreamKind.mp4Cenc
+                fmt == "hls" || inlineManifest != null -> HGStreamKind.hls
+                key.isNotEmpty() -> HGStreamKind.mp4Cenc
                 else -> HGStreamKind.mp4Clear
             }
             val h = PluginOut.headers(st.opt("headers")).toMutableMap()
             if (h.keys.none { it.equals("user-agent", true) }) h["User-Agent"] = inst.host.learnedUA ?: PluginHost.DEFAULT_UA
-            HGStream("p$i", PluginOut.s(st.opt("name"), 40).ifEmpty { host }, u, key = key, kind = kind, headers = h)
+            HGStream("p$i", PluginOut.s(st.opt("name"), 40).ifEmpty { host }, u, key = key, kind = kind, headers = h, hlsManifest = inlineManifest)
         }
-        val first = streams.firstOrNull() ?: throw ProviderException.upstream("插件没有返回可播放的地址（需 https 且在 media 白名单内）")
+        val first = streams.firstOrNull() ?: throw ProviderException.upstream("插件没有返回可播放的公网 HTTPS 地址")
         return HGResolvedVideo(ep.vid, first.url, streams = streams, expiresAt = o.optLong("expiresAt"),
             danmaku = PluginOut.url(o.opt("danmaku")).ifEmpty { null })
     }

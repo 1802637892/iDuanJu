@@ -147,8 +147,10 @@ final class WebDAVSync: ObservableObject {
         let history = LibraryStore.shared.progress.count
         let favs = LibraryStore.shared.allFavorites.count
         let books = NovelStore.shared.books.count
+        let mf = MusicFreePluginStore.shared.plugins.count
         let bookPart = books > 0 ? " · 小说 \(books)" : ""
-        let msg = (mergedRemote ? "双向合并完成" : "首次上传完成") + " · 插件 \(plugins) · 进度 \(history) · 收藏 \(favs)\(bookPart)"
+        let mfPart = mf > 0 ? " · 音源 \(mf)" : ""
+        let msg = (mergedRemote ? "双向合并完成" : "首次上传完成") + " · 插件 \(plugins) · 进度 \(history) · 收藏 \(favs)\(bookPart)\(mfPart)"
         recordStatus(msg, stampDate: true)
         return msg
     }

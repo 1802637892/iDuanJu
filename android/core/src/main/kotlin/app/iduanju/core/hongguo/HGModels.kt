@@ -89,6 +89,8 @@ data class HGStream(
     val format: String? = null,
     /** May lead into the local network; false for TVBox configs without that permission. */
     val lan: Boolean = true,
+    /** Optional pre-resolved/rewritten HLS playlist text (e.g. plugins decrypting out-of-band AES-128 keys). */
+    val hlsManifest: String? = null,
 ) {
     val id: String get() = streamId
 }

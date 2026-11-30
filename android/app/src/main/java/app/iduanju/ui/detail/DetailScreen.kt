@@ -340,7 +340,7 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
                             RelatedShelf(dd.relatedSeries, dd.seriesId, onOpenSeries, inset = 24.dp, cardWidth = 128.dp)
                         }
                         if (dd.cast.isNotEmpty()) {
-                            CastShelf(dd.cast, inset = 24.dp)
+                            CastShelf(dd.cast, seriesId = seriesId, inset = 24.dp)
                         }
                     }
                 }
@@ -783,7 +783,7 @@ private fun TabletPortraitHero(
                             actors.take(6).forEach { actorName ->
                                 Box(
                                     Modifier.height(26.dp).clip(CircleShape).background(c.glass).border(0.6.dp, c.hairline, CircleShape)
-                                        .clickable { go("actorSearch/${android.net.Uri.encode(actorName)}") }.padding(horizontal = 10.dp),
+                                        .clickable { go(actorSearchRoute(actorName, sid)) }.padding(horizontal = 10.dp),
                                     contentAlignment = Alignment.Center,
                                 ) { Text(actorName, color = c.text, fontSize = 12.sp, maxLines = 1) }
                             }
@@ -878,7 +878,7 @@ private fun DetailBody(
                 items(actors, key = { it }) { actorName ->
                     Box(
                         Modifier.height(26.dp).clip(CircleShape).background(c.glass).border(0.6.dp, c.hairline, CircleShape)
-                            .clickable { go("actorSearch/${android.net.Uri.encode(actorName)}") }.padding(horizontal = 10.dp),
+                            .clickable { go(actorSearchRoute(actorName, sid)) }.padding(horizontal = 10.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(actorName, color = c.text, fontSize = 12.sp, maxLines = 1)
@@ -892,7 +892,7 @@ private fun DetailBody(
     val epCols = when (LocalLayoutMetrics.current.tier) { SizeTier.Compact -> 6; SizeTier.Medium -> 8; SizeTier.Expanded -> 10 }
     EpisodeSection(d, sid, resume, eps, lineIndex, onLine, picker, onPlay, onOpenAllEpisodes, inset = 20.dp, epCols = epCols, groupSize = 30)
     if (d.relatedSeries.size > 1) RelatedShelf(d.relatedSeries, d.seriesId, onOpenSeries)
-    if (d.cast.isNotEmpty()) CastShelf(d.cast, inset = 20.dp)
+    if (d.cast.isNotEmpty()) CastShelf(d.cast, seriesId = sid, inset = 20.dp)
 }
 
 @Stable
@@ -1017,10 +1017,24 @@ private fun Modifier.copyOnLongPress(text: String): Modifier {
     }, onClick = {})
 }
 
+private fun dramaSourceKey(seriesId: String): String = when {
+    app.iduanju.core.plugin.PluginVideo.isPlugin(seriesId) -> "plugin:" + app.iduanju.core.plugin.PluginVideo.pluginId(seriesId).orEmpty()
+    seriesId.startsWith("cms:") -> "cms:" + seriesId.removePrefix("cms:").substringBefore(":")
+    else -> ""
+}
+
+private fun actorSearchRoute(name: String, seriesId: String): String {
+    val src = dramaSourceKey(seriesId)
+    return if (src.isNotEmpty()) "actorSearch/${android.net.Uri.encode(name)}?source=${android.net.Uri.encode(src)}"
+    else "actorSearch/${android.net.Uri.encode(name)}"
+}
+
 @Composable
-private fun CastShelf(cast: List<app.iduanju.core.hongguo.HGCelebrity>, inset: Dp = 20.dp) {
+private fun CastShelf(cast: List<app.iduanju.core.hongguo.HGCelebrity>, seriesId: String = "", inset: Dp = 20.dp) {
     val c = IdjThemeColors
     val go = app.iduanju.ui.LocalNavigate.current
+    val ia = IdjApp.instance
+    val fallbackPid = remember(seriesId) { app.iduanju.core.plugin.PluginVideo.pluginId(seriesId) }
     SectionHeader2("演员", inset = inset, modifier = Modifier.padding(top = 24.dp))
     LazyRow(Modifier.padding(top = 12.dp), contentPadding = PaddingValues(horizontal = inset), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
         itemsIndexed(cast, key = { i, p -> "$i:${p.id}" }) { _, p ->
@@ -1029,17 +1043,19 @@ private fun CastShelf(cast: List<app.iduanju.core.hongguo.HGCelebrity>, inset: D
                     .width(64.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .clickable(enabled = p.id.isNotBlank() || p.name.isNotBlank()) {
-                        if (p.id.isNotBlank()) {
+                        val pid = p.pluginId?.takeIf { it.isNotBlank() } ?: fallbackPid
+                        val canOpenPerson = p.id.isNotBlank() && !pid.isNullOrBlank() && ia.plugins.hasCapability(pid, "person")
+                        if (canOpenPerson) {
                             go(
                                 "actor/${android.net.Uri.encode(p.id)}" +
                                     "?name=${android.net.Uri.encode(p.name)}" +
                                     "&avatar=${android.net.Uri.encode(p.avatar)}" +
                                     "&role=${android.net.Uri.encode(p.role)}" +
                                     "&intro=${android.net.Uri.encode(p.intro)}" +
-                                    "&pluginId=${android.net.Uri.encode(p.pluginId.orEmpty())}",
+                                    "&pluginId=${android.net.Uri.encode(pid)}",
                             )
                         } else if (p.name.isNotBlank()) {
-                            go("actorSearch/${android.net.Uri.encode(p.name)}")
+                            go(actorSearchRoute(p.name, seriesId))
                         }
                     },
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -1116,7 +1132,10 @@ private fun RelatedShelf(
     val go = app.iduanju.ui.LocalNavigate.current
     val cardHeight = cardWidth * (4f / 3f)
     SectionHeader2("系列", "共 ${items.size} 季", inset = inset, modifier = Modifier.padding(top = 24.dp)) {
-        MoreLink("搜全系列", Icons.Filled.Search) { go("actorSearch/" + android.net.Uri.encode(items.firstOrNull { it.seriesId == currentId }?.title ?: "")) }
+        MoreLink("搜全系列", Icons.Filled.Search) {
+            val base = app.iduanju.core.hongguo.SeasonParser.parse(items.firstOrNull { it.seriesId == currentId }?.title ?: "").base
+            if (base.isNotBlank()) go(actorSearchRoute(base, currentId))
+        }
     }
     LazyRow(Modifier.padding(top = 12.dp), contentPadding = PaddingValues(start = inset, end = inset, top = 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         items(items.distinctBy { it.seriesId }, key = { it.seriesId }) { s ->

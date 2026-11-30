@@ -617,7 +617,14 @@ class MusicStore(private val ctx: Context) {
     }
 
     fun isSourceLoggedIn(kind: MusicSourceKind): Boolean =
-        sourcePrefs.firstOrNull { it.kind == kind }?.customCookie?.trim()?.isNotEmpty() == true
+        if (kind == MusicSourceKind.PLUGIN) hasAnyLoggedInSource
+        else sourcePrefs.firstOrNull { it.kind == kind }?.customCookie?.trim()?.isNotEmpty() == true
+
+    fun isTrackLoggedIn(track: MusicTrack): Boolean {
+        val pid = track.pluginId?.trim().orEmpty()
+        if (pid.isNotEmpty()) return app.iduanju.IdjApp.instance.pluginAccounts.isLoggedIn(pid)
+        return isSourceLoggedIn(track.source)
+    }
 
     fun isFavorite(track: MusicTrack): Boolean =
         favorites.any { it.id == track.id || (it.title == track.title && it.artist == track.artist) }

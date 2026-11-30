@@ -53,19 +53,27 @@ enum PluginCrypto {
         }
     }
 
-    /// mode cbc | ecb | ctr | gcm. GCM data = ciphertext ‖ 16-byte tag.
-    static func aes(encrypt: Bool, mode: String, key: Data, iv: Data?, data: Data, padding: Bool) throws -> Data {
+    /// mode cbc | ecb | ctr | gcm. GCM data = ciphertext ‖ 16-byte tag. Optional `aad` for GCM.
+    static func aes(encrypt: Bool, mode: String, key: Data, iv: Data?, data: Data, padding: Bool, aad: Data? = nil) throws -> Data {
         guard [16, 24, 32].contains(key.count) else { throw fail("AES key 长度必须是 16/24/32 字节") }
         switch mode.lowercased() {
         case "gcm":
             let k = SymmetricKey(data: key)
             guard let iv, let nonce = try? AES.GCM.Nonce(data: iv) else { throw fail("GCM 需要 iv") }
             if encrypt {
-                let box = try AES.GCM.seal(data, using: k, nonce: nonce)
+                let box: AES.GCM.SealedBox
+                if let aad, !aad.isEmpty {
+                    box = try AES.GCM.seal(data, using: k, nonce: nonce, authenticating: aad)
+                } else {
+                    box = try AES.GCM.seal(data, using: k, nonce: nonce)
+                }
                 return box.ciphertext + box.tag
             }
             guard data.count >= 16 else { throw fail("GCM 数据太短") }
             let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: data.dropLast(16), tag: data.suffix(16))
+            if let aad, !aad.isEmpty {
+                return try AES.GCM.open(box, using: k, authenticating: aad)
+            }
             return try AES.GCM.open(box, using: k)
         case "ctr":
             guard let iv, iv.count == 16 else { throw fail("CTR 需要 16 字节 iv") }

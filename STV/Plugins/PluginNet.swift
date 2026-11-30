@@ -36,11 +36,14 @@ final class PluginCookieJar: @unchecked Sendable {
             let targetMatch = rule.to.contains { DomainRule($0)?.matches(host) == true }
             guard targetMatch, let fromRule = DomainRule(rule.from) else { continue }
             let allowedNames = Set(rule.names)
+            let fromHost = rule.from.lowercased().replacingOccurrences(of: "*.", with: "")
             for c in cookies {
                 if let e = c.expiresDate, e < now { continue }
                 guard allowedNames.contains(c.name), !seen.contains(c.name) else { continue }
-                let cookieHost = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-                if fromRule.matches(cookieHost) {
+                let rawDomain = c.domain.lowercased()
+                let cookieHost = rawDomain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                let parentMatch = rawDomain.hasPrefix(".") && !cookieHost.isEmpty && (fromHost == cookieHost || fromHost.hasSuffix(".\(cookieHost)"))
+                if fromRule.matches(cookieHost) || parentMatch {
                     matched.append(c)
                     seen.insert(c.name)
                 }
@@ -234,7 +237,8 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private var session: URLSession!
     private var directSession: URLSession!
     private let lock = NSLock()
-    private var redirectInfo: [Int: (follow: Bool, blocked: String?, hops: Int)] = [:]
+    private var cancelled = false
+    private var redirectInfo: [Int: (follow: Bool, blocked: String?, hops: Int, extraCookies: [String: String])] = [:]
     private var window: [Date] = []
     static let maxBody = 20 * 1024 * 1024
     /// Unit tests: URLProtocol stubs (exercise the real redirect / cookie path).
@@ -278,13 +282,18 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     }
 
     deinit {
-        session.invalidateAndCancel()
-        directSession.invalidateAndCancel()
+        cancel()
     }
     /// Owning transient media route ended: stop in-flight network and release URLSession's delegate retain.
     func cancel() {
-        session.invalidateAndCancel()
-        directSession.invalidateAndCancel()
+        lock.lock()
+        let already = cancelled
+        cancelled = true
+        if !already {
+            session?.invalidateAndCancel()
+            directSession?.invalidateAndCancel()
+        }
+        lock.unlock()
     }
 
     /// Throws E_PERMISSION when the URL is not reachable for this plugin.
@@ -308,14 +317,14 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
                                                 "content-length", "transfer-encoding", "te", "upgrade", "proxy-connection", "keep-alive"]
 
     /// Synchronous on purpose: runs on the plugin's own thread while the script waits.
-    func perform(_ req0: URLRequest, follow: Bool = true, timeout: TimeInterval = 20, direct: Bool = false) throws -> Response {
+    func perform(_ req0: URLRequest, follow: Bool = true, timeout: TimeInterval = 20, direct: Bool = false, extraCookies: [String: String] = [:]) throws -> Response {
         guard let url = req0.url else { throw PluginError.runtime(code: "E_PERMISSION", message: "地址无效") }
         do { try check(url) } catch { log("✕ 拦截 \(url.host ?? "?") · \(error.localizedDescription)"); throw error }
         try rateLimit()
         var req = req0
         req.timeoutInterval = min(max(timeout, 1), 60)
         for (k, _) in req.allHTTPHeaderFields ?? [:] where Self.forbiddenHeaders.contains(k.lowercased()) { req.setValue(nil, forHTTPHeaderField: k) }
-        applyCookies(&req)
+        applyCookies(&req, extraCookies: extraCookies)
         let start = Date()
         if let fx = PluginFixtures.responder {
             guard let r = fx(req) else { throw PluginError.runtime(code: "E_NETWORK", message: "fixture missing \(url.absoluteString)") }
@@ -325,13 +334,19 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         }
         let sem = DispatchSemaphore(value: 0)
         var result: Result<(Data, HTTPURLResponse), Error> = .failure(PluginError.runtime(code: "E_NETWORK", message: "no response"))
-        let activeSession = direct ? directSession! : session!
-        let task = activeSession.dataTask(with: req) { d, r, e in
-            if let e { result = .failure(e) }
-            else if let h = r as? HTTPURLResponse { result = .success((d ?? Data(), h)) }
-            sem.signal()
-        }
-        lock.lock(); redirectInfo[task.taskIdentifier] = (follow, nil, 0); lock.unlock()
+        let task: URLSessionDataTask = try {
+            lock.lock()
+            defer { lock.unlock() }
+            if cancelled { throw PluginError.runtime(code: "E_NETWORK", message: "请求已取消") }
+            let activeSession = direct ? directSession! : session!
+            let t = activeSession.dataTask(with: req) { d, r, e in
+                if let e { result = .failure(e) }
+                else if let h = r as? HTTPURLResponse { result = .success((d ?? Data(), h)) }
+                sem.signal()
+            }
+            redirectInfo[t.taskIdentifier] = (follow, nil, 0, extraCookies)
+            return t
+        }()
         task.resume()
         sem.wait()
         lock.lock(); let info = redirectInfo.removeValue(forKey: task.taskIdentifier); lock.unlock()
@@ -356,11 +371,27 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         }
     }
 
-    private func applyCookies(_ req: inout URLRequest) {
+    private func applyCookies(_ req: inout URLRequest, extraCookies: [String: String] = [:]) {
         guard let u = req.url else { return }
         let cs = jar.cookies(for: u, shareRules: shareRules())
         req.setValue(nil, forHTTPHeaderField: "Cookie")
-        if !cs.isEmpty { for (k, v) in HTTPCookie.requestHeaderFields(with: cs) { req.setValue(v, forHTTPHeaderField: k) } }
+        var parts: [String] = []
+        var seen = Set<String>()
+        for c in cs where !c.name.isEmpty {
+            parts.append("\(c.name)=\(c.value)")
+            seen.insert(c.name)
+        }
+        if !extraCookies.isEmpty {
+            for k in extraCookies.keys.sorted() where !seen.contains(k) {
+                if let v = extraCookies[k] {
+                    parts.append("\(k)=\(v)")
+                    seen.insert(k)
+                }
+            }
+        }
+        if !parts.isEmpty {
+            req.setValue(parts.joined(separator: "; "), forHTTPHeaderField: "Cookie")
+        }
     }
 
     private func rateLimit() throws {
@@ -375,14 +406,14 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         if let from = response.url { jar.store(response.allHeaderFields, for: from) }
         lock.lock()
-        var info = redirectInfo[task.taskIdentifier] ?? (true, nil, 0)
+        var info = redirectInfo[task.taskIdentifier] ?? (true, nil, 0, [:])
         info.hops += 1
         lock.unlock()
         guard info.follow, info.hops <= 10 else { completionHandler(nil); return }
         guard let next = request.url else { completionHandler(nil); return }
         if let _ = try? check(next) {
             var r = request
-            applyCookies(&r)
+            applyCookies(&r, extraCookies: info.extraCookies)
             lock.lock(); redirectInfo[task.taskIdentifier] = info; lock.unlock()
             completionHandler(r)
         } else {

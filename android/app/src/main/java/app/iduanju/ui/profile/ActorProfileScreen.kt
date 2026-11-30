@@ -1,14 +1,21 @@
 package app.iduanju.ui.profile
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -21,6 +28,7 @@ import app.iduanju.IdjApp
 import app.iduanju.core.hongguo.*
 import app.iduanju.ui.LocalNavigate
 import app.iduanju.ui.components.ErrorState
+import app.iduanju.ui.components.GlassButton
 import app.iduanju.ui.components.LocalLayoutMetrics
 import app.iduanju.ui.components.PosterSkeleton
 import app.iduanju.ui.components.pressClick
@@ -48,7 +56,7 @@ fun ActorProfileScreen(actor: HGCelebrity, onBack: () -> Unit, onOpen: (String) 
     LaunchedEffect(actor.id, actor.pluginId, attempt) {
         error = null
         if (works != null && profile != null) return@LaunchedEffect
-        val pid = actor.pluginId?.takeIf { it.isNotBlank() }
+        val pid = actor.pluginId?.takeIf { it.isNotBlank() && ia.plugins.hasCapability(it, "person") }
             ?: ia.plugins.videoPlugins(ia.cms.adultUnlocked, "person").firstOrNull()?.id
         if (pid == null) {
             error = "暂未安装支持演员详情的插件"
@@ -65,6 +73,11 @@ fun ActorProfileScreen(actor: HGCelebrity, onBack: () -> Unit, onOpen: (String) 
     val go = LocalNavigate.current
     val name = profile?.actor?.name.orEmpty().ifBlank { actor.name }
     val intro = profile?.actor?.intro.orEmpty().ifBlank { actor.intro }
+    val searchRoute = remember(name, actor.pluginId) {
+        val src = actor.pluginId?.takeIf { it.isNotBlank() }?.let { "plugin:$it" }.orEmpty()
+        if (src.isNotEmpty()) "actorSearch/${android.net.Uri.encode(name)}?source=${android.net.Uri.encode(src)}"
+        else "actorSearch/${android.net.Uri.encode(name)}"
+    }
     val cols = LocalLayoutMetrics.current.posterCols
     val grid = rememberLazyGridState()
     val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -77,6 +90,21 @@ fun ActorProfileScreen(actor: HGCelebrity, onBack: () -> Unit, onOpen: (String) 
                     ActorAvatar(profile?.actor?.avatar.orEmpty().ifBlank { actor.avatar }, 104.dp)
                     Text(name, fontSize = 26.sp, fontWeight = FontWeight.Bold, color = c.text, modifier = Modifier.semantics { heading() })
                     if (actor.role.isNotBlank()) Text(actor.role, color = c.secondary, fontSize = 14.sp)
+                    if (name.isNotBlank()) {
+                        Row(
+                            Modifier
+                                .clip(CircleShape)
+                                .background(c.accentSoft)
+                                .border(0.8.dp, c.accent.copy(alpha = 0.45f), CircleShape)
+                                .pressClick(label = "搜索全站作品") { go(searchRoute) }
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(Icons.Filled.Search, null, Modifier.size(14.dp), tint = c.accent)
+                            Text("搜索全站作品", color = c.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
                 }
             }
             if (intro.isNotBlank()) item("intro", full, "intro") {
@@ -103,9 +131,19 @@ fun ActorProfileScreen(actor: HGCelebrity, onBack: () -> Unit, onOpen: (String) 
             }
             items(works?.items.orEmpty(), key = { it.seriesId }, contentType = { "poster" }) { HomePosterCard(it, onOpen) }
             if (works?.items.isNullOrEmpty()) when {
-                error != null -> item("error", full, "state") { ErrorState("加载失败", note = error) { attempt++ } }
+                error != null -> item("error", full, "state") {
+                    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        ErrorState("加载失败", note = error) { attempt++ }
+                        if (name.isNotBlank()) GlassButton("改为搜索「$name」") { go(searchRoute) }
+                    }
+                }
                 works == null -> items(cols * 2, key = { "skeleton$it" }, contentType = { "skeleton" }) { PosterSkeleton() }
-                else -> item("empty", full, "state") { Text("暂无作品", color = c.secondary, fontSize = 15.sp) }
+                else -> item("empty", full, "state") {
+                    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("暂无作品", color = c.secondary, fontSize = 15.sp)
+                        if (name.isNotBlank()) GlassButton("去搜索「$name」") { go(searchRoute) }
+                    }
+                }
             }
         }
     }

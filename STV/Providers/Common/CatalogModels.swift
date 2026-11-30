@@ -215,6 +215,8 @@ struct HGStream: Hashable, Identifiable {
     var format: String? = nil
     /// TVBox: whether this stream may be on the local network (see `LanPolicy`); nil = no policy.
     var lan: Bool? = nil
+    /// Optional pre-resolved/rewritten HLS playlist text (e.g. plugins decrypting out-of-band AES-128 keys).
+    var hlsManifest: String? = nil
     var id: String { streamId ?? quality ?? url }
 }
 

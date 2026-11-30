@@ -107,6 +107,48 @@ class MusicFreePluginStore(private val context: Context) {
         }.getOrDefault(emptyList())
     }
 
+    fun mergeFromSync(incomingPlugins: List<MusicFreePluginConfig>, incomingSubs: List<MusicFreeSubscription>) {
+        var changed = false
+        val nextPlugins = plugins.toMutableList()
+        for (inc in incomingPlugins) {
+            if (inc.script.isBlank()) continue
+            val effUrl = inc.sourceURL ?: inc.srcUrl
+            val idx = nextPlugins.indexOfFirst {
+                it.id == inc.id ||
+                    (!effUrl.isNullOrBlank() && (it.sourceURL == effUrl || it.srcUrl == effUrl)) ||
+                    it.name.equals(inc.name, ignoreCase = true)
+            }
+            if (idx >= 0) {
+                if (inc.addedAt > nextPlugins[idx].addedAt) {
+                    nextPlugins[idx] = inc
+                    changed = true
+                }
+            } else {
+                nextPlugins.add(inc)
+                changed = true
+            }
+        }
+        val nextSubs = subscriptions.toMutableList()
+        for (sub in incomingSubs) {
+            if (sub.url.isBlank()) continue
+            val idx = nextSubs.indexOfFirst { it.url == sub.url }
+            if (idx >= 0) {
+                if (sub.updatedAt > nextSubs[idx].updatedAt) {
+                    nextSubs[idx] = sub
+                    changed = true
+                }
+            } else {
+                nextSubs.add(sub)
+                changed = true
+            }
+        }
+        if (changed) {
+            plugins = nextPlugins
+            subscriptions = nextSubs
+            persist()
+        }
+    }
+
     private fun persist() {
         runCatching { pluginsFile.writeText(gson.toJson(plugins)) }
         runCatching { subsFile.writeText(gson.toJson(subscriptions)) }

@@ -88,6 +88,27 @@ enum AppBackup {
             var origin: String? = nil
             var bundleText: String
             var storageJson: String? = nil
+            var settings: [String: String]? = nil
+            var extraDomains: [String]? = nil
+            var cookies: [PortableCookie]? = nil
+        }
+        struct PluginAccountItem: Codable {
+            var id: String? = nil
+            var nickname: String
+            var avatarURL: String? = nil
+            var subtitle: String? = nil
+        }
+        struct HomePrefs: Codable {
+            var homeOrder: [String]? = nil
+            var homeHidden: [String]? = nil
+            var showChannelsTab: Bool? = nil
+            var showMangaTab: Bool? = nil
+            var showNovelTab: Bool? = nil
+            var showMusicTab: Bool? = nil
+            var showTVBoxTab: Bool? = nil
+            var enableCMS: Bool? = nil
+            var adultChannels: Bool? = nil
+            var adultManga: Bool? = nil
         }
         struct TGChannelItem: Codable {
             var username: String
@@ -204,6 +225,26 @@ enum AppBackup {
             var sources: [String: LXDeclaredPlatform]? = nil
             var addedAtMs: Int64
         }
+        struct MusicFreePluginItem: Codable {
+            var id: String
+            var name: String
+            var version: String? = nil
+            var author: String? = nil
+            var srcUrl: String? = nil
+            var sourceURL: String? = nil
+            var script: String
+            var enabled: Bool
+            var capabilities: [String]? = nil
+            var supportedSearchType: [String]? = nil
+            var addedAtMs: Int64
+        }
+        struct MusicFreeSubItem: Codable {
+            var id: String
+            var url: String
+            var name: String
+            var updatedAtMs: Int64
+            var pluginCount: Int? = nil
+        }
         struct MusicData: Codable {
             var favorites: [MusicTrackItem]? = nil
             var recents: [MusicTrackItem]? = nil
@@ -213,6 +254,8 @@ enum AppBackup {
             var syncMeta: MusicSyncMeta? = nil
             var lxSources: [LXSourceItem]? = nil
             var preferLXSource: Bool? = nil
+            var musicFreePlugins: [MusicFreePluginItem]? = nil
+            var musicFreeSubscriptions: [MusicFreeSubItem]? = nil
         }
         struct ContentFilterData: Codable {
             var cjk: [String]
@@ -242,6 +285,8 @@ enum AppBackup {
         var music: MusicData? = nil
         var hongguoAccount: HongguoWebAccount.PortableAuth? = nil
         var contentFilter: ContentFilterData? = nil
+        var pluginAccounts: [String: PluginAccountItem]? = nil
+        var homePrefs: HomePrefs? = nil
         var adultUnlocked: Bool? = nil
         var adStripEnabled: Bool? = nil
     }
@@ -535,6 +580,7 @@ enum AppBackup {
                 applyPortable(portable)
             }
             PluginStore.shared.reloadFromDisk()
+            PluginAccountManager.shared.reloadFromDefaults()
             CMSStore.shared.reloadFromDefaults()
             SourceGate.shared.reloadFromDefaults()
             LibraryStore.shared.reloadFromDefaults()
@@ -544,10 +590,13 @@ enum AppBackup {
             TGStore.shared.reloadFromDefaults()
             MusicStore.shared.reloadFromDefaults()
             LXMusicSourceStore.shared.reloadFromDisk()
+            MusicFreePluginStore.shared.reloadFromDisk()
             ContentFilterStore.shared.reloadFromDefaults()
             LegadoSourceState.reloadFromDefaults()
             LegadoCookies.reloadFromDefaults()
             LegadoVars.reloadFromDefaults()
+            BoardCache.shared.clearAll()
+            ActorRankStore.shared.invalidate()
             if !decoded.legadoSources.isEmpty {
                 _ = LegadoSourceStore.shared.add(decoded.legadoSources)
             } else {
@@ -732,6 +781,13 @@ enum AppBackup {
                 if let incArr = value as? [String] {
                     let curArr = d.stringArray(forKey: key) ?? []
                     d.set(unionByID(incArr, curArr, id: { $0 }), forKey: key)
+                }
+            case "stv.plugin.account.profiles":
+                if let incData = value as? Data,
+                   let incMap = try? JSONDecoder().decode([String: PluginAccountProfile].self, from: incData) {
+                    let curMap = d.data(forKey: key).flatMap { try? JSONDecoder().decode([String: PluginAccountProfile].self, from: $0) } ?? [:]
+                    let merged = curMap.merging(incMap) { _, inc in inc }
+                    if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: key) }
                 }
             case "stv.sources.huangguo", "stv.sources.adultChannels", "stv.sources.adultManga":
                 let incBool = (value as? Bool) ?? false
@@ -996,7 +1052,22 @@ enum AppBackup {
                let bundleData = try? JSONEncoder().encode(PluginBundle(manifest: p.manifest, files: [p.manifest.entry: jsText])),
                let bundleText = String(data: bundleData, encoding: .utf8) {
                 let storageText = (try? Data(contentsOf: dir.appendingPathComponent("storage.json"))).flatMap { String(data: $0, encoding: .utf8) }
-                bundles.append(PortableData.PluginBundleItem(id: p.id, enabled: p.enabled, origin: p.origin, bundleText: bundleText, storageJson: storageText))
+                let secretKeys = Set((p.manifest.settings ?? []).filter { $0.type == "secret" }.map(\.key))
+                let safeSettings = p.settings.filter { !secretKeys.contains($0.key) }
+                let jar = PluginRuntime.jar(p.id)
+                let cookieItems: [PortableData.PortableCookie]? = jar.exportJSONData().flatMap { data in
+                    try? JSONDecoder().decode([PortableData.PortableCookie].self, from: data)
+                }
+                bundles.append(PortableData.PluginBundleItem(
+                    id: p.id,
+                    enabled: p.enabled,
+                    origin: p.origin,
+                    bundleText: bundleText,
+                    storageJson: storageText,
+                    settings: safeSettings.isEmpty ? nil : safeSettings,
+                    extraDomains: p.extraDomains.isEmpty ? nil : p.extraDomains,
+                    cookies: cookieItems?.isEmpty == false ? cookieItems : nil
+                ))
             }
         }
         let tgs = TGStore.shared.channels.map { c in
@@ -1094,9 +1165,10 @@ enum AppBackup {
             ? PortableData.LegadoAuthData(states: legadoAuthStates.isEmpty ? nil : legadoAuthStates, cookies: legadoCookies.isEmpty ? nil : legadoCookies)
             : nil
 
-        // Music (favorites, recents, playlists, NAS, account logins/cookies, LX custom sources)
+        // Music (favorites, recents, playlists, NAS, account logins/cookies, LX & MusicFree custom sources)
         let musicStore = MusicStore.shared
         let lxStore = LXMusicSourceStore.shared
+        let mfStore = MusicFreePluginStore.shared
         let musicData = PortableData.MusicData(
             favorites: musicStore.favorites.map(toPortableTrack),
             recents: musicStore.recents.map(toPortableTrack),
@@ -1130,7 +1202,22 @@ enum AppBackup {
                     addedAtMs: Int64((lx.addedAt.timeIntervalSince1970 * 1000.0).rounded())
                 )
             },
-            preferLXSource: lxStore.preferLXSource
+            preferLXSource: lxStore.preferLXSource,
+            musicFreePlugins: mfStore.plugins.isEmpty ? nil : mfStore.plugins.map { mf in
+                PortableData.MusicFreePluginItem(
+                    id: mf.id, name: mf.name, version: mf.version, author: mf.author,
+                    srcUrl: mf.srcUrl, sourceURL: mf.sourceURL, script: mf.script, enabled: mf.enabled,
+                    capabilities: mf.capabilities, supportedSearchType: mf.supportedSearchType,
+                    addedAtMs: Int64((mf.addedAt.timeIntervalSince1970 * 1000.0).rounded())
+                )
+            },
+            musicFreeSubscriptions: mfStore.subscriptions.isEmpty ? nil : mfStore.subscriptions.map { sub in
+                PortableData.MusicFreeSubItem(
+                    id: sub.id, url: sub.url, name: sub.name,
+                    updatedAtMs: Int64((sub.updatedAt.timeIntervalSince1970 * 1000.0).rounded()),
+                    pluginCount: sub.pluginCount
+                )
+            }
         )
 
         // Content filter
@@ -1138,6 +1225,34 @@ enum AppBackup {
         let cfData: PortableData.ContentFilterData? = cf.updatedAtMs > 0
             ? PortableData.ContentFilterData(cjk: cf.cjk, latin: cf.latin, nonConsent: cf.nonConsent, updatedAtMs: cf.updatedAtMs)
             : nil
+
+        // Generic plugin login account profiles
+        let rawAcct = PluginAccountManager.shared.profiles
+        let acctMap: [String: PortableData.PluginAccountItem]? = rawAcct.isEmpty ? nil : Dictionary(uniqueKeysWithValues: rawAcct.map { k, v in
+            (k, PortableData.PluginAccountItem(id: v.id, nickname: v.nickname, avatarURL: v.avatarUrl, subtitle: v.subtitle))
+        })
+
+        // Home ordering, folded sources & feature tab switches
+        let gate = SourceGate.shared
+        let homePrefs = PortableData.HomePrefs(
+            homeOrder: gate.homeOrder.isEmpty ? nil : gate.homeOrder,
+            homeHidden: gate.homeHidden.isEmpty ? nil : gate.homeHidden.sorted(),
+            showChannelsTab: gate.showChannelsTab,
+            showMangaTab: gate.showMangaTab,
+            showNovelTab: gate.showNovelTab,
+            showMusicTab: gate.showMusicTab,
+            showTVBoxTab: gate.showTVBoxTab,
+            enableCMS: gate.enableCMS,
+            adultChannels: gate.adultChannels,
+            adultManga: gate.adultManga
+        )
+        let adultUnlockedNow = gate.unlocked && (
+            !gate.lockEnabled
+            || gate.showHuangguo
+            || gate.adultChannels
+            || gate.adultManga
+            || PluginStore.shared.plugins.contains(where: { $0.manifest.adult && $0.enabled })
+        )
 
         return PortableData(
             progress: progs,
@@ -1161,7 +1276,9 @@ enum AppBackup {
             music: musicData,
             hongguoAccount: hongguoAccount,
             contentFilter: cfData,
-            adultUnlocked: SourceGate.shared.showHuangguo,
+            pluginAccounts: acctMap,
+            homePrefs: homePrefs,
+            adultUnlocked: adultUnlockedNow,
             adStripEnabled: HLSAdFilter.enabled
         )
     }
@@ -1443,6 +1560,24 @@ enum AppBackup {
             } else if let prefer = music.preferLXSource {
                 LXMusicSourceStore.shared.mergeFromSync([], prefer: prefer)
             }
+            let mappedMF = (music.musicFreePlugins ?? []).map { mf in
+                MusicFreePluginConfig(
+                    id: mf.id, name: mf.name, version: mf.version ?? "1.0.0", author: mf.author ?? "",
+                    srcUrl: mf.srcUrl, sourceURL: mf.sourceURL, script: mf.script, enabled: mf.enabled,
+                    capabilities: mf.capabilities ?? [], supportedSearchType: mf.supportedSearchType ?? ["music"],
+                    addedAt: Date(timeIntervalSince1970: Double(mf.addedAtMs) / 1000.0), lastError: nil
+                )
+            }
+            let mappedMFSubs = (music.musicFreeSubscriptions ?? []).map { sub in
+                MusicFreeSubscription(
+                    id: sub.id, url: sub.url, name: sub.name,
+                    updatedAt: Date(timeIntervalSince1970: Double(sub.updatedAtMs) / 1000.0),
+                    pluginCount: sub.pluginCount ?? 0
+                )
+            }
+            if !mappedMF.isEmpty || !mappedMFSubs.isEmpty {
+                MusicFreePluginStore.shared.mergeFromSync(mappedMF, subscriptions: mappedMFSubs)
+            }
         }
 
         // 10. Content filter word lists (LWW)
@@ -1450,7 +1585,7 @@ enum AppBackup {
             ContentFilterStore.shared.mergeFromSync(cjk: cf.cjk, latin: cf.latin, nonConsent: cf.nonConsent, updatedAtMs: cf.updatedAtMs)
         }
 
-        // 11. Plugin bundles
+        // 11. Plugin bundles (merge cleanly — NEVER wipe existing settings/extraDomains/exported/publicKey/learnedUA!)
         if let incBundles = portable.pluginBundles, !incBundles.isEmpty {
             let fm = FileManager.default
             let pluginsRoot = PluginPaths.root
@@ -1473,16 +1608,34 @@ enum AppBackup {
                 if let st = item.storageJson, !st.isEmpty {
                     try? Data(st.utf8).write(to: dir.appendingPathComponent("storage.json"), options: .atomic)
                 }
+                if let incCookies = item.cookies, !incCookies.isEmpty,
+                   let cData = try? JSONEncoder().encode(incCookies) {
+                    let jar = PluginCookieJar(file: dir.appendingPathComponent("cookies.plist"), persistSessionCookies: bundle.manifest.allowsLogin)
+                    jar.importJSONData(cData)
+                }
                 let hash = PluginManifest.fileHash(jsData)
-                let rec = InstalledPlugin(
-                    manifest: bundle.manifest,
-                    enabled: item.enabled ?? true,
-                    fileHashes: [bundle.manifest.entry: hash],
-                    origin: item.origin ?? "同步"
-                )
                 if let idx = installed.firstIndex(where: { $0.id == pid }) {
+                    var rec = installed[idx]
+                    rec.manifest = bundle.manifest
+                    rec.enabled = item.enabled ?? rec.enabled
+                    rec.fileHashes = [bundle.manifest.entry: hash]
+                    if let org = item.origin, !org.isEmpty { rec.origin = org }
+                    if let incSettings = item.settings {
+                        for (k, v) in incSettings { rec.settings[k] = v }
+                    }
+                    if let incDomains = item.extraDomains, !incDomains.isEmpty {
+                        rec.extraDomains = unionByID(rec.extraDomains, incDomains, id: { $0 })
+                    }
                     installed[idx] = rec
                 } else {
+                    var rec = InstalledPlugin(
+                        manifest: bundle.manifest,
+                        enabled: item.enabled ?? true,
+                        fileHashes: [bundle.manifest.entry: hash],
+                        origin: item.origin ?? "同步"
+                    )
+                    if let incSettings = item.settings { rec.settings = incSettings }
+                    if let incDomains = item.extraDomains { rec.extraDomains = incDomains }
                     installed.append(rec)
                 }
                 changed = true
@@ -1491,6 +1644,38 @@ enum AppBackup {
                 try? out.write(to: indexURL, options: .atomic)
             }
         }
+
+        // 12. Generic plugin account profiles
+        if let accts = portable.pluginAccounts, !accts.isEmpty {
+            let curMap = d.data(forKey: "stv.plugin.account.profiles").flatMap { try? JSONDecoder().decode([String: PluginAccountProfile].self, from: $0) } ?? [:]
+            var merged = curMap
+            for (pid, item) in accts where !item.nickname.isEmpty {
+                if merged[pid] == nil {
+                    merged[pid] = PluginAccountProfile(id: item.id ?? "", nickname: item.nickname, avatarUrl: item.avatarURL ?? "", subtitle: item.subtitle ?? "")
+                }
+            }
+            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.plugin.account.profiles") }
+        }
+
+        // 13. Home layout & feature tab preferences
+        if let hp = portable.homePrefs {
+            if let incOrder = hp.homeOrder, !incOrder.isEmpty {
+                let curOrder = d.stringArray(forKey: "stv.home.sourceOrder") ?? []
+                d.set(unionByID(incOrder, curOrder, id: { $0 }), forKey: "stv.home.sourceOrder")
+            }
+            if let incHidden = hp.homeHidden {
+                d.set(incHidden, forKey: "stv.home.hiddenSources")
+            }
+            if let v = hp.showChannelsTab { d.set(v, forKey: "stv.home.showChannels") }
+            if let v = hp.showMangaTab { d.set(v, forKey: "stv.home.showManga") }
+            if let v = hp.showNovelTab { d.set(v, forKey: "stv.home.showNovel") }
+            if let v = hp.showMusicTab { d.set(v, forKey: "stv.home.showMusic") }
+            if let v = hp.showTVBoxTab { d.set(v, forKey: "stv.home.showTVBox") }
+            if let v = hp.enableCMS { d.set(v, forKey: "stv.sources.enableCMS") }
+            if hp.adultChannels == true { d.set(true, forKey: "stv.sources.adultChannels") }
+            if hp.adultManga == true { d.set(true, forKey: "stv.sources.adultManga") }
+        }
+
         if portable.adultUnlocked == true {
             d.set(true, forKey: "stv.sources.huangguo")
         }

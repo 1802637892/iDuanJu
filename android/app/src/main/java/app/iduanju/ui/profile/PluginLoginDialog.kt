@@ -106,6 +106,7 @@ fun PluginLoginDialog(
             return@LaunchedEffect
         }
         qrBitmap = session.qrImageBase64?.let { decodeBase64Bitmap(it) }
+            ?: session.qrUrl?.let { app.iduanju.music.LocalQrCode.encodeBitmap(it, 384) }
         loading = false
         statusText = "请扫码并在手机上确认登录"
         val deadline = System.currentTimeMillis() + session.expiresIn * 1000L

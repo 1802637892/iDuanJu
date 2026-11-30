@@ -94,6 +94,38 @@ final class MusicFreePluginStore: ObservableObject {
         subscriptions = Self.loadFromDisk(Self.subsFileURL, as: [MusicFreeSubscription].self) ?? []
     }
 
+    func mergeFromSync(_ incomingPlugins: [MusicFreePluginConfig], subscriptions incomingSubs: [MusicFreeSubscription]) {
+        var changed = false
+        for inc in incomingPlugins where !inc.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let effUrl = inc.sourceURL ?? inc.srcUrl
+            if let idx = plugins.firstIndex(where: {
+                $0.id == inc.id
+                    || (!(effUrl ?? "").isEmpty && ($0.sourceURL == effUrl || $0.srcUrl == effUrl))
+                    || $0.name.lowercased() == inc.name.lowercased()
+            }) {
+                if inc.addedAt > plugins[idx].addedAt {
+                    plugins[idx] = inc
+                    changed = true
+                }
+            } else {
+                plugins.append(inc)
+                changed = true
+            }
+        }
+        for sub in incomingSubs where !sub.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let idx = subscriptions.firstIndex(where: { $0.url == sub.url }) {
+                if sub.updatedAt > subscriptions[idx].updatedAt {
+                    subscriptions[idx] = sub
+                    changed = true
+                }
+            } else {
+                subscriptions.append(sub)
+                changed = true
+            }
+        }
+        if changed { persist() }
+    }
+
     private nonisolated static func loadFromDisk<T: Decodable>(_ url: URL, as type: T.Type) -> T? {
         guard let d = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(type, from: d)

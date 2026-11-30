@@ -133,10 +133,16 @@ class WebDAVSync(private val ctx: Context) {
             val localData = AppBackup.createBackupData(ctx, preserving = carryover)
             withContext(Dispatchers.IO) { putFile(target, localData) }
 
-            val app = IdjApp.instance
-            val bookPart = if (booksCount > 0) " · 小说 $booksCount" else ""
+            val ia = IdjApp.instance
+            val booksNow = if (booksCount > 0) booksCount else runCatching {
+                app.iduanju.core.novel.NovelCache(java.io.File(ctx.filesDir, "novel-cache-v2")).books().size +
+                    if (java.io.File(ctx.filesDir, "novel-local.txt").exists()) 1 else 0
+            }.getOrDefault(0)
+            val mfCount = ia.musicFreeStore.plugins.size
+            val bookPart = if (booksNow > 0) " · 小说 $booksNow" else ""
+            val mfPart = if (mfCount > 0) " · 音源 $mfCount" else ""
             val msg = (if (mergedRemote) "双向合并完成" else "首次上传完成") +
-                " · 插件 ${app.plugins.plugins.size} · 进度 ${app.library.history.size} · 收藏 ${app.library.favorites.size}$bookPart"
+                " · 插件 ${ia.plugins.plugins.size} · 进度 ${ia.library.history.size} · 收藏 ${ia.library.favorites.size}$bookPart$mfPart"
             recordStatus(msg, stampDate = true)
             msg
         } finally {

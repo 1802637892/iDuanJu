@@ -1945,6 +1945,8 @@ struct MusicTrackRow: View {
     let onTap: () -> Void
     @Environment(\.colorScheme) private var scheme
     @ObservedObject private var store = MusicStore.shared
+    @ObservedObject private var accounts = PluginAccountManager.shared
+    @ObservedObject private var player = MusicPlayerEngine.shared
 
     init(track: MusicTrack, isCurrent: Bool, rank: Int? = nil, onTap: @escaping () -> Void) {
         self.track = track
@@ -1978,9 +1980,10 @@ struct MusicTrackRow: View {
                                 .foregroundStyle(isCurrent ? YMTheme.accent(scheme) : YMTheme.fg(scheme))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                            let _ = accounts.profiles
                             let showPreview = (track.source == .itunes)
-                                || (track.entitlement == .preview && !store.isSourceLoggedIn(track.source))
-                                || (isCurrent && MusicPlayerEngine.shared.activeEntitlement == .preview)
+                                || (track.entitlement == .preview && !store.isTrackLoggedIn(track))
+                                || (isCurrent && player.activeEntitlement == .preview)
                             if showPreview {
                                 YMPreviewCapsule()
                             }

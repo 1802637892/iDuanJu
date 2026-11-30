@@ -148,6 +148,7 @@ final class PluginStore: ObservableObject {
         }
         subscriptions = d.data(forKey: Self.subsKey).flatMap { try? JSONDecoder().decode([PluginSubscription].self, from: $0) } ?? []
         publish()
+        ActorRankStore.shared.invalidate()
     }
 
     func plugin(_ id: String) -> InstalledPlugin? { plugins.first { $0.id == id } }
@@ -188,6 +189,7 @@ final class PluginStore: ObservableObject {
         save()
         PluginRuntime.unload(rec.id)
         BoardCache.shared.invalidate(pluginID: rec.id)
+        ActorRankStore.shared.invalidate()
         PluginLog.add(rec.id, p.existing == nil ? "安装 \(p.manifest.version)（来源 \(p.origin)）" : "更新到 \(p.manifest.version)")
     }
 
@@ -200,12 +202,14 @@ final class PluginStore: ObservableObject {
         plugins.removeAll { $0.id == id }
         save()
         BoardCache.shared.invalidate(pluginID: id)
+        ActorRankStore.shared.invalidate()
         PluginAccountManager.shared.onPluginRemoved(id)
     }
 
     func setEnabled(_ id: String, _ on: Bool) {
         mutate(id) { $0.enabled = on; if on { $0.failures = 0; $0.disabledReason = nil } }
         PluginRuntime.unload(id)
+        ActorRankStore.shared.invalidate()
     }
 
     func setSetting(_ id: String, _ key: String, _ value: String) {
@@ -234,6 +238,7 @@ final class PluginStore: ObservableObject {
         for f in ["cookies.plist", "storage.json"] { try? FileManager.default.removeItem(at: dir.appendingPathComponent(f)) }
         mutate(id) { $0.learnedUA = nil; $0.cachedCategories = [] }
         BoardCache.shared.invalidate(pluginID: id)
+        ActorRankStore.shared.invalidate()
         Task { await PluginCF.removeStore(id) }
         PluginAccountManager.shared.onPluginDataCleared(id)
         PluginLog.add(id, "已清除 cookie / 存储 / 浏览器数据")
@@ -269,8 +274,14 @@ final class PluginStore: ObservableObject {
     func importWebCookies(_ id: String) async {
         guard let rec = plugin(id) else { return }
         let policy = DomainPolicy(rec.manifest.httpDomains + rec.extraDomains)
+        let allowedHosts = (rec.manifest.httpDomains + rec.extraDomains).map { $0.lowercased().replacingOccurrences(of: "*.", with: "") }
         let store = PluginCF.configuration(id).websiteDataStore
-        let cookies = await store.httpCookieStore.allCookies().filter { policy.allows($0.domain.trimmingCharacters(in: CharacterSet(charactersIn: "."))) }
+        let cookies = await store.httpCookieStore.allCookies().filter { c in
+            let d = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !d.isEmpty else { return false }
+            if policy.allows(d) { return true }
+            return c.domain.hasPrefix(".") && allowedHosts.contains { $0 == d || $0.hasSuffix(".\(d)") }
+        }
         PluginRuntime.jar(id).add(cookies)
         PluginLog.add(id, "从验证页同步 \(cookies.count) 个 cookie")
     }

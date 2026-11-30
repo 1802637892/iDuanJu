@@ -106,6 +106,7 @@ class SearchState : ViewModel() {
 fun SearchScreen(
     onOpenDetail: (String) -> Unit,
     initialQuery: String = "",
+    initialSource: String = "",
     onBack: (() -> Unit)? = null,
 ) {
     val c = IdjThemeColors
@@ -225,7 +226,15 @@ fun SearchScreen(
             try {
                 if (reset) pageNo = 1
                 val reqPage = pageNo
-                val src = source
+                val resolvedSrc = source.takeIf { s -> sources.any { it.first == s } }
+                    ?: initialSource.takeIf { s -> s.isNotEmpty() && sources.any { it.first == s } }
+                    ?: sources.firstOrNull()?.first.orEmpty()
+                if (resolvedSrc.isEmpty()) {
+                    if (myGen == searchGen) { loading = false; hasMore = false }
+                    return@launch
+                }
+                if (source != resolvedSrc) source = resolvedSrc
+                val src = resolvedSrc
                 val p = withContext(Dispatchers.IO) {
                     when {
                         src == "hongguo" -> ia.hongguo.search(q, cursor = if (reset) null else cursor)
@@ -259,9 +268,10 @@ fun SearchScreen(
         }
     }
 
-    LaunchedEffect(sources) {
+    LaunchedEffect(sources, initialSource) {
         if (sources.isNotEmpty() && sources.none { it.first == source }) {
-            source = sources.first().first
+            source = initialSource.takeIf { s -> s.isNotEmpty() && sources.any { it.first == s } }
+                ?: sources.first().first
             cursor = null
             items.clear()
             if (submitted.isNotEmpty()) loadMore(true)
@@ -272,6 +282,10 @@ fun SearchScreen(
     fun submit(q0: String = query) {
         val q = q0.trim()
         if (q.isEmpty()) return
+        if (source.isEmpty() || sources.none { it.first == source }) {
+            source = initialSource.takeIf { s -> s.isNotEmpty() && sources.any { it.first == s } }
+                ?: sources.firstOrNull()?.first.orEmpty()
+        }
         focusManager.clearFocus()
         keyboard?.hide()
         query = q
@@ -294,8 +308,17 @@ fun SearchScreen(
         items.clear()
     }
 
-    LaunchedEffect(initialQuery) {
-        if (initialQuery.isNotBlank() && !vm.started) { vm.started = true; submit(initialQuery) }
+    LaunchedEffect(initialQuery, initialSource, sources) {
+        val q = initialQuery.trim()
+        if (q.isNotBlank() && !vm.started && sources.isNotEmpty()) {
+            vm.started = true
+            if (initialSource.isNotEmpty() && sources.any { it.first == initialSource }) {
+                source = initialSource
+            } else if (source.isEmpty() || sources.none { it.first == source }) {
+                source = sources.first().first
+            }
+            submit(q)
+        }
     }
 
     BackHandler(enabled = submitted.isNotEmpty()) {

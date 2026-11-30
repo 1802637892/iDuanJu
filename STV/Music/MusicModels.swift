@@ -664,8 +664,16 @@ final class MusicStore: ObservableObject {
     }
 
     func isSourceLoggedIn(_ kind: MusicSourceKind) -> Bool {
+        if kind == .plugin { return hasAnyLoggedInSource }
         guard let ck = sourcePrefs.first(where: { $0.kind == kind })?.customCookie else { return false }
         return !ck.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func isTrackLoggedIn(_ track: MusicTrack) -> Bool {
+        if let pid = track.pluginId, !pid.isEmpty {
+            return PluginAccountManager.shared.isLoggedIn(pid)
+        }
+        return isSourceLoggedIn(track.source)
     }
 
     func isFavorite(_ track: MusicTrack) -> Bool {

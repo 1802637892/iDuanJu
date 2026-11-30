@@ -358,10 +358,14 @@ fun RootScreen(initialRoute: String? = null) {
                             )
                             app.iduanju.ui.profile.ActorProfileScreen(actor, onBack = { nav.popBackStack() }, onOpen = { nav.navigate(Routes.detail(it)) })
                         }
-                        composable("actorSearch/{name}") { e ->
+                        composable(
+                            "actorSearch/{name}?source={source}",
+                            arguments = listOf(navArgument("source") { defaultValue = "" }),
+                        ) { e ->
                             SearchScreen(
                                 onOpenDetail = { nav.navigate(Routes.detail(it)) },
                                 initialQuery = e.arguments!!.getString("name")!!,
+                                initialSource = e.arguments?.getString("source").orEmpty(),
                                 onBack = { nav.popBackStack() },
                             )
                         }

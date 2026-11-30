@@ -1148,7 +1148,8 @@ object MusicProviderHub {
             LXMusicRuntime.resolveAudio(track, preferredQuality, lxSources)?.let { return@withContext it }
         }
 
-        if (!autoFallback) return@withContext primary
+        val allowCrossFallback = autoFallback || (primary == null && track.pluginId.isNullOrBlank())
+        if (!allowCrossFallback) return@withContext primary
 
         // 1. Personal NAS match (always full lossless if user owns it)
         bestMatch(track, nasTracks)?.let { match ->
@@ -1164,9 +1165,12 @@ object MusicProviderHub {
             }
         }
 
-        // 2. Cross-plugin automatic fallback across other installed music plugins
-        for (rec in app.iduanju.IdjApp.instance.plugins.musicPlugins("search")) {
-            if (rec.id == track.pluginId) continue
+        // 2. Cross-plugin automatic fallback (logged-in music plugins first)
+        val ia = app.iduanju.IdjApp.instance
+        val orderedPlugins = ia.plugins.musicPlugins("search")
+            .filter { it.id != track.pluginId }
+            .sortedBy { if (ia.pluginAccounts.isLoggedIn(it.id)) 0 else 1 }
+        for (rec in orderedPlugins) {
             val prov = PluginMusic(rec.id)
             val hits = runCatching { prov.search("${track.title} ${track.primaryArtistName}", 6) }.getOrDefault(emptyList())
             val match = bestMatch(track, hits) ?: continue

@@ -110,6 +110,7 @@ class PluginStore(private val ctx: Context,
             plugins.forEach { refreshDanmakuCap(it.id) }
             subscriptions.clear()
             runCatching { val a = JSONArray(sp.getString(SUBS, "[]")); for (i in 0 until a.length()) subscriptions.add(PluginSubscription.fromJSON(a.getJSONObject(i))) }
+            app.iduanju.ui.profile.invalidateActorRanking()
         }
     }
 
@@ -137,6 +138,7 @@ class PluginStore(private val ctx: Context,
             app.iduanju.ui.home.PluginEditorialCache.invalidate(m.id)
             app.iduanju.ui.home.BoardCache.invalidate(m.id)
             app.iduanju.ui.search.clearSearchHotCache()
+            app.iduanju.ui.profile.invalidateActorRanking()
             rec = r
         }
         log(m.id, "✓ 已安装 ${m.name} ${m.version}")
@@ -155,6 +157,7 @@ class PluginStore(private val ctx: Context,
             app.iduanju.ui.home.PluginEditorialCache.invalidate(id)
             app.iduanju.ui.home.BoardCache.invalidate(id)
             app.iduanju.ui.search.clearSearchHotCache()
+            app.iduanju.ui.profile.invalidateActorRanking()
         }
         runCatching { app.iduanju.IdjApp.instance.pluginAccounts.onPluginRemoved(id) }
     }
@@ -168,6 +171,7 @@ class PluginStore(private val ctx: Context,
             app.iduanju.ui.home.PluginEditorialCache.invalidate(id)
             app.iduanju.ui.home.BoardCache.invalidate(id)
             app.iduanju.ui.search.clearSearchHotCache()
+            app.iduanju.ui.profile.invalidateActorRanking()
         }
         runCatching { app.iduanju.IdjApp.instance.pluginAccounts.onPluginDataCleared(id) }
         log(id, "已清除 cookie 与插件存储")
@@ -186,7 +190,14 @@ class PluginStore(private val ctx: Context,
     }
 
     fun setEnabled(id: String, on: Boolean) {
-        onMainSync { val i = plugins.indexOfFirst { it.id == id }; if (i >= 0) { plugins[i] = plugins[i].copy(enabled = on); save() } }
+        onMainSync {
+            val i = plugins.indexOfFirst { it.id == id }
+            if (i >= 0) {
+                plugins[i] = plugins[i].copy(enabled = on)
+                save()
+                app.iduanju.ui.profile.invalidateActorRanking()
+            }
+        }
     }
 
     fun visible(adultUnlocked: Boolean) = plugins

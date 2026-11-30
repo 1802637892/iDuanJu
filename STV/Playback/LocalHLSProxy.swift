@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import zlib
 
 /// Tiny loopback HTTP server (127.0.0.1, random port) for SupJav-style HLS:
 /// - playlists are fetched with the embed's Referer/Origin and every URI is rewritten back to us;
@@ -28,6 +29,11 @@ final class LocalHLSProxy: @unchecked Sendable {
         var cenc: CENCDecryptor.RangePlan?
         /// Pre-resolved HLS AES-128 key (16 bytes), served at `/<token>/k.key` when present.
         var hlsKey: Data? = nil
+        /// Optional inline pre-resolved HLS playlist text for the root upstream URL.
+        var inlineManifest: String? = nil
+        var rootUpstream: String? = nil
+        /// Set automatically when upstream playlist/segments use PNG `roUd` wrapping.
+        var unwrapPNG: Bool = false
         /// MP4 chunk size (CENC uses small chunks so the header and first frames arrive fast on slow links).
         var chunk = BufferSettings.mp4Chunk
         /// TVBox: address policy of the playlist and of everything it names (see `LanPolicy`).
@@ -79,10 +85,16 @@ final class LocalHLSProxy: @unchecked Sendable {
 
     /// Proxy URL for an upstream m3u8 (nil if the listener can't start).
     /// When `hlsKey` (16-byte AES-128 key) is supplied, `#EXT-X-KEY` URIs are rewritten to `/<token>/k.key`.
-    func playlistURL(_ upstream: String, headers: [String: String], strip: Bool = true, budget: Int = 0, hlsKey: Data? = nil, lan: Bool? = nil) -> String? {
+    func playlistURL(_ upstream: String, headers: [String: String], strip: Bool = true, budget: Int = 0, hlsKey: Data? = nil, lan: Bool? = nil, inlineManifest: String? = nil) -> String? {
         guard let u = register(upstream, headers: headers, strip: strip, budget: budget, kind: "p.m3u8", lan: lan) else { return nil }
-        if let hlsKey, hlsKey.count == 16, let token = Self.token(of: u) {
-            lock.lock(); routes[token]?.hlsKey = hlsKey; lock.unlock()
+        if let token = Self.token(of: u) {
+            lock.lock()
+            if let hlsKey, hlsKey.count == 16 { routes[token]?.hlsKey = hlsKey }
+            if let inlineManifest, !inlineManifest.isEmpty {
+                routes[token]?.inlineManifest = inlineManifest
+                routes[token]?.rootUpstream = upstream
+            }
+            lock.unlock()
         }
         return u
     }
@@ -192,7 +204,8 @@ final class LocalHLSProxy: @unchecked Sendable {
             if let rg = unit.range, status == 200, d.count > rg.count { // server ignored Range
                 return d.subdata(in: rg.lowerBound..<min(d.count, rg.upperBound + 1))
             }
-            return strip ? Self.stripFakeHeader(d) : d
+            let unwrapped = Self.isPNG(d) ? Self.unwrapRoUdPNG(d) : d
+            return strip ? Self.stripFakeHeader(unwrapped) : unwrapped
         }
     }
 
@@ -337,7 +350,20 @@ final class LocalHLSProxy: @unchecked Sendable {
         let headers = rt.headers
         if segs[1] == "v.mp4" || (rt.guardedNet != nil && segs[1].hasPrefix("v.")) { return await serveMP4(c, token: segs[0], url: url, route: rt, range: rangeHeader, head: parts[0] == "HEAD") }
         let session = self.session, lan = rt.lan
-        if let slice = Self.slice(rangeHeader), segs[1] == "s.ts" || segs[1] == "r", !rt.strip, rt.guardedNet == nil {
+        if segs[1] == "p.m3u8", let inline = rt.inlineManifest, rt.rootUpstream == upstream {
+            do {
+                let original = HLSAdFilter.apply(inline, base: url)
+                if let pf = rt.prefetcher, let units = HLSMedia.parse(original, base: url), units.allSatisfy({ $0.range == nil }), await permitted(units, lan) {
+                    pf.setUnits(units)
+                }
+                let text = try rewrite(original, base: url, token: segs[0], guarded: rt.guardedNet != nil, hasStaticKey: rt.hlsKey != nil)
+                return reply(c, 200, "application/vnd.apple.mpegurl", Data(text.utf8))
+            } catch {
+                return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8))
+            }
+        }
+        let needsPNGUnwrap = rt.unwrapPNG || url.pathExtension.lowercased() == "png"
+        if let slice = Self.slice(rangeHeader), segs[1] == "s.ts" || segs[1] == "r", !rt.strip, !needsPNGUnwrap, rt.guardedNet == nil {
             // A slice of a bigger file (EXT-X-BYTERANGE) passes through as such: the file itself may be gigabytes.
             var req = Self.request(url, headers)
             req.setValue(rangeHeader, forHTTPHeaderField: "Range")
@@ -345,14 +371,14 @@ final class LocalHLSProxy: @unchecked Sendable {
             func open() -> SegmentFeed { SegmentFeed(session: session, request: sliced, keep: false, lan: lan) }
             return await relay(c, open(), slice: slice, type: segs[1] == "s.ts" ? "video/mp2t" : "application/octet-stream", own: true, retry: open)
         }
-        if segs[1] == "s.ts", let pf = rt.prefetcher {
+        if segs[1] == "s.ts", !needsPNGUnwrap, let pf = rt.prefetcher {
             let unit = PrefetchUnit(key: PrefetchStore.key(upstream), url: url, range: nil, start: 0, duration: 0)
             if let d = pf.cached(unit.key) { return reply(c, 200, "video/mp2t", d) }
             if let feed = pf.follow(unit) { return await relay(c, feed, retry: { pf.follow(unit) }) }
             do { return reply(c, 200, "video/mp2t", try await pf.data(for: unit.key, fallback: unit)) }
             catch { return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8)) }
         }
-        if segs[1] == "s.ts", !rt.strip, rt.guardedNet == nil {
+        if segs[1] == "s.ts", !rt.strip, !needsPNGUnwrap, rt.guardedNet == nil {
             let req = Self.request(url, headers)
             func open() -> SegmentFeed { SegmentFeed(session: session, request: req, keep: false, lan: lan) }
             return await relay(c, open(), own: true, retry: open)
@@ -371,14 +397,22 @@ final class LocalHLSProxy: @unchecked Sendable {
             let final = resp.url ?? url
             switch segs[1] {
             case "p.m3u8":
-                let original = rt.guardedNet != nil ? String(decoding:d,as:UTF8.self) : HLSAdFilter.apply(String(decoding: d, as: UTF8.self), base: final)
-                if let pf = rt.prefetcher, let units = HLSMedia.parse(original, base: final), units.allSatisfy({ $0.range == nil }), await permitted(units, lan) {
+                let payload: Data
+                if Self.isPNG(d) {
+                    payload = Self.unwrapRoUdPNG(d, maxBytes: Self.maxPlaylist)
+                    lock.lock(); routes[segs[0]]?.unwrapPNG = true; lock.unlock()
+                } else {
+                    payload = d
+                }
+                let original = rt.guardedNet != nil ? String(decoding: payload, as: UTF8.self) : HLSAdFilter.apply(String(decoding: payload, as: UTF8.self), base: final)
+                if !Self.isPNG(d), let pf = rt.prefetcher, let units = HLSMedia.parse(original, base: final), units.allSatisfy({ $0.range == nil }), await permitted(units, lan) {
                     pf.setUnits(units)   // the variant AVPlayer actually chose
                 }
                 let text = try rewrite(original, base: final, token: segs[0], guarded: rt.guardedNet != nil, hasStaticKey: rt.hlsKey != nil)
                 reply(c, 200, "application/vnd.apple.mpegurl", Data(text.utf8))
             case "s.ts":
-                reply(c, 200, "video/mp2t", rt.strip ? Self.stripFakeHeader(d) : d)
+                let unwrapped = Self.isPNG(d) ? Self.unwrapRoUdPNG(d) : d
+                reply(c, 200, "video/mp2t", rt.strip ? Self.stripFakeHeader(unwrapped) : unwrapped)
             default:
                 reply(c, 200, (resp as? HTTPURLResponse)?.mimeType ?? "application/octet-stream", d)
             }
@@ -684,6 +718,82 @@ final class LocalHLSProxy: @unchecked Sendable {
     }
 
     // MARK: Helpers
+
+    private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+    static func isPNG(_ data: Data) -> Bool {
+        data.count >= 8 && data.prefix(8).elementsEqual(pngSignature)
+    }
+
+    /// Unwrap PNG `roUd` chunk encapsulation (used for disguised HLS playlists and MPEG-TS segments):
+    /// flag 0x00 = raw payload, flag 0x01 = zlib-compressed payload. Returns `data` untouched when not PNG `roUd`.
+    static func unwrapRoUdPNG(_ data: Data, maxBytes: Int = 32 << 20) -> Data {
+        guard isPNG(data) else { return data }
+        var off = 8
+        let total = data.count
+        while off + 12 <= total {
+            let b0 = Int(data[data.index(data.startIndex, offsetBy: off)])
+            let b1 = Int(data[data.index(data.startIndex, offsetBy: off + 1)])
+            let b2 = Int(data[data.index(data.startIndex, offsetBy: off + 2)])
+            let b3 = Int(data[data.index(data.startIndex, offsetBy: off + 3)])
+            let chunkLen = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+            guard chunkLen >= 0, off + 12 + chunkLen <= total else { break }
+            let t0 = data[data.index(data.startIndex, offsetBy: off + 4)]
+            let t1 = data[data.index(data.startIndex, offsetBy: off + 5)]
+            let t2 = data[data.index(data.startIndex, offsetBy: off + 6)]
+            let t3 = data[data.index(data.startIndex, offsetBy: off + 7)]
+            if t0 == 0x72 && t1 == 0x6F && t2 == 0x55 && t3 == 0x64 { // "roUd"
+                guard chunkLen >= 1 else { break }
+                let payloadStart = data.index(data.startIndex, offsetBy: off + 8)
+                let flag = data[payloadStart]
+                let body = data[data.index(after: payloadStart)..<data.index(payloadStart, offsetBy: chunkLen)]
+                if flag == 0x00 {
+                    return body.count <= maxBytes ? Data(body) : data
+                }
+                if flag == 0x01, let inflated = inflateZlib(Data(body), maxBytes: maxBytes) {
+                    return inflated
+                }
+                if let inflated = inflateZlib(Data(data[payloadStart..<data.index(payloadStart, offsetBy: chunkLen)]), maxBytes: maxBytes) {
+                    return inflated
+                }
+                return Data(body)
+            }
+            off += 12 + chunkLen
+        }
+        return data
+    }
+
+    private static func inflateZlib(_ src: Data, maxBytes: Int) -> Data? {
+        func run(windowBits: Int32) -> Data? {
+            var stream = z_stream()
+            guard inflateInit2_(&stream, windowBits, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return nil }
+            defer { inflateEnd(&stream) }
+            var out = Data()
+            let chunkSize = 65_536
+            var buf = [UInt8](repeating: 0, count: chunkSize)
+            var status: Int32 = Z_OK
+            src.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: Bytef.self) else { status = Z_DATA_ERROR; return }
+                stream.next_in = UnsafeMutablePointer(mutating: base)
+                stream.avail_in = uInt(src.count)
+                while status == Z_OK {
+                    let produced: Int = buf.withUnsafeMutableBytes { outRaw in
+                        stream.next_out = outRaw.baseAddress?.assumingMemoryBound(to: Bytef.self)
+                        stream.avail_out = uInt(chunkSize)
+                        status = inflate(&stream, Z_NO_FLUSH)
+                        return chunkSize - Int(stream.avail_out)
+                    }
+                    if produced > 0 {
+                        if out.count + produced > maxBytes { status = Z_BUF_ERROR; return }
+                        out.append(buf, count: produced)
+                    }
+                    if status == Z_STREAM_END { break }
+                }
+            }
+            return status == Z_STREAM_END ? out : nil
+        }
+        return run(windowBits: MAX_WBITS) ?? run(windowBits: -MAX_WBITS)
+    }
 
     /// Drop junk in front of the first MPEG-TS sync byte that repeats on a 188-byte stride 5×.
     /// Plain TS (already starting with 0x47) is returned unchanged.

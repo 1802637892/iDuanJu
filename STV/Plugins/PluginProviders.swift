@@ -554,24 +554,43 @@ struct JSVideoProvider: SiteProvider {
     func resolve(_ s: HGSeries, _ ep: HGEpisode) async throws -> HGResolvedVideo {
         let o = try await PluginRuntime.call(pluginID, "play", ["line": ep.page ?? "", "episodeId": ep.vid, "id": s.seriesId]) as? [String: Any] ?? [:]
         guard let rec = PluginStore.snapshot(pluginID) else { throw ProviderError.invalid("插件未安装") }
-        let media = DomainPolicy(rec.manifest.mediaDomains + rec.manifest.httpDomains + rec.extraDomains)
         var streams: [HGStream] = []
         for (i, st) in ((o["streams"] as? [[String: Any]]) ?? []).prefix(12).enumerated() {
             let u = PluginOut.url(st["url"])
-            guard let url = URL(string: u), let host = url.host, url.scheme == "https", url.user == nil, url.password == nil, (url.port == nil || url.port == 443), media.allows(host), !NetGuard.isIPLiteral(host) else {
-                PluginLog.add(pluginID, "✕ 丢弃未授权/非 https 的流地址 \(URL(string: u)?.host ?? u.prefix(40).description)")
+            // Session-authorized playback URLs: allow any public HTTPS-443 CDN host returned by play()
+            // while enforcing strict scheme/port/credential/non-IP/public-DNS SSRF guards.
+            guard let url = URL(string: u), let host = url.host, url.scheme == "https", url.user == nil, url.password == nil, (url.port == nil || url.port == 443), !NetGuard.isIPLiteral(host) else {
+                PluginLog.add(pluginID, "✕ 丢弃非公网 HTTPS 的流地址 \(URL(string: u)?.host ?? u.prefix(40).description)")
                 continue
             }
             let blocked = await Task.detached { NetGuard.resolvesToBlocked(host) }.value
             if blocked { PluginLog.add(pluginID,"✕ 丢弃解析到内网的媒体地址");continue }
             let fmt = (st["format"] as? String) ?? (u.contains(".m3u8") ? "hls" : "mp4")
-            let key = PluginOut.s(st["key"], max: 64)
+            var key = PluginOut.s(st["key"], max: 64)
+            var inlineManifest: String? = nil
+            if let rawManifest = st["hlsManifest"] as? String, rawManifest.contains("#EXTM3U"), rawManifest.utf8.count <= (2 << 20) {
+                inlineManifest = rawManifest
+            } else if let hlsObj = st["hls"] as? [String: Any] {
+                if let m = hlsObj["manifest"] as? String, m.contains("#EXTM3U"), m.utf8.count <= (2 << 20) {
+                    inlineManifest = m
+                }
+                if key.isEmpty, let keysMap = hlsObj["keys"] as? [String: Any],
+                   let firstB64 = keysMap.values.compactMap({ $0 as? String }).first,
+                   let kd = Data(base64Encoded: firstB64), kd.count == 16 {
+                    key = Bytes.hex(Array(kd))
+                }
+            }
+            let kind: MediaKind = {
+                if fmt == "cenc" { return .mp4Cenc }
+                if fmt == "hls" || inlineManifest != nil { return key.isEmpty ? .hls : .hlsAES }
+                return key.isEmpty ? .mp4Clear : .mp4Cenc
+            }()
             var h = PluginOut.headers(st["headers"])
             if h["User-Agent"] == nil { h["User-Agent"] = rec.learnedUA ?? PluginHostContext.defaultUA }
             streams.append(HGStream(streamId: "p\(i)", quality: PluginOut.s(st["name"], max: 40).nonEmptyOr(host), url: u, key: key,
-                                    kind: (!key.isEmpty || fmt == "cenc") ? .mp4Cenc : (fmt == "hls" ? .hls : .mp4Clear), headers: h))
+                                    kind: kind, headers: h, hlsManifest: inlineManifest))
         }
-        guard let first = streams.first else { throw ProviderError.upstream("插件没有返回可播放的地址（需 https 且在 media 白名单内）") }
+        guard let first = streams.first else { throw ProviderError.upstream("插件没有返回可播放的公网 HTTPS 地址") }
         let danmakuURL = PluginDanmaku.capturePlayDanmaku(
             raw: o["danmaku"],
             pluginID: pluginID,
@@ -632,10 +651,28 @@ final class PluginAccountManager: ObservableObject {
     private var lastPullAt: [String: Date] = [:]
 
     private init() {
+        reloadFromDefaults()
+    }
+
+    func reloadFromDefaults() {
         if let d = UserDefaults.standard.data(forKey: Self.profilesKey),
            let map = try? JSONDecoder().decode([String: PluginAccountProfile].self, from: d) {
             profiles = map
+        } else {
+            profiles = [:]
         }
+    }
+
+    func mergeProfiles(_ incoming: [String: PluginAccountProfile]) {
+        guard !incoming.isEmpty else { return }
+        var changed = false
+        for (pid, prof) in incoming where !prof.nickname.isEmpty {
+            if profiles[pid] == nil {
+                profiles[pid] = prof
+                changed = true
+            }
+        }
+        if changed { persistProfiles() }
     }
 
     private func persistProfiles() {
@@ -1171,7 +1208,7 @@ struct JSMusicProvider: Sendable {
     }
 
     func play(track: MusicTrack, quality: MusicAudioQuality) async -> MusicProviderHub.ResolvedAudio? {
-        guard let pol = mediaPolicy() else { return nil }
+        guard PluginStore.snapshot(pluginID) != nil else { return nil }
         guard let o = try? await PluginRuntime.call(
             pluginID, "play",
             [
@@ -1203,12 +1240,16 @@ struct JSMusicProvider: Sendable {
             guard let url = URL(string: cand.url), let host = url.host,
                   (url.scheme == "https" || url.scheme == "http"),
                   url.user == nil, url.password == nil,
-                  pol.allows(host), !NetGuard.isIPLiteral(host) else {
-                PluginLog.add(pluginID, "✕ 丢弃未授权音乐流地址 \(URL(string: cand.url)?.host ?? "")")
+                  (url.port == nil || url.port == 443 || url.port == 80),
+                  !NetGuard.isIPLiteral(host) else {
+                PluginLog.add(pluginID, "✕ 丢弃非法音乐流地址 \(URL(string: cand.url)?.host ?? "")")
                 continue
             }
             let blocked = await Task.detached { NetGuard.resolvesToBlocked(host) }.value
-            if blocked { continue }
+            if blocked {
+                PluginLog.add(pluginID, "✕ 拦截内网音乐流地址 \(host)")
+                continue
+            }
             let qLabel = cand.q.isEmpty ? "\(quality.label) · \(pluginName)" : "\(cand.q) · \(pluginName)"
             return MusicProviderHub.ResolvedAudio(
                 url: url,

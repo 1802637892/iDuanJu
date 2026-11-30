@@ -82,6 +82,10 @@ globalThis.__host = (function (hr) { return function (n, a) {
       post: async (url, body, o) => call('http.request', opt(o, { url: String(url), method: 'POST', body: body })),
       allowed: (url) => call('http.allowed', { url: String(url) })
     },
+    cookie: {
+      get: (url, name) => call('cookie.get', { url: String(url), name: name == null ? '' : String(name) }),
+      set: (url, name, value) => { call('cookie.set', { url: String(url), name: String(name), value: value == null ? '' : String(value) }); }
+    },
     html: { parse: (text, baseUrl) => node(call('html.parse', { text: text == null ? '' : String(text), base: baseUrl ? String(baseUrl) : '' })) },
     url: {
       resolve: (base, rel) => call('url.resolve', { base: String(base), rel: String(rel) }),

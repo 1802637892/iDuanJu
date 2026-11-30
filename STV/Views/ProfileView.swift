@@ -68,6 +68,9 @@ struct ProfileView: View {
                 if let p = PluginAccountManager.shared.profile(for: t.id) {
                     message = "已登录：\(p.nickname)"
                 }
+                if PluginStore.snapshot(t.id)?.manifest.type == .music {
+                    Task { _ = await MusicStore.shared.syncCloudPlaylists() }
+                }
             }
         }
         .dsToast($message, icon: "checkmark.circle.fill", bottom: 16)

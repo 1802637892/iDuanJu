@@ -79,11 +79,15 @@ final class PluginHostContext: @unchecked Sendable {
             switch name {
             case "host.version": return .success(try out(["app": AppInfo.pluginCompatVersion, "spec": "idj1"]))
             case "host.has":
-                let caps: Set<String> = ["http", "http.direct", "cookieShare", "html", "crypto.hash", "crypto.hmac", "crypto.aes", "crypto.rsa", "codec", "m3u8", "storage", "settings", "url",
+                let caps: Set<String> = ["http", "http.direct", "http.cookies", "cookie", "cookieShare", "html", "crypto.hash", "crypto.hmac", "crypto.aes", "crypto.rsa", "codec", "m3u8", "storage", "settings", "url",
                                          "image.stripes", "image.aes"]
                 return .success(try out(caps.contains(str("cap"))))
             case "http.request": return .success(try out(try httpRequest(a)))
             case "http.allowed": return .success(try out(URL(string: str("url")).map(net.allowed) ?? false))
+            case "cookie.get": return .success(try out(try cookieGet(a)))
+            case "cookie.set":
+                try cookieSet(a)
+                return .success(nil)
             case "html.parse": return .success(try out(try html.parse(str("text"))))
             case "html.select": return .success(try out(try html.select(a["id"] as? Int ?? 0, str("q"), first: a["first"] as? Bool ?? false)))
             case "html.text": return .success(try out(try html.text(a["id"] as? Int ?? 0)))
@@ -105,10 +109,12 @@ final class PluginHostContext: @unchecked Sendable {
                 let kenc = a["keyEncoding"] as? String
                 let key = try PluginCrypto.decode(str("key"), kenc)
                 let iv = a["iv"] as? String
+                let aadStr = a["aad"] as? String
+                let aad: Data? = try aadStr.flatMap { $0.isEmpty ? nil : try PluginCrypto.decode($0, a["aadEncoding"] as? String ?? kenc) }
                 let data = try PluginCrypto.decode(str("data"), a["in"] as? String ?? (enc ? "utf8" : "base64"))
                 let r = try PluginCrypto.aes(encrypt: enc, mode: a["mode"] as? String ?? "cbc", key: key,
                                              iv: try iv.map { try PluginCrypto.decode($0, a["ivEncoding"] as? String ?? kenc) },
-                                             data: data, padding: (a["padding"] as? String ?? "pkcs7") != "none")
+                                             data: data, padding: (a["padding"] as? String ?? "pkcs7") != "none", aad: aad)
                 return .success(try out(try PluginCrypto.encode(r, a["out"] as? String ?? (enc ? "base64" : "utf8"))))
             case "crypto.rsa":
                 let pem = str("publicKeyPem")
@@ -167,6 +173,69 @@ final class PluginHostContext: @unchecked Sendable {
         guard manifest.allowsStorage else { throw PluginError.runtime(code: "E_PERMISSION", message: "manifest 没有声明 permissions.storage") }
     }
 
+    private func needLogin() throws {
+        guard manifest.allowsLogin else { throw PluginError.runtime(code: "E_PERMISSION", message: "manifest 没有声明 permissions.login") }
+    }
+
+    private static func sanitizeCookieMap(_ raw: Any?) -> [String: String] {
+        guard let dict = raw as? [String: Any], !dict.isEmpty else { return [:] }
+        var out: [String: String] = [:]
+        for (k, v) in dict {
+            let name = k.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name.count <= 128,
+                  !name.contains(where: { $0 == ";" || $0 == "=" || $0 == "\r" || $0 == "\n" || $0.isWhitespace }) else { continue }
+            let val = "\(v)".replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
+            guard val.count <= 4096, !val.contains(";") else { continue }
+            out[name] = val
+        }
+        return out
+    }
+
+    private func cookieGet(_ a: [String: Any]) throws -> Any {
+        try needLogin()
+        guard let url = URL(string: substituteSecrets(a["url"] as? String ?? "")) else {
+            throw PluginError.runtime(code: "E_PERMISSION", message: "地址无效")
+        }
+        try net.check(url)
+        let cs = net.jar.cookies(for: url, shareRules: manifest.cookieShareRules)
+        let name = (a["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty {
+            return cs.first(where: { $0.name == name })?.value ?? NSNull()
+        }
+        var map: [String: String] = [:]
+        for c in cs where map[c.name] == nil { map[c.name] = c.value }
+        return map
+    }
+
+    private func cookieSet(_ a: [String: Any]) throws {
+        try needLogin()
+        guard let url = URL(string: substituteSecrets(a["url"] as? String ?? "")), let host = url.host?.lowercased() else {
+            throw PluginError.runtime(code: "E_PERMISSION", message: "地址无效")
+        }
+        try net.check(url)
+        let name = (a["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.count <= 128,
+              !name.contains(where: { $0 == ";" || $0 == "=" || $0 == "\r" || $0 == "\n" || $0.isWhitespace }) else {
+            throw PluginError.runtime(code: "E_PARSE", message: "Cookie 名称不合法")
+        }
+        let val = substituteSecrets(a["value"] as? String ?? "")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        guard val.count <= 4096, !val.contains(";") else {
+            throw PluginError.runtime(code: "E_PARSE", message: "Cookie 值不合法")
+        }
+        let props: [HTTPCookiePropertyKey: Any] = [
+            .name: name,
+            .value: val,
+            .domain: host,
+            .path: "/",
+            .expires: Date(timeIntervalSinceNow: 30 * 24 * 3600),
+        ]
+        if let hc = HTTPCookie(properties: props) {
+            net.jar.add([hc])
+        }
+    }
+
     /// `@@secret:key@@` → Keychain value, only ever inside a request to an allow-listed host.
     func substituteSecrets(_ s: String) -> String {
         guard s.contains("@@secret:") else { return s }
@@ -208,8 +277,9 @@ final class PluginHostContext: @unchecked Sendable {
         let timeout = min(Double(a["timeout"] as? Int ?? 20_000) / 1000, 60)
         let follow = (a["redirect"] as? String ?? "follow") != "manual"
         let direct = (a["direct"] as? Bool) ?? false
+        let extraCookies = Self.sanitizeCookieMap(a["cookies"]).mapValues { substituteSecrets($0) }
         wantJSON = (a["responseType"] as? String) == "json"
-        var r = try net.perform(req, follow: follow, timeout: timeout, direct: direct)
+        var r = try net.perform(req, follow: follow, timeout: timeout, direct: direct, extraCookies: extraCookies)
         var text: String? = nil
         if (a["responseType"] as? String ?? "text") != "base64" { text = Self.decodeText(r.body, contentType: r.headers["content-type"]) }
         let cfMode = a["cloudflare"] as? String ?? "auto"
@@ -221,7 +291,7 @@ final class PluginHostContext: @unchecked Sendable {
             PluginLog.add(id, "☁︎ \(url.host ?? "") 需要 Cloudflare 验证，后台验证中…")
             if PluginCF.solveBlocking(self, url: r.url) {
                 req.setValue(learnedUA ?? Self.defaultUA, forHTTPHeaderField: "User-Agent")
-                if let again = try? net.perform(req, follow: follow, timeout: timeout, direct: direct) {
+                if let again = try? net.perform(req, follow: follow, timeout: timeout, direct: direct, extraCookies: extraCookies) {
                     let t2 = Self.decodeText(again.body, contentType: again.headers["content-type"])
                     if !CFDetect.isChallenge(status: again.status, headers: again.headers, body: t2) {
                         PluginLog.add(id, "☁︎ 验证通过，App 请求成功")

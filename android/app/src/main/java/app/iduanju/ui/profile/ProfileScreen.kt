@@ -363,7 +363,12 @@ fun ProfileScreen(onOpenDetail: (String) -> Unit = {}) {
         PluginLoginDialog(
             pluginId = pid,
             onDismiss = { loginPluginId = null },
-            onLoggedIn = { name -> notify("已登录：$name") },
+            onLoggedIn = { name ->
+                notify("已登录：$name")
+                if (ia.plugins.manifest(pid)?.type == app.iduanju.core.plugin.PluginType.music) {
+                    scope.launch { ia.musicStore.syncCloudPlaylists() }
+                }
+            },
         )
     }
 

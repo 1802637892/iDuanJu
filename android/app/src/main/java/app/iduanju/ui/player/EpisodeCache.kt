@@ -174,7 +174,7 @@ object EpisodeCache {
 
     /** [live] streams are always played from their own address: a rewritten playlist would be a snapshot. */
     suspend fun open(vid: String, s: HGStream, live: Boolean = false, forceSniff: Boolean = false, onStatus: (String) -> Unit = {}): Playable = withContext(Dispatchers.IO) {
-        if (s.key.isNotEmpty()) return@withContext openCenc(vid, s)
+        if (s.key.isNotEmpty() && s.kind == HGStreamKind.mp4Cenc) return@withContext openCenc(vid, s)
         var kind = if (forceSniff) null else MediaKinds.guess(s.url, s.format, s.kind)
         val sniffed = kind == null
         if (kind == null) kind = try { runInterruptible { MediaKinds.sniff(s.url, s.headers, s.lan, if (live) 3_000 else 4_000) } } catch (e: CancellationException) { throw e } catch (e: Exception) {
@@ -187,25 +187,50 @@ object EpisodeCache {
         Playable(s.url, s.quality, s.codec, false, hls = kind == MediaKind.Hls, headers = s.headers, kind = kind, subtitles = s.subtitles, live = live, sniffed = sniffed, lan = s.lan)
     }
 
+    private fun hexToBytes(hex: String): ByteArray? {
+        val clean = hex.trim()
+        if (clean.length % 2 != 0 || clean.isEmpty()) return null
+        return runCatching {
+            ByteArray(clean.length / 2) { i -> clean.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+        }.getOrNull()
+    }
+
     /**
      * iOS serves the ad-stripped playlist from its loopback proxy; here it is written to a local file. Null when there
      * is nothing to strip or the playlist must stay as it is (live, separate audio renditions): play the address itself.
      */
     private fun localPlaylist(vid: String, s: HGStream): Playable? {
-        if (!app.iduanju.core.hls.HLSAdFilter.enabled) return null
+        val hasInline = !s.hlsManifest.isNullOrBlank()
+        val hasHlsKey = s.key.isNotEmpty() && s.kind == HGStreamKind.hls
+        if (!hasInline && !hasHlsKey && !app.iduanju.core.hls.HLSAdFilter.enabled) return null
         val headers = PlayerHttp.safe(s.headers)
         var renditions = false
         val prep = try {
             app.iduanju.core.hls.HLSLocal.prepare(s.url) { u ->
-                PlayerHttp.quick(s.lan, 5_000).newCall(Request.Builder().url(u).apply { headers.forEach { (k, v) -> header(k, v) } }.build()).execute().use { resp ->
-                    if (!resp.isSuccessful) throw java.io.IOException("播放列表 HTTP ${resp.code}")
-                    PlayerHttp.playlist(resp).also { if (Regex("#EXT-X-MEDIA:[^\\n]*TYPE=AUDIO[^\\n]*URI=").containsMatchIn(it)) renditions = true }
+                if (hasInline && u == s.url) {
+                    s.hlsManifest!!
+                } else {
+                    PlayerHttp.quick(s.lan, 5_000).newCall(Request.Builder().url(u).apply { headers.forEach { (k, v) -> header(k, v) } }.build()).execute().use { resp ->
+                        if (!resp.isSuccessful) throw java.io.IOException("播放列表 HTTP ${resp.code}")
+                        PlayerHttp.playlist(resp).also { if (Regex("#EXT-X-MEDIA:[^\\n]*TYPE=AUDIO[^\\n]*URI=").containsMatchIn(it)) renditions = true }
+                    }
                 }
             }
         } catch (e: Exception) { android.util.Log.i("IDJ", "playlist prepare failed: ${e.message}"); return null }
-        val text = prep.text
+        var text = prep.text
         if (renditions || !text.trimStart('﻿').startsWith("#EXTM3U")) return null
-        if ("#EXT-X-ENDLIST" !in text && "#EXT-X-PLAYLIST-TYPE:VOD" !in text) return null
+        if (!hasInline && "#EXT-X-ENDLIST" !in text && "#EXT-X-PLAYLIST-TYPE:VOD" !in text) return null
+        val keyBytes = if (hasHlsKey) hexToBytes(s.key)?.takeIf { it.size == 16 } else null
+        if (keyBytes != null) {
+            val kf = File(dir(), safeName(vid) + "-" + md5(s.url).take(8) + ".key")
+            kf.writeBytes(keyBytes)
+            val keyUri = android.net.Uri.fromFile(kf).toString()
+            text = text.lines().joinToString("\n") { line ->
+                if (line.trim().uppercase().startsWith("#EXT-X-KEY:")) {
+                    line.replace(Regex("""URI\s*=\s*"[^"]+"""", RegexOption.IGNORE_CASE), """URI="$keyUri"""")
+                } else line
+            }
+        }
         val f = File(dir(), safeName(vid) + "-" + md5(s.url).take(8) + ".m3u8")
         f.writeText(text)
         val note = if (prep.removed > 0) "已去广告 ${prep.removed} 段 · ${prep.removedSeconds.toInt()}s" else null
