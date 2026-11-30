@@ -80,12 +80,21 @@ if [[ "$MAKE_DMG" -eq 1 ]]; then
   rm -f "$DMG_PATH"
 
   echo "==> [4/4] Creating compressed macOS DMG: $DMG_PATH ..."
-  hdiutil create \
-    -volname "i短剧 ${VERSION_LABEL}" \
-    -srcfolder "$STAGE_DIR" \
-    -ov \
-    -format UDZO \
-    "$DMG_PATH"
+  for attempt in 1 2 3; do
+    if hdiutil create \
+      -volname "i短剧 ${VERSION_LABEL}" \
+      -srcfolder "$STAGE_DIR" \
+      -ov \
+      -format UDZO \
+      "$DMG_PATH"; then
+      break
+    fi
+    if [[ "$attempt" -eq 3 ]]; then
+      echo "ERROR: hdiutil create failed after 3 attempts" >&2
+      exit 1
+    fi
+    sleep $((attempt * 5))
+  done
 
   (cd "$OUT_DIR" && shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256")
   echo "==> Created DMG cleanly: $DMG_PATH ($(du -h "$DMG_PATH" | awk '{print $1}'))"

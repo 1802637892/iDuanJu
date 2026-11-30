@@ -130,7 +130,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          (cd desktop/rust && cargo test)
+          (cd desktop/rust && cargo test && cargo build --release)
           (cd desktop && flutter pub get && flutter analyze && flutter test test/widget_test.dart)
       - name: Build macOS release DMG
         env:
