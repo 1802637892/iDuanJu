@@ -6,7 +6,11 @@ import Foundation
 
 extension DramaSource {
     /// Long-form single-video sites: no episodes, landscape player, "播放源" instead of "选集".
-    var isLongVideo: Bool { self != .hongguo && self != .huangguo }
+    /// Short-drama plugins (`type: "shortdrama"`) use portrait covers and the vertical swipe player.
+    var isLongVideo: Bool {
+        if let p = pluginID, PluginStore.snapshot(p)?.manifest.type == .shortdrama { return false }
+        return self != .hongguo && self != .huangguo
+    }
     /// Hidden until enabled in 片源管理 (and optionally behind Face ID).
     /// Telegram channel videos play in the long-video player but are not a 片源管理 site
     /// (adult channels are gated per channel by `SourceGate.showAdultChannels`).
@@ -71,15 +75,29 @@ protocol SiteProvider: Sendable {
 
 enum Sites {
     static let builtinSites: [DramaSource] = []
-    /// Enabled video plugins + 采集站 (no built-in sources).
+    /// Enabled video/shortdrama plugins + 采集站 (no built-in third-party sites).
     static var all: [DramaSource] { PluginStore.videoSources() + CMSStore.sources() }
     static func provider(_ s: DramaSource) -> SiteProvider? {
         if s.pluginID != nil { return JSVideoProvider(source: s) }
         if let k = s.cmsKey { return CMSStore.site(k).map { MacCMSProvider(source: s, site: $0) } }
         if let u = s.tvboxUID { return TVBoxProvider(source: s, uid: u) }
         if let u = s.tvboxLiveUID { return TVBoxLiveProvider(source: s, uid: u) }
-        if s == .telegram { return TGVideoProvider() }
-        return nil
+        let p: SiteProvider?
+        switch s {
+        case .jable: p = JableProvider()
+        case .missav: p = MissAVProvider()
+        case .hanime1: p = Hanime1Provider()
+        case .supjav: p = SupJavProvider()
+        case .eporner: p = EpornerProvider()
+        case .xvideos, .xnxx: p = XVProvider(source: s)
+        case .pornhub: p = PornhubProvider()
+        case .youporn: p = YouPornProvider()
+        case .redtube: p = RedTubeProvider()
+        case .hqporner: p = HQPornerProvider()
+        case .telegram: p = TGVideoProvider()
+        default: p = nil
+        }
+        return p
     }
 }
 

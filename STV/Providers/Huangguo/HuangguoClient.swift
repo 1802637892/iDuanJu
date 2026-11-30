@@ -394,9 +394,9 @@ actor HuangguoClient {
                                expiresAt: nil, err: nil, streams: streams, note: note)
     }
 
-    /// Same rule as Android HuangguoClient.blocked: the shared ContentFilter (minors) plus non-consent themes.
-    static let nonConsent = ["强奸", "強姦", "强暴", "強暴", "迷奸", "迷姦", "轮奸", "輪姦", "下药", "下藥", "迷药", "迷藥", "催眠", "胁迫", "脅迫", "强迫", "強迫", "被迫",
-                            "肉偿", "肉償", "凌辱", "侵犯", "猥亵", "猥褻", "非自愿", "囚禁", "绑架", "綁架", "偷拍", "盗摄", "醉奸", "睡奸", "性奴", "调教", "調教", "rape", "forced", "drugged", "hypno"]
+    /// Same rule as Android Huangguo.blocked: the shared ContentFilter (minors) plus non-consent themes.
+    /// Both lists are user-editable in 我的 → 内容过滤词表.
+    static var nonConsent: [String] { ContentFilterStore.shared.rules.nonConsent }
     static func blocked(_ s: HGSeries) -> Bool {
         let t = [s.title, s.subtitle ?? ""]
         return ContentFilter.isBlocked(t) || t.contains { x in nonConsent.contains { x.localizedCaseInsensitiveContains($0) } }

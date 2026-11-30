@@ -12,17 +12,47 @@ final class HongguoWebAccount: ObservableObject {
         let avatarUrl: String
     }
 
+    enum QRPollResult: Equatable {
+        case waiting
+        case scanned
+        case confirmed(redirectURL: String?)
+        case expired
+        case failed
+    }
+
     static let shared = HongguoWebAccount()
     static let webOrigin = "https://hongguoduanju.com"
+    static let webAid = "8662"
     static let pcUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     private static let profileKey = "stv.hg.web.profile"
     private static let cookieKey = "stv.hg.web.cookie"
+    private static let updatedAtKey = "stv.hg.web.updatedAt"
+    private static let loggedOutAtKey = "stv.hg.web.loggedOutAt"
     private static let sessionTagTTL: TimeInterval = 15 * 60
     private static let reportThrottle: TimeInterval = 30
+    private static let cloudPullThrottle: TimeInterval = 120
     /// Grace window after WebView confirms login during which transient empty checks must never wipe `profile`.
     private static let loginGraceWindow: TimeInterval = 90
+
+    struct SyncCookie: Codable, Equatable {
+        var name: String
+        var value: String
+        var domain: String
+        var path: String
+        var secure: Bool
+        var expiresMs: Int64?
+    }
+
+    struct PortableAuth: Codable, Equatable {
+        var nickname: String?
+        var avatarUrl: String?
+        var cookieHeader: String?
+        var cookies: [SyncCookie]?
+        var updatedAtMs: Int64
+        var loggedOutAtMs: Int64
+    }
 
     @Published private(set) var profile: Profile?
     @Published private(set) var syncing = false
@@ -35,6 +65,7 @@ final class HongguoWebAccount: ObservableObject {
 
     private var cachedCookieHeader: String?
     private var lastConfirmedLoginAt: Date?
+    private var lastCloudPullAt: Date?
     private var sessionTags: [String: (tag: String, at: Date)] = [:]
     private var lastReportedAt: [String: Date] = [:]
 
@@ -94,6 +125,20 @@ final class HongguoWebAccount: ObservableObject {
             Task { @MainActor [weak owner] in
                 owner?.markApiWebViewReady(false)
             }
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            Task { @MainActor [weak owner] in
+                owner?.handleApiWebViewTerminated(webView)
+            }
+        }
+    }
+
+    private func handleApiWebViewTerminated(_ webView: WKWebView) {
+        if apiWebView === webView {
+            apiWebView = nil
+            apiWebViewReady = false
+            markApiWebViewReady(false)
         }
     }
 
@@ -246,13 +291,345 @@ final class HongguoWebAccount: ObservableObject {
         return header
     }
 
-    private func saveProfile(_ next: Profile?) {
+    /// Writes natively captured `Set-Cookie` cookies into WebKit's persistent store and refreshes the cached header.
+    func installCookies(_ cookies: [HTTPCookie]) async {
+        guard !cookies.isEmpty else { return }
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        for cookie in cookies {
+            await store.setCookie(cookie)
+        }
+        _ = await syncCookiesFromWebView()
+    }
+
+    /// Builds a direct `/passport/web/check_qrconnect/` URL from either a captured URL or QR token.
+    nonisolated static func buildCheckQRURL(checkURL: String?, token: String?) -> URL? {
+        if let raw = checkURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           let u = URL(string: raw),
+           u.host?.lowercased().contains("hongguoduanju.com") == true {
+            return u
+        }
+        guard let tok = token?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty else { return nil }
+        var comps = URLComponents(string: "\(webOrigin)/passport/web/check_qrconnect/")
+        comps?.queryItems = [
+            URLQueryItem(name: "next", value: "\(webOrigin)/"),
+            URLQueryItem(name: "token", value: tok),
+            URLQueryItem(name: "passport_jssdk_version", value: "2.4.13"),
+            URLQueryItem(name: "passport_jssdk_type", value: "normal"),
+            URLQueryItem(name: "is_from_ttaccountsdk", value: "1"),
+            URLQueryItem(name: "aid", value: "513755"),
+            URLQueryItem(name: "language", value: "zh"),
+            URLQueryItem(name: "account_sdk_source", value: "web")
+        ]
+        return comps?.url
+    }
+
+    /// Parses ByteDance passport `check_qrconnect` JSON into a normalized poll result.
+    nonisolated static func parseQRConnectResponse(_ data: Data) -> QRPollResult {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let d = root["data"] as? [String: Any] else {
+            return .failed
+        }
+        let rawStatus: String
+        if let s = d["status"] as? String {
+            rawStatus = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        } else if let n = d["status"] as? Int {
+            rawStatus = String(n)
+        } else {
+            rawStatus = ""
+        }
+        let redirect = (d["redirect_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch rawStatus {
+        case "confirmed", "3":
+            return .confirmed(redirectURL: (redirect?.isEmpty == false) ? redirect : nil)
+        case "scanned", "2":
+            return .scanned
+        case "expired", "5", "refuse", "refused", "cancel", "cancelled", "4":
+            return .expired
+        case "new", "1":
+            return .waiting
+        default:
+            let errCode = d["error_code"] as? Int ?? 0
+            if errCode != 0 { return .expired }
+            return .failed
+        }
+    }
+
+    /// Merges newly received `HTTPCookie` values into an existing cookie dictionary keyed by name.
+    nonisolated static func mergeCookieMap(_ base: [String: HTTPCookie], incoming: [HTTPCookie]) -> [String: HTTPCookie] {
+        var next = base
+        for c in incoming {
+            if let exp = c.expiresDate, exp <= Date() {
+                next.removeValue(forKey: c.name)
+            } else {
+                next[c.name] = c
+            }
+        }
+        return next
+    }
+
+    /// Native `check_qrconnect` poll that works even when ByteDance's in-page JS SDK stopped polling after
+    /// iOS background suspension ("Network Error") or when `WKWebView`'s WebContent process was terminated.
+    /// Captures all `Set-Cookie` headers (and follows `redirect_url` hops if present) into `WKWebsiteDataStore`.
+    func pollQRConnectNative(
+        checkURL: String?,
+        token: String?,
+        csrfToken: String? = nil,
+        traceId: String? = nil
+    ) async -> QRPollResult {
+        guard let url = Self.buildCheckQRURL(checkURL: checkURL, token: token) else { return .failed }
+
+        // Build cookie map from WebKit's live store so passport CSRF + ttwid cookies are included.
+        let storeCookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies().filter { c in
+            let d = c.domain.lowercased()
+            return d == "hongguoduanju.com" || d == ".hongguoduanju.com" || d.hasSuffix(".hongguoduanju.com")
+        }
+        var cookieMap: [String: HTTPCookie] = [:]
+        for c in storeCookies { cookieMap[c.name] = c }
+
+        func cookieHeader(for targetURL: URL) -> String {
+            let host = (targetURL.host ?? "").lowercased()
+            let matching = cookieMap.values.filter { c in
+                let d = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                return host == d || host.hasSuffix("." + d)
+            }
+            if !matching.isEmpty {
+                return matching.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            }
+            return cachedCookieHeader ?? ""
+        }
+
+        let resolvedCsrf = (csrfToken?.isEmpty == false ? csrfToken : nil)
+            ?? cookieMap["passport_csrf_token"]?.value
+            ?? cookieMap["passport_csrf_token_default"]?.value
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue(Self.pcUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("\(Self.webOrigin)/", forHTTPHeaderField: "Referer")
+        req.setValue("application/json, text/javascript", forHTTPHeaderField: "Accept")
+        let hdr = cookieHeader(for: url)
+        if !hdr.isEmpty { req.setValue(hdr, forHTTPHeaderField: "Cookie") }
+        if let resolvedCsrf, !resolvedCsrf.isEmpty {
+            req.setValue(resolvedCsrf, forHTTPHeaderField: "x-tt-passport-csrf-token")
+        }
+        if let traceId, !traceId.isEmpty {
+            req.setValue(traceId, forHTTPHeaderField: "x-tt-passport-trace-id")
+        }
+
+        final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+            func urlSession(
+                _ session: URLSession,
+                task: URLSessionTask,
+                willPerformHTTPRedirection response: HTTPURLResponse,
+                newRequest request: URLRequest,
+                completionHandler: @escaping (URLRequest?) -> Void
+            ) {
+                completionHandler(nil)
+            }
+        }
+
+        do {
+            let noRedirect = NoRedirectDelegate()
+            let (data, resp) = try await session.data(for: req, delegate: noRedirect)
+            guard let http = resp as? HTTPURLResponse else { return .failed }
+
+            var collected: [HTTPCookie] = []
+            if let fields = http.allHeaderFields as? [String: String], let respURL = http.url ?? URL(string: Self.webOrigin) {
+                let cookies = HTTPCookie.cookies(withResponseHeaderFields: fields, for: respURL)
+                collected.append(contentsOf: cookies)
+                cookieMap = Self.mergeCookieMap(cookieMap, incoming: cookies)
+            }
+
+            let result = Self.parseQRConnectResponse(data)
+            if case .confirmed(let redirectStr) = result {
+                if let redirectStr, let startRedirect = URL(string: redirectStr) {
+                    var currentURL: URL? = startRedirect
+                    var hops = 0
+                    while let nextURL = currentURL, hops < 6 {
+                        hops += 1
+                        var hopReq = URLRequest(url: nextURL)
+                        hopReq.httpMethod = "GET"
+                        hopReq.setValue(Self.pcUserAgent, forHTTPHeaderField: "User-Agent")
+                        hopReq.setValue("\(Self.webOrigin)/", forHTTPHeaderField: "Referer")
+                        let hopCookie = cookieHeader(for: nextURL)
+                        if !hopCookie.isEmpty { hopReq.setValue(hopCookie, forHTTPHeaderField: "Cookie") }
+                        guard let (_, hopResp) = try? await session.data(for: hopReq, delegate: noRedirect),
+                              let hopHTTP = hopResp as? HTTPURLResponse else { break }
+                        if let hopFields = hopHTTP.allHeaderFields as? [String: String] {
+                            let hopCookies = HTTPCookie.cookies(withResponseHeaderFields: hopFields, for: nextURL)
+                            collected.append(contentsOf: hopCookies)
+                            cookieMap = Self.mergeCookieMap(cookieMap, incoming: hopCookies)
+                        }
+                        if (300..<400).contains(hopHTTP.statusCode),
+                           let loc = hopHTTP.value(forHTTPHeaderField: "Location"),
+                           let resolved = URL(string: loc, relativeTo: nextURL)?.absoluteURL {
+                            currentURL = resolved
+                        } else {
+                            currentURL = nil
+                        }
+                    }
+                }
+                if !collected.isEmpty {
+                    await installCookies(collected)
+                }
+                // Update fallback cookie header immediately so `refreshProfile()` can use it even if WebKit is still waking up.
+                let hgCookies = cookieMap.values.filter { c in
+                    let d = c.domain.lowercased()
+                    return d == "hongguoduanju.com" || d == ".hongguoduanju.com" || d.hasSuffix(".hongguoduanju.com")
+                }
+                if !hgCookies.isEmpty {
+                    let merged = hgCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+                    cachedCookieHeader = merged
+                    UserDefaults.standard.set(merged, forKey: Self.cookieKey)
+                }
+            } else if !collected.isEmpty {
+                await installCookies(collected)
+            }
+            return result
+        } catch {
+            return .failed
+        }
+    }
+
+    private func saveProfile(_ next: Profile?, stampLogin: Bool = false) {
         profile = next
         if let next, let data = try? JSONEncoder().encode(next) {
             UserDefaults.standard.set(data, forKey: Self.profileKey)
+            if stampLogin {
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+                let prevOut = Int64(UserDefaults.standard.double(forKey: Self.loggedOutAtKey))
+                UserDefaults.standard.set(Double(max(nowMs, prevOut + 1)), forKey: Self.updatedAtKey)
+            }
         } else {
             UserDefaults.standard.removeObject(forKey: Self.profileKey)
         }
+    }
+
+    private var authUpdatedAtMs: Int64 {
+        let v = Int64(UserDefaults.standard.double(forKey: Self.updatedAtKey))
+        if v > 0 { return v }
+        return profile != nil ? 1 : 0
+    }
+
+    private var authLoggedOutAtMs: Int64 {
+        Int64(UserDefaults.standard.double(forKey: Self.loggedOutAtKey))
+    }
+
+    /// Exports current Hongguo web login state + HttpOnly cookies for cross-device WebDAV/.idjbackup sync.
+    func exportPortableAuth() async -> PortableAuth? {
+        let upd = authUpdatedAtMs
+        let out = authLoggedOutAtMs
+        guard profile != nil || out > 0 else { return nil }
+        let allCookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        let matching = allCookies.filter { c in
+            let d = c.domain.lowercased()
+            return d == "hongguoduanju.com" || d == ".hongguoduanju.com" || d.hasSuffix(".hongguoduanju.com")
+        }
+        let header = await syncCookiesFromWebView()
+        let syncCookies: [SyncCookie] = matching.map { c in
+            SyncCookie(
+                name: c.name,
+                value: c.value,
+                domain: c.domain,
+                path: c.path.isEmpty ? "/" : c.path,
+                secure: c.isSecure,
+                expiresMs: c.expiresDate.map { Int64(($0.timeIntervalSince1970 * 1000.0).rounded()) }
+            )
+        }
+        return PortableAuth(
+            nickname: profile?.nickname,
+            avatarUrl: profile?.avatarUrl,
+            cookieHeader: header,
+            cookies: syncCookies.isEmpty ? nil : syncCookies,
+            updatedAtMs: upd,
+            loggedOutAtMs: out
+        )
+    }
+
+    /// Applies cross-device Hongguo login/logout state using LWW timestamps and installs cookies into WebKit.
+    func applyPortableAuth(_ incoming: PortableAuth) async {
+        let locUpd = authUpdatedAtMs
+        let locOut = authLoggedOutAtMs
+        let incUpd = incoming.updatedAtMs
+        let incOut = incoming.loggedOutAtMs
+
+        let bestOut = max(locOut, incOut)
+        let bestUpd = max(locUpd, incUpd)
+        if bestOut > bestUpd {
+            UserDefaults.standard.set(Double(bestOut), forKey: Self.loggedOutAtKey)
+            if isLoggedIn {
+                logout(stampLogout: false)
+            }
+            return
+        }
+
+        let hasIncProfile = !(incoming.nickname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
+        let hasIncCookies = !(incoming.cookies ?? []).isEmpty || !(incoming.cookieHeader ?? "").isEmpty
+        guard hasIncProfile, hasIncCookies else { return }
+        guard !isLoggedIn || incUpd >= locUpd else { return }
+
+        var toInstall: [HTTPCookie] = []
+        let now = Date()
+        if let list = incoming.cookies, !list.isEmpty {
+            for sc in list {
+                let exp = sc.expiresMs.map { Date(timeIntervalSince1970: Double($0) / 1000.0) }
+                if let exp, exp <= now { continue }
+                var props: [HTTPCookiePropertyKey: Any] = [
+                    .name: sc.name,
+                    .value: sc.value,
+                    .domain: sc.domain.isEmpty ? ".hongguoduanju.com" : sc.domain,
+                    .path: sc.path.isEmpty ? "/" : sc.path,
+                    .expires: exp ?? Date(timeIntervalSinceNow: 30 * 24 * 3600),
+                ]
+                if sc.secure { props[.secure] = "TRUE" }
+                if let hc = HTTPCookie(properties: props) { toInstall.append(hc) }
+            }
+        } else if let hdr = incoming.cookieHeader, !hdr.isEmpty {
+            for part in hdr.split(separator: ";") {
+                let trimmed = part.trimmingCharacters(in: .whitespaces)
+                guard let eq = trimmed.firstIndex(of: "=") else { continue }
+                let name = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+                let val = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                guard !name.isEmpty else { continue }
+                for domain in [".hongguoduanju.com", "hongguoduanju.com"] {
+                    if let hc = HTTPCookie(properties: [
+                        .name: name,
+                        .value: val,
+                        .domain: domain,
+                        .path: "/",
+                        .secure: "TRUE",
+                        .expires: Date(timeIntervalSinceNow: 30 * 24 * 3600),
+                    ]) {
+                        toInstall.append(hc)
+                    }
+                }
+            }
+        }
+
+        if !toInstall.isEmpty {
+            let store = WKWebsiteDataStore.default().httpCookieStore
+            for hc in toInstall { await store.setCookie(hc) }
+        }
+        if let hdr = incoming.cookieHeader, !hdr.isEmpty {
+            cachedCookieHeader = hdr
+            UserDefaults.standard.set(hdr, forKey: Self.cookieKey)
+        } else {
+            _ = await syncCookiesFromWebView()
+        }
+
+        // Reset stale WebView & cached session tags so subsequent API calls use the synced cookies.
+        apiWebView = nil
+        apiWebViewReady = false
+        sessionTags.removeAll()
+        lastConfirmedLoginAt = Date()
+        let nextProfile = Profile(
+            nickname: incoming.nickname!.trimmingCharacters(in: .whitespacesAndNewlines),
+            avatarUrl: (incoming.avatarUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        saveProfile(nextProfile, stampLogin: false)
+        UserDefaults.standard.set(Double(max(incUpd, 1)), forKey: Self.updatedAtKey)
+        lastSyncNote = "已同步红果账号登录态"
     }
 
     private static func parseProfileJSON(_ data: Data) -> (hasRoot: Bool, profile: Profile?) {
@@ -292,10 +669,11 @@ final class HongguoWebAccount: ObservableObject {
         lastConfirmedLoginAt = Date()
         sessionTags.removeAll()
         lastSyncNote = nil
-        saveProfile(Profile(nickname: trimmed, avatarUrl: avatarUrl.trimmingCharacters(in: .whitespacesAndNewlines)))
+        saveProfile(Profile(nickname: trimmed, avatarUrl: avatarUrl.trimmingCharacters(in: .whitespacesAndNewlines)), stampLogin: true)
         _ = await syncCookiesFromWebView()
         try? await Task.sleep(nanoseconds: 500_000_000)
         _ = await syncCookiesFromWebView()
+        Task { await self.pullCloudHistory(force: true) }
     }
 
     private var withinLoginGrace: Bool {
@@ -309,14 +687,18 @@ final class HongguoWebAccount: ObservableObject {
         defer { syncing = false }
 
         // 1) Primary: same-origin fetch inside WebKit (always carries HttpOnly session cookies).
-        if let res = await webViewFetch(path: "/api/pc/profile", headers: ["Accept": "application/json"]),
+        if let res = await webViewFetch(
+            path: "/api/pc/profile?aid=\(Self.webAid)",
+            headers: ["Accept": "application/json", "X-Xs-From-Web": "1"]
+        ),
            res.status == 200,
            let data = res.text.data(using: .utf8) {
             let parsed = Self.parseProfileJSON(data)
             if let found = parsed.profile {
                 lastConfirmedLoginAt = Date()
-                saveProfile(found)
+                saveProfile(found, stampLogin: true)
                 _ = await syncCookiesFromWebView()
+                Task { await self.pullCloudHistory(force: false) }
                 return found
             }
             if parsed.hasRoot && !withinLoginGrace {
@@ -328,7 +710,7 @@ final class HongguoWebAccount: ObservableObject {
 
         // 2) Fallback: URLSession with snapshotted cookies (never clear profile on fallback miss if already logged in).
         let cookie = await syncCookiesFromWebView()
-        guard let cookie, !cookie.isEmpty, let url = URL(string: "\(Self.webOrigin)/api/pc/profile") else {
+        guard let cookie, !cookie.isEmpty, let url = URL(string: "\(Self.webOrigin)/api/pc/profile?aid=\(Self.webAid)") else {
             return profile
         }
         var req = URLRequest(url: url)
@@ -337,6 +719,7 @@ final class HongguoWebAccount: ObservableObject {
         req.setValue(Self.pcUserAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("\(Self.webOrigin)/", forHTTPHeaderField: "Referer")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("1", forHTTPHeaderField: "X-Xs-From-Web")
         do {
             let (data, resp) = try await session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -344,7 +727,8 @@ final class HongguoWebAccount: ObservableObject {
                 let parsed = Self.parseProfileJSON(data)
                 if let found = parsed.profile {
                     lastConfirmedLoginAt = Date()
-                    saveProfile(found)
+                    saveProfile(found, stampLogin: true)
+                    Task { await self.pullCloudHistory(force: false) }
                     return found
                 }
             }
@@ -354,11 +738,19 @@ final class HongguoWebAccount: ObservableObject {
         }
     }
 
-    func logout() {
+    func logout(stampLogout: Bool = true) {
+        if stampLogout {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            let prevUpd = authUpdatedAtMs
+            UserDefaults.standard.set(Double(max(nowMs, prevUpd + 1)), forKey: Self.loggedOutAtKey)
+        }
         lastConfirmedLoginAt = nil
+        lastCloudPullAt = nil
         cachedCookieHeader = nil
         UserDefaults.standard.removeObject(forKey: Self.cookieKey)
         UserDefaults.standard.removeObject(forKey: Self.profileKey)
+        apiWebView = nil
+        apiWebViewReady = false
         sessionTags.removeAll()
         lastReportedAt.removeAll()
         profile = nil
@@ -376,6 +768,119 @@ final class HongguoWebAccount: ObservableObject {
                 await dataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), for: targets)
             }
         }
+    }
+
+    private static func formatSyncReason(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "unauthenticated", "identity_mismatch", "http 401":
+            return "登录已失效，请重新扫码登录"
+        case "invalid_request", "http 400":
+            return "请求校验未通过，请重试"
+        case "session_invalid", "invalid_session", "http 403":
+            return "网页会话已过期，请稍后重试"
+        case "rate_limited", "http 429":
+            return "上报过于频繁，稍后自动重试"
+        case "upstream_failed", "unavailable":
+            return "红果服务端暂不可用，稍后自动重试"
+        default:
+            return raw
+        }
+    }
+
+    /// Pulls watch history from Hongguo web cloud (`GET /api/pc/watch-history?aid=8662`) and merges into LibraryStore.
+    func pullCloudHistory(force: Bool = false) async {
+        guard isLoggedIn else { return }
+        let now = Date()
+        if !force, let prev = lastCloudPullAt, now.timeIntervalSince(prev) < Self.cloudPullThrottle { return }
+        lastCloudPullAt = now
+
+        var rawData: Data?
+        if let res = await webViewFetch(
+            path: "/api/pc/watch-history?aid=\(Self.webAid)",
+            method: "GET",
+            headers: ["Accept": "application/json", "X-Xs-From-Web": "1"],
+            referrer: "/"
+        ), res.status == 200 {
+            rawData = res.text.data(using: .utf8)
+        }
+        if rawData == nil, let cookie = await syncCookiesFromWebView(), !cookie.isEmpty,
+           let url = URL(string: "\(Self.webOrigin)/api/pc/watch-history?aid=\(Self.webAid)") {
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.setValue(cookie, forHTTPHeaderField: "Cookie")
+            req.setValue(Self.pcUserAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue("\(Self.webOrigin)/", forHTTPHeaderField: "Referer")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue("1", forHTTPHeaderField: "X-Xs-From-Web")
+            if let (data, resp) = try? await session.data(for: req),
+               (resp as? HTTPURLResponse)?.statusCode == 200 {
+                rawData = data
+            }
+        }
+        guard let data = rawData,
+              let parsed = Self.parseCloudHistoryItems(data), !parsed.isEmpty else { return }
+        LibraryStore.shared.mergeCloudWatchHistory(parsed)
+    }
+
+    private nonisolated static func parseCloudHistoryItems(_ data: Data) -> [WatchProgress]? {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        let dataObj = root["data"] as? [String: Any]
+        let list: [[String: Any]]? =
+            (root["items"] as? [[String: Any]])
+            ?? (root["list"] as? [[String: Any]])
+            ?? (root["history"] as? [[String: Any]])
+            ?? (dataObj?["items"] as? [[String: Any]])
+            ?? (dataObj?["list"] as? [[String: Any]])
+            ?? (dataObj?["history"] as? [[String: Any]])
+        guard let list, !list.isEmpty else { return nil }
+        var out: [WatchProgress] = []
+        for item in list {
+            let sid = stringField(item, keys: ["seriesId", "series_id", "book_id", "bookId"])
+            guard !sid.isEmpty, sid.allSatisfy(\.isNumber) else { continue }
+            let title = stringField(item, keys: ["seriesTitle", "series_name", "book_name", "title"])
+            let cover = stringField(item, keys: ["seriesCover", "series_cover", "thumb_url", "cover"])
+            let ep = max(1, intField(item, keys: ["episode", "vid_index", "episode_number", "ep"]))
+            let epCount = intField(item, keys: ["episodeCount", "episode_cnt", "serial_count"])
+            let posMs = doubleField(item, keys: ["positionMs", "current_play_position", "play_position", "progress_ms"])
+            let durMs = doubleField(item, keys: ["durationMs", "duration_ms", "duration"])
+            let updatedMs = doubleField(item, keys: ["updatedAtMs", "read_timestamp_ms", "update_time_ms", "read_time"])
+            let sec = posMs > 1000 ? posMs / 1000.0 : posMs
+            let dur = durMs > 1000 ? durMs / 1000.0 : durMs
+            let updatedAt: Date = updatedMs > 1_000_000_000_000
+                ? Date(timeIntervalSince1970: updatedMs / 1000.0)
+                : (updatedMs > 1_000_000_000 ? Date(timeIntervalSince1970: updatedMs) : Date())
+            let series = HGSeries(source: .hongguo, seriesId: sid, title: title, cover: cover, episodeCount: epCount)
+            out.append(WatchProgress(series: series, episodeIndex: max(0, ep - 1), episodeNumber: ep, seconds: max(0, sec), duration: max(0, dur), updatedAt: updatedAt))
+        }
+        return out
+    }
+
+    private nonisolated static func stringField(_ dict: [String: Any], keys: [String]) -> String {
+        for k in keys {
+            if let s = dict[k] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return s.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let n = dict[k] as? NSNumber { return n.stringValue }
+        }
+        return ""
+    }
+
+    private nonisolated static func intField(_ dict: [String: Any], keys: [String]) -> Int {
+        for k in keys {
+            if let n = dict[k] as? Int { return n }
+            if let n = dict[k] as? NSNumber { return n.intValue }
+            if let s = dict[k] as? String, let v = Int(s) { return v }
+        }
+        return 0
+    }
+
+    private nonisolated static func doubleField(_ dict: [String: Any], keys: [String]) -> Double {
+        for k in keys {
+            if let n = dict[k] as? Double { return n }
+            if let n = dict[k] as? NSNumber { return n.doubleValue }
+            if let s = dict[k] as? String, let v = Double(s) { return v }
+        }
+        return 0
     }
 
     func reportProgressAsync(
@@ -427,13 +932,14 @@ final class HongguoWebAccount: ObservableObject {
                     return
                 }
 
-                // Primary: same-origin POST inside WebKit with explicit player Referer so HttpOnly cookies match natively.
+                // Primary: same-origin POST inside WebKit with X-Xs-From-Web + aid=8662 so server validation passes.
                 if let res = await self.webViewFetch(
-                    path: "/api/pc/watch-history",
+                    path: "/api/pc/watch-history?aid=\(Self.webAid)",
                     method: "POST",
                     headers: [
                         "Content-Type": "application/json; charset=utf-8",
                         "Accept": "application/json",
+                        "X-Xs-From-Web": "1",
                         "X-PC-History-Session": sessionTag
                     ],
                     body: bodyString,
@@ -450,13 +956,14 @@ final class HongguoWebAccount: ObservableObject {
                     if attempt == 0 { continue }
                 }
 
-                // Fallback: URLSession
-                guard !cookie.isEmpty, let url = URL(string: "\(Self.webOrigin)/api/pc/watch-history") else { break }
+                // Fallback: URLSession with X-Xs-From-Web + aid=8662
+                guard !cookie.isEmpty, let url = URL(string: "\(Self.webOrigin)/api/pc/watch-history?aid=\(Self.webAid)") else { break }
                 var req = URLRequest(url: url)
                 req.httpMethod = "POST"
                 req.httpBody = bodyData
                 req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
                 req.setValue("application/json", forHTTPHeaderField: "Accept")
+                req.setValue("1", forHTTPHeaderField: "X-Xs-From-Web")
                 req.setValue(cookie, forHTTPHeaderField: "Cookie")
                 req.setValue(Self.pcUserAgent, forHTTPHeaderField: "User-Agent")
                 req.setValue(Self.webOrigin, forHTTPHeaderField: "Origin")
@@ -480,7 +987,7 @@ final class HongguoWebAccount: ObservableObject {
                 }
             }
             if let reason = lastReason {
-                self.lastSyncNote = "同步未生效（\(reason)）"
+                self.lastSyncNote = "同步未生效（\(Self.formatSyncReason(reason))）"
             }
         }
     }

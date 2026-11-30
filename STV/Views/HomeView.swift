@@ -33,19 +33,35 @@ enum HomeTab: Hashable {
 enum HomeSource: Hashable, Identifiable {
     case hongguo, huangguo, ai
     case site(DramaSource)
+    /// Shown when no video/shortdrama plugins or CMS sites are installed yet.
+    case discoverEmpty
     /// Telegram 频道 feed (not a drama source; its page is `ChannelFeedView`).
     case channels
     /// 漫画 (MangaHomeView).
     case manga
     /// 小说 (NovelHomeView: local TXT / EPUB bookshelf).
     case novel
-    var id: String { label }
+    /// Stable unique identity (never collides even when a plugin shares a display name with a built-in source).
+    var key: String {
+        switch self {
+        case .hongguo: "builtin:hongguo"
+        case .huangguo: "builtin:huangguo"
+        case .ai: "builtin:ai"
+        case .site(let s): "site:" + s.rawValue
+        case .discoverEmpty: "builtin:discover-empty"
+        case .channels: "builtin:channels"
+        case .manga: "builtin:manga"
+        case .novel: "builtin:novel"
+        }
+    }
+    var id: String { key }
     var label: String {
         switch self {
         case .hongguo: "红果"
         case .huangguo: "黄果"
         case .ai: "AI剧"
         case .site(let s): s.label
+        case .discoverEmpty: "发现"
         case .channels: "频道"
         case .manga: "漫画"
         case .novel: "小说"
@@ -57,20 +73,49 @@ enum HomeSource: Hashable, Identifiable {
         case .huangguo: [.huangguo(.video), .huangguo(.legacy)]
         case .ai: SourceGate.shared.showHuangguo ? [.hongguo(.ai), .huangguo(.ai)] : [.hongguo(.ai)]
         case .site(let s): [.site(s)]
-        case .channels, .manga, .novel: []
+        case .discoverEmpty, .channels, .manga, .novel: []
         }
     }
-    @MainActor static var all: [HomeSource] {
+    var isImported: Bool {
+        if case .site(let s) = self { return s.isDynamic }
+        return false
+    }
+    var categoryTag: String {
+        switch self {
+        case .hongguo, .huangguo, .ai: return "内置"
+        case .discoverEmpty, .channels, .manga, .novel: return "功能"
+        case .site(let s):
+            if s.pluginID != nil { return "插件" }
+            if s.cmsKey != nil { return "采集站" }
+            return "内置"
+        }
+    }
+    var canHideFromHome: Bool { self != .discoverEmpty }
+    @MainActor static var defaultAll: [HomeSource] {
         let g = SourceGate.shared
         let nonTVBoxSites = g.visibleSites.filter { src in
             if let k = src.cmsKey, let s = CMSStore.site(k), s.origin == "TVBox" || s.origin.hasPrefix("TVBox") { return false }
             return true
         }
-        var out: [HomeSource] = nonTVBoxSites.map { .site($0) }
-        if !TGStore.shared.visibleChannels.isEmpty { out.append(.channels) }
-        if MangaSourceID.allCases.contains(where: { !$0.isAdult || g.showAdultManga }) { out.append(.manga) }
-        if !NovelStore.shared.books.isEmpty || !LegadoSourceStore.shared.sources.isEmpty { out.append(.novel) }
-        return out
+        var list: [HomeSource] = nonTVBoxSites.isEmpty ? [.discoverEmpty] : nonTVBoxSites.map { .site($0) }
+        if g.showChannelsTab { list.append(.channels) }
+        if g.showMangaTab { list.append(.manga) }
+        if g.showNovelTab { list.append(.novel) }
+        return list
+    }
+    /// Every enabled source/feature tab eligible for Home, including ones folded off the top strip.
+    @MainActor static var allManageable: [HomeSource] {
+        let raw = defaultAll
+        let byKey = Dictionary(uniqueKeysWithValues: raw.map { ($0.key, $0) })
+        return SourceGate.shared.orderedKeys(raw.map(\.key)).compactMap { byKey[$0] }
+    }
+    /// Active tabs actually pinned on the Home top bar & horizontal pager.
+    @MainActor static var all: [HomeSource] {
+        let g = SourceGate.shared
+        let manageable = allManageable
+        let visible = manageable.filter { !g.isHiddenOnHome($0.key) }
+        if !visible.isEmpty { return visible }
+        return manageable.first.map { [$0] } ?? [.discoverEmpty]
     }
 }
 
@@ -201,14 +246,28 @@ extension View {
 /// 分类条联动（选中项自动滚到居中、指示条跟随）。每页：二级榜单选择 → 竖海报 hero → 真实榜单分段。
 /// 横滑冲突：hero 轮播区域内的横滑归轮播；其它区域横滑翻来源页；首页是根页面，没有系统侧滑返回。
 struct HomeView: View {
+    @ObservedObject private var gate = SourceGate.shared
+    @ObservedObject private var pluginStore = PluginStore.shared
+    @ObservedObject private var cmsStore = CMSStore.shared
     @State private var source: HomeSource
+    @State private var scrollSourceKey: String?
     @State private var subs: [HomeSource: HomeTab]
     /// Cached: building it walks every site, plugin and 采集站, and it used to run several times per body.
     @State private var sources: [HomeSource] = HomeSource.all
+    /// Lazy page mounting: only build the active page, its immediate ±1 swipe neighbors, and previously visited pages
+    /// so jumping across tabs or installing a new plugin never instantiates all intermediate pages on the main thread.
+    @State private var visited: Set<HomeSource>
     @State private var scrolled: [HomeSource: Bool] = [:]
     @State private var headerSpan: VSpan?
     @State private var safeSpan: VSpan?
     @State private var showChannels = false
+    @State private var reorderingSources = false
+    @State private var draggingSourceRow = false
+    @State private var channelQuery = ""
+    @State private var channelFilter = "全部"
+    @Environment(\.layoutMetrics) private var layout
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.railLeadingInset) private var railInset
     private var rest: VSpan? {
         guard let h = headerSpan, let s = safeSpan else { return nil }
         return VSpan(top: h.bottom, bottom: s.bottom)
@@ -217,125 +276,208 @@ struct HomeView: View {
     /// Home-indicator part of the bottom safe area; the rest is the floating tab bar (none next to the iPad rail).
     private var indicator: CGFloat { bottomInset >= GlassTabBar.clearance ? bottomInset - GlassTabBar.clearance : bottomInset }
     private var pinned: Bool { scrolled[source] ?? false }
+    private var sourceRevisionToken: String {
+        "\(gate.revision)-\(pluginStore.revision)-\(cmsStore.revision)"
+    }
 
     init() {
-        let initial = HomeSource.all.first ?? .channels
-        _source = State(initialValue: initial)
-        _subs = State(initialValue: [:])
+        let e = ProcessInfo.processInfo.environment["STV_HOME_TAB"] ?? ""
+        var src = HomeSource.all.first ?? .discoverEmpty, sub: [HomeSource: HomeTab] = [:]
+        if e == "actorRank" { src = .hongguo; sub[.hongguo] = .actorRank }
+        #if DEBUG
+        if let s = DramaSource(rawValue: e), s.isLongVideo { src = .site(s) }
+        if e == "huangguo" { src = .huangguo }
+        if e == "ai" { src = .ai }
+        if e == "channels" { src = .channels }
+        if e == "manga" { src = .manga }
+        if e == "novel" { src = .novel }
+        #endif
+        _source = State(initialValue: src)
+        _scrollSourceKey = State(initialValue: src.key)
+        _subs = State(initialValue: sub)
+        _visited = State(initialValue: [src])
+    }
+
+    private func shouldMount(_ s: HomeSource) -> Bool {
+        if s == source || visited.contains(s) { return true }
+        guard let cur = sources.firstIndex(of: source), let idx = sources.firstIndex(of: s) else { return false }
+        return abs(cur - idx) <= 1
+    }
+
+    private func pageCell(_ s: HomeSource) -> some View {
+        HomePageSlot(
+            source: s,
+            mounted: shouldMount(s),
+            tab: Binding(get: { subs[s] ?? s.subs.first ?? .hongguo(.all) }, set: { subs[s] = $0 })
+        )
+        .environment(\.homeHeader, HomeHeader(active: true, rest: rest, pagerTop: safeSpan?.top ?? 0, tabBar: bottomInset - indicator, onScrolled: { v in
+            guard s == source else { return }
+            if scrolled[s] != v { scrolled[s] = v }
+        }))
+    }
+
+    @ViewBuilder
+    private var pagerContent: some View {
+        if #available(iOS 17.0, *) {
+            // Native ScrollView paging avoids UIPageViewController selection desyncs on iOS 17/18/26
+            // when sources are added, removed, reordered, or mounted lazily.
+            // GeometryReader keeps each page full-bleed (matching TabView(.page) without double safe-area insets),
+            // and scrollPosition(id:) binds directly to ForEach's Identifiable ID type (String = HomeSource.key).
+            GeometryReader { geo in
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 0) {
+                            ForEach(sources, id: \.key) { s in
+                                pageCell(s)
+                                    .frame(width: geo.size.width, height: geo.size.height)
+                                    .id(s.key)
+                            }
+                        }
+                        .scrollTargetLayout()
+                    }
+                    .scrollTargetBehavior(.paging)
+                    .scrollPosition(id: $scrollSourceKey)
+                    .scrollIndicators(.hidden)
+                    .task(id: Int(geo.size.width)) {
+                        guard geo.size.width > 0 else { return }
+                        if source != sources.first {
+                            proxy.scrollTo(source.key, anchor: .leading)
+                        }
+                        scrollSourceKey = source.key
+                    }
+                    .compatOnChange(of: source) { next in
+                        if !visited.contains(next) { visited.insert(next) }
+                        if scrollSourceKey != next.key {
+                            let prevIdx = scrollSourceKey.flatMap { k in sources.firstIndex(where: { $0.key == k }) }
+                            let nextIdx = sources.firstIndex(of: next)
+                            if let prevIdx, let nextIdx, abs(prevIdx - nextIdx) == 1 {
+                                withAnimation(DS.select) {
+                                    scrollSourceKey = next.key
+                                    proxy.scrollTo(next.key, anchor: .leading)
+                                }
+                            } else {
+                                scrollSourceKey = next.key
+                                proxy.scrollTo(next.key, anchor: .leading)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            TabView(selection: $source) {
+                ForEach(sources) { s in
+                    pageCell(s)
+                        .tag(s)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .id(sources.map(\.key).joined(separator: "|"))
+        }
     }
 
     var body: some View {
-        Group {
-            if sources.isEmpty {
-                emptyShellView
-            } else {
-                TabView(selection: $source) {
-                    ForEach(sources) { s in
-                        // `Binding(get:)` reads eagerly, and 频道 / 漫画 / 小说 have no sub boards.
-                        HomePage(source: s, tab: Binding(get: { subs[s] ?? s.subs.first ?? .hongguo(.all) }, set: { subs[s] = $0 }))
-                            .environment(\.homeHeader, HomeHeader(active: true, rest: rest, pagerTop: safeSpan?.top ?? 0, tabBar: bottomInset - indicator, onScrolled: { v in if scrolled[s] != v { scrolled[s] = v } }))
-                            .tag(s)
-                    }
-                }
-                .tabViewStyle(.page(indexDisplayMode: .never))
-                .overlay(alignment: .bottom) {
-                    if bottomInset > indicator {
-                        LinearGradient(colors: [STVTheme.bg.opacity(0), STVTheme.bg], startPoint: .top, endPoint: .bottom)
-                            .frame(height: 36).allowsHitTesting(false)
-                    }
-                }
-                .padding(.bottom, indicator)
-                .ignoresSafeArea(.container, edges: .bottom)
-                .background { SpanReader(span: $safeSpan).ignoresSafeArea(.keyboard) }
-                .overlay(alignment: .top) { header }
+        pagerContent
+        // Pages run under the floating tab bar and dissolve behind its lower edge. The pager stops at the home indicator:
+        // iOS 26 centres pages in the UIKit safe region, so overlapping the indicator lifts every page by half its inset.
+        .overlay(alignment: .bottom) {
+            if bottomInset > indicator {
+                LinearGradient(colors: [STVTheme.bg.opacity(0), STVTheme.bg], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 36).allowsHitTesting(false)
             }
         }
+        .padding(.bottom, indicator)
+        .ignoresSafeArea(.container, edges: .bottom)
+        .background { SpanReader(span: $safeSpan).ignoresSafeArea(.keyboard) }
+        .overlay(alignment: .top) { header }
         .dsAmbient(visible: !pinned)
         .toolbar(.hidden, for: .navigationBar)
-        .sheet(isPresented: $showChannels) { channelPanel }
-        .onReceive(Self.sourceChanges) { _ in refreshSources() }
+        .sheet(isPresented: $showChannels, onDismiss: { reorderingSources = false; draggingSourceRow = false }) { channelPanel }
+        .compatOnChange(of: sourceRevisionToken) { _ in refreshSources() }
+        .compatOnChange(of: scrollSourceKey) { nextKey in
+            guard let nextKey, nextKey != source.key, let next = sources.first(where: { $0.key == nextKey }) else { return }
+            if !visited.contains(next) { visited.insert(next) }
+            source = next
+        }
         .task {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             await NovelStore.prewarm()
             await LegadoSourceStore.prewarm()
-            refreshSources()
         }
         .onAppear { refreshSources() }
     }
-
-    private var emptyShellView: some View {
-        ScrollView {
-            VStack(spacing: 24) {
-                DSEmptyState(
-                    "暂无已注入的插件或片源",
-                    systemImage: "puzzlepiece.extension",
-                    message: "本应用仅提供播放与阅读框架，不含任何内置片源。导入 .idjplugin 插件、订阅或配置后，对应功能会自动出现。"
-                )
-                .padding(.top, 56)
-                VStack(spacing: 12) {
-                    NavigationLink(value: Route.plugins) {
-                        PillButtonLabel(title: "导入插件 / 订阅")
-                    }
-                    .buttonStyle(PressScale())
-                    HStack(spacing: 12) {
-                        NavigationLink(value: Route.tvboxConfig) { MiniButtonLabel(title: "导入 TVBox") }
-                        NavigationLink(value: Route.novel) { MiniButtonLabel(title: "导入小说/书源") }
-                        NavigationLink(value: Route.channels) { MiniButtonLabel(title: "添加频道") }
-                    }
-                    .buttonStyle(PressScale())
-                }
-            }
-            .padding(.horizontal, 20)
-            .padding(.bottom, 32)
-        }
-        .background(STVTheme.bg.ignoresSafeArea())
-    }
-
-    @MainActor private static let sourceChanges = SourceGate.shared.objectWillChange
-        .merge(with: CMSStore.shared.objectWillChange, PluginStore.shared.objectWillChange)
-        .merge(with: TGStore.shared.objectWillChange, NovelStore.shared.objectWillChange, LegadoSourceStore.shared.objectWillChange)
-        .debounce(for: .milliseconds(60), scheduler: DispatchQueue.main)
 
     private func refreshSources() {
         let now = HomeSource.all
         if now != sources { sources = now }
         if !now.contains(source), let first = now.first { source = first }
+        if !visited.contains(source) { visited.insert(source) }
+        if scrollSourceKey != source.key { scrollSourceKey = source.key }
     }
 
     /// Use the currently visible home source as the initial search provider.
-    private var activeSearchSource: DramaSource? {
-        if case .site(let site) = source { return site }
-        return SourceGate.shared.searchSources.first
+    private var activeSearchSource: DramaSource {
+        switch source {
+        case .site(let site): return site
+        default: return SourceGate.shared.searchSources.first ?? .hongguo
+        }
     }
 
     // MARK: Header (search + filter, source bar)
 
+    private var channelButtonLabel: String {
+        let total = HomeSource.allManageable.count
+        let hidden = HomeSource.allManageable.count - sources.count
+        if total > 7 || hidden > 0 { return "频道 · \(total)" }
+        return "频道"
+    }
+
+    private var hasCustomChannels: Bool {
+        HomeSource.allManageable.count > sources.count || HomeSource.allManageable.count > 7
+    }
+
     private var header: some View {
         VStack(spacing: 0) {
-            LiquidGlassGroup(spacing: 10) {
+            if layout.useRail {
+                HStack(spacing: 12) {
+                    HomeChannelBar(items: sources, selection: $source, label: \.label, ink: STVTheme.text, horizontalPadding: layout.pagePadding)
+                    Button { showChannels = true } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "line.3.horizontal.decrease").font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(hasCustomChannels ? STVTheme.accent : STVTheme.secondary)
+                            Text(channelButtonLabel).font(.system(size: 13.5, weight: .semibold))
+                        }
+                        .foregroundStyle(STVTheme.text)
+                        .padding(.horizontal, 14).frame(height: 38).contentShape(Capsule())
+                        .background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
+                    }
+                    .buttonStyle(GlassPress()).accessibilityLabel("筛选与全部频道").accessibilityIdentifier("home.filter")
+                    .padding(.trailing, layout.pagePadding)
+                }
+                .padding(.top, 6)
+            } else {
                 HStack(spacing: 10) {
-                    NavigationLink(value: activeSearchSource.map(Route.searchFromSource) ?? Route.search) {
+                    NavigationLink(value: Route.searchFromSource(activeSearchSource)) {
                         DSSearchBarLabel()
-                            .padding(.horizontal, 16).frame(height: 46).contentShape(Capsule())
-                            .liquidGlassCapsule(interactive: true)
+                            .padding(.horizontal, 14).frame(height: 42).contentShape(Capsule())
+                            .background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
                     }
                     .buttonStyle(GlassPress()).accessibilityLabel("搜索").accessibilityIdentifier("home.search")
                     Button { showChannels = true } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: "line.3.horizontal.decrease").font(.system(size: 14, weight: .semibold))
-                            Text("筛选").font(.system(size: 14, weight: .medium))
+                            Image(systemName: "line.3.horizontal.decrease").font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(hasCustomChannels ? STVTheme.accent : STVTheme.secondary)
+                            Text(channelButtonLabel).font(.system(size: 13.5, weight: .semibold))
                         }
                         .foregroundStyle(STVTheme.text)
-                        .padding(.horizontal, 16).frame(height: 46).contentShape(Capsule())
-                        .liquidGlassCapsule(interactive: true)
+                        .padding(.horizontal, 14).frame(height: 42).contentShape(Capsule())
+                        .background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
                     }
                     .buttonStyle(GlassPress()).accessibilityLabel("筛选与全部频道").accessibilityIdentifier("home.filter")
                 }
+                .padding(.horizontal, layout.pagePadding)
+                HomeChannelBar(items: sources, selection: $source, label: \.label, ink: STVTheme.text, horizontalPadding: layout.pagePadding)
+                    .padding(.top, 10)
             }
-            .padding(.horizontal, 16)
-            HomeChannelBar(items: sources, selection: $source, label: \.label, ink: STVTheme.text) { showChannels = true }
-                .padding(.leading, 20)
-                .padding(.top, 12)
         }
         .padding(.top, 8)
         .padding(.bottom, 8)
@@ -344,37 +486,573 @@ struct HomeView: View {
     }
 
     private var channelPanel: some View {
-        DSSheet("频道", subtitle: "选择来源和榜单") {
+        let allItems = HomeSource.allManageable
+        let visibleItems = sources
+        let hiddenItems = allItems.filter { gate.isHiddenOnHome($0.key) }
+        let importedItems = allItems.filter(\.isImported)
+        let q = channelQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func matches(_ item: HomeSource) -> Bool {
+            if !q.isEmpty && !item.label.localizedCaseInsensitiveContains(q) && !item.categoryTag.localizedCaseInsensitiveContains(q) {
+                return false
+            }
+            switch channelFilter {
+            case "首页显示": return !gate.isHiddenOnHome(item.key)
+            case "已收起": return gate.isHiddenOnHome(item.key)
+            case "内置": return item.categoryTag == "内置" || item.categoryTag == "功能"
+            case "采集站": return item.categoryTag == "采集站"
+            case "插件": return item.categoryTag == "插件"
+            default: return true
+            }
+        }
+
+        let filteredVisible = visibleItems.filter(matches)
+        let filteredHidden = hiddenItems.filter(matches)
+        let cmsCount = allItems.filter { $0.categoryTag == "采集站" }.count
+        let pluginCount = allItems.filter { $0.categoryTag == "插件" }.count
+        let filterTabs: [(String, Int)] = {
+            var list: [(String, Int)] = [("全部", allItems.count), ("首页显示", visibleItems.count)]
+            if !hiddenItems.isEmpty { list.append(("已收起", hiddenItems.count)) }
+            if cmsCount > 0 || pluginCount > 0 {
+                list.append(("内置", allItems.filter { $0.categoryTag == "内置" || $0.categoryTag == "功能" }.count))
+                if cmsCount > 0 { list.append(("采集站", cmsCount)) }
+                if pluginCount > 0 { list.append(("插件", pluginCount)) }
+            }
+            return list
+        }()
+        let multiSubBuiltins = visibleItems.filter { $0.subs.count > 1 && matches($0) }
+
+        return DSSheet("频道管理", subtitle: "首页显示 \(visibleItems.count) 个 · 已收起 \(hiddenItems.count) 个（搜索均可用）") {
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    ForEach(sources.filter { !$0.subs.isEmpty }) { s in
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(s.label).dsFont(13, .semibold, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)], spacing: 10) {
-                                ForEach(s.subs, id: \.self) { t in
-                                    let on = s == source && (subs[s] ?? s.subs[0]) == t
-                                    Button { subs[s] = t; source = s; showChannels = false } label: {
-                                        Text(t.subLabel).dsFont(14, on ? .semibold : .regular, relativeTo: .subheadline)
-                                            .foregroundStyle(on ? STVTheme.accent : STVTheme.text)
-                                            .lineLimit(1).minimumScaleFactor(0.8)
-                                            .frame(maxWidth: .infinity, minHeight: 44)
-                                            .background(on ? STVTheme.accentSoft : STVTheme.glass,
-                                                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                            .contentShape(RoundedRectangle(cornerRadius: 14))
+                VStack(alignment: .leading, spacing: 16) {
+                    // Mode switcher: 快速直达 | 管理与排序
+                    SegmentedTabs(
+                        items: [false, true],
+                        selection: $reorderingSources,
+                        label: { $0 ? "管理与排序" : "快速直达" }
+                    )
+                    .accessibilityIdentifier("home.order.toggle")
+
+                    // Live search box across all sources
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(STVTheme.secondary)
+                        TextField("搜索频道或片源名称…", text: $channelQuery)
+                            .font(.system(size: 14.5))
+                            .textInputAutocapitalization(.never)
+                            .disableAutocorrection(true)
+                        if !channelQuery.isEmpty {
+                            Button { channelQuery = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 15))
+                                    .foregroundStyle(STVTheme.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 13)
+                    .frame(height: 40)
+                    .background(STVTheme.glass, in: Capsule())
+
+                    // Category filter chips
+                    if filterTabs.count > 2 {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(filterTabs, id: \.0) { tab, count in
+                                    let on = channelFilter == tab
+                                    Button {
+                                        DS.tick()
+                                        withAnimation(DS.select) { channelFilter = tab }
+                                    } label: {
+                                        Text("\(tab) \(count)")
+                                            .dsFont(12.5, on ? .bold : .medium, relativeTo: .caption)
+                                            .foregroundStyle(on ? STVTheme.bg : STVTheme.secondary)
+                                            .padding(.horizontal, 12).frame(height: 30)
+                                            .background(on ? STVTheme.text : STVTheme.glass, in: Capsule())
                                     }
-                                    .buttonStyle(PressScale()).accessibilityAddTraits(on ? .isSelected : [])
-                                    .accessibilityIdentifier("panel.\(s.label).\(t.subLabel)")
+                                    .buttonStyle(PressScale())
                                 }
                             }
+                        }
+                    }
+
+                    if reorderingSources {
+                        // One-tap batch cleanup bar for heavy source importers
+                        if !importedItems.isEmpty || !gate.homeOrder.isEmpty || !hiddenItems.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("一键整理首页顶栏").dsFont(13, .semibold, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
+                                HStack(spacing: 8) {
+                                    if !importedItems.isEmpty {
+                                        let allImportedHidden = importedItems.allSatisfy { gate.isHiddenOnHome($0.key) }
+                                        Button {
+                                            DS.tick()
+                                            withAnimation(DS.select) {
+                                                gate.setHomeHiddenBatch(importedItems.map(\.key), hidden: !allImportedHidden)
+                                                refreshSources()
+                                            }
+                                        } label: {
+                                            Text(allImportedHidden ? "展开导入源" : "仅保留内置")
+                                                .dsFont(13, .semibold, relativeTo: .footnote)
+                                                .foregroundStyle(STVTheme.accent)
+                                                .frame(maxWidth: .infinity, minHeight: 38)
+                                                .background(STVTheme.accentSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        }
+                                        .buttonStyle(PressScale())
+                                    }
+                                    if !hiddenItems.isEmpty {
+                                        Button {
+                                            DS.tick()
+                                            withAnimation(DS.select) {
+                                                gate.clearHomeHidden()
+                                                refreshSources()
+                                            }
+                                        } label: {
+                                            Text("全部显示")
+                                                .dsFont(13, .medium, relativeTo: .footnote)
+                                                .foregroundStyle(STVTheme.text)
+                                                .frame(maxWidth: .infinity, minHeight: 38)
+                                                .background(STVTheme.glass, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        }
+                                        .buttonStyle(PressScale())
+                                    }
+                                    if !gate.homeOrder.isEmpty {
+                                        Button {
+                                            DS.tick()
+                                            withAnimation(DS.select) {
+                                                gate.resetHomeOrder()
+                                                refreshSources()
+                                            }
+                                        } label: {
+                                            Text("默认顺序")
+                                                .dsFont(13, .medium, relativeTo: .footnote)
+                                                .foregroundStyle(STVTheme.secondary)
+                                                .frame(maxWidth: .infinity, minHeight: 38)
+                                                .background(STVTheme.glass, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        }
+                                        .buttonStyle(PressScale())
+                                        .accessibilityIdentifier("home.order.reset")
+                                    }
+                                }
+                                Text("收起的片源仅从首页顶栏隐藏，全局搜索仍完全可用。")
+                                    .dsFont(11.5, relativeTo: .caption).foregroundStyle(STVTheme.tertiary)
+                            }
+                        }
+
+                        // Home feature switches
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("功能频道开关").dsFont(13, .semibold, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 78), spacing: 8)], spacing: 8) {
+                                homeFeatureChip("频道", on: gate.showChannelsTab) { gate.setShowChannelsTab(!gate.showChannelsTab) }
+                                homeFeatureChip("漫画", on: gate.showMangaTab) { gate.setShowMangaTab(!gate.showMangaTab) }
+                                homeFeatureChip("小说", on: gate.showNovelTab) { gate.setShowNovelTab(!gate.showNovelTab) }
+                                homeFeatureChip("底部音乐", on: gate.showMusicTab) { gate.setShowMusicTab(!gate.showMusicTab) }
+                                homeFeatureChip("底部 TVBox", on: gate.showTVBoxTab) { gate.setShowTVBoxTab(!gate.showTVBoxTab) }
+                                homeFeatureChip("苹果 CMS", on: gate.enableCMS) { gate.setEnableCMS(!gate.enableCMS) }
+                            }
+                        }
+
+                        // Visible sources (1-tap ↑↓ / 置顶 / 收起 + trailing ≡ drag handle that never blocks ScrollView)
+                        if !filteredVisible.isEmpty {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Text("首页已显示（\(filteredVisible.count)）").dsFont(13, .semibold, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
+                                    Spacer()
+                                    Text("点 ↑↓ 调序，或拖右侧 ≡").dsFont(11.5, relativeTo: .caption).foregroundStyle(STVTheme.tertiary)
+                                }
+                                HomeSourceOrderRows(
+                                    sources: filteredVisible,
+                                    onChange: { updatedSubset in
+                                        if q.isEmpty && (channelFilter == "全部" || channelFilter == "首页显示") {
+                                            sources = updatedSubset
+                                            gate.setHomeOrder(updatedSubset.map(\.key))
+                                        } else {
+                                            // Apply relative reorder within the full visible list
+                                            let subsetKeys = Set(updatedSubset.map(\.key))
+                                            var iter = updatedSubset.makeIterator()
+                                            let merged = visibleItems.map { subsetKeys.contains($0.key) ? (iter.next() ?? $0) : $0 }
+                                            sources = merged
+                                            gate.setHomeOrder(merged.map(\.key))
+                                        }
+                                    },
+                                    onPinToTop: { item in
+                                        var copy = visibleItems
+                                        copy.removeAll { $0.key == item.key }
+                                        copy.insert(item, at: 0)
+                                        sources = copy
+                                        gate.setHomeOrder(copy.map(\.key))
+                                    },
+                                    onHideFromHome: { item in
+                                        DS.tick()
+                                        withAnimation(DS.select) {
+                                            gate.setHomeHidden(item.key, hidden: true)
+                                            refreshSources()
+                                        }
+                                    },
+                                    onDraggingChange: { draggingSourceRow = $0 }
+                                )
+                            }
+                        }
+
+                        // Hidden / folded sources (1-tap restore to Home)
+                        if !filteredHidden.isEmpty {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("已从首页收起（\(filteredHidden.count) · 搜索仍可用）")
+                                    .dsFont(13, .semibold, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
+                                VStack(spacing: 0) {
+                                    ForEach(Array(filteredHidden.enumerated()), id: \.element.id) { idx, item in
+                                        HStack(spacing: 10) {
+                                            Text(item.label)
+                                                .dsFont(15, .medium, relativeTo: .body)
+                                                .foregroundStyle(STVTheme.secondary)
+                                                .lineLimit(1)
+                                            DSTag(text: item.categoryTag)
+                                            Spacer(minLength: 0)
+                                            Button {
+                                                DS.tick()
+                                                withAnimation(DS.select) {
+                                                    gate.setHomeHidden(item.key, hidden: false)
+                                                    refreshSources()
+                                                }
+                                            } label: {
+                                                HStack(spacing: 4) {
+                                                    Image(systemName: "plus").font(.system(size: 11, weight: .bold))
+                                                    Text("放回首页").dsFont(12.5, .semibold, relativeTo: .caption)
+                                                }
+                                                .foregroundStyle(STVTheme.accent)
+                                                .padding(.horizontal, 10).frame(height: 30)
+                                                .background(STVTheme.accentSoft, in: Capsule())
+                                            }
+                                            .buttonStyle(PressScale())
+                                        }
+                                        .padding(.horizontal, 14).frame(minHeight: 46)
+                                        if idx < filteredHidden.count - 1 { Hairline().padding(.leading, 14) }
+                                    }
+                                }
+                                .background(STVTheme.glass, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            }
+                        }
+                    } else {
+                        // Mode 1: 快速直达
+                        if !filteredVisible.isEmpty {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Text("首页频道（\(filteredVisible.count)）").dsFont(13, .semibold, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
+                                    Spacer()
+                                    if !importedItems.isEmpty {
+                                        Button {
+                                            DS.tick()
+                                            withAnimation(DS.select) { reorderingSources = true }
+                                        } label: {
+                                            Text("管理 / 收起 ›").dsFont(12.5, .medium, relativeTo: .caption).foregroundStyle(STVTheme.accent)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 10)], spacing: 10) {
+                                    ForEach(filteredVisible) { s in
+                                        let on = s == source
+                                        Button {
+                                            DS.tick()
+                                            source = s
+                                            showChannels = false
+                                        } label: {
+                                            Text(s.label).dsFont(14, on ? .semibold : .regular, relativeTo: .subheadline)
+                                                .foregroundStyle(on ? STVTheme.accent : STVTheme.text)
+                                                .lineLimit(1).minimumScaleFactor(0.8)
+                                                .frame(maxWidth: .infinity, minHeight: 42)
+                                                .padding(.horizontal, 6)
+                                                .background(on ? STVTheme.accentSoft : STVTheme.glass,
+                                                            in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                                .contentShape(RoundedRectangle(cornerRadius: 14))
+                                        }
+                                        .buttonStyle(PressScale()).accessibilityAddTraits(on ? .isSelected : [])
+                                        .accessibilityIdentifier("panel.source.\(s.label)")
+                                    }
+                                }
+                            }
+                        }
+
+                        // Built-in multi-sub sections ONLY (never duplicate single-page CMS/plugins!)
+                        if q.isEmpty && (channelFilter == "全部" || channelFilter == "内置" || channelFilter == "首页显示") {
+                            ForEach(multiSubBuiltins) { s in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Text(s.label + " · 板块").dsFont(13, .semibold, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
+                                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)], spacing: 10) {
+                                        ForEach(s.subs, id: \.self) { t in
+                                            let on = s == source && (subs[s] ?? s.subs[0]) == t
+                                            Button { subs[s] = t; source = s; showChannels = false } label: {
+                                                Text(t.subLabel).dsFont(14, on ? .semibold : .regular, relativeTo: .subheadline)
+                                                    .foregroundStyle(on ? STVTheme.accent : STVTheme.text)
+                                                    .lineLimit(1).minimumScaleFactor(0.8)
+                                                    .frame(maxWidth: .infinity, minHeight: 42)
+                                                    .background(on ? STVTheme.accentSoft : STVTheme.glass,
+                                                                in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                                    .contentShape(RoundedRectangle(cornerRadius: 14))
+                                            }
+                                            .buttonStyle(PressScale()).accessibilityAddTraits(on ? .isSelected : [])
+                                            .accessibilityIdentifier("panel.\(s.label).\(t.subLabel)")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Folded sources (still 1-tap reachable!)
+                        if !filteredHidden.isEmpty {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("已收起的片源（\(filteredHidden.count) · 点按放回并打开）")
+                                    .dsFont(13, .semibold, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 10)], spacing: 10) {
+                                    ForEach(filteredHidden) { s in
+                                        Button {
+                                            DS.tick()
+                                            gate.setHomeHidden(s.key, hidden: false)
+                                            refreshSources()
+                                            source = s
+                                            showChannels = false
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Text(s.label).dsFont(13.5, .medium, relativeTo: .subheadline)
+                                                    .foregroundStyle(STVTheme.secondary)
+                                                    .lineLimit(1).minimumScaleFactor(0.8)
+                                            }
+                                            .frame(maxWidth: .infinity, minHeight: 40)
+                                            .padding(.horizontal, 6)
+                                            .background(STVTheme.glass.opacity(0.65), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(STVTheme.hairline, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                                        }
+                                        .buttonStyle(PressScale())
+                                    }
+                                }
+                            }
+                        }
+
+                        if filteredVisible.isEmpty && filteredHidden.isEmpty {
+                            Text("没有匹配的频道或片源")
+                                .dsFont(14, relativeTo: .subheadline)
+                                .foregroundStyle(STVTheme.tertiary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 28)
                         }
                     }
                 }
                 .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 28)
             }
+            .scrollDisabled(draggingSourceRow)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("home.channelPanel")
-        .dsSheetChrome()
+        .dsSheetChrome([.medium, .large])
+    }
+
+    private func homeFeatureChip(_ label: String, on: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            DS.tick()
+            withAnimation(DS.select) {
+                action()
+                refreshSources()
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: on ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 13, weight: .semibold))
+                Text(label).dsFont(13.5, on ? .semibold : .regular, relativeTo: .subheadline)
+            }
+            .foregroundStyle(on ? STVTheme.accent : STVTheme.secondary)
+            .frame(maxWidth: .infinity, minHeight: 40)
+            .background(on ? STVTheme.accentSoft : STVTheme.glass, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(PressScale())
+    }
+}
+
+/// Shared inline reorder list for Home sources:
+/// Row bodies never attach Drag/LongPress gestures so parent ScrollViews always scroll cleanly;
+/// reordering uses 1-tap ↑ / ↓ / 置顶 buttons or the dedicated trailing ≡ drag handle.
+struct HomeSourceOrderRows: View {
+    let sources: [HomeSource]
+    let onChange: ([HomeSource]) -> Void
+    var onPinToTop: ((HomeSource) -> Void)? = nil
+    var onHideFromHome: ((HomeSource) -> Void)? = nil
+    var onDraggingChange: ((Bool) -> Void)? = nil
+
+    @State private var draggingKey: String? = nil
+    @State private var dragAnchorY: CGFloat = 0
+    @State private var dragAnchorSet = false
+    @State private var dragOffsetY: CGFloat = 0
+    private let rowHeight: CGFloat = 50
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(sources, id: \.id) { item in
+                let idx = sources.firstIndex(where: { $0.id == item.id }) ?? 0
+                let isDragging = draggingKey == item.key
+                HStack(spacing: 6) {
+                    Text("\(idx + 1)")
+                        .dsFont(12, .bold, relativeTo: .caption)
+                        .foregroundStyle(idx == 0 ? STVTheme.accent : STVTheme.tertiary)
+                        .frame(width: 22, alignment: .center)
+                    Text(item.label)
+                        .dsFont(15, isDragging ? .semibold : .medium, relativeTo: .body)
+                        .foregroundStyle(STVTheme.text)
+                        .lineLimit(1)
+                    if case .site(let s) = item {
+                        DSTag(text: s.pluginID != nil ? "插件" : (s.cmsKey != nil ? "采集站" : "内置"))
+                    }
+                    Spacer(minLength: 0)
+                    Button { move(item, by: -1) } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(idx > 0 ? STVTheme.secondary : STVTheme.tertiary.opacity(0.32))
+                            .frame(width: 26, height: 34).contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressScale()).disabled(idx == 0).accessibilityLabel("上移 \(item.label)")
+                    Button { move(item, by: 1) } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(idx + 1 < sources.count ? STVTheme.secondary : STVTheme.tertiary.opacity(0.32))
+                            .frame(width: 26, height: 34).contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressScale()).disabled(idx + 1 >= sources.count).accessibilityLabel("下移 \(item.label)")
+                    Button { moveTop(item) } label: {
+                        Image(systemName: "arrow.up.to.line")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(idx > 0 ? STVTheme.secondary : STVTheme.tertiary.opacity(0.32))
+                            .frame(width: 26, height: 34).contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressScale()).disabled(idx == 0 && onPinToTop == nil).accessibilityLabel("置顶 \(item.label)")
+                    if let onHide = onHideFromHome, item.canHideFromHome {
+                        Button { onHide(item) } label: {
+                            Image(systemName: "eye.slash")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(STVTheme.secondary)
+                                .frame(width: 26, height: 34).contentShape(Rectangle())
+                        }
+                        .buttonStyle(PressScale()).accessibilityLabel("从首页收起 \(item.label)")
+                    }
+                    // Dedicated trailing drag grip (isolated from row body so normal vertical scrolling never stalls)
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(isDragging ? STVTheme.accent : STVTheme.tertiary)
+                        .frame(width: 30, height: rowHeight)
+                        .contentShape(Rectangle())
+                        .highPriorityGesture(
+                            DragGesture(minimumDistance: 6, coordinateSpace: .named("homeOrderList"))
+                                .onChanged { v in handleDragChanged(item: item, locationY: v.location.y) }
+                                .onEnded { _ in finishDrag() }
+                        )
+                        .accessibilityLabel("拖动排序 \(item.label)")
+                }
+                .padding(.horizontal, 10)
+                .frame(height: rowHeight)
+                .background(
+                    RoundedRectangle(cornerRadius: isDragging ? 14 : 0, style: .continuous)
+                        .fill(isDragging ? STVTheme.card : Color.clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(isDragging ? STVTheme.accent.opacity(0.75) : Color.clear, lineWidth: 1.2)
+                )
+                .overlay(alignment: .bottom) {
+                    if !isDragging && idx < sources.count - 1 { Hairline().padding(.leading, 38) }
+                }
+                .shadow(color: isDragging ? Color.black.opacity(0.24) : .clear, radius: 10, y: 4)
+                .scaleEffect(isDragging ? 1.02 : 1.0)
+                .offset(y: isDragging ? dragOffsetY : 0)
+                .zIndex(isDragging ? 10 : 0)
+                .accessibilityAction(named: "上移") { move(item, by: -1) }
+                .accessibilityAction(named: "下移") { move(item, by: 1) }
+            }
+        }
+        .coordinateSpace(name: "homeOrderList")
+        .background(STVTheme.glass, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .onDisappear { finishDrag() }
+        .compatOnChange(of: sources.count) { _ in finishDrag() }
+    }
+
+    private func handleDragChanged(item: HomeSource, locationY: CGFloat) {
+        if draggingKey != item.key || !dragAnchorSet {
+            draggingKey = item.key
+            dragAnchorY = locationY
+            dragAnchorSet = true
+            dragOffsetY = 0
+            onDraggingChange?(true)
+            DS.tick()
+            return
+        }
+        var dy = locationY - dragAnchorY
+        guard let curIdx = sources.firstIndex(where: { $0.id == item.id }) else { return }
+        if dy > rowHeight * 0.52, curIdx + 1 < sources.count {
+            var copy = sources
+            copy.swapAt(curIdx, curIdx + 1)
+            dragAnchorY += rowHeight
+            dy -= rowHeight
+            dragOffsetY = dy
+            DS.tick()
+            withAnimation(DS.select) { onChange(copy) }
+        } else if dy < -rowHeight * 0.52, curIdx - 1 >= 0 {
+            var copy = sources
+            copy.swapAt(curIdx, curIdx - 1)
+            dragAnchorY -= rowHeight
+            dy += rowHeight
+            dragOffsetY = dy
+            DS.tick()
+            withAnimation(DS.select) { onChange(copy) }
+        } else {
+            dragOffsetY = dy
+        }
+    }
+
+    private func finishDrag() {
+        onDraggingChange?(false)
+        guard draggingKey != nil || dragAnchorSet || dragOffsetY != 0 else { return }
+        withAnimation(DS.select) {
+            draggingKey = nil
+            dragAnchorSet = false
+            dragOffsetY = 0
+        }
+    }
+
+    private func moveTop(_ item: HomeSource) {
+        if let onPin = onPinToTop {
+            DS.tick()
+            withAnimation(DS.select) { onPin(item) }
+            return
+        }
+        guard let idx = sources.firstIndex(where: { $0.id == item.id }), idx > 0 else { return }
+        DS.tick()
+        var copy = sources
+        let picked = copy.remove(at: idx)
+        copy.insert(picked, at: 0)
+        withAnimation(DS.select) { onChange(copy) }
+    }
+
+    private func move(_ item: HomeSource, by delta: Int) {
+        guard let idx = sources.firstIndex(where: { $0.id == item.id }) else { return }
+        let target = idx + delta
+        guard sources.indices.contains(target) else { return }
+        DS.tick()
+        var copy = sources
+        copy.swapAt(idx, target)
+        withAnimation(DS.select) { onChange(copy) }
+    }
+}
+
+/// Stable-identity wrapper so lazy mounting never alters the pager cell's outer view type.
+private struct HomePageSlot: View {
+    let source: HomeSource
+    let mounted: Bool
+    @Binding var tab: HomeTab
+    var body: some View {
+        ZStack {
+            if mounted {
+                HomePage(source: source, tab: $tab)
+            } else {
+                Color.clear
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -385,11 +1063,36 @@ private struct HomePage: View {
     @Binding var tab: HomeTab
     var body: some View {
         switch source {
+        case .discoverEmpty: HomePluginsEmptyPage()
         case .channels: ChannelFeedView(embedded: true)
         case .manga: MangaHomeView(embedded: true)
         case .novel: NovelHomeView(embedded: true)
         default: HomeFeedPage(source: source, tab: $tab)
         }
+    }
+}
+
+private struct HomePluginsEmptyPage: View {
+    @Environment(\.homeHeader) private var header
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 18) {
+                DSEmptyState(
+                    "暂未安装片源插件",
+                    systemImage: "puzzlepiece.extension",
+                    message: "App 保持纯净，不内置第三方片源与插件。你可以导入外部 .idjplugin 插件包、添加订阅，或向右滑动使用频道、漫画与小说。"
+                )
+                NavigationLink(value: Route.plugins) {
+                    PillButtonLabel(title: "前往安装插件")
+                }
+                .buttonStyle(PressScale())
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, max(header.rest?.inset ?? 110, 110) + 48)
+            .padding(.horizontal, 24)
+            .padding(.bottom, max(header.tabBar, 80) + 24)
+        }
+        .scrollIndicators(.hidden)
     }
 }
 
@@ -399,7 +1102,8 @@ private struct HomeFeedPage: View {
     @Binding var tab: HomeTab
     @State private var legacyChannels: [HuangguoChannel] = []
     @State private var legacyError: Error?
-    private let gutter: CGFloat = 16
+    @Environment(\.layoutMetrics) private var layout
+    private var gutter: CGFloat { layout.pagePadding }
     /// DEBUG `STV_HOME_SCROLL=bottom` opens the feed scrolled to the end (simulator screenshots).
     private static var debugAnchor: UnitPoint? {
         #if DEBUG
@@ -508,15 +1212,19 @@ private struct HomeHeroSection: View {
     @ObservedObject var feed: BoardFeed
     let board: BoardSpec
     @State private var index = 0
+    @Environment(\.layoutMetrics) private var layout
     var body: some View {
         let picks = Array(feed.items.prefix(Self.count))
+        let gutter = layout.pagePadding
+        let skelH: CGFloat = layout.tier == .expanded ? 286 : (layout.tier == .medium ? 228 : 177)
         Group {
             if !picks.isEmpty {
                 PosterHero(board: board.title, picks: picks, index: $index)
-                    .padding(.horizontal, 16).padding(.top, 16)
+                    .padding(.horizontal, gutter).padding(.top, layout.useRail ? 10 : 16)
                     .transition(.opacity)
             } else if feed.error == nil {
-                ShimmerBlock(corner: 22).frame(height: 177).padding(.horizontal, 16).padding(.top, 16)
+                ShimmerBlock(corner: layout.tier == .compact ? 22 : 24).frame(height: skelH)
+                    .padding(.horizontal, gutter).padding(.top, layout.useRail ? 10 : 16)
             }
         }
         .animation(.easeOut(duration: 0.25), value: picks.isEmpty)
@@ -542,6 +1250,7 @@ private struct HomeBoardSection: View {
     let landscape: Bool
     let reloadAll: () -> Void
     @State private var verify: VerifyTarget?
+    @Environment(\.layoutMetrics) private var layout
 
     var body: some View {
         Group {
@@ -558,16 +1267,27 @@ private struct HomeBoardSection: View {
                             Button { feed.load(force: true) } label: { MiniButtonLabel(title: "重试") }
                         }
                         .buttonStyle(PressScale())
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, layout.pagePadding)
                     }
                 }
             } else if case .loaded(let items) = feed.state {
-                // 第一个榜单一律跳过 hero 里已展示的剧（数据不够时也跳过，只剩标题和「全部」）。
-                HomeShelf(title: board.title, note: nil, items: Array(items.dropFirst(skip).prefix(12)), more: board)
+                // 第一个榜单一律跳过 hero 里已展示的剧；平板端首榜展开为无框 4/5/6 列整行海报矩阵，避免第二行大面积空位。
+                let isTabletMatrix = layout.tier != .compact && skip > 0 && !landscape
+                let rem = Array(items.dropFirst(skip))
+                let shown: [HGSeries] = {
+                    if isTabletMatrix {
+                        let cols = layout.posterCols
+                        let fullRows = (rem.count / cols) * cols
+                        let count = fullRows > 0 ? min(fullRows, cols * 2) : cols
+                        return Array(rem.prefix(count))
+                    }
+                    return Array(rem.prefix(layout.tier == .compact ? 12 : 16))
+                }()
+                HomeShelf(title: board.title, note: nil, items: shown, more: board, gridOnTablet: isTabletMatrix)
             } else {
                 VStack(alignment: .leading, spacing: 12) {
-                    DSSectionHeader(title: board.title)
-                    HomeCardsSkeleton(landscape: landscape).padding(.horizontal, 16)
+                    DSSectionHeader(title: board.title, inset: layout.pagePadding)
+                    HomeCardsSkeleton(landscape: landscape).padding(.horizontal, layout.pagePadding)
                 }
             }
         }
@@ -733,34 +1453,34 @@ struct HomeChannelBar<T: Hashable>: View {
     @Binding var selection: T
     let label: (T) -> String
     var ink: Color = .white
-    var onExpand: () -> Void
+    var horizontalPadding: CGFloat = 20
     @Namespace private var ns
     var body: some View {
-        HStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .lastTextBaseline, spacing: 22) {
-                        ForEach(items, id: \.self) { it in
-                            let on = it == selection
-                            Button { if !on { DS.tick(); withAnimation(DS.select) { selection = it } } } label: {
-                                UnderlineTabLabel(title: label(it), on: on, ink: ink, inkOff: STVTheme.secondary, ns: ns)
-                                    .frame(minHeight: 40, alignment: .bottom)
-                            }.buttonStyle(.plain).id(it).accessibilityIdentifier("home.channel.\(label(it))")
-                                .accessibilityAddTraits(on ? .isSelected : [])
-                        }
-                        Color.clear.frame(width: 12, height: 1)
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .lastTextBaseline, spacing: 22) {
+                    ForEach(items, id: \.self) { it in
+                        let on = it == selection
+                        // Do NOT wrap `selection = it` in `withAnimation`: `TabView(.page)` (`UIPageViewController`)
+                        // otherwise sweeps & synchronously instantiates every intermediate page on the main thread.
+                        Button { if !on { DS.tick(); selection = it } } label: {
+                            UnderlineTabLabel(title: label(it), on: on, ink: ink, inkOff: STVTheme.secondary, ns: ns)
+                                .frame(minHeight: 40, alignment: .bottom)
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain).id(it).accessibilityIdentifier("home.channel.\(label(it))")
+                            .accessibilityAddTraits(on ? .isSelected : [])
                     }
                 }
-                .accessibilityIdentifier("home.channels")
-                .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.88),
-                                             .init(color: .clear, location: 1)], startPoint: .leading, endPoint: .trailing))
-                .compatOnChange(of: selection) { it in withAnimation(DS.select) { proxy.scrollTo(it, anchor: .center) } }
-                .onAppear { proxy.scrollTo(selection, anchor: .center) }
+                .padding(.horizontal, horizontalPadding)
+                .animation(DS.select, value: selection)
+                .animation(DS.select, value: items)
             }
-            Button(action: onExpand) {
-                Image(systemName: "chevron.down").font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(STVTheme.secondary).frame(width: 44, height: 40)
-            }.buttonStyle(.plain).accessibilityLabel("展开全部频道").accessibilityIdentifier("home.expand")
+            .accessibilityIdentifier("home.channels")
+            .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.93),
+                                         .init(color: .clear, location: 1)], startPoint: .leading, endPoint: .trailing))
+            .compatOnChange(of: selection) { it in withAnimation(DS.select) { proxy.scrollTo(it, anchor: .center) } }
+            .compatOnChange(of: items) { _ in proxy.scrollTo(selection, anchor: .center) }
+            .onAppear { proxy.scrollTo(selection, anchor: .center) }
         }
         .frame(height: 40)
     }
@@ -771,15 +1491,27 @@ struct HomeChannelBar<T: Hashable>: View {
 /// 长视频站点（横版封面）同一布局里海报区按 16:9 显示在上方。
 private struct PosterHero: View {
     @Environment(\.zoomNS) private var ns
+    @Environment(\.layoutMetrics) private var layout
+    @ObservedObject private var library = LibraryStore.shared
     let board: String
     let picks: [HGSeries]
     @Binding var index: Int
 
+    private var isTablet: Bool { layout.tier != .compact }
+    private var corner: CGFloat { isTablet ? 24 : 22 }
+
     var body: some View {
         TabView(selection: $index) {
             ForEach(Array(picks.enumerated()), id: \.element.id) { i, s in
-                NavigationLink(value: Route.series(s)) { page(s, rank: i + 1) }.buttonStyle(.plain).tag(i)
-                    .accessibilityIdentifier("home.hero.page.\(i)")
+                Group {
+                    if isTablet {
+                        tabletPage(s, rank: i + 1)
+                    } else {
+                        NavigationLink(value: Route.series(s)) { page(s, rank: i + 1) }.buttonStyle(.plain)
+                    }
+                }
+                .tag(i)
+                .accessibilityIdentifier("home.hero.page.\(i)")
             }
         }
         .tabViewStyle(.page(indexDisplayMode: .never))
@@ -787,9 +1519,13 @@ private struct PosterHero: View {
         .frame(height: height)
         .background { backdrop }
         .overlay(alignment: .bottomTrailing) { dots }
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        // Shadow of a plain shape behind the card: on the card itself it re-rendered the whole pager off screen per frame.
-        .background { RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color.black.shadow(.drop(color: .black.opacity(0.22), radius: 15, y: 14))).padding(1) }
+        .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.22), style: StrokeStyle(lineWidth: 1.15, lineCap: .round, dash: [7, 5]))
+        )
+        // Shadow of a plain shape behind the card: radius stays inside horizontal pagePadding so the pager never clips it.
+        .background { RoundedRectangle(cornerRadius: corner, style: .continuous).fill(Color.black.shadow(.drop(color: .black.opacity(isTablet ? 0.20 : 0.22), radius: isTablet ? 14 : 15, y: isTablet ? 8 : 14))).padding(1) }
         // Auto-advance; the timer restarts on every page change, so a manual swipe gets a full 6 s.
         .task(id: "\(picks.count)-\(index)") {
             guard picks.count > 1, Self.autoAdvance else { return }
@@ -804,7 +1540,11 @@ private struct PosterHero: View {
     private static let posterHeight: CGFloat = 112 * 4 / 3
     private static let landscapeHeight: CGFloat = pad + 99 + pad + 62
     private static let portraitHeight: CGFloat = pad + posterHeight + pad
-    private var height: CGFloat { landscape ? Self.landscapeHeight : Self.portraitHeight }
+    private var height: CGFloat {
+        if layout.tier == .expanded { return 286 }
+        if layout.tier == .medium { return 228 }
+        return landscape ? Self.landscapeHeight : Self.portraitHeight
+    }
     /// DEBUG `STV_HERO_STILL=1` (UI tests) disables auto-advance so taps never race a page change.
     static var autoAdvance: Bool {
         #if DEBUG
@@ -814,18 +1554,138 @@ private struct PosterHero: View {
     }
     private var landscape: Bool { picks.first?.isLandscapeCover ?? false }
 
-    /// Poster colours: the current cover blurred, darkened toward the bottom-right like the spec's gradient card.
+    /// Poster colours: the current cover blurred + 3-layer cinema vignette scrim.
     private var backdrop: some View {
         let url = picks.indices.contains(index) ? picks[index].cover : ""
         return ZStack {
-            Color(red: 0.14, green: 0.10, blue: 0.10)
-            CoverBackdrop(url: url).opacity(0.9)
-            LinearGradient(colors: [.black.opacity(0.18), .black.opacity(0.62)], startPoint: .topLeading, endPoint: .bottomTrailing)
+            Color(red: 0.09, green: 0.10, blue: 0.12)
+            CoverBackdrop(url: url).opacity(isTablet ? 0.92 : 0.90)
+            LinearGradient(
+                stops: [
+                    .init(color: .black.opacity(isTablet ? 0.16 : 0.18), location: 0),
+                    .init(color: .black.opacity(isTablet ? 0.42 : 0.45), location: 0.55),
+                    .init(color: .black.opacity(isTablet ? 0.76 : 0.62), location: 1),
+                ],
+                startPoint: .topTrailing,
+                endPoint: .bottomLeading
+            )
         }
         .allowsHitTesting(false)
     }
 
     private func kicker(_ rank: Int) -> String { board.isEmpty ? "TOP \(rank)" : "\(board) · TOP \(rank)" }
+
+    /// Ambient Glass Stage cinema hero for Medium / Expanded / Ultra tablets.
+    private func tabletPage(_ s: HGSeries, rank: Int) -> some View {
+        let prog = library.progress(for: s)
+        let fav = library.isFavorite(s)
+        let expanded = layout.tier == .expanded
+        let posterW: CGFloat = landscape ? (expanded ? 320 : 230) : (expanded ? 168 : 132)
+        let posterH: CGFloat = landscape ? posterW * 9 / 16 : posterW * 4 / 3
+        let playTitle: String = {
+            if let p = prog { return "继续第 \(p.episodeNumber) 集" }
+            return "立即播放"
+        }()
+
+        return HStack(alignment: .center, spacing: expanded ? 28 : 20) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 5) {
+                    YMDoodleSparkle().fill(YMTheme.lime).frame(width: 10, height: 10)
+                    Text(kicker(rank))
+                        .font(.system(size: 12, weight: .heavy)).tracking(0.6)
+                        .foregroundStyle(YMTheme.lime)
+                        .lineLimit(1)
+                }
+                Text(s.title)
+                    .font(.system(size: expanded ? 28 : 23, weight: .bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 8)
+                let heatText = s.playCount > 0 ? DS.count(s.playCount) + (s.playCount < 10_000 ? " 热度" : "热度") : nil
+                let meta = [DS.genres(s), DS.episodes(s), heatText]
+                    .compactMap { $0 }.joined(separator: " · ")
+                if !meta.isEmpty {
+                    Text(meta)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .lineLimit(1)
+                        .padding(.top, 8)
+                }
+                if !s.actors.isEmpty {
+                    Text("主演 " + s.actors.prefix(4).joined(separator: " / "))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.white.opacity(0.62))
+                        .lineLimit(1)
+                        .padding(.top, 4)
+                }
+                Spacer(minLength: 14)
+                HStack(spacing: 10) {
+                    NavigationLink(value: Route.play(s, prog?.episodeIndex ?? 0)) {
+                        HStack(spacing: 7) {
+                            Image(systemName: "play.fill").font(.system(size: 13, weight: .bold))
+                            Text(playTitle).font(.system(size: 14.5, weight: .semibold))
+                        }
+                        .foregroundStyle(Color(red: 0.067, green: 0.075, blue: 0.090))
+                        .padding(.horizontal, 22)
+                        .frame(height: 44)
+                        .background(Color.white.opacity(0.97))
+                        .overlay(alignment: .bottomLeading) {
+                            if let p = prog, p.fraction > 0.01 {
+                                GeometryReader { g in
+                                    ZStack(alignment: .leading) {
+                                        YMTheme.lime.opacity(0.22)
+                                        YMTheme.lime
+                                            .frame(width: g.size.width * CGFloat(min(max(p.fraction, 0.06), 1)))
+                                    }
+                                }
+                                .frame(height: 4)
+                            }
+                        }
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(PressScale(scale: 0.97))
+                    .accessibilityLabel(playTitle)
+
+                    NavigationLink(value: Route.series(s)) {
+                        Text("详情")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18)
+                            .frame(height: 44)
+                            .background(YMControlSurface(shape: Capsule(style: .continuous), onMedia: true, floating: true))
+                    }
+                    .buttonStyle(PressScale(scale: 0.96))
+
+                    Button { DS.tick(); library.toggleFavorite(s) } label: {
+                        Image(systemName: fav ? "heart.fill" : "heart")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(fav ? STVTheme.favorite : .white)
+                            .frame(width: 44, height: 44)
+                            .background(YMControlSurface(shape: Circle(), onMedia: true, floating: true))
+                    }
+                    .buttonStyle(PressScale(scale: 0.92))
+                    .accessibilityLabel(fav ? "取消收藏" : "收藏")
+                }
+            }
+            .frame(maxWidth: 540, maxHeight: .infinity, alignment: .leading)
+
+            Spacer(minLength: 8)
+
+            NavigationLink(value: Route.series(s)) {
+                CoverView(url: s.cover, corner: 16, maxPixelSize: landscape ? CoverPixels.wide : CoverPixels.poster)
+                    .frame(width: posterW, height: posterH)
+                    .overlay(YMWobblyFrame(seed: UInt64(abs(s.id.hashValue) % 97 + 11), inset: -2).stroke(Color.white.opacity(0.45), lineWidth: 1.35))
+                    .shadow(color: .black.opacity(0.42), radius: 18, y: 10)
+                    .zoomSource(s.id, ns)
+                    .accessibilityIdentifier("home.hero.cover")
+            }
+            .buttonStyle(PressScale(scale: 0.98))
+        }
+        .padding(.horizontal, expanded ? 30 : 22)
+        .padding(.vertical, expanded ? 24 : 18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
 
     @ViewBuilder private func page(_ s: HGSeries, rank: Int) -> some View {
         if landscape {
@@ -860,6 +1720,7 @@ private struct PosterHero: View {
                                        startPoint: .top, endPoint: .bottom)
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
+                    .overlay(YMWobblyFrame(seed: UInt64(abs(s.id.hashValue) % 97 + 5), inset: -1.5).stroke(Color.white.opacity(0.42), lineWidth: 1.25))
                     .overlay(alignment: .bottomTrailing) {
                         if let e = DS.episodes(s) {
                             Text(e).font(.system(size: 11)).foregroundStyle(.white.opacity(0.9)).padding(.trailing, 8).padding(.bottom, 7)
@@ -875,8 +1736,11 @@ private struct PosterHero: View {
 
     private func info(_ s: HGSeries, rank: Int) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(kicker(rank)).font(.system(size: 11, weight: .heavy)).tracking(0.6)
-                .foregroundStyle(Color(red: 0.949, green: 0.710, blue: 0.361)).lineLimit(1)
+            HStack(spacing: 4) {
+                YMDoodleSparkle().fill(YMTheme.lime).frame(width: 9, height: 9)
+                Text(kicker(rank)).font(.system(size: 11, weight: .heavy)).tracking(0.6)
+                    .foregroundStyle(YMTheme.lime).lineLimit(1)
+            }
             Text(s.title).font(.system(size: 20, weight: .bold)).foregroundStyle(.white).lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 6)
@@ -903,11 +1767,11 @@ private struct PosterHero: View {
     private var dots: some View {
         HStack(spacing: 4) {
             ForEach(picks.indices, id: \.self) { i in
-                Capsule().fill(i == index ? Color.white : Color.white.opacity(0.4)).frame(width: i == index ? 14 : 5, height: 5)
+                Capsule().fill(i == index ? YMTheme.lime : Color.white.opacity(0.38)).frame(width: i == index ? 16 : 5, height: 5)
             }
         }
         .animation(DS.select, value: index)
-        .padding(.trailing, 14).padding(.bottom, 14 + 1 + 13.5)
+        .padding(.trailing, isTablet ? 28 : 14).padding(.bottom, isTablet ? 18 : 14 + 1 + 13.5)
         .opacity(picks.count > 1 ? 1 : 0)
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
@@ -916,32 +1780,117 @@ private struct PosterHero: View {
     }
 }
 
-/// ui-redesign 10 `.cw`: horizontal 继续观看 cards with progress and a round play button.
+/// ui-redesign 10 `.cw`: horizontal 继续观看 cards on phones; equal-width 4-col (Expanded) / 2-col (Medium)
+/// frameless cinema grid on tablets so the right edge stays 0px flush with the poster matrix below.
 struct HomeContinueRow: View {
     @Environment(\.zoomNS) private var ns
+    @Environment(\.layoutMetrics) private var layout
     let items: [WatchProgress]
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            DSSectionHeader(title: "继续观看") {
+            DSSectionHeader(title: "继续观看", inset: layout.pagePadding) {
                 NavigationLink(value: Route.history) { MoreLabel() }.buttonStyle(.plain).accessibilityIdentifier("home.more.继续观看")
             }
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 10) {
-                    ForEach(items) { p in
-                        ZStack(alignment: .trailing) {
-                            NavigationLink(value: Route.series(p.series)) { card(p) }
-                                .buttonStyle(PressScale(scale: 0.98))
-                                .contextMenu { Button("删除观看记录", systemImage: "trash", role: .destructive) { LibraryStore.shared.removeProgress(p.series) } }
-                            NavigationLink(value: Route.play(p.series, p.episodeIndex)) { playButton }
-                                .buttonStyle(PressScale()).padding(.trailing, 12)
-                                .accessibilityLabel("继续播放 \(p.series.title)")
-                        }
+            if layout.continueGridCols > 0 {
+                let cols = Array(repeating: GridItem(.flexible(), spacing: 14, alignment: .top), count: layout.continueGridCols)
+                LazyVGrid(columns: cols, spacing: 14) {
+                    ForEach(Array(items.prefix(layout.continueGridCols))) { p in
+                        tabletContinueCard(p)
                     }
                 }
-                .padding(.horizontal, 16).padding(.vertical, 2)
+                .padding(.horizontal, layout.pagePadding)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 10) {
+                        ForEach(items) { p in
+                            ZStack(alignment: .trailing) {
+                                NavigationLink(value: Route.series(p.series)) { card(p) }
+                                    .buttonStyle(PressScale(scale: 0.98))
+                                    .contextMenu { Button("删除观看记录", systemImage: "trash", role: .destructive) { LibraryStore.shared.removeProgress(p.series) } }
+                                NavigationLink(value: Route.play(p.series, p.episodeIndex)) { playButton }
+                                    .buttonStyle(PressScale()).padding(.trailing, 12)
+                                    .accessibilityLabel("继续播放 \(p.series.title)")
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 2)
+                }
+                .frame(height: 94)
+                .compatScrollBounceBasedOnSize(axes: .horizontal)
             }
-            .frame(height: 94)
-            .compatScrollBounceBasedOnSize(axes: .horizontal)
+        }
+    }
+
+    private func tabletContinueCard(_ p: WatchProgress) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack(alignment: .bottomTrailing) {
+                NavigationLink(value: Route.series(p.series)) {
+                    Color.clear
+                        .aspectRatio(16 / 9, contentMode: .fit)
+                        .overlay {
+                            if p.series.cover.isEmpty {
+                                ZStack {
+                                    LinearGradient(
+                                        colors: [Color(red: 0.14, green: 0.16, blue: 0.21), Color(red: 0.08, green: 0.09, blue: 0.12)],
+                                        startPoint: .topLeading, endPoint: .bottomTrailing
+                                    )
+                                    Image(systemName: "film")
+                                        .font(.system(size: 24, weight: .light))
+                                        .foregroundStyle(.white.opacity(0.30))
+                                }
+                            } else {
+                                CoverView(url: p.series.cover, corner: 0, maxPixelSize: CoverPixels.wide)
+                                    .zoomSource(p.series.id, ns)
+                            }
+                        }
+                        .overlay {
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .black.opacity(0.04), location: 0),
+                                    .init(color: .black.opacity(0.20), location: 0.54),
+                                    .init(color: .black.opacity(0.68), location: 1),
+                                ],
+                                startPoint: .top, endPoint: .bottom
+                            )
+                        }
+                        .overlay(alignment: .bottomLeading) {
+                            GeometryReader { g in
+                                ZStack(alignment: .leading) {
+                                    Color.white.opacity(0.22)
+                                    STVTheme.accent.frame(width: g.size.width * CGFloat(min(max(p.fraction, 0.04), 1)))
+                                }
+                            }
+                            .frame(height: 3)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(PressScale(scale: 0.98))
+                .contextMenu { Button("删除观看记录", systemImage: "trash", role: .destructive) { LibraryStore.shared.removeProgress(p.series) } }
+
+                NavigationLink(value: Route.play(p.series, p.episodeIndex)) {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                        .offset(x: 1)
+                        .frame(width: 36, height: 36)
+                        .liquidGlass(Circle(), tone: .clear, interactive: true, onMedia: true)
+                }
+                .buttonStyle(PressScale(scale: 0.92))
+                .padding(.trailing, 10)
+                .padding(.bottom, 11)
+                .accessibilityLabel("继续播放 \(p.series.title)")
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(p.series.title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(STVTheme.text)
+                    .lineLimit(1)
+                Text(line(p))
+                    .font(.system(size: 12))
+                    .foregroundStyle(STVTheme.secondary)
+                    .lineLimit(1)
+            }
         }
     }
 
@@ -976,32 +1925,44 @@ struct HomeContinueRow: View {
     }
 }
 
-/// ui-redesign 10/11: one horizontally scrolling row per board (`.hs` of 112 pt cells).
+/// ui-redesign 10/11: horizontal row on phones; borderless 4/5/6-column poster matrix for the primary tablet board.
 struct HomeShelf: View {
+    @Environment(\.layoutMetrics) private var layout
     let title: String
     let note: String?
     let items: [HGSeries]
     var more: BoardSpec? = nil
+    var gridOnTablet: Bool = false
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            DSSectionHeader(title: title, note: note) {
+            DSSectionHeader(title: title, note: note, inset: layout.pagePadding) {
                 if let more {
                     NavigationLink(value: Route.board(more)) { MoreLabel() }.buttonStyle(.plain).accessibilityIdentifier("home.more.\(title)")
                 }
             }
             if !items.isEmpty {
                 let landscape = items.first?.isLandscapeCover ?? false
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(alignment: .top, spacing: 10) {
+                if gridOnTablet && layout.tier != .compact && !landscape {
+                    LazyVGrid(columns: layout.posterGridItems(spacing: 14), spacing: 18) {
                         ForEach(items) { s in
                             PosterCellView(series: s, subtitle: DS.shelfMeta(s))
-                                .frame(width: landscape ? 200 : 112)
                                 .accessibilityIdentifier("home.card")
                         }
                     }
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, layout.pagePadding)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(alignment: .top, spacing: layout.tier == .compact ? 10 : 14) {
+                            ForEach(items) { s in
+                                PosterCellView(series: s, subtitle: DS.shelfMeta(s))
+                                    .frame(width: landscape ? (layout.tier == .compact ? 200 : 240) : layout.shelfCardWidth)
+                                    .accessibilityIdentifier("home.card")
+                            }
+                        }
+                        .padding(.horizontal, layout.pagePadding)
+                    }
+                    .compatScrollBounceBasedOnSize(axes: .horizontal)
                 }
-                .compatScrollBounceBasedOnSize(axes: .horizontal)
             }
         }
     }

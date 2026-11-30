@@ -8,7 +8,8 @@ import java.util.Base64
 /** idj1 plugin manifest (docs/plugins/SPEC_ZH.md) — 1:1 with iOS PluginManifest. Only idj1 is accepted. */
 enum class PluginType(val label: String, val required: List<String>) {
     video("长视频", listOf("detail", "play")), shortdrama("短剧", listOf("detail", "play")),
-    comic("漫画", listOf("detail", "pages")), live("直播", listOf("play"));
+    comic("漫画", listOf("detail", "pages")), live("直播", listOf("play")),
+    music("音乐", listOf("play"));
 }
 
 class PluginException(val code: String, message: String) : Exception(message) {
@@ -38,12 +39,16 @@ class PluginException(val code: String, message: String) : Exception(message) {
 }
 
 data class PluginSetting(val key: String, val name: String, val type: String, val default: String?, val options: List<String>)
+data class CookieShareRule(val from: String, val to: List<String>, val names: List<String>)
 
 data class PluginManifest(
     val schema: Int, val id: String, val name: String, val version: String, val authorName: String, val description: String?,
     val type: PluginType?, val typeRaw: String, val adult: Boolean, val minAppVersion: String, val entry: String,
     val http: List<String>, val media: List<String>?, val cloudflare: Boolean, val storage: Boolean, val login: Boolean,
     val capabilities: List<String>, val settings: List<PluginSetting>, val updateUrl: String?, val signatureAlg: String?,
+    val integrityHash: String? = null,
+    val loginUrl: String? = null,
+    val cookieShare: List<CookieShareRule> = emptyList(),
     val raw: JSONObject,
 ) {
     val httpDomains get() = http
@@ -61,7 +66,35 @@ data class PluginManifest(
         if (!Regex("^[A-Za-z0-9_-]+\\.js$").matches(entry)) p += "entry 必须是同目录下的 .js 文件名"
         if (http.isEmpty()) p += "permissions.http 至少声明一个域名"
         for (d in http + (media ?: emptyList())) if (DomainRule.parse(d) == null) p += "域名格式不对：$d（只允许 example.com 或 *.example.com）"
-        if (type == null) p += "type 只能是 video/shortdrama/comic/live"
+        val httpPolicy = DomainPolicy(http)
+        loginUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { lu ->
+            val u = runCatching { java.net.URI(lu) }.getOrNull()
+            val h = u?.host?.lowercase()
+            if (u == null || u.scheme != "https" || h.isNullOrEmpty()) p += "loginUrl 必须是合法的 https 地址"
+            else if (!httpPolicy.allows(h)) p += "loginUrl 域名未在 permissions.http 中声明：$h"
+        }
+        if (cookieShare.isNotEmpty()) {
+            if (!login) p += "声明 cookieShare 时必须同时声明 permissions.login: true"
+            for (rule in cookieShare) {
+                val fromRule = DomainRule.parse(rule.from)
+                if (fromRule == null || !httpPolicy.allows(fromRule.suffix)) {
+                    p += "cookieShare.from 必须在 permissions.http 白名单内：${rule.from}"
+                }
+                if (rule.to.isEmpty()) p += "cookieShare.to 不能为空"
+                for (t in rule.to) {
+                    val toRule = DomainRule.parse(t)
+                    if (toRule == null || !httpPolicy.allows(toRule.suffix)) {
+                        p += "cookieShare.to 必须在 permissions.http 白名单内：$t"
+                    }
+                }
+                if (rule.names.isEmpty() || rule.names.size > 30) {
+                    p += "cookieShare.names 须包含 1–30 个明确的 Cookie 名称"
+                } else if (rule.names.any { it.isBlank() || '*' in it || ' ' in it }) {
+                    p += "cookieShare.names 不允许空值、空格或通配符 *"
+                }
+            }
+        }
+        if (type == null) p += "type 只能是 video/shortdrama/comic/live/music"
         type?.required?.forEach { if (it !in capabilities) p += "type=${type.name} 必须实现 $it" }
         for (s in settings) {
             if (!Regex("^[a-zA-Z][a-zA-Z0-9_]{0,31}$").matches(s.key)) p += "settings.key 不合法：${s.key}"
@@ -73,7 +106,7 @@ data class PluginManifest(
     }
 
     companion object {
-        const val APP_VERSION = "1.5.2"
+        const val APP_VERSION = "1.6.50"
 
         fun decode(text: String): PluginManifest {
             val o = try { JSONObject(text) } catch (_: Exception) { throw PluginException.invalidManifest(listOf("manifest 不是合法 JSON")) }
@@ -87,12 +120,25 @@ data class PluginManifest(
             val perms = req("permissions") as? JSONObject ?: throw PluginException.invalidManifest(listOf("manifest 字段类型不对：permissions"))
             val author = req("author") as? JSONObject ?: throw PluginException.invalidManifest(listOf("manifest 字段类型不对：author"))
             val typeRaw = req("type").toString()
+            val entry = req("entry").toString()
+            val integObj = o.optJSONObject("integrity")
+            val integHash = integObj?.optJSONObject("files")?.optString(entry)?.ifEmpty { null }
+                ?: (o.opt("integrity") as? String)?.ifEmpty { null }
+            val csArr = perms.optJSONArray("cookieShare")
+            val cookieShare = (0 until (csArr?.length() ?: 0)).mapNotNull { idx ->
+                val obj = csArr?.optJSONObject(idx) ?: return@mapNotNull null
+                CookieShareRule(
+                    from = obj.optString("from"),
+                    to = strs(obj.optJSONArray("to")),
+                    names = strs(obj.optJSONArray("names")),
+                )
+            }
             return PluginManifest(
                 schema = (req("schema") as? Number)?.toInt() ?: throw PluginException.invalidManifest(listOf("manifest 字段类型不对：schema")),
                 id = req("id").toString(), name = req("name").toString(), version = req("version").toString(),
                 authorName = author.optString("name"), description = o.optString("description").ifEmpty { null },
                 type = PluginType.entries.firstOrNull { it.name == typeRaw }, typeRaw = typeRaw,
-                adult = (req("adult") as? Boolean) ?: false, minAppVersion = req("minAppVersion").toString(), entry = req("entry").toString(),
+                adult = (req("adult") as? Boolean) ?: false, minAppVersion = req("minAppVersion").toString(), entry = entry,
                 http = strs(perms.optJSONArray("http")), media = perms.optJSONArray("media")?.let { strs(it) },
                 cloudflare = perms.optBoolean("cloudflare"), storage = perms.optBoolean("storage"), login = perms.optBoolean("login"),
                 capabilities = strs(req("capabilities") as? JSONArray),
@@ -101,7 +147,10 @@ data class PluginManifest(
                     PluginSetting(s.optString("key"), s.optString("name"), s.optString("type"), s.optString("default").ifEmpty { null }, strs(s.optJSONArray("options")))
                 },
                 updateUrl = o.optJSONObject("update")?.optString("url"),
-                signatureAlg = o.optJSONObject("integrity")?.optJSONObject("signature")?.optString("alg"),
+                signatureAlg = integObj?.optJSONObject("signature")?.optString("alg")?.ifEmpty { null },
+                integrityHash = integHash,
+                loginUrl = o.optString("loginUrl").ifEmpty { null },
+                cookieShare = cookieShare,
                 raw = o,
             )
         }
@@ -147,7 +196,13 @@ data class PluginBundle(val manifest: PluginManifest, val files: Map<String, Str
             val m = PluginManifest.decode(o.optJSONObject("manifest") ?: throw PluginException("E_INSTALL", "不是合法的 .idjplugin（需要 {\"manifest\":…, \"files\":{…}}）"))
             val p = m.problems(); if (p.isNotEmpty()) throw PluginException.invalidManifest(p)
             val f = o.optJSONObject("files") ?: JSONObject()
-            return PluginBundle(m, f.keys().asSequence().associateWith { f.optString(it) })
+            val bundle = PluginBundle(m, f.keys().asSequence().associateWith { f.optString(it) })
+            val declared = m.integrityHash
+            if (!declared.isNullOrEmpty() && !declared.contains("<")) {
+                val actual = PluginManifest.fileHash(bundle.source.toByteArray(Charsets.UTF_8))
+                if (declared != actual) throw PluginException("E_INSTALL", "插件校验失败：${m.entry} 的哈希与 manifest 声明不一致")
+            }
+            return bundle
         }
     }
 }

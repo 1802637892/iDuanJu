@@ -1,63 +1,140 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 书源管理: import 「阅读」(Legado) JSON sources from a URL, the clipboard or a file; toggle / delete.
+/// 书源管理: import Legado JSON / `.js` sources, search/filter, batch-check, debug, purify rules, edit, export.
 struct NovelSourcesView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var store = LegadoSourceStore.shared
     @State private var importing = false
     @State private var login: LegadoSource?
+    @State private var debugging: LegadoSource?
+    @State private var editing: LegadoSource?
+    @State private var showChecker = false
+    @State private var showReplaceRules = false
+    @State private var query = ""
     @State private var filter: Filter = .all
+    @State private var selectedGroup: String? = nil
+    @State private var managing = false
+    @State private var selectedIDs: Set<String> = []
+    @State private var confirmDeleteSelected = false
+    @State private var confirmClearAll = false
+    @State private var toast: String?
 
-    enum Filter: String, CaseIterable { case all = "全部", on = "已启用", login = "需登录", unsupported = "不支持" }
+    enum Filter: String, CaseIterable {
+        case all = "全部", on = "已启用", off = "已停用", login = "需登录", js = "JS源", failed = "校验失败", unsupported = "不支持"
+    }
 
-    /// One pass over the sources per change: classification reads the login state (JSON per source), and it used to run
-    /// five times over the whole list in every body.
     private struct Board {
         var counts: [Filter: Int] = [:]
+        var groups: [(name: String, count: Int)] = []
         var loggedIn: Set<String> = []
+        var checks: [String: LegadoTools.CheckResult] = [:]
         var enabled = 0
         var total = 0
     }
     @State private var board = Board()
 
+    private func parseGroups(_ raw: String?) -> [String] {
+        guard let raw, !raw.isEmpty else { return [] }
+        return raw.components(separatedBy: CharacterSet(charactersIn: ",，;；、/|"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
     private func classify() {
         var b = Board()
         b.total = store.sources.count
+        b.checks = LegadoTools.allChecks()
+        var groupCounts: [String: Int] = [:]
         for s in store.sources {
             let logged = s.hasLogin && LegadoSourceState.isLoggedIn(s.bookSourceUrl)
             if logged { b.loggedIn.insert(s.id) }
             b.counts[.all, default: 0] += 1
             if s.isOn && s.supported { b.enabled += 1; b.counts[.on, default: 0] += 1 }
+            else { b.counts[.off, default: 0] += 1 }
             if s.hasLogin && !logged { b.counts[.login, default: 0] += 1 }
+            if s.isJsSource { b.counts[.js, default: 0] += 1 }
+            if let chk = b.checks[s.id], chk.status != .ok { b.counts[.failed, default: 0] += 1 }
             if !s.supported { b.counts[.unsupported, default: 0] += 1 }
+            let gs = Set(parseGroups(s.bookSourceGroup))
+            for g in gs { groupCounts[g, default: 0] += 1 }
         }
+        let sortedGroups: [(name: String, count: Int)] = groupCounts
+            .map { (name: $0.key, count: $0.value) }
+            .sorted { $0.count != $1.count ? $0.count > $1.count : $0.name < $1.name }
+        b.groups = Array(sortedGroups.prefix(24))
+        if let g = selectedGroup, groupCounts[g] == nil { selectedGroup = nil }
+        let validIDs = Set(store.sources.map(\.id))
+        if !selectedIDs.isEmpty { selectedIDs = selectedIDs.intersection(validIDs) }
+        if store.sources.isEmpty { managing = false; selectedIDs = [] }
         board = b
     }
 
     private var visible: [LegadoSource] {
-        switch filter {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        var base: [LegadoSource] = switch filter {
         case .all: store.sources
         case .on: store.sources.filter { $0.isOn && $0.supported }
+        case .off: store.sources.filter { !($0.isOn && $0.supported) }
         case .login: store.sources.filter { $0.hasLogin && !board.loggedIn.contains($0.id) }
+        case .js: store.sources.filter(\.isJsSource)
+        case .failed: store.sources.filter { if let c = board.checks[$0.id] { c.status != .ok } else { false } }
         case .unsupported: store.sources.filter { !$0.supported }
+        }
+        if let grp = selectedGroup {
+            base = base.filter { parseGroups($0.bookSourceGroup).contains(grp) }
+        }
+        guard !q.isEmpty else { return base }
+        return base.filter {
+            $0.bookSourceName.localizedCaseInsensitiveContains(q)
+            || ($0.bookSourceGroup ?? "").localizedCaseInsensitiveContains(q)
+            || $0.bookSourceUrl.localizedCaseInsensitiveContains(q)
         }
     }
 
-    /// ui-redesign 08: count line, status chips with counts, one card of rows with status labels, 登录 and a switch.
-    /// (A List for its native swipe-to-delete; every row draws the app's own card.)
     var body: some View {
         let list = visible
         List {
             Group {
-                Text("共 \(board.total) 个书源 · 已启用 \(board.enabled) 个")
-                    .dsFont(13, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
-                    .padding(.horizontal, 20).padding(.top, 4)
-                filterChips.padding(.top, 10).padding(.bottom, 14)
+                HStack(spacing: 8) {
+                    Text("共 \(board.total) 个书源 · 已启用 \(board.enabled) 个")
+                        .dsFont(13, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
+                    Spacer(minLength: 0)
+                    if !store.sources.isEmpty {
+                        Button {
+                            DS.tick()
+                            withAnimation(DS.select) {
+                                managing.toggle()
+                                if !managing { selectedIDs = [] }
+                            }
+                        } label: {
+                            Text(managing ? "完成" : "批量管理")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(managing ? STVTheme.accent : STVTheme.text)
+                                .padding(.horizontal, 12).frame(height: 28)
+                                .background(Capsule().fill(managing ? STVTheme.accentSoft : STVTheme.glass))
+                        }
+                        .buttonStyle(PressScale())
+                        .accessibilityIdentifier("sources.manage")
+                    }
+                }
+                .padding(.horizontal, 20).padding(.top, 4)
+                if !store.sources.isEmpty {
+                    DSTextField("搜索书源名 / 分组 / 域名", text: $query, icon: "magnifyingglass")
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .padding(.horizontal, 16).padding(.top, 8)
+                }
+                filterChips.padding(.top, 10).padding(.bottom, board.groups.count > 1 || managing ? 6 : 14)
+                if board.groups.count > 1 {
+                    groupChips.padding(.bottom, managing ? 6 : 12)
+                }
+                if managing && !list.isEmpty {
+                    batchSelectionStrip(list).padding(.bottom, 12)
+                }
             }
             .listRowInsets(EdgeInsets()).listRowBackground(Color.clear).listRowSeparator(.hidden)
             if store.sources.isEmpty {
-                DSEmptyState("还没有书源", systemImage: "books.vertical", message: "导入「阅读」(Legado) 的书源 JSON。App 不内置任何书源。", actionTitle: "导入书源") { importing = true }
+                DSEmptyState("还没有书源", systemImage: "books.vertical", message: "导入「阅读」(Legado) 的书源 JSON 或单文件 JS 书源（.js）。App 不内置任何书源。", actionTitle: "导入书源") { importing = true }
                     .listRowInsets(EdgeInsets()).listRowBackground(Color.clear).listRowSeparator(.hidden)
             }
             ForEach(Array(list.enumerated()), id: \.element.id) { i, s in
@@ -70,28 +147,88 @@ struct NovelSourcesView: View {
             }
             .onDelete { idx in store.remove(Set(idx.map { list[$0].id })) }
             if !store.sources.isEmpty {
-                Text("左滑可删除书源。").font(.system(size: 12)).foregroundStyle(STVTheme.tertiary)
-                    .padding(.horizontal, 30).padding(.top, 14).padding(.bottom, 40)
+                Text(managing ? "点击列表项勾选，可结合上方筛选/搜索/分组一键全选或反选后批量启停、删除。" : "长按书源可调试、编辑源码或导出 JSON；右上角「批量管理」支持数千条书源批量清理。")
+                    .font(.system(size: 12)).foregroundStyle(STVTheme.tertiary)
+                    .padding(.horizontal, 30).padding(.top, 14).padding(.bottom, managing ? 110 : 40)
                     .listRowInsets(EdgeInsets()).listRowBackground(Color.clear).listRowSeparator(.hidden)
             }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .overlay(alignment: .bottom) { batchActionBar(list) }
         .liquidTopBar {
-            DSNavBar(title: "书源") {
+            DSNavBar(title: managing ? "已选 \(selectedIDs.count) 项" : "书源") {
                 DSBackButton { dismiss() }
             } trailing: {
-                RoundIconButton(systemName: "plus", tone: .accent, size: 44) { importing = true }
-                    .accessibilityLabel("导入书源").accessibilityIdentifier("sources.add")
+                HStack(spacing: 8) {
+                    if !managing {
+                        RoundIconButton(systemName: "wand.and.stars", tone: .glass, size: 40) { showReplaceRules = true }
+                            .accessibilityLabel("替换净化规则")
+                        if !store.sources.isEmpty {
+                            RoundIconButton(systemName: "checkmark.shield", tone: .glass, size: 40) { showChecker = true }
+                                .accessibilityLabel("批量校验书源")
+                        }
+                        RoundIconButton(systemName: "plus", tone: .accent, size: 40) { importing = true }
+                            .accessibilityLabel("导入书源").accessibilityIdentifier("sources.add")
+                    } else {
+                        Button {
+                            DS.tick()
+                            withAnimation(DS.select) { managing = false; selectedIDs = [] }
+                        } label: {
+                            Text("完成").font(.system(size: 14, weight: .semibold)).foregroundStyle(STVTheme.accent)
+                                .padding(.horizontal, 14).frame(height: 36)
+                                .background(Capsule().fill(STVTheme.accentSoft))
+                        }
+                        .buttonStyle(PressScale())
+                    }
+                }
             }
         }
         .dsAmbient(cool: true)
         .tint(STVTheme.accent)
         .toolbar(.hidden, for: .navigationBar)
+        .dsToast($toast, icon: "checkmark.circle.fill", bottom: managing ? 84 : 20)
+        .dsConfirm("删除所选的 \(selectedIDs.count) 个书源？", isPresented: $confirmDeleteSelected,
+                   message: "删除后可随时重新导入，不影响已下载的本地书籍。", confirm: "删除") {
+            let count = selectedIDs.count
+            store.remove(selectedIDs)
+            selectedIDs = []
+            toast = "已删除 \(count) 个书源"
+        }
+        .dsConfirm("清空全部 \(board.total) 个书源？", isPresented: $confirmClearAll,
+                   message: "将移除当前全部书源，操作不可撤销。", confirm: "全部清空") {
+            let count = board.total
+            store.removeAll()
+            selectedIDs = []
+            managing = false
+            toast = "已清空全部 \(count) 个书源"
+        }
         .onAppear { classify() }
         .onReceive(store.$sources.receive(on: DispatchQueue.main)) { _ in classify() }
         .compatOnChange(of: login?.id) { classify() }
+        .compatOnChange(of: showChecker) { if !showChecker { classify() } }
         .sheet(item: $login) { s in NovelSourceLoginView(source: s) }
+        .sheet(item: $debugging) { s in NovelSourceDebugView(source: s) }
+        .sheet(item: $editing) { s in
+            NovelSourceEditorView(source: s) { updated in
+                store.update(updated, replacing: s.id)
+                classify()
+            }
+        }
+        .sheet(isPresented: $showChecker) {
+            NovelSourceCheckView(
+                sources: visible,
+                onDisableFailed: { ids in
+                    store.setEnabledBatch(ids, false)
+                    classify()
+                },
+                onDeleteFailed: { ids in
+                    store.remove(ids)
+                    classify()
+                }
+            )
+        }
+        .sheet(isPresented: $showReplaceRules) { NovelReplaceRulesView() }
         .sheet(isPresented: $importing) { NovelImportSheet(showBooks: false) }
     }
 
@@ -111,35 +248,228 @@ struct NovelSourcesView: View {
         }
     }
 
+    private var groupChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Button { DS.tick(); withAnimation(DS.select) { selectedGroup = nil } } label: {
+                    Text("全部分组").font(.system(size: 12, weight: selectedGroup == nil ? .semibold : .regular))
+                        .foregroundStyle(selectedGroup == nil ? STVTheme.accent : STVTheme.secondary)
+                        .padding(.horizontal, 10).frame(height: 26)
+                        .background(Capsule().fill(selectedGroup == nil ? STVTheme.accentSoft : STVTheme.glass))
+                }
+                .buttonStyle(PressScale())
+                ForEach(board.groups, id: \.name) { g in
+                    let on = selectedGroup == g.name
+                    Button { DS.tick(); withAnimation(DS.select) { selectedGroup = on ? nil : g.name } } label: {
+                        Text("\(g.name) \(g.count)").font(.system(size: 12, weight: on ? .semibold : .regular))
+                            .foregroundStyle(on ? STVTheme.accent : STVTheme.secondary)
+                            .padding(.horizontal, 10).frame(height: 26)
+                            .background(Capsule().fill(on ? STVTheme.accentSoft : STVTheme.glass))
+                    }
+                    .buttonStyle(PressScale())
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+
+    private func batchSelectionStrip(_ list: [LegadoSource]) -> some View {
+        let visibleIDs = Set(list.map(\.id))
+        let allSelected = !visibleIDs.isEmpty && visibleIDs.isSubset(of: selectedIDs)
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button {
+                    DS.tick()
+                    if allSelected { selectedIDs.subtract(visibleIDs) } else { selectedIDs.formUnion(visibleIDs) }
+                } label: {
+                    Text(allSelected ? "取消全选当前" : "全选当前 (\(list.count))")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(STVTheme.accent)
+                        .padding(.horizontal, 12).frame(height: 30)
+                        .background(Capsule().fill(STVTheme.accentSoft))
+                }
+                .buttonStyle(PressScale())
+                .accessibilityIdentifier("sources.selectAll")
+
+                Button {
+                    DS.tick()
+                    for id in visibleIDs {
+                        if selectedIDs.contains(id) { selectedIDs.remove(id) } else { selectedIDs.insert(id) }
+                    }
+                } label: {
+                    Text("反选")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(STVTheme.text)
+                        .padding(.horizontal, 12).frame(height: 30)
+                        .background(Capsule().fill(STVTheme.glass))
+                }
+                .buttonStyle(PressScale())
+
+                if (board.counts[.off] ?? 0) > 0 {
+                    Button {
+                        DS.tick()
+                        selectedIDs.formUnion(store.sources.filter { !($0.isOn && $0.supported) }.map(\.id))
+                    } label: {
+                        Text("勾选已停用 (\(board.counts[.off] ?? 0))")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(STVTheme.secondary)
+                            .padding(.horizontal, 12).frame(height: 30)
+                            .background(Capsule().fill(STVTheme.glass))
+                    }
+                    .buttonStyle(PressScale())
+                }
+
+                if (board.counts[.failed] ?? 0) > 0 {
+                    Button {
+                        DS.tick()
+                        let bad = store.sources.filter { board.checks[$0.id].map { $0.status != .ok } ?? false }.map(\.id)
+                        selectedIDs.formUnion(bad)
+                    } label: {
+                        Text("勾选失败 (\(board.counts[.failed] ?? 0))")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(STVTheme.accentWarm)
+                            .padding(.horizontal, 12).frame(height: 30)
+                            .background(Capsule().fill(STVTheme.glass))
+                    }
+                    .buttonStyle(PressScale())
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+
+    @ViewBuilder
+    private func batchActionBar(_ list: [LegadoSource]) -> some View {
+        if managing && !store.sources.isEmpty {
+            let count = selectedIDs.count
+            HStack(spacing: 6) {
+                Button {
+                    DS.tick()
+                    store.setEnabledBatch(selectedIDs, true)
+                    toast = "已批量启用 \(count) 个书源"
+                } label: {
+                    Text("启用").font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(count > 0 ? STVTheme.text : STVTheme.tertiary)
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .background(Capsule().fill(STVTheme.glass))
+                }
+                .buttonStyle(PressScale()).disabled(count == 0)
+
+                Button {
+                    DS.tick()
+                    store.setEnabledBatch(selectedIDs, false)
+                    toast = "已批量停用 \(count) 个书源"
+                } label: {
+                    Text("停用").font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(count > 0 ? STVTheme.text : STVTheme.tertiary)
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .background(Capsule().fill(STVTheme.glass))
+                }
+                .buttonStyle(PressScale()).disabled(count == 0)
+
+                Button {
+                    DS.tick()
+                    confirmDeleteSelected = true
+                } label: {
+                    Text(count > 0 ? "删除 (\(count))" : "删除")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(count > 0 ? DSTone.danger : STVTheme.tertiary)
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .background(Capsule().fill(count > 0 ? DSTone.dangerSoft : Color.clear))
+                }
+                .buttonStyle(PressScale()).disabled(count == 0)
+
+                Button {
+                    DS.tick()
+                    confirmClearAll = true
+                } label: {
+                    Text("清空").font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(DSTone.danger)
+                        .padding(.horizontal, 12).frame(minHeight: 42)
+                        .background(Capsule().fill(DSTone.dangerSoft.opacity(0.65)))
+                }
+                .buttonStyle(PressScale())
+                .accessibilityIdentifier("sources.clearAll")
+            }
+            .padding(6)
+            .dsBar(28)
+            .padding(.horizontal, 16).padding(.bottom, 10)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    private func typeBadge(_ s: LegadoSource) -> String? {
+        if s.isJsSource { return "JS" }
+        if s.isRSS { return "RSS" }
+        switch s.bookSourceType ?? 0 {
+        case 1: return "有声"
+        case 2: return "漫画"
+        case 3: return "下载"
+        case 4: return "视频"
+        default: return nil
+        }
+    }
+
     private func row(_ s: LegadoSource) -> some View {
         let loggedIn = board.loggedIn.contains(s.id)
         let dim = !s.supported
+        let check = board.checks[s.id]
+        let checked = selectedIDs.contains(s.id)
         return HStack(spacing: 12) {
+            if managing {
+                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 21, weight: .semibold))
+                    .foregroundStyle(checked ? STVTheme.accent : STVTheme.tertiary)
+            }
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 7) {
+                HStack(spacing: 6) {
                     Text(s.bookSourceName).font(.system(size: 16, weight: .medium)).foregroundStyle(STVTheme.text).lineLimit(1)
                         .opacity(dim ? 0.5 : 1)
+                    if let badge = typeBadge(s) { DSStatus(text: badge, tone: .accent) }
                     if !s.supported { DSStatus(text: "暂不支持", tone: .muted) }
                     else if s.hasLogin { DSStatus(text: loggedIn ? "已登录" : "需登录", tone: loggedIn ? .ok : .warn) }
+                    if let check {
+                        DSStatus(text: check.status == .ok ? "\(check.latencyMs)ms" : check.status.rawValue, tone: check.status == .ok ? .ok : .warn)
+                    }
                 }
                 Text(subtitle(s)).font(.system(size: 12)).foregroundStyle(STVTheme.secondary).lineLimit(1).opacity(dim ? 0.5 : 1)
             }
             Spacer(minLength: 0)
-            if s.supported, s.hasLogin, !loggedIn {
-                Button { login = s } label: { MiniButtonLabel(title: "登录") }.buttonStyle(PressScale())
+            if !managing {
+                if s.supported, s.hasLogin, !loggedIn {
+                    Button { login = s } label: { MiniButtonLabel(title: "登录") }.buttonStyle(PressScale())
+                }
+                DSSwitchControl(isOn: Binding(get: { s.isOn && s.supported }, set: { store.setEnabled(s, $0) }), label: "启用 \(s.bookSourceName)")
+                    .disabled(!s.supported)
             }
-            DSSwitchControl(isOn: Binding(get: { s.isOn && s.supported }, set: { store.setEnabled(s, $0) }), label: "启用 \(s.bookSourceName)")
-                .disabled(!s.supported)
         }
         .frame(minHeight: 66)
         .contentShape(Rectangle())
-        .contextMenu { if s.hasLogin { Button("登录", systemImage: "person.crop.circle") { login = s } } }
-        .swipeActions(edge: .leading) { if s.hasLogin { Button("登录") { login = s }.tint(STVTheme.accent) } }
+        .onTapGesture {
+            guard managing else { return }
+            DS.tick()
+            if checked { selectedIDs.remove(s.id) } else { selectedIDs.insert(s.id) }
+        }
+        .contextMenu {
+            if s.hasLogin { Button("登录", systemImage: "person.crop.circle") { login = s } }
+            Button("单源调试", systemImage: "ladybug") { debugging = s }
+            Button(s.isJsSource ? "编辑 JS 源码" : "编辑 JSON", systemImage: "chevron.left.forwardslash.chevron.right") { editing = s }
+            Button("复制导出", systemImage: "doc.on.doc") {
+                UIPasteboard.general.string = s.isJsSource ? (s.mainJs ?? "") : s.prettyJSON()
+            }
+            Button("删除", systemImage: "trash", role: .destructive) { store.remove([s.id]) }
+        }
+        .swipeActions(edge: .leading) {
+            if !managing {
+                Button("调试") { debugging = s }.tint(.blue)
+                if s.hasLogin { Button("登录") { login = s }.tint(STVTheme.accent) }
+            }
+        }
     }
 
     private func subtitle(_ s: LegadoSource) -> String {
         let group = (s.bookSourceGroup ?? "").isEmpty ? "综合" : s.bookSourceGroup!
-        if !s.supported { return group + " · " + ([2,3].contains(s.bookSourceType ?? 0) ? "暂未实现的源类型" : "没有搜索 / 发现地址") }
+        if !s.supported { return group + " · 缺少搜索/发现地址或未知源类型" }
         return [group, URL(string: s.bookSourceUrl)?.host].compactMap { $0 }.joined(separator: " · ")
     }
 }

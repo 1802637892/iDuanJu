@@ -30,7 +30,9 @@ manga18fx/
 | `permissions.media` | | 播放器/图片加载器能去的域名（CDN 常和网页不同）。不写 = 同 `http` |
 | `permissions.cloudflare` | | `true` = 允许 App 在后台浏览器里替它过 CF 验证（只对 `http` 里的域名） |
 | `permissions.storage` | | `true` = 可用 `host.storage`（每插件 1MB，互相看不到） |
-| `permissions.login` | | `true` = 可以请用户在 App 的独立浏览器里登录这个站（cookie 只进本插件） |
+| `permissions.login` | | `true` = 支持通用账号登录与云同步（独立 Cookie Jar 持久化、可选二维码登录或独立浏览器 `loginUrl` 登录） |
+| `permissions.cookieShare` | | 可选：受控同体系 Cookie 转发 `[{ "from": "a.com", "to": ["api.b.com"], "names": ["sessionid"] }]`；`from`/`to` 必须全在 `permissions.http` 白名单内且须声明 `permissions.login: true`，仅宿主 HTTPS 自动转发，JS 不可读取原始 Cookie |
+| `loginUrl` | | 可选：网页登录入口（必须是 `https://` 且域名在 `permissions.http` 内）；用于无二维码接口时的通用 WebView 登录或作为扫码登录兜底 |
 | `capabilities` | ✓ | 实现了哪些函数。video/shortdrama 至少 `detail`+`play`；comic 至少 `detail`+`pages` |
 | `settings` | | 让用户填的配置项，如镜像地址、API key：`[{ "key": "mirror", "name": "镜像", "type": "text\|select\|secret", "default": "..." }]`。`secret` 类型脚本只拿到句柄，见安全说明 |
 | `update.url` | | 新版 manifest 的地址。必须是 https |
@@ -49,9 +51,17 @@ manga18fx/
 | `category` | `{ id, page, filters }` | `{ items, page, hasMore }` | 分类翻页，`page` 从 1 开始 |
 | `search` | `{ keyword, page }` | `{ items, page, hasMore }` | 全局搜索会并发调用所有开着的插件 |
 | `detail` | `{ id }` | 视频：`{ title, cover, desc, lines:[{name, episodes:[{id,name}]}] }`；漫画：`{ title, cover, desc, chapters:[{id,name}] }` | 进详情页 |
-| `play` | `{ line, episodeId }` | `{ streams:[{ url, format, headers, proxy? }], subtitles?, danmaku?, skip? }` | 点播放；`expiresAt` 到期前会再调 |
+| `play` | `{ line, episodeId, id }` | `{ streams:[{ url, format, headers, proxy? }], subtitles?, danmaku?, skip? }` | 点播放；`expiresAt` 到期前会再调 |
 | `pages` | `{ chapterId }` | `{ images:[{ url, transform? }], headers? }` | 漫画进章节 |
-| `danmaku` | `{ episodeKey, from, to }` | `{ items:[{ time, text, color?, mode? }] }` | 可选，按时间段分批拉 |
+| `danmaku` | `{ episodeKey, episodeId, seriesId, id, line, title, episodeName, ep, url, from, to }` | `{ items:[{ time, text, color?, mode?, likes? }], truncated? }` 等 | 可选；支持独立 `danmaku()` 导出或由 `play()` 直接返回 |
+| `filterPanel` | `{ genre? }` | `{ rows:[{ type, name, selectType?: "single"\|"multi"\|1\|2, items:[{ id, name }] }] }` | 可选；分类找片多维筛选面板（配合 `category({ id: "__filter", filters, offset, sessionId, seenIds })`） |
+| `suggestions` | `{ keyword, limit? }` | `{ items:[{ id, title, cover?, remarks?, tags? }] }` | 可选；搜索输入联想 |
+| `peopleRank` | `{ offset?, sessionId?, limit?, startRank? }` | `{ items:[{ id, name, avatar?, rank?, score?, intro?, subTitles?, change?, changeNum?, gender? }], rankDate?, hasMore, nextOffset?, sessionId? }` | 可选；演员/人物排行榜（剧星榜） |
+| `person` | `{ id }` | `{ person:{ id, name, avatar?, role?, intro? }, related?:[...], works:[...], total? }` | 可选；演员/人物主页与参演作品（配合 `detail().cast`） |
+| `authQrStart` / `authQrPoll` | `{}` / `{ token, extra? }` | `{ token, qrImage?, qrUrl?, expiresIn?, extra? }` / `{ status: "waiting"\|"scanned"\|"confirmed"\|"expired"\|"failed", message? }` | 可选（需 `permissions.login`）；纯 HTTP 扫码登录，宿主自动展示二维码并轮询 |
+| `accountProfile` / `accountLogout` | `{}` | `{ loggedIn, id?, nickname?, avatar?, subtitle? }` / `{ ok }` | 可选（需 `permissions.login`）；查询登录态与退出登录（宿主同时清空 Cookie 与隔离 WebView） |
+| `accountHistory` / `accountReportProgress` | `{ page? }` / `{ seriesId, episodeId, episodeNumber, positionMs, durationMs?, accumulatedMs? }` | `{ items:[{ seriesId, title, cover?, episodeNumber, episodeCount?, positionMs?, durationMs?, updatedAtMs? }] }` / `{ ok, message? }` | 可选（需 `permissions.login`）；云端观看历史拉取与播放进度上报（本地按 LWW 墓碑合并） |
+| `accountFavorites` / `accountSetFavorite` | `{ page? }` / `{ seriesId, favorite }` | `{ items:[{ id, title, cover?, episodeCount?, remarks?, updatedAtMs? }] }` / `{ ok, message? }` | 可选（需 `permissions.login`）；云端收藏拉取与收藏状态同步 |
 
 规则：
 - **id 都是你自己定的字符串**，App 原样存、原样传回。不要把 cookie、token 塞进 id（会被存进观看历史）。
@@ -80,11 +90,55 @@ return {
 
 图片同理：`transform: {type:'stripes', segments: 10}` 让 App 原生把打乱的横条拼回去（18comic 这类）；`{type:'aes', ...}` 解密加密图片（黄果封面这类）。
 
+### 4.1 三方插件弹幕接口（参考红果插件实现）
+
+插件可以通过以下**任一方式**接入 App 原生弹幕层（支持竖屏短剧与横屏长视频、字号/透明度/区域/屏蔽词/重复合并全套能力）：
+
+1. **方式 A：导出 `danmaku(arg)` 函数（推荐，与 `PluginsSrc/hongguo/main.js` 一致）**
+   - 在 `manifest.json` 的 `capabilities` 中加入 `"danmaku"`（未写但脚本实际导出了 `danmaku` 函数也会自动识别）。
+   - App 播放分集时会调用 `danmaku(arg)`，入参同时提供：
+     - `episodeKey` / `episodeId`：当前集 ID（与 `play()` 的 `episodeId` 相同）
+     - `seriesId` / `id`：剧集 ID（与 `detail()` / `play()` 的 `id` 相同）
+     - `line`：当前线路名称；`title`：剧名；`episodeName`：分集标题；`ep`：集数序号（从 1 开始）；`url`：当前选中的视频流地址
+     - `from` / `to`：起止秒数（全量拉取时均为 `0`）
+   - 支持的返回格式（上限 12,000 条，自动去重与按时间排序）：
+     ```js
+     // 1) 标准结构化列表（红果插件同款）
+     return {
+       items: [
+         {
+           time: 12.5,          // 秒（也兼容毫秒字段 progress: 12500）
+           text: '前方高能',     // 弹幕文本（<=200 字）
+           color: '#FFFFFF',    // 可选：#RRGGBB 或十进制整数如 16777215
+           mode: 'scroll',      // 可选：'scroll' | 'top' | 'bottom'（或 B 站 1/5/4）
+           likes: 0             // 可选：点赞数（>=50 高亮加粗）
+         }
+       ],
+       truncated: false
+     };
+
+     // 2) 直接透传 B 站 XML 或弹弹Play / DPlayer JSON 文本
+     const res = await host.http.get('https://comment.example.com/123.xml');
+     return { xml: res.body };
+
+     // 3) 返回白名单内的 HTTPS 弹幕文件地址（自动附带插件 Cookie 与自定义请求头）
+     return { url: 'https://comment.example.com/123.xml', headers: { Referer: 'https://example.com/' } };
+     ```
+
+2. **方式 B：在 `play()` 返回值中直接附带 `danmaku` 字段**
+   - 适合在解析播放地址时就能一并拿到弹幕链接或内联弹幕数据的站点：
+     ```js
+     return {
+       streams: [{ name: '1080P', url: m3u8Url, format: 'hls' }],
+       danmaku: 'https://comment.example.com/ep1.xml' // 或 { url, headers } / { items: [...] } / { xml: '...' }
+     };
+     ```
+
 ## 5. 宿主能力 host.*
 
 | 能力 | 说明 |
 |---|---|
-| `host.http.request(o)` | 唯一的联网方式。只能访问 `permissions.http` 里的域名（跳转后的落点也查），禁止本机/内网地址。自动带本插件自己的 cookie。`cloudflare:'auto'` 时遇到 CF 会由 App 在本插件专用的后台浏览器里过验证再重试 |
+| `host.http.request(o)` | 唯一的联网方式。只能访问 `permissions.http` 里的域名（跳转后的落点也查），禁止本机/内网地址。自动带本插件自己的 cookie（及声明的 `cookieShare` 规则）。支持 `direct: true` 绕过系统代理直连上游。`cloudflare:'auto'` 时遇到 CF 会由 App 在本插件专用的后台浏览器里过验证再重试 |
 | `host.html.parse(text)` | 原生 HTML 解析，`select(css)` / `selectFirst(css)` / `text()` / `attr()` / `html()`。比在 JS 里用正则快得多 |
 | `host.crypto.*` | md5 / sha1 / sha256 / hmac / aes(cbc/ecb/ctr/gcm) / rsa 公钥加密与验签 / 随机数 |
 | `host.codec.*` | base64、hex、gunzip、`unpackPacker`（解 `eval(function(p,a,c,k,e,d)…)`，纯字符串替换，不执行） |
@@ -109,6 +163,26 @@ return {
 | `E_UNSUPPORTED` | 这个操作本插件不支持 | 隐藏入口 |
 | `E_PERMISSION` | 访问了未声明的域名 | 宿主抛出，记日志 |
 | `E_INTERNAL` | 其他 | 显示消息 |
+
+### 6.5 音乐插件（`type: "music"`）标准导出接口
+
+音乐插件至少导出 `play`，其余能力按需声明在 `capabilities`：
+
+| 导出函数 | 入参 | 返回结构 |
+| :--- | :--- | :--- |
+| `play`（必需） | `{ id, title?, artist?, quality?, extraHash? }` | `{ url, headers?, quality?, entitlement?: "full"\|"preview" }` 或 `{ streams: [...] }`（`url` 需在 `permissions.media`/`http` 白名单内） |
+| `search` | `{ keyword, page?, limit? }` | `{ items: [Track] }` |
+| `charts` | `{ limit? }` | `{ items: [{ id, name, subtitle?, updatedLabel?, cover?, tracks: [Track] }] }` |
+| `playlists` | `{ limit? }` | `{ items: [{ id, name, subtitle?, cover?, trackCount?, playCountText?, tracks?: [Track] }], personalized? }` |
+| `playlistDetail` | `{ id }` | `{ tracks: [Track] }` |
+| `daily` | `{ limit? }` | `{ items: [Track], personalized? }` |
+| `fm` | `{ limit? }` | `{ items: [Track], personalized?, sourceLabel? }` |
+| `lyrics` | `{ id, title?, artist?, extraHash? }` | `{ lrc, tlyric?, romalrc? }` 或直接返回 LRC/KRC 字符串 |
+| `artist` | `{ id?, name }` | `{ id, name, cover?, bio?, hotSongs: [Track], albums: [{ id, name, artist?, cover?, yearText?, trackCount? }] }` |
+| `album` | `{ id?, name, artist? }` | `{ id, name, artist?, artistId?, cover?, releaseDate?, company?, description?, tracks: [Track] }` |
+| `accountPlaylists` | `{}` | `{ items: [{ id, name, subtitle?, cover?, trackCount?, isSubscribed?, tracks?: [Track] }] }`（登录账号云歌单同步） |
+
+其中 `Track` 字段：`{ id, title, artist, album?, cover?, duration?, quality?, entitlement?, url?, headers?, artistId?, albumId?, extraHash?, lxPlatform? }`；若设置 `lxPlatform`（如 `"wy"` / `"tx"` / `"kg"`），用户额外导入的洛雪自定义音源脚本（`.js`）可自动对该插件曲目提供补充解析。
 
 ## 7. 只支持 idj1 格式
 

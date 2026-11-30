@@ -81,7 +81,7 @@ private object HotCache { var hot: List<HGSeries> = emptyList() }
 class SearchState : ViewModel() {
     val query = mutableStateOf("")
     val submitted = mutableStateOf("")
-    val source = mutableStateOf("hongguo")
+    val source = mutableStateOf("")
     val items = mutableStateListOf<HGSeries>()
     val cursor = mutableStateOf<String?>(null)
     val hasMore = mutableStateOf(false)
@@ -132,20 +132,57 @@ fun SearchScreen(
     var verify by vm.verify
     var searchGen by vm.gen
 
-    // Reactive multi-source list: enabled CMS sites + enabled video/shortdrama plugins (no built-ins)
+    // Reactive multi-source list: enabled video/shortdrama plugins + enabled CMS sites (zero built-in third-party sources)
     val sources by remember { derivedStateOf {
         val adult = ia.cms.adultUnlocked
-        ia.cms.visibleSites.map { "cms:" + it.key to it.name } +
-            ia.plugins.visible(adult).filter { it.type == "video" || it.type == "shortdrama" }.map { "plugin:" + it.id to it.name }
+        ia.plugins.visible(adult).filter { it.type == "video" || it.type == "shortdrama" }.map { "plugin:" + it.id to it.name } +
+            if (ia.settings.enableCMS) ia.cms.visibleSites.map { "cms:" + it.key to it.name } else emptyList()
     } }
 
     var source by vm.source
     var pageNo by vm.pageNo
-    val currentSourceLabel = sources.firstOrNull { it.first == source }?.second ?: sources.firstOrNull()?.second ?: "插件"
+    val currentSourceLabel = sources.firstOrNull { it.first == source }?.second ?: sources.firstOrNull()?.second ?: "片源"
+    var liveSuggestions by remember { mutableStateOf<List<HGSeries>>(emptyList()) }
+
+    LaunchedEffect(query, source, submitted) {
+        val q = query.trim()
+        if (q.isEmpty() || submitted.isNotEmpty() || !source.startsWith("plugin:")) {
+            liveSuggestions = emptyList()
+            return@LaunchedEffect
+        }
+        val pid = source.removePrefix("plugin:")
+        if (!ia.plugins.hasCapability(pid, "suggestions")) {
+            liveSuggestions = emptyList()
+            return@LaunchedEffect
+        }
+        delay(220)
+        liveSuggestions = withContext(Dispatchers.IO) {
+            runCatching { ia.plugins.video(pid).suggestions(q, 10) }.getOrDefault(emptyList())
+        }
+    }
 
     suspend fun loadHot() {
         hotErr = null
-        hot = emptyList()
+        val firstPlugin = ia.plugins.videoPlugins(ia.cms.adultUnlocked).firstOrNull()
+        if (firstPlugin == null) {
+            hot = emptyList()
+            HotCache.hot = emptyList()
+            return
+        }
+        try {
+            hot = withContext(Dispatchers.IO) {
+                val prov = ia.plugins.video(firstPlugin.id)
+                val first = prov.list("", 1)
+                val hotCat = prov.categories.firstOrNull { it.id.contains("hot_search") }
+                if (hotCat != null) runCatching { prov.list(hotCat.id, 1).items }.getOrDefault(first.items).take(23)
+                else first.items.take(23)
+            }
+            HotCache.hot = hot
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            hotErr = e.message ?: "加载失败"
+        }
     }
     val uiScope = rememberCoroutineScope()
 
@@ -173,15 +210,16 @@ fun SearchScreen(
                 val src = source
                 val p = withContext(Dispatchers.IO) {
                     when {
+                        src == "hongguo" -> ia.hongguo.search(q, cursor = if (reset) null else cursor)
+                        src == "huangguo" -> app.iduanju.core.hongguo.HGPage(ia.huangguo.search(q), false)
                         src.startsWith("cms:") -> ia.cms.site(src.removePrefix("cms:"))?.let {
                             app.iduanju.core.cms.MacCMS.search(it, q, reqPage)
                         } ?: app.iduanju.core.hongguo.HGPage(emptyList(), false)
-                        src.startsWith("plugin:") -> try {
+                        else -> try {
                             ia.plugins.video(src.removePrefix("plugin:")).search(q, reqPage)
                         } catch (e: app.iduanju.core.plugin.PluginException) {
                             throw Exception(e.friendly)
                         }
-                        else -> app.iduanju.core.hongguo.HGPage(emptyList(), false)
                     }
                 }
                 if (myGen != searchGen) return@launch
@@ -204,11 +242,11 @@ fun SearchScreen(
     }
 
     LaunchedEffect(sources) {
-        if (sources.none { it.first == source }) {
-            source = sources.firstOrNull()?.first ?: ""
+        if (sources.isNotEmpty() && sources.none { it.first == source }) {
+            source = sources.first().first
             cursor = null
             items.clear()
-            if (submitted.isNotEmpty() && source.isNotEmpty()) loadMore(true)
+            if (submitted.isNotEmpty()) loadMore(true)
         }
     }
 
@@ -266,6 +304,15 @@ fun SearchScreen(
         // Content layer recorded into backdrop for floating Liquid Glass header
         Box(Modifier.fillMaxSize().layerBackdrop(searchBackdrop).imePadding()) {
             when {
+                sources.isEmpty() -> {
+                    val go = app.iduanju.ui.LocalNavigate.current
+                    Box(Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                            EmptyState("暂未安装片源插件", note = "请先前往「我的 → 插件」安装视频或短剧插件后再进行搜索。", icon = Icons.Filled.Search)
+                            GlassButton("前往插件管理") { go("plugins") }
+                        }
+                    }
+                }
                 submitted.isNotEmpty() -> {
                     val grid = vm.grid
                     LaunchedEffect(grid, items.size) {
@@ -306,12 +353,14 @@ fun SearchScreen(
 
                 else -> {
                     val typing = query.isNotBlank()
+                    val historySnapshot = lib.searchHistory.toList()
                     Crossfade(targetState = typing, animationSpec = Motion.fade(), label = "searchLandingOrSuggest") { isTyping ->
                         if (isTyping) {
                             SearchSuggestionsList(
                                 query = query.trim(),
                                 sourceLabel = currentSourceLabel,
-                                history = lib.searchHistory,
+                                history = historySnapshot,
+                                liveSuggestions = liveSuggestions,
                                 hot = hot,
                                 topPadding = topBarH,
                                 bottomPadding = bottomPad,
@@ -321,11 +370,14 @@ fun SearchScreen(
                             )
                         } else {
                             SearchLandingContent(
-                                history = lib.searchHistory,
+                                history = historySnapshot,
                                 editing = editing,
                                 onEditToggle = { editing = it },
                                 onClearHistory = { lib.clearSearch(); editing = false },
-                                onRemoveHistory = { lib.removeSearch(it) },
+                                onRemoveHistory = {
+                                    lib.removeSearch(it)
+                                    if (lib.searchHistory.isEmpty()) editing = false
+                                },
                                 hot = hot,
                                 hotErr = hotErr,
                                 seed = seed,
@@ -491,7 +543,7 @@ private fun SearchLandingContent(
     val full: LazyGridItemSpanScope.() -> GridItemSpan = { GridItemSpan(maxLineSpan) }
 
     LazyVerticalGrid(
-        columns = GridCells.Fixed(metrics.wideCardCols),
+        columns = GridCells.Fixed(if (metrics.tier == SizeTier.Compact) 1 else metrics.wideCardCols),
         modifier = Modifier.fillMaxSize(),
         state = grid,
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = topPadding, bottom = bottomPadding),
@@ -531,26 +583,23 @@ private fun SearchLandingContent(
             }
         }
 
-        item("hotHeader", full, "hot") {
-            Column {
-                SectionTitle("搜索实时排行")
-                when {
-                    hot.isEmpty() && hotErr != null -> ErrorState("加载失败", note = hotErr, onRetry = onRetryHot)
-                    hot.isEmpty() -> Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
-                        repeat(topCount) { SkeletonBlock(Modifier.weight(1f).aspectRatio(0.6f), 12.dp) }
-                    }
-                    else -> Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
-                        hot.take(topCount).forEachIndexed { i, s ->
-                            Box(Modifier.weight(1f)) {
-                                TopRankCard(s, i + 1, onOpenDetail)
+        if (hot.isNotEmpty() || hotErr != null) {
+            item("hotHeader", full, "hot") {
+                Column {
+                    SectionTitle("搜索实时排行")
+                    when {
+                        hot.isEmpty() && hotErr != null -> ErrorState("加载失败", note = hotErr, onRetry = onRetryHot)
+                        else -> Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+                            hot.take(topCount).forEachIndexed { i, s ->
+                                Box(Modifier.weight(1f)) {
+                                    TopRankCard(s, i + 1, onOpenDetail)
+                                }
                             }
                         }
                     }
                 }
             }
         }
-
-        if (hot.isEmpty() && hotErr == null) items(6, key = { "skeleton$it" }, contentType = { "skeleton" }) { RowSkeleton(thumb = 46.dp) }
         items(rest.size, key = { i -> "rank_${rest[i].seriesId}_$i" }, contentType = { "rank" }) { i ->
             CompactRankRow(rest[i], i + topCount + 1, onOpenDetail)
         }
@@ -562,6 +611,7 @@ private fun SearchSuggestionsList(
     query: String,
     sourceLabel: String,
     history: List<String>,
+    liveSuggestions: List<HGSeries>,
     hot: List<HGSeries>,
     topPadding: Dp,
     bottomPadding: Dp,
@@ -573,10 +623,13 @@ private fun SearchSuggestionsList(
     val histHits = remember(query, history) {
         history.filter { it.contains(query, ignoreCase = true) && !it.equals(query, ignoreCase = true) }.take(5)
     }
-    val hotHits = remember(query, hot) {
+    val liveIds = remember(liveSuggestions) { liveSuggestions.mapTo(HashSet()) { it.seriesId } }
+    val hotHits = remember(query, hot, liveIds) {
         hot.filter {
-            it.title.contains(query, ignoreCase = true) ||
-                it.tags.any { t -> t.contains(query, ignoreCase = true) }
+            it.seriesId !in liveIds && (
+                it.title.contains(query, ignoreCase = true) ||
+                    it.tags.any { t -> t.contains(query, ignoreCase = true) }
+                )
         }.take(10)
     }
 
@@ -622,6 +675,49 @@ private fun SearchSuggestionsList(
                 Icon(Icons.Filled.History, null, tint = c.secondary, modifier = Modifier.size(18.dp))
                 Text(h, color = c.text, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 PlainIconButton(Icons.Filled.NorthWest, "填入搜索词", tint = c.secondary, iconSize = 16.dp) { onFill(h) }
+            }
+        }
+
+        if (liveSuggestions.isNotEmpty()) {
+            item(key = "liveSuggestTitle") {
+                Text(
+                    "联想推荐",
+                    color = c.secondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
+                )
+            }
+            items(liveSuggestions, key = { "ls_${it.seriesId}" }, contentType = { "live" }) { s ->
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .pressClick(0.98f) {
+                            if (s.seriesId.isNotEmpty() && !s.seriesId.endsWith(":")) {
+                                app.iduanju.data.Catalog.rememberPreview(s.seriesId, s.title, s.cover)
+                                onOpenDetail(s.seriesId)
+                            } else {
+                                onSubmit(s.title)
+                            }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (s.cover.isNotEmpty()) {
+                        Box(Modifier.size(42.dp, 56.dp).clip(RoundedCornerShape(6.dp)).background(c.glass)) {
+                            AsyncImage(s.cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                        }
+                    } else {
+                        Icon(Icons.Filled.Search, null, tint = c.secondary, modifier = Modifier.size(18.dp))
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(s.title, color = c.text, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val meta = HomeFmt.meta(s)
+                        if (meta.isNotEmpty()) Text(meta, color = c.secondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    PlainIconButton(Icons.Filled.NorthWest, "填入搜索词", tint = c.secondary, iconSize = 16.dp) { onFill(s.title) }
+                }
             }
         }
 

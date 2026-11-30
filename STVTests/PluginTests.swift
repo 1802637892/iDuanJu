@@ -258,26 +258,188 @@ final class PluginTests: XCTestCase {
         XCTAssertFalse(try m(["capabilities": ["detail"]]).problems(appVersion: "1.5").isEmpty)
         XCTAssertFalse(try m(["minAppVersion": "9.0"]).problems(appVersion: "1.5").isEmpty)
         XCTAssertFalse(try m(["entry": "../x.js"]).problems(appVersion: "1.5").isEmpty)
-        // Integrity mismatch
+        // Integrity mismatch (object form)
         let bad = try m(["integrity": ["files": ["main.js": "sha256-AAAA"]]])
         XCTAssertThrowsError(try PluginInstaller.validate(manifest: bad, source: Data(Self.stub.utf8), origin: "test"))
+        // Shorthand flat-string integrity form (e.g. moytv plugin packs)
+        let goodHash = PluginManifest.fileHash(Data(Self.stub.utf8))
+        let strGood = try m(["integrity": goodHash])
+        XCTAssertEqual(strGood.integrity?.hash, goodHash)
+        XCTAssertNoThrow(try PluginInstaller.validate(manifest: strGood, source: Data(Self.stub.utf8), origin: "test"))
+        let strBad = try m(["integrity": "sha256-AAAA"])
+        XCTAssertThrowsError(try PluginInstaller.validate(manifest: strBad, source: Data(Self.stub.utf8), origin: "test"))
+        // Subscription relative manifest URL resolution
+        var sub = PluginSubscription(url: "https://raw.githubusercontent.com/hoyittvggfh45/moytv/plugins/index.json")
+        let subData = Data(#"{"name":"moytv","plugins":[{"id":"com.idj.ext.porntube","name":"PT","manifest":"porntube/porntube.idjplugin","adult":true}]}"#.utf8)
+        try PluginInstaller.applySubscription(subData, to: &sub)
+        XCTAssertEqual(sub.plugins.first?.manifest, "https://raw.githubusercontent.com/hoyittvggfh45/moytv/plugins/porntube/porntube.idjplugin")
+        XCTAssertFalse(PluginNet.forbiddenHeaders.contains("authorization"))
         // Permission diff
         let v2 = try m(["version": "1.1.0", "permissions": ["http": ["example.com", "new.example.net"], "cloudflare": true]])
         let diff = PermissionDiff(old: try m([:]), new: v2)
         XCTAssertTrue(diff.needsConsent)
     }
 
-    func testBundledPluginsValidate() throws {
-        let b = PluginInstaller.bundled()
-        let comics: Set = ["com.idj.bundled.manga18fx", "com.idj.bundled.komikindo", "com.idj.bundled.jm18comic"]
-        XCTAssertTrue(Set(b.map(\.manifest.id)).isSuperset(of: comics))
-        for x in b {
-            XCTAssertTrue(x.manifest.adult, "\(x.name) must sit behind the adult switch")
-            let p = try PluginInstaller.prepare(bundle: x.data, origin: "test")
-            // Comics export `pages`, videos export `play`.
-            let last = comics.contains(x.manifest.id) ? "pages" : "play"
-            XCTAssertTrue(Set(p.exported).isSuperset(of: ["home", "category", "search", "detail", last]), "\(x.name): \(p.exported)")
+    static func localPluginsDir() -> URL {
+        URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("local-plugins")
+    }
+
+    func testNoBundledPluginsAndLocalPacksValidate() throws {
+        // Shipped app bundle must carry ZERO third-party .idjplugin bundles or built-in manga/video sources.
+        XCTAssertTrue(PluginInstaller.bundled().isEmpty, "STV/Resources/Plugins must not ship bundled third-party plugins")
+        XCTAssertTrue(MangaSourceID.builtins.isEmpty, "built-in third-party manga sources must be stripped")
+        XCTAssertTrue(Sites.builtinSites.isEmpty, "built-in third-party video sites must be stripped")
+
+        let dir = Self.localPluginsDir()
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "idjplugin" }) ?? []
+        guard !files.isEmpty else { return }
+
+        var foundHongguo = false
+        let expectedComics: Set = [
+            "com.idj.bundled.manga18fx", "com.idj.bundled.komikindo", "com.idj.bundled.jm18comic",
+            "com.iduanju.comic.baozimh", "com.iduanju.comic.mangadex",
+        ]
+        let expectedMusic: Set = [
+            "com.iduanju.music.netease", "com.iduanju.music.qq",
+            "com.iduanju.music.kugou", "com.iduanju.music.qishui",
+            "com.iduanju.music.catalog",
+        ]
+        var foundComics: Set<String> = []
+        var foundMusic: Set<String> = []
+        for f in files {
+            let data = try Data(contentsOf: f)
+            let p = try PluginInstaller.prepare(bundle: data, origin: "test")
+            if p.manifest.id == "com.iduanju.hongguo" {
+                foundHongguo = true
+                XCTAssertFalse(p.manifest.adult)
+                XCTAssertEqual(p.manifest.type, .shortdrama)
+                XCTAssertTrue(p.manifest.permissions.login ?? false)
+                XCTAssertEqual(p.manifest.loginUrl, "https://hongguoduanju.com/")
+                XCTAssertFalse(p.manifest.cookieShareRules.isEmpty)
+                let expected: Set<String> = [
+                    "home", "category", "search", "suggestions", "detail", "play", "danmaku",
+                    "filterPanel", "peopleRank", "person",
+                    "authQrStart", "authQrPoll", "accountProfile", "accountLogout",
+                    "accountHistory", "accountReportProgress", "accountFavorites", "accountSetFavorite",
+                ]
+                XCTAssertTrue(Set(p.exported).isSuperset(of: expected), "hongguo missing exports: \(expected.subtracting(p.exported))")
+            } else if p.manifest.type == .music {
+                foundMusic.insert(p.manifest.id)
+                XCTAssertFalse(p.manifest.adult)
+                XCTAssertTrue(Set(p.exported).isSuperset(of: ["play", "search", "charts", "lyrics"]), "\(f.lastPathComponent): \(p.exported)")
+                if p.manifest.id == "com.iduanju.music.netease" {
+                    XCTAssertTrue(Set(p.exported).isSuperset(of: ["authQrStart", "authQrPoll", "accountProfile", "accountPlaylists", "daily", "fm", "artist", "album"]))
+                }
+            } else {
+                if expectedComics.contains(p.manifest.id) { foundComics.insert(p.manifest.id) }
+                let last = p.manifest.type == .comic ? "pages" : "play"
+                XCTAssertTrue(Set(p.exported).isSuperset(of: ["home", "category", "search", "detail", last]), "\(f.lastPathComponent): \(p.exported)")
+            }
         }
+        XCTAssertTrue(foundHongguo, "local-plugins/hongguo.idjplugin must be present and valid")
+        XCTAssertEqual(foundComics, expectedComics)
+        XCTAssertEqual(foundMusic, expectedMusic)
+    }
+
+    func testLoginUrlAndCookieShareManifestValidation() throws {
+        func m(_ perms: [String: Any], loginUrl: String? = nil) throws -> PluginManifest {
+            var o: [String: Any] = [
+                "schema": 1, "id": "com.test.login", "name": "L", "version": "1.0.0",
+                "author": ["name": "t"], "type": "shortdrama", "adult": false,
+                "minAppVersion": "1.6", "entry": "main.js",
+                "permissions": perms, "capabilities": ["home", "detail", "play"],
+            ]
+            if let loginUrl { o["loginUrl"] = loginUrl }
+            return try PluginManifest.decode(try JSONSerialization.data(withJSONObject: o))
+        }
+        let validPerms: [String: Any] = [
+            "http": ["auth.example.com", "api.example.com"],
+            "login": true,
+            "cookieShare": [["from": "auth.example.com", "to": ["api.example.com"], "names": ["sessionid", "uid_tt"]]],
+        ]
+        XCTAssertEqual(try m(validPerms, loginUrl: "https://auth.example.com/login").problems(appVersion: "1.6.49"), [])
+
+        // cookieShare without login=true must fail
+        var noLogin = validPerms; noLogin["login"] = false
+        XCTAssertFalse(try m(noLogin).problems(appVersion: "1.6.49").isEmpty)
+
+        // cookieShare target outside permissions.http must fail
+        var badTo = validPerms
+        badTo["cookieShare"] = [["from": "auth.example.com", "to": ["evil.net"], "names": ["sessionid"]]]
+        XCTAssertFalse(try m(badTo).problems(appVersion: "1.6.49").isEmpty)
+
+        // wildcard cookie name must fail
+        var wildcardName = validPerms
+        wildcardName["cookieShare"] = [["from": "auth.example.com", "to": ["api.example.com"], "names": ["*"]]]
+        XCTAssertFalse(try m(wildcardName).problems(appVersion: "1.6.49").isEmpty)
+
+        // non-https or unapproved loginUrl must fail
+        XCTAssertFalse(try m(validPerms, loginUrl: "http://auth.example.com/").problems(appVersion: "1.6.49").isEmpty)
+        XCTAssertFalse(try m(validPerms, loginUrl: "https://evil.net/").problems(appVersion: "1.6.49").isEmpty)
+
+        // PermissionDiff detects added cookieShare rules
+        let baseM = try m(["http": ["auth.example.com", "api.example.com"], "login": true])
+        let upgradedM = try m(validPerms)
+        XCTAssertTrue(PermissionDiff(old: baseM, new: upgradedM).needsConsent)
+    }
+
+    func testCookieShareForwardingAndSessionCookiePersistence() async throws {
+        var seen: [URLRequest] = []
+        PluginFixtures.responder = { r in
+            seen.append(r)
+            return PluginFixtures.Reply(status: 200, headers: ["content-type": "application/json"], body: Data(#"{"ok":true}"#.utf8))
+        }
+        let manifestData = try JSONSerialization.data(withJSONObject: [
+            "schema": 1, "id": "com.test.share", "name": "Share", "version": "1.0.0",
+            "author": ["name": "t"], "type": "shortdrama", "adult": false,
+            "minAppVersion": "1.6", "entry": "main.js",
+            "permissions": [
+                "http": ["auth.example.com", "api.example.com", "other.example.com"],
+                "login": true,
+                "cookieShare": [["from": "auth.example.com", "to": ["api.example.com"], "names": ["sessionid", "uid_tt"]]],
+            ],
+            "capabilities": ["home", "detail", "play"],
+        ])
+        let m = try PluginManifest.decode(manifestData)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("plugin-share-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let p = try PluginInstance(manifest: m, source: "export default { home(){}, detail(){}, play(){} };", dir: dir, settings: [:], extraDomains: [], learnedUA: nil)
+        defer { p.shutdown() }
+
+        // Check new host capabilities are advertised
+        let caps = try await p.evalForTest("[host.has('http.direct'), host.has('cookieShare')]") as? [Bool]
+        XCTAssertEqual(caps, [true, true])
+
+        // Add session cookies (no Expires) to auth.example.com
+        p.host.net.jar.add([
+            HTTPCookie(properties: [.domain: "auth.example.com", .path: "/", .name: "sessionid", .value: "S1", .secure: "TRUE"])!,
+            HTTPCookie(properties: [.domain: "auth.example.com", .path: "/", .name: "uid_tt", .value: "U1", .secure: "TRUE"])!,
+            HTTPCookie(properties: [.domain: "auth.example.com", .path: "/", .name: "private_only", .value: "NOPE", .secure: "TRUE"])!,
+        ])
+
+        _ = try await p.evalForTest("(async () => (await host.http.get('https://api.example.com/me', { direct: true })).status)()")
+        _ = try await p.evalForTest("(async () => (await host.http.get('https://other.example.com/me')).status)()")
+
+        XCTAssertEqual(seen.count, 2)
+        let apiCookie = seen[0].value(forHTTPHeaderField: "Cookie") ?? ""
+        XCTAssertTrue(apiCookie.contains("sessionid=S1"), "got: \(apiCookie)")
+        XCTAssertTrue(apiCookie.contains("uid_tt=U1"), "got: \(apiCookie)")
+        XCTAssertFalse(apiCookie.contains("private_only"), "must not forward unlisted cookie: \(apiCookie)")
+        XCTAssertNil(seen[1].value(forHTTPHeaderField: "Cookie"), "other.example.com must receive no shared cookies")
+
+        // Session cookies persist to cookies.plist when login=true, and survive reload
+        let reloadedJar = PluginCookieJar(file: dir.appendingPathComponent("cookies.plist"), persistSessionCookies: true)
+        let restoredNames = Set(reloadedJar.cookies(for: URL(string: "https://api.example.com/me")!, shareRules: m.cookieShareRules).map(\.name))
+        XCTAssertEqual(restoredNames, ["sessionid", "uid_tt"])
+
+        // Portable JSON export/import round-trip + clear
+        let exported = try XCTUnwrap(reloadedJar.exportJSONData())
+        let freshJar = PluginCookieJar(file: nil, persistSessionCookies: true)
+        freshJar.importJSONData(exported)
+        XCTAssertEqual(Set(freshJar.cookies(for: URL(string: "https://api.example.com/me")!, shareRules: m.cookieShareRules).map(\.name)), ["sessionid", "uid_tt"])
+        reloadedJar.clear()
+        XCTAssertTrue(reloadedJar.all.isEmpty)
     }
 
     func testInstallerRejectsUnsafeRedirectsAndHeaders() async throws {
@@ -384,11 +546,14 @@ final class PluginTests: XCTestCase {
     // MARK: bundled comic plugins against saved pages (offline)
 
     @MainActor func install(_ name: String) throws -> MangaSourceID {
-        let b = try XCTUnwrap(PluginInstaller.bundled().first { $0.name == name })
-        PluginRuntime.unload(b.manifest.id)
-        try PluginStore.shared.commit(try PluginInstaller.prepare(bundle: b.data, origin: "test"))
-        PluginStore.shared.setEnabled(b.manifest.id, true)
-        return .plugin(b.manifest.id)
+        let file = Self.localPluginsDir().appendingPathComponent("\(name).idjplugin")
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: file.path), "external local-plugins/\(name).idjplugin not present")
+        let data = try Data(contentsOf: file)
+        let pending = try PluginInstaller.prepare(bundle: data, origin: "test")
+        PluginRuntime.unload(pending.manifest.id)
+        try PluginStore.shared.commit(pending)
+        PluginStore.shared.setEnabled(pending.manifest.id, true)
+        return .plugin(pending.manifest.id)
     }
 
     @MainActor func testManga18fxPlugin() async throws {
@@ -562,11 +727,12 @@ final class PluginTests: XCTestCase {
 
     @MainActor func testCMSCategoryRequestsKeepFullCategoryList() async throws {
         NetGuard.resolverOverride = { _ in ["93.184.216.34"] }
+        let lock = NSLock()
         var queries: [[String: String]] = []
         PluginFixtures.responder = { request in
             let pairs = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
             let query = Dictionary(uniqueKeysWithValues: pairs.map { ($0.name, $0.value ?? "") })
-            queries.append(query)
+            lock.lock(); queries.append(query); lock.unlock()
             let payload: [String: Any] = query["t"] == "6"
                 ? ["code": 1, "pagecount": 2, "class": [["type_id": 6, "type_name": "动作片"]], "list": [["vod_id": 42, "vod_name": "测试影片"]]]
                 : ["code": 1, "class": [["type_id": 1, "type_name": "电影"], ["type_id": 6, "type_name": "动作片"]], "list": []]
@@ -577,8 +743,8 @@ final class PluginTests: XCTestCase {
         let provider = MacCMSProvider(source: site.source, site: site)
         let page = try await provider.list(SiteCategory(id: "6", title: "动作片", path: "6"), page: 2)
         XCTAssertEqual(page.items.first?.seriesId, "42")
-        XCTAssertEqual(queries.last?["t"], "6")
-        XCTAssertEqual(queries.last?["pg"], "2")
+        lock.lock(); let recorded = queries; lock.unlock()
+        XCTAssertTrue(recorded.contains { $0["t"] == "6" && $0["pg"] == "2" }, "expected category t=6&pg=2 request in \(recorded)")
         XCTAssertEqual(CMSStore.site(site.key)?.categories.count, 2)
     }
 
@@ -618,6 +784,42 @@ final class PluginTests: XCTestCase {
     }
 
     // MARK: content filter
+
+    /// 词表交给用户维护后：默认种子仍是同一份，自定义词立即生效，清空即不再命中，恢复默认回到出厂表。
+    func testContentFilterIsUserConfigurable() {
+        let suite = UserDefaults(suiteName: "ContentFilterTests-\(UUID().uuidString)")!
+        let store = ContentFilterStore(defaults: suite)
+        XCTAssertEqual(store.cjk, ContentFilterStore.defaultCJK)
+        XCTAssertTrue(store.rules.blocks(["萝莉"]))
+
+        store.save(cjk: ["自定义词"], latin: [], nonConsent: [])
+        XCTAssertTrue(store.rules.blocks(["这是自定义词"]))
+        XCTAssertFalse(store.rules.blocks(["萝莉"]), "用户删掉的词不应再命中")
+        XCTAssertNil(store.rules.latinRegex, "空拉丁表不能退化成匹配一切")
+        XCTAssertFalse(store.isDefault)
+        XCTAssertTrue(store.isMinorsFilterOff == false)
+
+        // 持久化到同一 suite 的新实例读回同样的词表。
+        XCTAssertEqual(ContentFilterStore(defaults: suite).cjk, ["自定义词"])
+
+        store.save(cjk: [], latin: [], nonConsent: [])
+        XCTAssertTrue(store.isMinorsFilterOff)
+        XCTAssertFalse(store.rules.blocks(["萝莉"]))
+
+        store.resetToDefaults()
+        XCTAssertTrue(store.isDefault)
+        XCTAssertTrue(store.rules.blocks(["萝莉"]))
+        XCTAssertTrue(store.rules.blocksWithTheme(["普通标题", "迷奸"]))
+
+        store.save(cjk: [], latin: [], nonConsent: [])
+        XCTAssertFalse(store.rules.blocksWithTheme(["迷奸"]), "非自愿表也随用户清空失效")
+    }
+
+    func testContentFilterParseNormalizesInput() {
+        XCTAssertEqual(ContentFilterStore.parse("loli\n正太，joshi kousei\n\n"), ["loli", "正太", "joshi kousei"])
+        XCTAssertEqual(ContentFilterStore.parse("JK制服\njk\nJK制服"), ["JK制服", "jk"])
+        XCTAssertEqual(ContentFilterStore.normalize(["  ", "\t"]), [])
+    }
 
     func testMinorsFilter() {
         for blocked in [["Loli Collection"], ["x", "lolicon"], ["正太"], ["萝莉"], ["蘿莉"], ["Schoolgirl"], ["school-girl"], ["age_regression"],

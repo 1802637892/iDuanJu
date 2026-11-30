@@ -10,10 +10,12 @@ struct NovelTextView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> UITextView {
-        let v = UITextView()
+        // TextKit 1 sizes CJK chapters synchronously so scroll mode never collapses or drifts on jump.
+        let v = UITextView(usingTextLayoutManager: false)
         v.isEditable = false
         v.isSelectable = false
         v.isScrollEnabled = false
+        v.isUserInteractionEnabled = false
         v.backgroundColor = .clear
         v.textContainerInset = .zero
         v.textContainer.lineFragmentPadding = 0
@@ -29,9 +31,14 @@ struct NovelTextView: UIViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
-        let w = proposal.width ?? 320
-        if proposal.height != nil, proposal.height != .infinity { return CGSize(width: w, height: proposal.height!) }
-        return CGSize(width: w, height: ceil(uiView.sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude)).height))
+        let w = max(1, proposal.width ?? 320)
+        if let h = proposal.height, h.isFinite, h > 0 { return CGSize(width: w, height: h) }
+        if context.coordinator.shown !== text {
+            context.coordinator.shown = text
+            uiView.attributedText = text
+        }
+        let fit = ceil(uiView.sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude)).height)
+        return CGSize(width: w, height: max(24, fit))
     }
 }
 
@@ -111,11 +118,6 @@ struct NovelHomeView: View {
         .scrollIndicators(.hidden)
         .overlay(alignment: .bottom) { editBar(books) }
         .homePageInset()
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.plainText, .text, .epub, .item], allowsMultipleSelection: true) { r in
-            guard case .success(let urls) = r, !urls.isEmpty else { return }
-            busy = true
-            Task { errors = await store.importFiles(urls); busy = false }
-        }
         .dsDialog("部分文件导入失败", isPresented: Binding(get: { !errors.isEmpty }, set: { if !$0 { errors = [] } }), message: errors.joined(separator: "\n")) {
             [.primary("好")]
         }
@@ -144,10 +146,7 @@ struct NovelHomeView: View {
         .fullScreenCover(isPresented: $managing) { NovelSourcesView() }
         .fullScreenCover(isPresented: $exploring) { NovelExploreView() }
         .sheet(isPresented: $importSheet) {
-            NovelImportSheet(onLocalFiles: {
-                importSheet = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { importing = true }
-            })
+            NovelImportSheet()
         }
         .task {
             seedFixtureIfNeeded()

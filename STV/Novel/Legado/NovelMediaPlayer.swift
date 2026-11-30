@@ -87,20 +87,24 @@ struct NovelMediaPlayer: View {
             }
             .ignoresSafeArea()
         }
-        .preferredColorScheme(.dark)
         .sheet(isPresented: $showQueue) {
             DSSheet("章节列表", subtitle: "共 \(chapters.count) 章") {
                 DSOptionList(options: Array(chapters.indices), selected: index, label: { chapters.indices.contains($0) ? chapters[$0].title : "" }) { i in selected = i; showQueue = false }
             }
             .dsSheetChrome()
         }
+        .stvLocalColorScheme(.dark)
         .task(id: "\(index)-\(retry)") { await playAudio() }
         .onReceive(Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()) { _ in clock.tick() }
         .onReceive(clock.$failed) { if $0 { failure = "本章暂时无法播放" } }
         .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { notification in
             if let item = notification.object as? AVPlayerItem, item === player?.currentItem, index + 1 < chapters.count { selected = index + 1 }
         }
-        .onDisappear { stop() }
+        .onAppear { MusicPlayerEngine.shared.enterImmersive("novelAudio") }
+        .onDisappear {
+            MusicPlayerEngine.shared.leaveImmersive("novelAudio")
+            stop()
+        }
     }
 
     private var artwork: some View {
@@ -142,17 +146,27 @@ struct NovelMediaPlayer: View {
         return url
     }
     @MainActor private func playAudio() async {
-        stop(); failure = nil
+        stop(releasingAudio: false); failure = nil
         do {
             let url = try await mediaURL(index)
-            token = LocalHLSProxy.token(of: url.absoluteString)
+            let nextToken = LocalHLSProxy.token(of: url.absoluteString)
+            guard !Task.isCancelled else {
+                if let nextToken { LocalHLSProxy.shared.release(nextToken) }
+                return
+            }
+            token = nextToken
+            AppAudioArbiter.shared.claim(.novelAudio)
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
             let next = AVPlayer(url: url); player = next; clock.player = next; next.play()
         } catch { if !Task.isCancelled { failure = error.localizedDescription } }
     }
-    @MainActor private func stop() {
+    @MainActor private func stop(releasingAudio: Bool = true) {
+        let wasActive = player != nil
         player?.pause(); player = nil; clock.reset()
         if let token { LocalHLSProxy.shared.release(token) }; token = nil
+        if releasingAudio && wasActive {
+            AppAudioArbiter.shared.release(.novelAudio)
+        }
     }
 }
 

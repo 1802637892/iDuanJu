@@ -39,22 +39,26 @@ class ActorProfileState : ViewModel() {
 
 @Composable
 fun ActorProfileScreen(actor: HGCelebrity, onBack: () -> Unit, onOpen: (String) -> Unit) {
-    val client = IdjApp.instance.hongguo
+    val ia = IdjApp.instance
     val vm: ActorProfileState = viewModel()
     var profile by vm.profile
     var works by vm.works
     var error by remember(actor.id) { mutableStateOf<String?>(null) }
     var attempt by remember(actor.id) { mutableIntStateOf(0) }
-    LaunchedEffect(actor.id, attempt) {
+    LaunchedEffect(actor.id, actor.pluginId, attempt) {
         error = null
         if (works != null && profile != null) return@LaunchedEffect
-        launch {
-            try { profile = withContext(Dispatchers.IO) { client.celebrityProfile(actor.id) } }
-            catch (e: CancellationException) { throw e }
-            catch (_: Exception) { /* The ranking provides the initial profile. */ }
+        val pid = actor.pluginId?.takeIf { it.isNotBlank() }
+            ?: ia.plugins.videoPlugins(ia.cms.adultUnlocked, "person").firstOrNull()?.id
+        if (pid == null) {
+            error = "暂未安装支持演员详情的插件"
+            return@LaunchedEffect
         }
-        try { works = withContext(Dispatchers.IO) { client.celebrityWorks(actor.id) } }
-        catch (e: CancellationException) { throw e }
+        try {
+            val (p, w) = withContext(Dispatchers.IO) { ia.plugins.video(pid).person(actor.id) }
+            profile = p
+            works = w
+        } catch (e: CancellationException) { throw e }
         catch (e: Exception) { error = e.message ?: "作品加载失败" }
     }
     val c = IdjThemeColors

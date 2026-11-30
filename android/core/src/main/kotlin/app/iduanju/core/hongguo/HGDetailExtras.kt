@@ -320,11 +320,26 @@ object SeasonParser {
 
     private val digits = mapOf('零' to 0, '一' to 1, '二' to 2, '两' to 2, '三' to 3, '四' to 4, '五' to 5, '六' to 6, '七' to 7, '八' to 8, '九' to 9)
     private val patterns = listOf(
-        """[（(【\s]*第\s*([0-9零一二两三四五六七八九十]+)\s*(?:季|部|期|辑)[）)】\s]*$""",
-        """[（(【\s]*([0-9零一二两三四五六七八九十]+)\s*(?:季|部|期|辑)[）)】\s]*$""",
-        """[（(【\s]*(?:Season|S)\s*([0-9]+)[）)】\s]*$""",
-        """[（(【]\s*([0-9]+)\s*[）)】]$""",
+        """[（(【\s:：·—-]*第\s*([0-9零一二两三四五六七八九十]+)\s*(?:季|部|期|辑)[）)】\s]*$""",
+        """[（(【\s:：·—-]*第\s*([0-9零一二两三四五六七八九十]+)\s*季(?!度).*$""",
+        """[（(【\s:：·—-]*第\s*([0-9零一二两三四五六七八九十]+)\s*(?:部|期|辑)(?:[（(【）)】\s:：·—-]|完结|结局|大结局|终|上|中|下|篇|版|番外|特别|前|后|续|之|$).*$""",
+        """[（(【\s:：·—-]*([0-9]+)\s*(?:季(?!度)|部|期|辑)(?:[（(【）)】\s:：·—-]|完结|结局|大结局|终|上|中|下|篇|版|番外|特别|前|后|续|之|$).*$""",
+        """[（(【\s:：·—-]+([零一二两三四五六七八九十]+)\s*(?:季(?!度)|部|期|辑)(?:[（(【）)】\s:：·—-]|完结|结局|大结局|终|上|中|下|篇|版|番外|特别|前|后|续|之|$).*$""",
+        """[（(【\s:：·—-]*(?<![A-Za-z])(?:Season|S)\s*([0-9]+)(?:[（(【）)】\s:：·—-]|完结|结局|大结局|终|上|中|下|篇|版|番外|特别|Finale|Final|Part|$).*$""",
+        """[（(【]\s*([0-9]+)\s*[）)】](?:\s*(?:完结篇|完结|大结局|番外篇?|特别篇|精编版|全集))?\s*$""",
     ).map { Regex(it, RegexOption.IGNORE_CASE) }
+
+    fun spinoffTag(title: String): String? {
+        val t = title.trim()
+        return when {
+            "番外" in t -> "番外"
+            "特别篇" in t -> "特别篇"
+            "前传" in t -> "前传"
+            "彩蛋" in t -> "彩蛋"
+            "合集" in t || "精编" in t -> "合集"
+            else -> null
+        }
+    }
 
     fun number(s: String): Int? {
         s.toIntOrNull()?.let { return it }
@@ -350,10 +365,31 @@ object SeasonParser {
         return Info(title.trim { it in TRIM || it.isWhitespace() }, 1, false)
     }
 
-    fun label(s: HGSeries): String = "第${parse(s.title).number}季"
+    fun label(s: HGSeries): String {
+        val i = parse(s.title)
+        if (!i.explicit) spinoffTag(s.title)?.let { return it }
+        return "第${i.number}季"
+    }
+
+    fun label(s: HGSeries, list: List<HGSeries>): String? {
+        val parsed = list.map { it to parse(it.title) }
+        if (parsed.none { it.second.explicit }) return null
+        val i = parse(s.title)
+        if (i.explicit) return "第${i.number}季"
+        spinoffTag(s.title)?.let { return it }
+        if (parsed.any { it.second.explicit && it.second.number == 1 }) return null
+        val primary = parsed
+            .filter { !it.second.explicit && spinoffTag(it.first.title) == null }
+            .sortedWith(compareBy<Pair<HGSeries, Info>> { it.first.title.length }.thenByDescending { it.first.episodeCount })
+            .firstOrNull()?.first
+        return if (primary?.seriesId == s.seriesId) "第1季" else null
+    }
 
     fun sorted(items: List<HGSeries>): List<HGSeries> = items.map { it to parse(it.title) }.sortedWith { a, b ->
+        val aSpin = !a.second.explicit && spinoffTag(a.first.title) != null
+        val bSpin = !b.second.explicit && spinoffTag(b.first.title) != null
         when {
+            aSpin != bSpin -> if (aSpin) 1 else -1
             a.second.number != b.second.number -> a.second.number - b.second.number
             a.second.explicit != b.second.explicit -> if (a.second.explicit) -1 else 1
             else -> b.first.episodeCount - a.first.episodeCount

@@ -62,13 +62,16 @@ import androidx.lifecycle.viewModelScope
 @Composable
 fun CategoryScreen(onOpenDetail: (String) -> Unit, onSearch: (() -> Unit)? = null) {
     val c = IdjThemeColors
-    // State lives in a ViewModel scoped to the 找剧 back-stack entry: opening a drama and coming back keeps the
-    // list, filters, paging cursor and scroll position, and in-flight loads are not cancelled by leaving.
+    val ia = IdjApp.instance
+    val go = app.iduanju.ui.LocalNavigate.current
     val vm: CategoryState = androidx.lifecycle.viewmodel.compose.viewModel()
     val scope = vm.scope
     var filterMode by vm.filterMode
-    var genre by vm.genre
-    var sub by vm.sub
+    var selectedRankPluginId by vm.rankPluginId
+    var selectedFilterPluginId by vm.filterPluginId
+    var selectedGroup by vm.selectedGroup
+    var selectedCatId by vm.selectedCatId
+    val rankCats = vm.rankCats
     var panel by vm.panel
     var panelErr by vm.panelErr
     val selected = vm.selected
@@ -82,59 +85,155 @@ fun CategoryScreen(onOpenDetail: (String) -> Unit, onSearch: (() -> Unit)? = nul
     var gen by vm.gen
     var panelGen by vm.panelGen
 
+    val adult = ia.cms.adultUnlocked
+    val videoPlugins by remember(adult) { derivedStateOf { ia.plugins.videoPlugins(adult) } }
+    val filterPlugins by remember(adult) { derivedStateOf { ia.plugins.videoPlugins(adult, "filterPanel") } }
+    val activeRankPlugin = videoPlugins.firstOrNull { it.id == selectedRankPluginId } ?: videoPlugins.firstOrNull()
+    val activeFilterPlugin = filterPlugins.firstOrNull { it.id == selectedFilterPluginId } ?: filterPlugins.firstOrNull()
+
+    val rankGroups by remember {
+        derivedStateOf {
+            val out = ArrayList<String>()
+            for (cat in rankCats) {
+                val dot = cat.name.indexOf('·')
+                if (dot > 0) {
+                    val g = cat.name.substring(0, dot)
+                    if (g !in out) out.add(g)
+                }
+            }
+            out
+        }
+    }
+    val visibleRankSubs by remember {
+        derivedStateOf {
+            if (rankGroups.isEmpty()) rankCats.toList()
+            else {
+                val g = if (selectedGroup in rankGroups) selectedGroup else rankGroups.first()
+                rankCats.filter { it.name.startsWith("$g·") }
+            }
+        }
+    }
+    val activeRankCat = visibleRankSubs.firstOrNull { it.id == selectedCatId } ?: visibleRankSubs.firstOrNull()
+    fun shortLabel(cat: app.iduanju.core.cms.CMSCategory): String =
+        if (rankGroups.isNotEmpty() && '·' in cat.name) cat.name.substringAfter('·') else cat.name
+
     fun load(reset: Boolean) {
         if (loading && !reset) return
         if (reset) { items.clear(); nextOffset = 0; session = null; hasMore = false; gen++ }
         val myGen = gen
         val isFilter = filterMode
         val selectedIds = selected.values.filter { it.isNotEmpty() }.sorted()
-        val seenIds = items.map { it.seriesId }
+        val seenIds = items.mapNotNull { app.iduanju.core.plugin.PluginVideo.parseSid(it.seriesId)?.second }
         val requestOffset = nextOffset
         val requestSession = session
-        val requestGenre = genre
-        val requestSub = sub
+        val rPid = activeRankPlugin?.id
+        val fPid = activeFilterPlugin?.id
+        val catId = activeRankCat?.id.orEmpty()
+        if (!isFilter && rPid == null) return
+        if (isFilter && fPid == null) return
         loading = true; err = null
         scope.launch {
             try {
                 val p = withContext(Dispatchers.IO) {
-                    if (!isFilter) IdjApp.instance.hongguo.rank(requestSub, requestGenre, requestOffset, seenIds)
-                    else IdjApp.instance.hongguo.category(selectedIds, requestOffset, requestSession, seenIds)
+                    if (!isFilter) {
+                        val prov = ia.plugins.video(rPid!!)
+                        val pageNo = if (reset) 1 else maxOf(1, requestOffset)
+                        val res = prov.list(catId, pageNo)
+                        if (rankCats.isEmpty() && prov.categories.isNotEmpty()) {
+                            withContext(Dispatchers.Main) {
+                                rankCats.clear()
+                                rankCats.addAll(prov.categories)
+                            }
+                        }
+                        res
+                    } else {
+                        ia.plugins.video(fPid!!).filteredList(selectedIds, requestOffset, requestSession, seenIds)
+                    }
                 }
                 if (myGen != gen) return@launch
                 val seen = items.mapTo(HashSet()) { it.seriesId }
                 items.addAll(p.items.filter { seen.add(it.seriesId) })
-                nextOffset = p.nextOffset ?: (nextOffset + p.items.size); session = p.sessionId; hasMore = p.hasMore && p.items.isNotEmpty()
+                nextOffset = p.nextOffset ?: (if (isFilter) nextOffset + p.items.size else maxOf(1, nextOffset) + 1)
+                session = p.sessionId
+                hasMore = p.hasMore && p.items.isNotEmpty()
             } catch (e: Exception) { if (myGen == gen) err = e.message ?: "加载失败" }
             if (myGen == gen) loading = false
         }
     }
+
+    suspend fun ensureRankCategories(pid: String) {
+        val loaded = withContext(Dispatchers.IO) {
+            val prov = ia.plugins.video(pid)
+            if (prov.categories.isEmpty()) runCatching { prov.list("", 1) }
+            prov.categories
+        }
+        rankCats.clear()
+        rankCats.addAll(loaded)
+        val groups = ArrayList<String>()
+        for (cat in loaded) {
+            val dot = cat.name.indexOf('·')
+            if (dot > 0) {
+                val g = cat.name.substring(0, dot)
+                if (g !in groups) groups.add(g)
+            }
+        }
+        if (groups.isNotEmpty() && selectedGroup !in groups) selectedGroup = groups.first()
+        val subs = if (groups.isEmpty()) loaded else loaded.filter { it.name.startsWith("${selectedGroup}·") }
+        if (subs.isNotEmpty() && subs.none { it.id == selectedCatId }) selectedCatId = subs.first().id
+    }
+
     suspend fun loadPanel() {
+        val fPid = activeFilterPlugin?.id ?: run { panel = null; return }
         val selectedGenre = selected["genre"] ?: ""
         val token = ++panelGen
         panelErr = null
         try {
-            val fresh = withContext(Dispatchers.IO) { IdjApp.instance.hongguo.panel(selectedGenre) }
+            val fresh = withContext(Dispatchers.IO) { ia.plugins.video(fPid).filterPanel(selectedGenre) }
             if (token == panelGen && selectedGenre == (selected["genre"] ?: "")) panel = fresh
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (e: Exception) { if (token == panelGen) panelErr = e.message }
     }
-    LaunchedEffect(filterMode, genre, sub) {
-        val key = "$filterMode/$genre/$sub"
-        // Returning from detail re-enters composition with the same key: keep the cached list, no refetch.
-        if (vm.loadedKey == key && (items.isNotEmpty() || loading)) { android.util.Log.i("IDJ", "category cache hit $key items=${items.size}"); return@LaunchedEffect }
+
+    LaunchedEffect(activeRankPlugin?.id) {
+        val pid = activeRankPlugin?.id ?: return@LaunchedEffect
+        if (selectedRankPluginId != pid) {
+            selectedRankPluginId = pid
+            selectedGroup = ""
+            selectedCatId = ""
+            rankCats.clear()
+            vm.loadedKey = null
+        }
+        if (rankCats.isEmpty()) ensureRankCategories(pid)
+    }
+
+    LaunchedEffect(activeFilterPlugin?.id) {
+        val pid = activeFilterPlugin?.id ?: return@LaunchedEffect
+        if (selectedFilterPluginId != pid) {
+            selectedFilterPluginId = pid
+            selected.clear(); names.clear(); panel = null
+            vm.loadedKey = null
+        }
+    }
+
+    LaunchedEffect(filterMode, activeRankPlugin?.id, activeFilterPlugin?.id, selectedGroup, activeRankCat?.id) {
+        val activePid = if (filterMode) activeFilterPlugin?.id else activeRankPlugin?.id
+        if (activePid == null) return@LaunchedEffect
+        val key = "$filterMode/$activePid/$selectedGroup/${activeRankCat?.id}"
+        if (vm.loadedKey == key && (items.isNotEmpty() || loading)) return@LaunchedEffect
+        if (!filterMode && rankCats.isEmpty()) ensureRankCategories(activePid)
         if (filterMode && panel == null) loadPanel()
-        if (!genre.subs.contains(sub)) sub = genre.subs[0]
-        if (!filterMode || panel != null) { vm.loadedKey = "$filterMode/$genre/$sub"; android.util.Log.i("IDJ", "category load ${vm.loadedKey}"); load(true) }
+        if (!filterMode || panel != null) {
+            vm.loadedKey = "$filterMode/$activePid/$selectedGroup/${activeRankCat?.id}"
+            load(true)
+        }
     }
     val grid = vm.grid
-    LaunchedEffect(Unit) { if(app.iduanju.BuildConfig.DEBUG && app.iduanju.ui.UiEvidence.scroll) { kotlinx.coroutines.delay(2500); grid.scrollToItem(3) } }
     LaunchedEffect(grid) {
         snapshotFlow { grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }.collect { last ->
             if (hasMore && !loading && last >= grid.layoutInfo.totalItemsCount - 4) load(false)
         }
     }
     val scrolled by remember { derivedStateOf { grid.firstVisibleItemIndex > 0 || grid.firstVisibleItemScrollOffset > 6 } }
-    // The filter card is item 1; once it has scrolled off, the sticky strip takes its place.
     val collapsed by remember { derivedStateOf { filterMode && panel != null && grid.firstVisibleItemIndex >= 2 } }
 
     fun selectOption(row: HGFilterRow, value: String) {
@@ -154,7 +253,6 @@ fun CategoryScreen(onOpenDetail: (String) -> Unit, onSearch: (() -> Unit)? = nul
     } }
     val cols = LocalLayoutMetrics.current.posterCols
     val full: LazyGridItemSpanScope.() -> GridItemSpan = { GridItemSpan(maxLineSpan) }
-    // Sampled by the sticky strip only, so the grid is recorded just while that strip can appear.
     val pageColor = c.bg
     val gridBackdrop = rememberLayerBackdrop {
         drawRect(pageColor)
@@ -174,40 +272,82 @@ fun CategoryScreen(onOpenDetail: (String) -> Unit, onSearch: (() -> Unit)? = nul
             }
             val count = items.size
             if (!filterMode) {
-                item("rankhead", full, "rankhead") {
-                    Column {
-                        SegmentedTabs(HGRankGenre.entries, genre, { it.label }, { genre = it }, Modifier.padding(top = 22.dp))
-                        ChipRow(genre.subs, sub, { it.label }, { sub = it }, start = 0.dp, modifier = Modifier.padding(top = 12.dp))
-                        Spacer(Modifier.height(18.dp))
-                    }
-                }
-                items(minOf(count, 3), key = { "top" + items[it].seriesId }, contentType = { "poster" }) { i -> PosterCell(items[i], i + 1, onOpen = onOpenDetail) }
-                items((count - 3).coerceAtLeast(0), key = { items[it + 3].seriesId }, span = { full() }, contentType = { "rank" }) { i ->
-                    Column(Modifier.padding(top = if (i == 0) 12.dp else 0.dp)) {
-                        if (i > 0) Hairline()
-                        RankRow(items[i + 3], i + 4, onOpenDetail)
-                    }
-                }
-                if (count == 0 && err == null && (loading || vm.loadedKey == null)) {
-                    items(cols, key = { "skeleton$it" }, contentType = { "skeleton" }) { PosterSkeleton(Modifier.padding(bottom = 12.dp)) }
-                    items(5, key = { "rowSkeleton$it" }, span = { full() }, contentType = { "rowSkeleton" }) { RowSkeleton(thumb = 62.dp) }
-                }
-            } else {
-                item("panel", full, "panel") {
-                    Box(Modifier.padding(top = 22.dp, bottom = 16.dp)) {
-                        val p = panel
-                        when {
-                            p != null -> FilterPanel(p, selected, picks, ::selectOption, onRemove = { t -> p.rows.firstOrNull { it.type == t }?.let { selectOption(it, "") } }, onReset = ::resetAll)
-                            panelErr != null -> ErrorState("加载失败", note = panelErr) { scope.launch { loadPanel(); if (panel != null) load(true) } }
-                            else -> SkeletonBlock(Modifier.fillMaxWidth().height(230.dp), 20.dp)
+                if (videoPlugins.isEmpty()) {
+                    item("emptyPlugins", full, "empty") {
+                        Column(Modifier.fillMaxWidth().padding(top = 56.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                            EmptyState("暂未安装片源插件", note = "App 不再内置第三方片源，请先到「我的 → 插件」安装视频或短剧插件。", icon = Icons.Rounded.FilterList)
+                            GlassButton("前往插件管理") { go("plugins") }
                         }
                     }
+                } else {
+                    item("rankhead", full, "rankhead") {
+                        Column {
+                            if (videoPlugins.size > 1) {
+                                ChipRow(videoPlugins, activeRankPlugin ?: videoPlugins.first(), { it.name }, { selectedRankPluginId = it.id; rankCats.clear() }, start = 0.dp, modifier = Modifier.padding(top = 14.dp))
+                            }
+                            if (rankGroups.isNotEmpty()) {
+                                SegmentedTabs(rankGroups, if (selectedGroup in rankGroups) selectedGroup else rankGroups.first(), { it }, {
+                                    selectedGroup = it
+                                    val subs = rankCats.filter { cat -> cat.name.startsWith("$it·") }
+                                    if (subs.isNotEmpty()) selectedCatId = subs.first().id
+                                }, Modifier.padding(top = if (videoPlugins.size > 1) 12.dp else 22.dp))
+                            }
+                            if (visibleRankSubs.isNotEmpty()) {
+                                ChipRow(visibleRankSubs, activeRankCat ?: visibleRankSubs.first(), { shortLabel(it) }, { selectedCatId = it.id }, start = 0.dp, modifier = Modifier.padding(top = 12.dp))
+                            }
+                            Spacer(Modifier.height(18.dp))
+                        }
+                    }
+                    if (count > 0) {
+                        item("top3", full, "top3") {
+                            val topCount = minOf(count, 3)
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                for (i in 0 until topCount) {
+                                    Box(Modifier.weight(1f)) { PosterCell(items[i], i + 1, onOpen = onOpenDetail) }
+                                }
+                                repeat(3 - topCount) { Spacer(Modifier.weight(1f)) }
+                            }
+                        }
+                    }
+                    items((count - 3).coerceAtLeast(0), key = { items[it + 3].seriesId }, span = { full() }, contentType = { "rank" }) { i ->
+                        Column(Modifier.padding(top = if (i == 0) 12.dp else 0.dp)) {
+                            if (i > 0) Hairline()
+                            RankRow(items[i + 3], i + 4, onOpenDetail)
+                        }
+                    }
+                    if (count == 0 && err == null && (loading || vm.loadedKey == null)) {
+                        items(cols, key = { "skeleton$it" }, contentType = { "skeleton" }) { PosterSkeleton(Modifier.padding(bottom = 12.dp)) }
+                        items(5, key = { "rowSkeleton$it" }, span = { full() }, contentType = { "rowSkeleton" }) { RowSkeleton(thumb = 62.dp) }
+                    }
                 }
-                items(count, key = { items[it].seriesId }, contentType = { "poster" }) { i ->
-                    val s = items[i]
-                    PosterCell(s, null, s.tags.take(2).joinToString(" · ").ifEmpty { null }, onOpenDetail, Modifier.padding(bottom = 16.dp))
+            } else {
+                if (filterPlugins.isEmpty()) {
+                    item("emptyFilterPlugins", full, "empty") {
+                        Column(Modifier.fillMaxWidth().padding(top = 56.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                            EmptyState("暂无支持筛选找片的插件", note = "安装支持多维筛选（filterPanel）的插件后即可在此按题材找片。", icon = Icons.Rounded.FilterList)
+                            GlassButton("前往插件管理") { go("plugins") }
+                        }
+                    }
+                } else {
+                    item("panel", full, "panel") {
+                        Column(Modifier.padding(top = 14.dp, bottom = 16.dp)) {
+                            if (filterPlugins.size > 1) {
+                                ChipRow(filterPlugins, activeFilterPlugin ?: filterPlugins.first(), { it.name }, { selectedFilterPluginId = it.id }, start = 0.dp, modifier = Modifier.padding(bottom = 12.dp))
+                            }
+                            val p = panel
+                            when {
+                                p != null -> FilterPanel(p, selected, picks, ::selectOption, onRemove = { t -> p.rows.firstOrNull { it.type == t }?.let { selectOption(it, "") } }, onReset = ::resetAll)
+                                panelErr != null -> ErrorState("加载失败", note = panelErr) { scope.launch { loadPanel(); if (panel != null) load(true) } }
+                                else -> SkeletonBlock(Modifier.fillMaxWidth().height(230.dp), 20.dp)
+                            }
+                        }
+                    }
+                    items(count, key = { items[it].seriesId }, contentType = { "poster" }) { i ->
+                        val s = items[i]
+                        PosterCell(s, null, s.tags.take(2).joinToString(" · ").ifEmpty { null }, onOpenDetail, Modifier.padding(bottom = 16.dp))
+                    }
+                    if (count == 0 && loading) items(cols * 2, key = { "skeleton$it" }, contentType = { "skeleton" }) { PosterSkeleton(Modifier.padding(bottom = 16.dp)) }
                 }
-                if (count == 0 && loading) items(cols * 2, key = { "skeleton$it" }, contentType = { "skeleton" }) { PosterSkeleton(Modifier.padding(bottom = 16.dp)) }
             }
             item("footer", full, "footer") {
                 Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
@@ -341,8 +481,11 @@ internal fun NumberedPosterCell(s: HGSeries, rank: Int?, onOpen: (String) -> Uni
 class CategoryState : androidx.lifecycle.ViewModel() {
     val scope get() = viewModelScope
     val filterMode = mutableStateOf(app.iduanju.BuildConfig.DEBUG && app.iduanju.ui.UiEvidence.page == "filter")
-    val genre = mutableStateOf(HGRankGenre.all)
-    val sub = mutableStateOf(HGRankSub.hotSearch)
+    val rankPluginId = mutableStateOf("")
+    val filterPluginId = mutableStateOf("")
+    val selectedGroup = mutableStateOf("")
+    val selectedCatId = mutableStateOf("")
+    val rankCats = androidx.compose.runtime.mutableStateListOf<app.iduanju.core.cms.CMSCategory>()
     val panel = mutableStateOf<HGPanel?>(null)
     val panelErr = mutableStateOf<String?>(null)
     val selected = androidx.compose.runtime.mutableStateMapOf<String, String>()

@@ -87,7 +87,13 @@ fun TVBoxConfigScreen(onBack: () -> Unit) {
     var renaming by remember { mutableStateOf<TVBoxRepo?>(null) }
     var removing by remember { mutableStateOf<TVBoxRepo?>(null) }
     var choosing by remember { mutableStateOf<String?>(null) } // parse | doh
+    var confirmAllowJar by remember { mutableStateOf(false) }
+    var sandboxBytes by remember { mutableStateOf(0L) }
     var tab by remember { mutableStateOf("点播站点") }
+    val settings = IdjApp.instance.settings
+    LaunchedEffect(store.repos.size, settings.allowTVBoxJar) {
+        sandboxBytes = store.jarSandboxBytes()
+    }
     var query by remember { mutableStateOf("") }
     val adult = IdjApp.instance.cms.adultUnlocked
     val shown = remember(repo?.sites, adult, query) {
@@ -205,6 +211,43 @@ fun TVBoxConfigScreen(onBack: () -> Unit) {
                         TvRow("安全 DNS", store.state.doh.ifEmpty { "系统默认" }, onClick = { choosing = "doh" })
                     }
                 }
+                item(key = "security") {
+                    val sizeText = if (sandboxBytes <= 0L) "已清空" else String.format(Locale.US, "%.1f MB", sandboxBytes / (1024.0 * 1024.0))
+                    TvGroup(
+                        "安全与隔离（防写 .so 与垃圾文件）",
+                        "所有 TVBox JAR 的文件读写与偏好设置均锁死在独立隔离笼内，无法写入 Android/data/ 目录或读取 App 自身配置；关闭或删除配置时自动清空。",
+                        Section,
+                    ) {
+                        TvRow("允许运行 TVBox JAR 代码", "默认关闭；仅影响 JAR 站点，JS 与直播源不受影响") {
+                            TvSwitch(settings.allowTVBoxJar, "允许运行 TVBox JAR 代码") { on ->
+                                if (on) confirmAllowJar = true else {
+                                    settings.updateAllowTVBoxJar(false)
+                                    store.unloadJars()
+                                    notice = "已关闭 JAR 执行并卸载当前 JAR" to false
+                                }
+                            }
+                        }
+                        if (settings.allowTVBoxJar) {
+                            TvDivider()
+                            TvRow("拦截内置 .so 的 JAR", "下载校验时发现 .so / ELF 原生二进制直接拒绝加载") {
+                                TvSwitch(settings.blockTVBoxJarSo, "拦截内置 .so 的 JAR") { settings.updateBlockTVBoxJarSo(it) }
+                            }
+                        }
+                        TvDivider()
+                        TvRow(
+                            "清理 TVBox 隔离笼与历史 .so 残留",
+                            "当前占用 $sizeText · 同步清扫旧版残留的 Android/data 垃圾与 .so",
+                            onClick = {
+                                scope.launch {
+                                    val report = store.purgeJarSandboxAndResidue()
+                                    sandboxBytes = store.jarSandboxBytes()
+                                    val mb = String.format(Locale.US, "%.1f", report.freedBytes / (1024.0 * 1024.0))
+                                    notice = if (report.deletedFiles > 0) "已清理 ${report.deletedFiles} 个残留文件（释放 $mb MB）" to false else "隔离笼与外置目录已干净，无需清理" to false
+                                }
+                            },
+                        )
+                    }
+                }
                 item(key = "bridge") { BridgeGroup(store) }
             }
         }
@@ -243,6 +286,17 @@ fun TVBoxConfigScreen(onBack: () -> Unit) {
         TvDialog("重命名", "保存", { store.rename(r.id, name); renaming = null }, { renaming = null }, enabled = name.isNotBlank()) { TvField(name, { name = it }, "配置名称", onAction = { store.rename(r.id, name); renaming = null }) }
     }
     removing?.let { r -> TvDialog("删除「${r.name}」？", "删除", { store.remove(r.id); removing = null }, { removing = null }, tone = PillTone.Ink) { TvText("站点、直播源和它们的缓存会一起移除，观看记录保留。") } }
+    if (confirmAllowJar) {
+        TvDialog(
+            "允许运行 TVBox JAR？",
+            "仍然开启",
+            { settings.updateAllowTVBoxJar(true); confirmAllowJar = false; notice = "已开启 JAR 隔离运行模式" to false },
+            { confirmAllowJar = false },
+            tone = PillTone.Ink,
+        ) {
+            TvText("第三方 TVBox JAR 是原生 DEX 代码。本 App 会将其文件读写与偏好设置强制隔离在单独目录内，并默认拦截内含 .so 原生库的 JAR，但仍建议仅使用你信任的源。")
+        }
+    }
     when (choosing) {
         "parse" -> repo?.let { r ->
             TvSheet("默认解析", { choosing = null }) {

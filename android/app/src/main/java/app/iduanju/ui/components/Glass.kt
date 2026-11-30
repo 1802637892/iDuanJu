@@ -19,12 +19,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -330,7 +332,7 @@ fun Modifier.glassPill(
     }
 }
 
-/** Round glass icon button (back / favourite / more) built on [glassSurface]. */
+/** Round obsidian/paper sketch-rimmed icon button (back / favourite / more), synced with iOS `YMControlSurface`. */
 @Composable
 fun GlassIconButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
@@ -345,16 +347,11 @@ fun GlassIconButton(
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
+    val onMedia = (dark && !IdjThemeColors.dark) || fallbackAlpha < 0.45f
     Box(
         modifier
             .size(size)
-            .glassSurface(
-                shape = CircleShape,
-                backdrop = backdrop,
-                dark = dark,
-                shadowRadius = 8.dp,
-                fallbackAlpha = fallbackAlpha,
-            )
+            .ymControlSurface(shape = CircleShape, onMedia = onMedia, floating = true)
             .pressClick(0.92f, enabled = enabled, label = label, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -554,11 +551,9 @@ fun GlassTabBar(
 }
 
 /**
- * Vertical floating glass navigation rail for Expanded tablet / desktop widths (>= 840dp).
+ * Vertical floating 72 dp Liquid Glass navigation rail for Expanded tablet / desktop widths (>= 840dp).
  *
- * 84 dp slot = 8 dp gutters + a 68 dp glass column. The search button sits at the same height as the pages' 46 dp
- * top search capsule (status bar + 6 dp), the tab column is vertically centred in the remaining height, and the
- * active tab gets a crisp 48×30 pill behind its icon (Material 3 rail indicator) plus a semibold label.
+ * 72 dp slot = 8 dp gutters + a 56 dp glass pill column + independent 48 dp circular search button at top.
  */
 @Composable
 fun GlassNavigationRail(
@@ -575,23 +570,19 @@ fun GlassNavigationRail(
     val liquid = GlassStylePref.style == GlassStyle.LIQUID
     Column(
         modifier
-            .width(84.dp)
+            .width(72.dp)
             .fillMaxHeight()
             .statusBarsPadding()
             .navigationBarsPadding()
-            .padding(top = 6.dp, bottom = 16.dp, start = 8.dp, end = 8.dp),
+            .padding(top = 10.dp, bottom = 14.dp, start = 12.dp, end = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         if (onSearch != null && searchIcon != null) {
             Box(
                 Modifier
-                    .size(56.dp, 46.dp)
-                    .glassSurface(
-                        shape = PillShape,
-                        backdrop = backdrop,
-                        shadowRadius = 14.dp,
-                        activeOverlay = if (searchSelected) c.accent.copy(alpha = if (c.dark) 0.16f else 0.12f) else Color.Transparent,
-                    )
+                    .size(48.dp)
+                    .testTag("home.search")
+                    .ymDockSurface(CircleShape, shadowElevation = 12.dp)
                     .pressClick(0.94f, label = "搜索", onClick = onSearch),
                 contentAlignment = Alignment.Center,
             ) {
@@ -601,9 +592,9 @@ fun GlassNavigationRail(
         Spacer(Modifier.weight(1f))
         Column(
             Modifier
-                .width(68.dp)
-                .glassSurface(shape = RailShape, backdrop = backdrop, shadowRadius = 14.dp, veil = dockVeil())
-                .padding(vertical = 10.dp, horizontal = 4.dp),
+                .width(56.dp)
+                .ymDockSurface(RoundedCornerShape(30.dp), shadowElevation = 14.dp)
+                .padding(vertical = 8.dp, horizontal = 4.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -613,39 +604,36 @@ fun GlassNavigationRail(
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .height(60.dp)
+                        .height(54.dp)
                         .clip(RoundedCornerShape(18.dp))
                         .clickable { onSelect(i) },
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    Box(Modifier.size(48.dp, 30.dp), contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(42.dp, 28.dp), contentAlignment = Alignment.Center) {
                         Box(
                             Modifier
                                 .matchParentSize()
                                 .graphicsLayer { scaleX = 0.6f + 0.4f * pill; alpha = pill }
-                                .then(
-                                    if (liquid) Modifier.glassPill(PillShape, selected = true, neutralSelected = true)
-                                    else Modifier.clip(PillShape).background(c.text.copy(alpha = if (c.dark) 0.16f else 0.10f)),
-                                ),
+                                .clip(PillShape)
+                                .background(if (c.dark) Color.White.copy(alpha = 0.11f) else Color.Black.copy(alpha = 0.08f)),
                         )
                         icon(on)
                     }
-                    Spacer(Modifier.height(3.dp))
+                    Spacer(Modifier.height(2.dp))
                     Text(
                         label,
-                        color = if (on) c.text else dockLabel(),
-                        fontSize = 11.sp,
-                        lineHeight = 13.sp,
+                        color = if (on) c.accent else c.text.copy(alpha = 0.62f),
+                        fontSize = 10.sp,
+                        lineHeight = 12.sp,
                         maxLines = 1,
-                        fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium,
+                        fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
                     )
                 }
             }
         }
         Spacer(Modifier.weight(1f))
-        // Keep the tab column optically centred under the search button.
-        Spacer(Modifier.height(46.dp))
+        if (onSearch != null) Spacer(Modifier.height(48.dp))
     }
 }
 
@@ -654,21 +642,17 @@ fun GlassChip(title: String, selected: Boolean, onClick: () -> Unit) {
     val c = IdjThemeColors
     Box(
         Modifier
-            .glassSurface(
-                shape = PillShape,
-                activeOverlay = if (selected) c.accent.copy(alpha = if (c.dark) 0.24f else 0.16f) else Color.Transparent,
-                shadowRadius = 6.dp,
-            )
-            .then(if (selected) Modifier.border(0.8.dp, liquidRimBrush(c.dark, c.accent), PillShape) else Modifier)
             .clip(PillShape)
+            .background(if (selected) c.text else c.glass)
+            .then(if (selected) Modifier.border(0.9.dp, c.accent.copy(alpha = 0.55f), PillShape) else Modifier.dashedCapsuleBorder(c.hairline, width = 0.9.dp, dash = 4.5.dp, gap = 3.5.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 8.dp),
     ) {
         Text(
             title,
-            color = if (selected) c.accent else c.text.copy(alpha = 0.82f),
-            fontSize = 14.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (selected) c.bg else c.text.copy(alpha = 0.82f),
+            fontSize = 13.5.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
         )
     }
 }

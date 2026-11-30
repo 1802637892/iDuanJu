@@ -12,7 +12,7 @@ struct MangaSourceID: RawRepresentable, Codable, Hashable, Identifiable, Sendabl
     static let mangadex = MangaSourceID("mangadex")
     static let builtins: [MangaSourceID] = []
     static func plugin(_ id: String) -> MangaSourceID { MangaSourceID("p." + id) }
-    /// Enabled comic plugins only (no built-in manga sources).
+    /// Enabled comic plugins only (zero built-in third-party manga sources).
     static var allCases: [MangaSourceID] { PluginStore.comicSources() }
     var pluginID: String? { rawValue.hasPrefix("p.") ? String(rawValue.dropFirst(2)) : nil }
 

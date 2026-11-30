@@ -20,28 +20,35 @@ android {
         applicationId = "app.iduanju"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1641
-        versionName = "1.6.41-android"
+        versionCode = 100
+        versionName = "1.0.0-android"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Chaquopy requires an explicit ABI list (each one costs about 17 MB): ARM by default, emulators with
         // -Pidj.abis=arm64-v8a,armeabi-v7a,x86_64. Without Python every ABI of the native dependencies is packaged.
         if (withPython) ndk { abiFilters += providers.gradleProperty("idj.abis").orElse("arm64-v8a,armeabi-v7a").get().split(',').map { it.trim() } }
     }
+    val localKeystore = rootProject.file("../local-plugins/iduanju-local.jks")
+    val envKeystore = System.getenv("ANDROID_KEYSTORE_PATH")
+    val hasDistributionKeystore = !envKeystore.isNullOrBlank() || localKeystore.isFile
     signingConfigs {
         create("distribution") {
-            val path = System.getenv("ANDROID_KEYSTORE_PATH")
-            if (!path.isNullOrBlank()) {
-                storeFile = file(path)
+            if (!envKeystore.isNullOrBlank()) {
+                storeFile = file(envKeystore)
                 storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
                 keyAlias = "iduanju"
                 keyPassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            } else if (localKeystore.isFile) {
+                storeFile = localKeystore
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: "iduanju-local-sign"
+                keyAlias = "iduanju"
+                keyPassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: "iduanju-local-sign"
             }
         }
     }
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName(if (System.getenv("ANDROID_KEYSTORE_PATH").isNullOrBlank()) "debug" else "distribution")
+            signingConfig = signingConfigs.getByName(if (hasDistributionKeystore) "distribution" else "debug")
         }
         debug {
             // Opt-in parallel QA install; never re-sign/uninstall or overwrite the owner's existing app.
@@ -84,11 +91,25 @@ if (withPython) {
     }
     tasks.configureEach { if (name.contains("Python") && name != "copyTVBoxPython") dependsOn(copyTVBoxPython) }
 }
+val copyBundledPlugins by tasks.registering {
+    val srcDir = rootProject.file("../STV/Resources/Plugins")
+    val outDir = layout.buildDirectory.dir("generated/idj-assets/plugins")
+    outputs.dir(outDir)
+    doLast {
+        val dst = outDir.get().asFile
+        dst.deleteRecursively()
+        val files = srcDir.takeIf { it.isDirectory }?.listFiles { f -> f.isFile && f.name.endsWith(".idjplugin") }.orEmpty()
+        if (files.isNotEmpty()) {
+            dst.mkdirs()
+            files.forEach { it.copyTo(dst.resolve(it.name), overwrite = true) }
+        }
+    }
+}
 val copySharedLicenses by tasks.registering(Sync::class) {
     from(rootProject.file("../STV/Resources/Licenses")) { include("HGCurrentPlayer-*", "Rhino-*", "legado-E-*", "FFmpeg-LGPL-2.1.txt") }
     into(layout.buildDirectory.dir("generated/idj-assets/licenses"))
 }
-tasks.named("preBuild") { dependsOn(copySharedLicenses, copyTVBoxScripts, copyTVBoxPython) }
+tasks.named("preBuild") { dependsOn(copyBundledPlugins, copySharedLicenses, copyTVBoxScripts, copyTVBoxPython) }
 dependencies {
     implementation(project(":core"))
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
@@ -124,6 +145,7 @@ dependencies {
     implementation("com.google.code.gson:gson:2.11.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
+    testImplementation("junit:junit:4.13.2")
     androidTestImplementation(platform("androidx.compose:compose-bom:2024.12.01"))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")

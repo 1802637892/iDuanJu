@@ -946,44 +946,263 @@ internal fun NovelSourcesPage(
     onToggle: (NovelSource, Boolean) -> Unit,
     onDelete: (NovelSource) -> Unit,
     loading: Boolean = false,
+    onLogin: (NovelSource) -> Unit = {},
+    onDebug: (NovelSource) -> Unit = {},
+    onEdit: (NovelSource) -> Unit = {},
+    onCheckAll: () -> Unit = {},
+    onReplaceRules: () -> Unit = {},
+    onToggleBatch: (Set<String>, Boolean) -> Unit = { ids, on -> sources.filter { it.id in ids }.forEach { onToggle(it, on) } },
+    onDeleteBatch: (Set<String>) -> Unit = { ids -> sources.filter { it.id in ids }.forEach(onDelete) },
+    onClearAll: () -> Unit = { sources.forEach(onDelete) },
 ) {
     val c = IdjThemeColors
+    val context = androidx.compose.ui.platform.LocalContext.current
     var filter by remember { mutableStateOf("全部") }
+    var selectedGroup by remember { mutableStateOf<String?>(null) }
+    var search by remember { mutableStateOf("") }
+    var managing by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf(emptySet<String>()) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    var confirmClearAll by remember { mutableStateOf(false) }
+    fun parseGroups(raw: String): List<String> = raw.split(',', '，', ';', '；', '、', '/', '|').map { it.trim() }.filter { it.isNotEmpty() }
     val enabledCount = remember(sources) { sources.count { it.enabled } }
-    val needsLogin = remember(sources) { sources.filter { it.json.optString("loginUrl").isNotBlank() }.mapTo(HashSet()) { it.id } }
-    val shown = remember(sources, filter) {
-        when (filter) {
+    val disabledCount = remember(sources, enabledCount) { sources.size - enabledCount }
+    val needsLogin = remember(sources) { sources.filter { it.hasLogin }.mapTo(HashSet()) { it.id } }
+    val jsSources = remember(sources) { sources.filter { it.isJsSource }.mapTo(HashSet()) { it.id } }
+    val checks = remember(sources) { app.iduanju.core.novel.LegadoTools.allChecks() }
+    val failedIds = remember(sources, checks) { sources.filter { checks[it.id]?.let { r -> r.status != app.iduanju.core.novel.LegadoTools.CheckStatus.OK } == true }.mapTo(HashSet()) { it.id } }
+    val groups = remember(sources) {
+        val map = LinkedHashMap<String, Int>()
+        sources.forEach { sc -> parseGroups(sc.group).distinct().forEach { g -> map[g] = (map[g] ?: 0) + 1 } }
+        map.entries.sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key }).take(24).map { it.key to it.value }
+    }
+    LaunchedEffect(sources.size) {
+        val valid = sources.mapTo(HashSet()) { it.id }
+        selectedIds = selectedIds.intersect(valid)
+        if (sources.isEmpty()) { managing = false; selectedIds = emptySet() }
+        if (selectedGroup != null && groups.none { it.first == selectedGroup }) selectedGroup = null
+    }
+    val shown = remember(sources, filter, selectedGroup, search, failedIds) {
+        var base = when (filter) {
             "已启用" -> sources.filter { it.enabled }
+            "已停用" -> sources.filter { !it.enabled }
             "需登录" -> sources.filter { it.id in needsLogin }
+            "JS源" -> sources.filter { it.id in jsSources }
+            "校验失败" -> sources.filter { it.id in failedIds }
             else -> sources
         }
+        val grp = selectedGroup
+        if (grp != null) base = base.filter { grp in parseGroups(it.group) }
+        val q = search.trim()
+        if (q.isEmpty()) base else base.filter { it.name.contains(q, true) || it.id.contains(q, true) || it.group.contains(q, true) }
     }
-    Column(Modifier.fillMaxSize().dsAmbient(cool = true).statusBarsPadding()) {
-        DSNavBar("书源", leading = { BackButton(onClick = onBack) }, trailing = { RoundIconButton(Icons.Rounded.Add, "导入书源", Tone.Accent, onClick = onAdd) })
-        Text("共 ${sources.size} 个书源 · 已启用 $enabledCount 个", color = c.secondary, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp))
-        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("全部", "已启用", "需登录").forEach { f ->
-                ToneChip(
-                    f,
-                    f == filter,
-                    neutral = f == "全部",
-                    count = when (f) {
-                        "已启用" -> enabledCount
-                        "需登录" -> needsLogin.size
-                        else -> sources.size
-                    },
-                ) { filter = f }
+    Box(Modifier.fillMaxSize().dsAmbient(cool = true).statusBarsPadding()) {
+        Column(Modifier.fillMaxSize()) {
+            DSNavBar(
+                if (managing) "已选 ${selectedIds.size} 项" else "书源",
+                leading = { BackButton(onClick = { if (managing) { managing = false; selectedIds = emptySet() } else onBack() }) },
+                trailing = {
+                    if (!managing) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            RoundIconButton(Icons.Rounded.AutoFixHigh, "替换净化", onClick = onReplaceRules)
+                            RoundIconButton(Icons.Rounded.FactCheck, "批量校验", onClick = onCheckAll)
+                            RoundIconButton(Icons.Rounded.Add, "导入书源", Tone.Accent, onClick = onAdd)
+                        }
+                    } else {
+                        Box(
+                            Modifier
+                                .clip(CircleShape)
+                                .background(c.accentSoft)
+                                .pressClick(0.95f) { managing = false; selectedIds = emptySet() }
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                        ) {
+                            Text("完成", color = c.accent, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                },
+            )
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("共 ${sources.size} 个书源 · 已启用 $enabledCount 个", color = c.secondary, fontSize = 13.sp)
+                if (sources.isNotEmpty()) {
+                    Box(
+                        Modifier
+                            .clip(CircleShape)
+                            .background(if (managing) c.accentSoft else c.glass)
+                            .pressClick(0.95f) {
+                                managing = !managing
+                                if (!managing) selectedIds = emptySet()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                    ) {
+                        Text(
+                            if (managing) "完成" else "批量管理",
+                            color = if (managing) c.accent else c.text,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+            GlassSearchField(search, { search = it }, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), placeholder = "搜索书源名称、域名或分组")
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("全部", "已启用", "已停用", "需登录", "JS源", "校验失败").forEach { f ->
+                    ToneChip(
+                        f,
+                        f == filter,
+                        neutral = f == "全部",
+                        count = when (f) {
+                            "已启用" -> enabledCount
+                            "已停用" -> disabledCount
+                            "需登录" -> needsLogin.size
+                            "JS源" -> jsSources.size
+                            "校验失败" -> failedIds.size
+                            else -> sources.size
+                        },
+                    ) { filter = f }
+                }
+            }
+            if (groups.size > 1) {
+                Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ToneChip("全部分组", selectedGroup == null, neutral = true, small = true) { selectedGroup = null }
+                    groups.forEach { (gName, gCount) ->
+                        ToneChip(gName, selectedGroup == gName, small = true, count = gCount) {
+                            selectedGroup = if (selectedGroup == gName) null else gName
+                        }
+                    }
+                }
+            }
+            if (managing && shown.isNotEmpty()) {
+                val visibleIds = remember(shown) { shown.mapTo(HashSet()) { it.id } }
+                val allSelected = visibleIds.isNotEmpty() && visibleIds.all { it in selectedIds }
+                Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ToneChip(if (allSelected) "取消全选当前" else "全选当前 (${shown.size})", allSelected, small = true) {
+                        selectedIds = if (allSelected) selectedIds - visibleIds else selectedIds + visibleIds
+                    }
+                    ToneChip("反选", false, small = true) {
+                        val next = selectedIds.toMutableSet()
+                        visibleIds.forEach { if (!next.remove(it)) next.add(it) }
+                        selectedIds = next
+                    }
+                    if (disabledCount > 0) {
+                        ToneChip("勾选已停用 ($disabledCount)", false, small = true) {
+                            selectedIds = selectedIds + sources.filter { !it.enabled }.map { it.id }
+                        }
+                    }
+                    if (failedIds.isNotEmpty()) {
+                        ToneChip("勾选失败 (${failedIds.size})", false, small = true) {
+                            selectedIds = selectedIds + failedIds
+                        }
+                    }
+                }
+            }
+            LazyColumn(
+                Modifier.padding(top = 4.dp).fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 4.dp,
+                    bottom = (if (managing) 96.dp else 24.dp) + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
+                ),
+            ) {
+                if (loading) items(6, key = { "skeleton$it" }, contentType = { "skeleton" }) { SkeletonBlock(Modifier.padding(vertical = 5.dp).fillMaxWidth().height(58.dp), 18.dp) }
+                else if (sources.isEmpty()) item(key = "empty") { EmptyNovel("还没有书源", "导入 Legado 书源 JSON 或单文件 .js 书源，即可搜索与浏览榜单。") }
+                itemsIndexed(shown, key = { _, s -> s.id }, contentType = { _, _ -> "source" }) { i, s ->
+                    SourceRow(
+                        s = s,
+                        needsLogin = s.id in needsLogin,
+                        checkResult = checks[s.id],
+                        first = i == 0,
+                        last = i == shown.lastIndex,
+                        managing = managing,
+                        checked = s.id in selectedIds,
+                        onCheckToggle = {
+                            selectedIds = if (s.id in selectedIds) selectedIds - s.id else selectedIds + s.id
+                        },
+                        onToggle = onToggle,
+                        onDelete = onDelete,
+                        onLogin = onLogin,
+                        onDebug = onDebug,
+                        onEdit = onEdit,
+                        onExport = { sc ->
+                            val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                            val raw = if (sc.isJsSource) sc.mainJs else sc.json.toString(2)
+                            cm.setPrimaryClip(android.content.ClipData.newPlainText(sc.name, raw))
+                        },
+                    )
+                }
             }
         }
-        // A collection can hold more than a thousand sources: every row is its own lazy item drawing one slice of the card.
-        LazyColumn(
-            Modifier.padding(top = 16.dp).fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()),
-        ) {
-            if (loading) items(6, key = { "skeleton$it" }, contentType = { "skeleton" }) { SkeletonBlock(Modifier.padding(vertical = 5.dp).fillMaxWidth().height(58.dp), 18.dp) }
-            else if (sources.isEmpty()) item(key = "empty") { EmptyNovel("还没有书源", "添加 Legado 文本书源，即可搜索与浏览榜单。") }
-            itemsIndexed(shown, key = { _, s -> s.id }, contentType = { _, _ -> "source" }) { i, s ->
-                SourceRow(s, s.id in needsLogin, first = i == 0, last = i == shown.lastIndex, onToggle, onDelete)
+        if (managing && sources.isNotEmpty()) {
+            val count = selectedIds.size
+            Row(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .fillMaxWidth()
+                    .dsCard(26.dp)
+                    .padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier.weight(1f).clip(CircleShape).background(c.glass)
+                        .pressClick(0.96f, enabled = count > 0) { onToggleBatch(selectedIds, true) }
+                        .heightIn(min = 42.dp),
+                    contentAlignment = Alignment.Center,
+                ) { Text("启用", color = if (count > 0) c.text else c.tertiary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold) }
+                Box(
+                    Modifier.weight(1f).clip(CircleShape).background(c.glass)
+                        .pressClick(0.96f, enabled = count > 0) { onToggleBatch(selectedIds, false) }
+                        .heightIn(min = 42.dp),
+                    contentAlignment = Alignment.Center,
+                ) { Text("停用", color = if (count > 0) c.text else c.tertiary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold) }
+                Box(
+                    Modifier.weight(1.2f).clip(CircleShape).background(if (count > 0) c.danger.copy(alpha = 0.14f) else Color.Transparent)
+                        .pressClick(0.96f, enabled = count > 0) { confirmDelete = true }
+                        .heightIn(min = 42.dp),
+                    contentAlignment = Alignment.Center,
+                ) { Text(if (count > 0) "删除 ($count)" else "删除", color = if (count > 0) c.danger else c.tertiary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold) }
+                Box(
+                    Modifier.clip(CircleShape).background(c.danger.copy(alpha = 0.10f))
+                        .pressClick(0.96f) { confirmClearAll = true }
+                        .heightIn(min = 42.dp).padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) { Text("清空", color = c.danger, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) }
+            }
+        }
+    }
+    if (confirmDelete) {
+        GlassDialog({ confirmDelete = false }, title = "删除所选书源") {
+            Text("确定删除所选的 ${selectedIds.size} 个书源？", color = c.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Text("删除后可随时重新导入，不影响本地已缓存书籍。", color = c.secondary, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp, bottom = 14.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                GlassButton("取消", Modifier.weight(1f), ButtonTone.Glass) { confirmDelete = false }
+                GlassButton("删除", Modifier.weight(1f), ButtonTone.Danger) {
+                    val ids = selectedIds
+                    confirmDelete = false
+                    selectedIds = emptySet()
+                    onDeleteBatch(ids)
+                }
+            }
+        }
+    }
+    if (confirmClearAll) {
+        GlassDialog({ confirmClearAll = false }, title = "清空全部书源") {
+            Text("确定清空全部 ${sources.size} 个书源？", color = c.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Text("操作不可撤销，清空后需重新导入书源。", color = c.secondary, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp, bottom = 14.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                GlassButton("取消", Modifier.weight(1f), ButtonTone.Glass) { confirmClearAll = false }
+                GlassButton("全部清空", Modifier.weight(1f), ButtonTone.Danger) {
+                    confirmClearAll = false
+                    selectedIds = emptySet()
+                    managing = false
+                    onClearAll()
+                }
             }
         }
     }
@@ -993,31 +1212,76 @@ internal fun NovelSourcesPage(
 private fun SourceRow(
     s: NovelSource,
     needsLogin: Boolean,
+    checkResult: app.iduanju.core.novel.LegadoTools.CheckResult?,
     first: Boolean,
     last: Boolean,
+    managing: Boolean = false,
+    checked: Boolean = false,
+    onCheckToggle: () -> Unit = {},
     onToggle: (NovelSource, Boolean) -> Unit,
     onDelete: (NovelSource) -> Unit,
+    onLogin: (NovelSource) -> Unit,
+    onDebug: (NovelSource) -> Unit,
+    onEdit: (NovelSource) -> Unit,
+    onExport: (NovelSource) -> Unit,
 ) {
     val c = IdjThemeColors
     var menu by remember { mutableStateOf(false) }
     val host = remember(s.id) { runCatching { java.net.URI(s.id).host }.getOrNull().orEmpty() }
+    val loggedIn = remember(s.id, needsLogin) { needsLogin && app.iduanju.core.novel.LegadoLogin.isLoggedIn(s) }
+    val kindLabel = when {
+        s.isJsSource -> "JS源"
+        s.isRSS -> "RSS"
+        s.isImage -> "漫画"
+        s.isFile -> "下载"
+        s.bookSourceType == 1 -> "有声"
+        s.bookSourceType == 4 -> "视频"
+        else -> null
+    }
     val top = if (first) 18.dp else 0.dp
     val bottom = if (last) 18.dp else 0.dp
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(top, top, bottom, bottom)).background(c.card).padding(start = 14.dp, end = 6.dp)) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(top, top, bottom, bottom))
+            .background(c.card)
+            .then(if (managing) Modifier.clickable(onClick = onCheckToggle) else Modifier)
+            .padding(start = 14.dp, end = 6.dp),
+    ) {
         if (!first) Hairline(Modifier.padding(end = 8.dp))
-        Row(Modifier.fillMaxWidth().heightIn(min = 66.dp).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                    Text(s.name, color = c.text, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                    if (needsLogin) DSStatus("需登录", StatusTone.Warn)
-                }
-                Text(host, color = c.secondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Row(Modifier.fillMaxWidth().heightIn(min = 66.dp).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (managing) {
+                Icon(
+                    if (checked) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                    if (checked) "已勾选" else "未勾选",
+                    tint = if (checked) c.accent else c.tertiary,
+                    modifier = Modifier.size(22.dp),
+                )
             }
-            GlassSwitch(s.enabled, { onToggle(s, it) }, label = s.name)
-            Box {
-                PlainIconButton(Icons.Rounded.MoreVert, "更多", tint = c.secondary) { menu = true }
-                GlassMenu(menu, { menu = false }) {
-                    GlassMenuItem("删除书源", icon = Icons.Rounded.DeleteOutline, destructive = true) { menu = false; onDelete(s) }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(s.name, color = c.text, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    kindLabel?.let { DSStatus(it, StatusTone.Accent) }
+                    if (needsLogin) DSStatus(if (loggedIn) "已登录" else "需登录", if (loggedIn) StatusTone.Ok else StatusTone.Warn)
+                    checkResult?.let { cr ->
+                        DSStatus(if (cr.status == app.iduanju.core.novel.LegadoTools.CheckStatus.OK) "${cr.latencyMs}ms" else cr.status.label, if (cr.status == app.iduanju.core.novel.LegadoTools.CheckStatus.OK) StatusTone.Ok else StatusTone.Warn)
+                    }
+                }
+                val sub = listOfNotNull(s.group.takeIf { it.isNotBlank() }, host.takeIf { it.isNotBlank() }).joinToString(" · ")
+                Text(sub.ifBlank { s.id }, color = c.secondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (!managing) {
+                if (needsLogin && !loggedIn) MiniButton("登录") { onLogin(s) }
+                GlassSwitch(s.enabled, { onToggle(s, it) }, label = s.name)
+                Box {
+                    PlainIconButton(Icons.Rounded.MoreVert, "更多", tint = c.secondary) { menu = true }
+                    GlassMenu(menu, { menu = false }) {
+                        if (needsLogin) GlassMenuItem("书源登录", icon = Icons.Rounded.Person) { menu = false; onLogin(s) }
+                        GlassMenuItem("单源调试", icon = Icons.Rounded.BugReport) { menu = false; onDebug(s) }
+                        GlassMenuItem("编辑源码", icon = Icons.Rounded.Code) { menu = false; onEdit(s) }
+                        GlassMenuItem("复制导出", icon = Icons.Rounded.ContentCopy) { menu = false; onExport(s) }
+                        GlassMenuItem("删除书源", icon = Icons.Rounded.DeleteOutline, destructive = true) { menu = false; onDelete(s) }
+                    }
                 }
             }
         }

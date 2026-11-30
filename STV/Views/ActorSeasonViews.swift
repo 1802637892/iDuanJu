@@ -10,22 +10,16 @@ import UIKit
     static func cached(_ seriesId: String) -> [HGSeries]? { cache[seriesId] }
 
     static func seasons(for d: HGSeriesDetail, series: HGSeries) async -> [HGSeries] {
-        guard series.source == .hongguo else { return [] }
         if d.relatedSeries.count > 1 { remember(d.relatedSeries); return d.relatedSeries }
         if let c = cache[d.seriesId] { return c }
-        let current = HGSeries(seriesId: d.seriesId, title: d.title.isEmpty ? series.title : d.title,
-                               cover: d.cover.isEmpty ? series.cover : d.cover, episodeCount: max(d.totalEps, d.episodes.count))
-        let found = await HongguoClient.shared.discoverSeasons(title: current.title, current: current)
-        if found.count > 1 { remember(found) } else { cache[d.seriesId] = [] }
-        return found
+        return []
     }
 
     private static func remember(_ list: [HGSeries]) { for s in list { cache[s.seriesId] = list } }
 
-    /// "第N季" only when the franchise actually numbers its seasons.
+    /// "第N季" only when the franchise actually numbers its seasons (deduplicating implicit season 1).
     static func label(_ s: HGSeries, in list: [HGSeries]) -> String? {
-        guard list.contains(where: { SeasonParser.parse($0.title).explicit }) else { return nil }
-        return SeasonParser.label(s)
+        SeasonParser.label(s, in: list)
     }
 }
 
@@ -147,14 +141,20 @@ struct ActorView: View {
 
     private func load() async {
         loading = true
-        async let p = try? HongguoClient.shared.celebrity(id: actor.id)
-        async let w: Result<HGActorWorks, Error> = {
-            do { return .success(try await HongguoClient.shared.celebrityWorks(id: actor.id)) } catch { return .failure(error) }
-        }()
-        profile = await p
-        switch await w {
-        case .success(let r): works = r.items; total = r.total; error = nil
-        case .failure(let e): error = e
+        let pid = actor.pluginID ?? PluginStore.videoPlugins(capability: "person").first?.id
+        guard let pid else {
+            error = ProviderError.unsupported("暂未安装支持演员详情的插件")
+            loading = false
+            return
+        }
+        do {
+            let res = try await JSVideoProvider(source: .plugin(pid)).person(id: actor.id)
+            profile = res.profile
+            works = res.works.items
+            total = res.works.total
+            error = nil
+        } catch {
+            self.error = error
         }
         loading = false
     }

@@ -7,27 +7,46 @@ final class PluginCookieJar: @unchecked Sendable {
     private let lock = NSLock()
     private var cookies: [HTTPCookie] = []
     private let file: URL?
+    let persistSessionCookies: Bool
 
-    init(file: URL?) {
+    init(file: URL?, persistSessionCookies: Bool = false) {
         self.file = file
+        self.persistSessionCookies = persistSessionCookies
         if let file, let d = try? Data(contentsOf: file),
            let arr = try? PropertyListSerialization.propertyList(from: d, format: nil) as? [[String: Any]] {
             cookies = arr.compactMap { HTTPCookie(properties: Dictionary(uniqueKeysWithValues: $0.map { (HTTPCookiePropertyKey($0.key), $0.value) })) }
         }
     }
 
-    func cookies(for url: URL) -> [HTTPCookie] {
+    func cookies(for url: URL, shareRules: [PluginManifest.Permissions.CookieShareRule] = []) -> [HTTPCookie] {
         guard let host = url.host?.lowercased() else { return [] }
         let path = url.path.isEmpty ? "/" : url.path
         let now = Date()
         lock.lock(); defer { lock.unlock() }
-        return cookies.filter { c in
+        var matched = cookies.filter { c in
             if let e = c.expiresDate, e < now { return false }
             if c.isSecure && url.scheme != "https" { return false }
             let d = c.domain.lowercased()
             let domainOK = d.hasPrefix(".") ? (host == String(d.dropFirst()) || host.hasSuffix(d)) : host == d
             return domainOK && path.hasPrefix(c.path.isEmpty ? "/" : c.path)
         }
+        guard !shareRules.isEmpty, url.scheme?.lowercased() == "https" else { return matched }
+        var seen = Set(matched.map(\.name))
+        for rule in shareRules {
+            let targetMatch = rule.to.contains { DomainRule($0)?.matches(host) == true }
+            guard targetMatch, let fromRule = DomainRule(rule.from) else { continue }
+            let allowedNames = Set(rule.names)
+            for c in cookies {
+                if let e = c.expiresDate, e < now { continue }
+                guard allowedNames.contains(c.name), !seen.contains(c.name) else { continue }
+                let cookieHost = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                if fromRule.matches(cookieHost) {
+                    matched.append(c)
+                    seen.insert(c.name)
+                }
+            }
+        }
+        return matched
     }
 
     func store(_ headers: [AnyHashable: Any], for url: URL) {
@@ -52,10 +71,54 @@ final class PluginCookieJar: @unchecked Sendable {
     var all: [HTTPCookie] { lock.lock(); defer { lock.unlock() }; return cookies }
     func clear() { lock.lock(); cookies = []; lock.unlock(); persist() }
 
+    /// Portable JSON snapshot for cross-device backup/restore.
+    func exportJSONData() -> Data? {
+        let now = Date()
+        lock.lock()
+        let arr: [[String: Any]] = cookies.compactMap { c in
+            if let e = c.expiresDate, e <= now { return nil }
+            var item: [String: Any] = [
+                "name": c.name,
+                "value": c.value,
+                "domain": c.domain,
+                "path": c.path.isEmpty ? "/" : c.path,
+                "secure": c.isSecure,
+            ]
+            if let e = c.expiresDate { item["expiresMs"] = Int64((e.timeIntervalSince1970 * 1000.0).rounded()) }
+            return item
+        }
+        lock.unlock()
+        guard !arr.isEmpty else { return nil }
+        return try? JSONSerialization.data(withJSONObject: arr)
+    }
+
+    func importJSONData(_ data: Data) {
+        guard let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
+        let now = Date()
+        var imported: [HTTPCookie] = []
+        for item in arr {
+            guard let name = item["name"] as? String, !name.isEmpty,
+                  let value = item["value"] as? String,
+                  let domain = item["domain"] as? String, !domain.isEmpty else { continue }
+            let exp: Date? = (item["expiresMs"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue / 1000.0) }
+            if let exp, exp <= now { continue }
+            var props: [HTTPCookiePropertyKey: Any] = [
+                .name: name,
+                .value: value,
+                .domain: domain,
+                .path: (item["path"] as? String)?.isEmpty == false ? (item["path"] as! String) : "/",
+                .expires: exp ?? Date(timeIntervalSinceNow: 30 * 24 * 3600),
+            ]
+            if (item["secure"] as? Bool) == true { props[.secure] = "TRUE" }
+            if let hc = HTTPCookie(properties: props) { imported.append(hc) }
+        }
+        if !imported.isEmpty { add(imported) }
+    }
+
     private func persist() {
         guard let file else { return }
         lock.lock()
-        let arr = cookies.filter { !$0.isSessionOnly }.compactMap { c -> [String: Any]? in
+        let arr = cookies.filter { persistSessionCookies || !$0.isSessionOnly }.compactMap { c -> [String: Any]? in
             guard let p = c.properties else { return nil }
             return Dictionary(uniqueKeysWithValues: p.map { ($0.key.rawValue, $0.value) })
         }
@@ -166,8 +229,10 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     let pluginID: String
     let jar: PluginCookieJar
     private let policy: () -> DomainPolicy
+    private let shareRules: () -> [PluginManifest.Permissions.CookieShareRule]
     private let log: (String) -> Void
     private var session: URLSession!
+    private var directSession: URLSession!
     private let lock = NSLock()
     private var redirectInfo: [Int: (follow: Bool, blocked: String?, hops: Int)] = [:]
     private var window: [Date] = []
@@ -176,28 +241,51 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     nonisolated(unsafe) static var testProtocolClasses: [AnyClass]?
     static let perMinute = 120
 
-    init(pluginID: String, jar: PluginCookieJar, policy: @escaping () -> DomainPolicy, log: @escaping (String) -> Void) {
+    init(
+        pluginID: String,
+        jar: PluginCookieJar,
+        policy: @escaping () -> DomainPolicy,
+        shareRules: @escaping () -> [PluginManifest.Permissions.CookieShareRule] = { [] },
+        log: @escaping (String) -> Void
+    ) {
         self.pluginID = pluginID
         self.jar = jar
         self.policy = policy
+        self.shareRules = shareRules
         self.log = log
         super.init()
-        let c = URLSessionConfiguration.ephemeral
-        c.httpCookieStorage = nil
-        c.httpShouldSetCookies = false
-        c.httpCookieAcceptPolicy = .never
-        c.urlCache = nil
-        c.requestCachePolicy = .reloadIgnoringLocalCacheData
-        c.timeoutIntervalForRequest = 20
-        c.timeoutIntervalForResource = 60
-        c.httpMaximumConnectionsPerHost = 4
-        if let extra = Self.testProtocolClasses { c.protocolClasses = extra + (c.protocolClasses ?? []) }
-        session = URLSession(configuration: c, delegate: self, delegateQueue: nil)
+        func makeConfig(direct: Bool) -> URLSessionConfiguration {
+            let c = URLSessionConfiguration.ephemeral
+            c.httpCookieStorage = nil
+            c.httpShouldSetCookies = false
+            c.httpCookieAcceptPolicy = .never
+            c.urlCache = nil
+            c.requestCachePolicy = .reloadIgnoringLocalCacheData
+            c.timeoutIntervalForRequest = 20
+            c.timeoutIntervalForResource = 60
+            c.httpMaximumConnectionsPerHost = 4
+            if direct {
+                c.connectionProxyDictionary = [
+                    "HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0,
+                    "HTTPProxy": "", "HTTPSProxy": "", "SOCKSProxy": "",
+                ]
+            }
+            if let extra = Self.testProtocolClasses { c.protocolClasses = extra + (c.protocolClasses ?? []) }
+            return c
+        }
+        session = URLSession(configuration: makeConfig(direct: false), delegate: self, delegateQueue: nil)
+        directSession = URLSession(configuration: makeConfig(direct: true), delegate: self, delegateQueue: nil)
     }
 
-    deinit { session.invalidateAndCancel() }
+    deinit {
+        session.invalidateAndCancel()
+        directSession.invalidateAndCancel()
+    }
     /// Owning transient media route ended: stop in-flight network and release URLSession's delegate retain.
-    func cancel() { session.invalidateAndCancel() }
+    func cancel() {
+        session.invalidateAndCancel()
+        directSession.invalidateAndCancel()
+    }
 
     /// Throws E_PERMISSION when the URL is not reachable for this plugin.
     func check(_ url: URL) throws {
@@ -216,11 +304,11 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
 
     func allowed(_ url: URL) -> Bool { (try? check(url)) != nil }
 
-    static let forbiddenHeaders: Set<String> = ["cookie", "cookie2", "host", "authorization", "proxy-authorization", "connection",
+    static let forbiddenHeaders: Set<String> = ["cookie", "cookie2", "host", "proxy-authorization", "connection",
                                                 "content-length", "transfer-encoding", "te", "upgrade", "proxy-connection", "keep-alive"]
 
     /// Synchronous on purpose: runs on the plugin's own thread while the script waits.
-    func perform(_ req0: URLRequest, follow: Bool = true, timeout: TimeInterval = 20) throws -> Response {
+    func perform(_ req0: URLRequest, follow: Bool = true, timeout: TimeInterval = 20, direct: Bool = false) throws -> Response {
         guard let url = req0.url else { throw PluginError.runtime(code: "E_PERMISSION", message: "地址无效") }
         do { try check(url) } catch { log("✕ 拦截 \(url.host ?? "?") · \(error.localizedDescription)"); throw error }
         try rateLimit()
@@ -231,12 +319,14 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         let start = Date()
         if let fx = PluginFixtures.responder {
             guard let r = fx(req) else { throw PluginError.runtime(code: "E_NETWORK", message: "fixture missing \(url.absoluteString)") }
+            jar.store(r.headers, for: url)
             log("\(r.status) \(req.httpMethod ?? "GET") \(url.host ?? "")\(url.path) · fixture")
             return Response(status: r.status, url: url, headers: r.headers, body: r.body)
         }
         let sem = DispatchSemaphore(value: 0)
         var result: Result<(Data, HTTPURLResponse), Error> = .failure(PluginError.runtime(code: "E_NETWORK", message: "no response"))
-        let task = session.dataTask(with: req) { d, r, e in
+        let activeSession = direct ? directSession! : session!
+        let task = activeSession.dataTask(with: req) { d, r, e in
             if let e { result = .failure(e) }
             else if let h = r as? HTTPURLResponse { result = .success((d ?? Data(), h)) }
             sem.signal()
@@ -268,7 +358,7 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
 
     private func applyCookies(_ req: inout URLRequest) {
         guard let u = req.url else { return }
-        let cs = jar.cookies(for: u)
+        let cs = jar.cookies(for: u, shareRules: shareRules())
         req.setValue(nil, forHTTPHeaderField: "Cookie")
         if !cs.isEmpty { for (k, v) in HTTPCookie.requestHeaderFields(with: cs) { req.setValue(v, forHTTPHeaderField: k) } }
     }

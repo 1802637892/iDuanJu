@@ -153,7 +153,7 @@ struct HGSeriesDetail: Hashable {
     var isLive: Bool = false
 }
 
-/// A hongguo celebrity (actor). `id` is the numeric celebrity_id used by the homepage / works APIs.
+/// A celebrity (actor) from a plugin or catalog source. `pluginID` identifies which plugin owns `id`.
 struct HGCelebrity: Hashable, Codable, Identifiable {
     var id: String
     var name: String
@@ -161,6 +161,7 @@ struct HGCelebrity: Hashable, Codable, Identifiable {
     /// e.g. "饰 霍衍"
     var role: String = ""
     var intro: String = ""
+    var pluginID: String? = nil
 }
 
 struct HGActorProfile: Hashable {

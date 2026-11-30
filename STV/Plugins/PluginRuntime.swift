@@ -54,10 +54,11 @@ final class PluginHostContext: @unchecked Sendable {
         self.dir = dir
         self.settings = settings
         self.learnedUA = learnedUA
-        let jar = PluginCookieJar(file: dir.appendingPathComponent("cookies.plist"))
+        let jar = PluginCookieJar(file: dir.appendingPathComponent("cookies.plist"), persistSessionCookies: manifest.allowsLogin)
         let policy = DomainPolicy(manifest.httpDomains + extraDomains)
+        let rules = manifest.cookieShareRules
         let pid = manifest.id
-        net = PluginNet(pluginID: pid, jar: jar, policy: { policy }, log: { PluginLog.add(pid, $0) })
+        net = PluginNet(pluginID: pid, jar: jar, policy: { policy }, shareRules: { rules }, log: { PluginLog.add(pid, $0) })
         let f = dir.appendingPathComponent("storage.json")
         kv = (try? Data(contentsOf: f)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
     }
@@ -76,9 +77,9 @@ final class PluginHostContext: @unchecked Sendable {
                 return String(decoding: d, as: UTF8.self)
             }
             switch name {
-            case "host.version": return .success(try out(["app": AppInfo.version, "spec": "idj1"]))
+            case "host.version": return .success(try out(["app": AppInfo.pluginCompatVersion, "spec": "idj1"]))
             case "host.has":
-                let caps: Set<String> = ["http", "html", "crypto.hash", "crypto.hmac", "crypto.aes", "crypto.rsa", "codec", "m3u8", "storage", "settings", "url",
+                let caps: Set<String> = ["http", "http.direct", "cookieShare", "html", "crypto.hash", "crypto.hmac", "crypto.aes", "crypto.rsa", "codec", "m3u8", "storage", "settings", "url",
                                          "image.stripes", "image.aes"]
                 return .success(try out(caps.contains(str("cap"))))
             case "http.request": return .success(try out(try httpRequest(a)))
@@ -206,8 +207,9 @@ final class PluginHostContext: @unchecked Sendable {
         }
         let timeout = min(Double(a["timeout"] as? Int ?? 20_000) / 1000, 60)
         let follow = (a["redirect"] as? String ?? "follow") != "manual"
+        let direct = (a["direct"] as? Bool) ?? false
         wantJSON = (a["responseType"] as? String) == "json"
-        var r = try net.perform(req, follow: follow, timeout: timeout)
+        var r = try net.perform(req, follow: follow, timeout: timeout, direct: direct)
         var text: String? = nil
         if (a["responseType"] as? String ?? "text") != "base64" { text = Self.decodeText(r.body, contentType: r.headers["content-type"]) }
         let cfMode = a["cloudflare"] as? String ?? "auto"
@@ -219,7 +221,7 @@ final class PluginHostContext: @unchecked Sendable {
             PluginLog.add(id, "☁︎ \(url.host ?? "") 需要 Cloudflare 验证，后台验证中…")
             if PluginCF.solveBlocking(self, url: r.url) {
                 req.setValue(learnedUA ?? Self.defaultUA, forHTTPHeaderField: "User-Agent")
-                if let again = try? net.perform(req, follow: follow, timeout: timeout) {
+                if let again = try? net.perform(req, follow: follow, timeout: timeout, direct: direct) {
                     let t2 = Self.decodeText(again.body, contentType: again.headers["content-type"])
                     if !CFDetect.isChallenge(status: again.status, headers: again.headers, body: t2) {
                         PluginLog.add(id, "☁︎ 验证通过，App 请求成功")
@@ -292,7 +294,14 @@ final class PluginInstance: @unchecked Sendable {
             var err: UnsafeMutablePointer<CChar>?
             if let b, idj_load(b, PluginPrelude.source, source, manifest.entry, 5, &err) == 0 {
                 box = b
-                exported = Set(["init", "home", "category", "search", "detail", "play", "pages", "danmaku"].filter { idj_has(b, $0) != 0 })
+                exported = Set([
+                    "init", "home", "category", "search", "detail", "play", "pages", "danmaku",
+                    "filterPanel", "peopleRank", "person", "suggestions",
+                    "charts", "playlists", "playlistDetail", "daily", "fm", "lyrics", "artist", "album", "accountPlaylists",
+                    "authQrStart", "authQrPoll",
+                    "accountProfile", "accountLogout", "accountHistory", "accountReportProgress",
+                    "accountFavorites", "accountSetFavorite",
+                ].filter { idj_has(b, $0) != 0 })
             } else {
                 failure = err.map { PluginError.runtime(json: String(cString: $0)) } ?? .runtime(code: "E_INTERNAL", message: "QuickJS 初始化失败")
                 if let err { idj_str_free(err) }
@@ -302,7 +311,7 @@ final class PluginInstance: @unchecked Sendable {
             sem.signal()
         }
         sem.wait()
-        if let failure { thread.stop(); throw failure }
+        if let failure { h.net.cancel(); thread.stop(); throw failure }
     }
 
     deinit { shutdown() }
@@ -312,6 +321,7 @@ final class PluginInstance: @unchecked Sendable {
         box = nil
         let t = thread
         let h = host
+        h.net.cancel()
         t.enqueue { idj_free(b); _ = h }
         t.stop()
     }

@@ -152,6 +152,10 @@ class PlayerSession internal constructor(
         private set
     var holding by mutableStateOf(false)
         private set
+    var holdSpeed by mutableFloatStateOf(2f)
+        private set
+    var holdLocked by mutableStateOf(false)
+        private set
     var muted by mutableStateOf(false)
         private set
     var autoNext by mutableStateOf(PlayerPrefs.getAutoNext(ctx))
@@ -175,6 +179,8 @@ class PlayerSession internal constructor(
     internal var beforePrepare: () -> Unit = {}
     /** False while the video has no surface (screen off, app in the background): no first frame can be rendered then. */
     internal var hasSurface: () -> Boolean = { true }
+    /** False when the Activity is stopped (screen locked / backgrounded) and NOT in PiP: prevents ghost audio after resolve finishes. */
+    internal var inForeground: () -> Boolean = { true }
     /** The last episode ended and nothing follows. */
     internal var onFinalEnded: () -> Unit = {}
     /** The centre transport stays hidden after an episode change until the user taps. */
@@ -245,6 +251,12 @@ class PlayerSession internal constructor(
 
     internal fun start() {
         current = this
+        app.iduanju.music.AppAudioArbiter.videoHooks = object : app.iduanju.music.AppAudioArbiter.VideoHooks {
+            override fun pauseForMusicTakeover() {
+                player.playWhenReady = false
+            }
+        }
+        app.iduanju.music.AppAudioArbiter.claim(app.iduanju.music.AppAudioArbiter.Owner.VIDEO)
         player.addListener(listener)
         if (!queued) loadDetail()
         pollJob = scope.launch { poll() }
@@ -262,7 +274,12 @@ class PlayerSession internal constructor(
         player.removeListener(listener)
         seekExtractor.release()
         // the next player may be loading already
-        if (current === this) { current = null; CencStore.focus(null); EpisodeCache.abandon(null) }
+        if (current === this) {
+            current = null
+            CencStore.focus(null)
+            EpisodeCache.abandon(null)
+            app.iduanju.music.AppAudioArbiter.release(app.iduanju.music.AppAudioArbiter.Owner.VIDEO)
+        }
         if (!queued) player.release()
     }
 
@@ -297,7 +314,13 @@ class PlayerSession internal constructor(
                 if (d.episodes.isEmpty()) throw IllegalStateException("empty")
                 detail = d
                 lineIndex = lib.preferredLine(seriesId)?.let { id -> d.lines.indexOfFirst { it.id == id && it.episodes.isNotEmpty() } }?.takeIf { it >= 0 } ?: 0
-                val at = if (d.isLive) app.iduanju.data.Catalog.channel(seriesId, startEp).find(episodes) else episodes.indexOfFirst { it.ep == startEp }
+                val at = if (d.isLive) {
+                    app.iduanju.data.Catalog.channel(seriesId, startEp).find(episodes)
+                } else {
+                    val byEp = episodes.indexOfFirst { it.ep == startEp }
+                    if (byEp >= 0) byEp
+                    else lib.progress(seriesId)?.episodeIndex?.takeIf { it in episodes.indices } ?: 0
+                }
                 moveTo(at.takeIf { it >= 0 } ?: 0)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -487,6 +510,14 @@ class PlayerSession internal constructor(
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 android.util.Log.w("IDJ", "Player media load failed", e)
+                if (!refreshed && !channelList && (reused || app.iduanju.data.Catalog.isHongguo(seriesId))) {
+                    refreshed = true
+                    EpisodeCache.forget(ep)
+                    status = "重新取流中…"
+                    delay(350L)
+                    load(positionMs = startAt.takeIf { it > 0L }, forced = null, forceResolve = true)
+                    return@launch
+                }
                 status = ""
                 val reason = (e as? app.iduanju.core.util.ProviderException)?.message?.takeIf { it.isNotBlank() }
                     ?: (e as? IllegalStateException)?.message?.takeIf { it.isNotBlank() && it.any { c -> c.code > 0x2e80 } }
@@ -506,10 +537,10 @@ class PlayerSession internal constructor(
         val source = PlayerSources.create(ctx, p)
         if (startAt > 0L) player.setMediaSource(source, startAt) else player.setMediaSource(source)
         mediaReady = true
-        player.setPlaybackSpeed(if (live) 1f else speed)
+        player.setPlaybackSpeed(if (live) 1f else if (holding || holdLocked) holdSpeed else speed)
         beforePrepare()
         player.prepare()
-        player.play()
+        if (inForeground()) player.play() else player.playWhenReady = false
         watchFirstFrame()
         prefetch(ep)
         if (channelList) recordProgress(force = true)
@@ -544,7 +575,7 @@ class PlayerSession internal constructor(
         if (channelList || queued || fixture || app.iduanju.data.Catalog.isTVBox(seriesId) || !IdjApp.instance.settings.prefetchEnabled) return
         val index = epIndex
         prefetchJob = scope.launch {
-            delay(2_000)
+            delay(3_000)
             while (!firstFrame) delay(500)
             val long = clock.dur > 15 * 60_000L
             // Long titles: only near the end, so a signed address does not expire before it is used.
@@ -552,8 +583,8 @@ class PlayerSession internal constructor(
             val prefer = lib.preferredQuality(seriesId)
             episodes.getOrNull(index + 1)?.let { EpisodeCache.preload(it, prefer) }
             if (!long && seriesId.all { it.isDigit() }) {
-                delay(2_500)
-                episodes.getOrNull(index + 2)?.let { EpisodeCache.warm(it, prefer) }
+                delay(4_500)
+                if (epIndex == index) episodes.getOrNull(index + 2)?.let { EpisodeCache.warm(it, prefer) }
             }
         }
     }
@@ -567,6 +598,21 @@ class PlayerSession internal constructor(
             // opening (container check, playlist) is part of the limit
             delay(((if (live) LIVE_FIRST_FRAME_MS else FIRST_FRAME_MS) - (System.currentTimeMillis() - openedAt)).coerceAtLeast(MIN_FIRST_FRAME_MS))
             if (firstFrame || !mediaReady || playsUnseen()) return@launch
+            // Some OEM codecs reuse the surface across back-to-back episodes without firing onRenderedFirstFrame again.
+            if (player.playbackState == Player.STATE_READY && player.isPlaying && player.currentPosition > startedAt + 400L) {
+                frameShown()
+                return@launch
+            }
+            if (!refreshed && !channelList) {
+                refreshed = true
+                episode?.let { ep ->
+                    val cur = playable
+                    if (cur != null && cur.encrypted && cur.uri.startsWith("/")) EpisodeCache.discard(ep, cur.uri) else EpisodeCache.forget(ep)
+                }
+                hint = "加载较慢，正在重新取流…"
+                load(resumeAnchor(), forced = null, forceResolve = true)
+                return@launch
+            }
             if (failover(if (live) "信号较慢" else "加载较慢")) return@launch
             // Nothing else to try: give the only source more time before giving up.
             delay(LAST_CHANCE_MS)
@@ -830,14 +876,47 @@ class PlayerSession internal constructor(
 
     fun applySpeed(value: Float) {
         speed = value
+        holdLocked = false
+        holding = false
         PlayerPrefs.setSpeed(ctx, value)
         if (!live) player.setPlaybackSpeed(value)
     }
 
+    fun startHold(initial: Float = 2f) {
+        if (live) return
+        holding = true
+        holdLocked = false
+        holdSpeed = initial
+        player.setPlaybackSpeed(initial)
+    }
+
+    fun updateHoldSpeed(value: Float) {
+        if (live || (!holding && !holdLocked)) return
+        holdSpeed = value
+        player.setPlaybackSpeed(value)
+    }
+
+    fun lockHold() {
+        if (live || !holding) return
+        holdLocked = true
+        holding = false
+        player.setPlaybackSpeed(holdSpeed)
+    }
+
+    fun endHold(force: Boolean = false) {
+        if (force) holdLocked = false
+        if (!holding && !force) return
+        holding = false
+        if (!holdLocked && !live) player.setPlaybackSpeed(speed)
+    }
+
     fun hold(on: Boolean) {
-        if (on == holding || (on && live)) return
-        holding = on
-        player.setPlaybackSpeed(if (on) 2f else speed)
+        if (on) startHold(2f) else endHold(force = false)
+    }
+
+    /** Re-sync Compose playing state with ExoPlayer after Activity resume / PiP transition. */
+    fun syncPlayingState() {
+        playing = player.isPlaying
     }
 
     fun toggleMute() {
@@ -905,6 +984,9 @@ class PlayerSession internal constructor(
                 clock.buffered = player.bufferedPosition
             }
             playing = isPlaying
+            if (isPlaying && !firstFrame && mediaReady && player.playbackState == Player.STATE_READY && clock.pos > startedAt + 500L && hasSurface()) {
+                frameShown()
+            }
             if (isPlaying) { watchedMs[0] += 250L; if (firstFrame) { refill(); watchRendering() } }
             if (sleepMode > 0 && sleepEndMs > 0L && System.currentTimeMillis() >= sleepEndMs) {
                 player.pause()
@@ -930,7 +1012,12 @@ class PlayerSession internal constructor(
         val pos = runCatching { player.currentPosition }.getOrDefault(clock.pos).coerceAtLeast(0L)
         val dur = runCatching { player.duration.coerceAtLeast(0L) }.getOrDefault(clock.dur)
         lib.record(WatchProgress(seriesId, d.title, d.cover, epIndex, ep.ep, pos / 1000.0, dur / 1000.0, now))
-        if (app.iduanju.data.Catalog.isHongguo(seriesId) && pos > 0L) {
+        val pluginEp = app.iduanju.core.plugin.PluginVideo.parseEp(ep.vid)
+        if (pluginEp != null && pos > 0L) {
+            val (pid, rawSid, rawEid) = pluginEp
+            if (!force) IdjApp.instance.pluginAccounts.reportProgressAsync(pid, rawSid, rawEid, ep.ep, pos, dur, watchedMs[0].coerceAtLeast(1500L), force = false)
+            else if (watchedMs[0] >= 1000L) IdjApp.instance.pluginAccounts.reportProgressAsync(pid, rawSid, rawEid, ep.ep, pos, dur, watchedMs[0], force = true)
+        } else if (app.iduanju.data.Catalog.isHongguo(seriesId) && pos > 0L) {
             if (!force) IdjApp.instance.hgWebAccount.reportProgressAsync(seriesId, ep.vid, ep.ep, pos, watchedMs[0].coerceAtLeast(1500L), force = false)
             else if (watchedMs[0] >= 1000L) IdjApp.instance.hgWebAccount.reportProgressAsync(seriesId, ep.vid, ep.ep, pos, watchedMs[0], force = true)
         }

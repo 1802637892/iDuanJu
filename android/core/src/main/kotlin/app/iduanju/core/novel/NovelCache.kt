@@ -44,16 +44,47 @@ class NovelCache(private val root: File) {
         require(text.isNotBlank()) { "正文为空，未写入缓存" }
         atomic(chapter(source,book,url),text)
     }
-    @Synchronized fun saveBook(source: String, book: NovelHit, chapters: List<NovelChapter>, details: NovelBookDetails? = null) {
+    @Synchronized fun saveBook(source: String, book: NovelHit, chapters: List<NovelChapter>, details: NovelBookDetails? = null, addedAtMs: Long? = null) {
         val json = JSONObject().put("source",source).put("name",book.name).put("author",book.author).put("url",book.url).put("cover",book.cover)
             .put("chapters",JSONArray(chapters.map { JSONObject().put("title",it.title).put("url",it.url) }))
         val file=File(dir(source,book.url),"book.json")
         val previous=runCatching{JSONObject(file.readText())}.getOrNull()
-        json.put("addedAt",previous?.optLong("addedAt",0) ?: System.currentTimeMillis())
+        val prevAdded = previous?.optLong("addedAt", 0L)?.takeIf { it > 0L }
+        json.put("addedAt", maxOf(prevAdded ?: 0L, addedAtMs ?: 0L).takeIf { it > 0L } ?: System.currentTimeMillis())
         val info=details?.let{JSONObject().put("name",it.name).put("author",it.author).put("intro",it.intro).put("cover",it.cover).put("kind",it.kind).put("latest",it.latest)}
-            ?: runCatching{JSONObject(file.readText()).optJSONObject("info")}.getOrNull()
+            ?: previous?.optJSONObject("info")
         if(info!=null)json.put("info",info)
         atomic(file,json.toString())
+    }
+
+    /** Returns `(dirName, bookJsonFile)` for every saved shelf book (for AppBackup export). */
+    fun listBookJsonFiles(): List<Pair<String, File>> = root.listFiles().orEmpty()
+        .filter { it.isDirectory }
+        .mapNotNull { d -> File(d, "book.json").takeIf { it.isFile && it.length() > 0L }?.let { d.name to it } }
+
+    /** Smart-merges an incoming `book.json` payload without clobbering richer local chapters/metadata. */
+    @Synchronized fun mergeBookJson(rawJson: String): Boolean {
+        val inc = runCatching { JSONObject(rawJson) }.getOrNull() ?: return false
+        val src = inc.optString("source").trim()
+        val url = inc.optString("url").trim()
+        val name = inc.optString("name").trim()
+        if (src.isEmpty() || url.isEmpty() || name.isEmpty()) return false
+        val file = File(dir(src, url), "book.json")
+        val cur = runCatching { JSONObject(file.readText()) }.getOrNull()
+        if (cur == null) {
+            atomic(file, inc.toString())
+            return true
+        }
+        val curCh = cur.optJSONArray("chapters") ?: JSONArray()
+        val incCh = inc.optJSONArray("chapters") ?: JSONArray()
+        val winner = if (incCh.length() > curCh.length()) JSONObject(inc.toString()) else JSONObject(cur.toString())
+        val mergedAdded = maxOf(cur.optLong("addedAt", 0L), inc.optLong("addedAt", 0L))
+        if (mergedAdded > 0L) winner.put("addedAt", mergedAdded)
+        if (winner.optString("cover").isBlank() && inc.optString("cover").isNotBlank()) winner.put("cover", inc.optString("cover"))
+        if (winner.optString("author").isBlank() && inc.optString("author").isNotBlank()) winner.put("author", inc.optString("author"))
+        if (winner.optJSONObject("info") == null) inc.optJSONObject("info")?.let { winner.put("info", it) }
+        atomic(file, winner.toString())
+        return true
     }
     data class SearchHit(val chapter:Int,val offset:Int,val snippet:String)
     /** Search real cached text only; opening a TOC must never download the entire book. */

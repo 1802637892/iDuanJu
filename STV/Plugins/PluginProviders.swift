@@ -4,25 +4,13 @@ import CoreGraphics
 
 /// Host-side content rule applied to every plugin / 采集站 result (plugins cannot opt out):
 /// anything tagged or titled as involving minors is dropped.
+/// The words themselves live in `ContentFilterStore` (seeded with defaults, editable in 我的 → 内容过滤词表).
 enum ContentFilter {
-    static let cjk = ["未成年", "幼女", "幼童", "幼儿", "幼児", "儿童", "兒童", "萝莉", "蘿莉", "ロリ", "ショタ", "正太", "小学生", "小學生",
-                      "中学生", "中學生", "初中", "女子中学", "女子小学", "童女", "炼铜", "煉銅", "女高中生", "高中生", "女子校生", "女子高生", "女子中学生", "学生妹", "學生妹", "JK制服"]
-    static let latin = ["loli", "lolis", "lolicon", "shota", "shotacon", "toddler", "toddlers", "underage", "under age", "preteen", "pre teen",
-                        "child", "children", "kid", "kids", "minor", "minors", "jailbait", "elementary school", "middle school", "junior high",
-                        "schoolgirl", "schoolgirls", "school girl", "school girls", "schoolboy", "school boy", "jk", "jc", "teen", "teens", "age regression", "high school girl", "highschool girl", "joshikousei", "joshi kousei", "jogakusei", "jogakuin", "joshikou", "joshi chuugakusei", "little girl", "little boy"]
-    private static let latinRegex: NSRegularExpression = {
-        let alt = latin.map { NSRegularExpression.escapedPattern(for: $0).replacingOccurrences(of: " ", with: "\\s+") }.joined(separator: "|")
-        return try! NSRegularExpression(pattern: "(?<![a-z0-9])(" + alt + ")(?![a-z0-9])", options: [.caseInsensitive])
-    }()
+    static var rules: ContentFilterRules { ContentFilterStore.shared.rules }
+    static var cjk: [String] { rules.cjk }
+    static var latin: [String] { rules.latin }
 
-    static func isBlocked(_ texts: [String]) -> Bool {
-        for t in texts where !t.isEmpty {
-            let s = t.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ")
-            if cjk.contains(where: { s.localizedCaseInsensitiveContains($0) }) { return true }
-            if latinRegex.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil { return true }
-        }
-        return false
-    }
+    static func isBlocked(_ texts: [String]) -> Bool { rules.blocks(texts) }
 }
 
 /// Plugin-provided images go through `idjimg://` refs so that every fetch is checked against that plugin's
@@ -312,14 +300,29 @@ struct JSVideoProvider: SiteProvider {
         let tags = PluginOut.strings(o["tags"]) + PluginOut.strings(o["badges"])
         guard !ContentFilter.isBlocked([title] + tags) else { return nil }
         let cover = PluginMedia.ref(plugin: pluginID, url: PluginOut.url(o["cover"]), headers: PluginOut.headers(o["coverHeaders"]))
-        return HGSeries(source: source, seriesId: id, title: title, cover: cover, subtitle: PluginOut.s(o["remarks"], max: 40).nilIfEmpty,
-                        actors: PluginOut.strings(o["actors"]), orientation: (o["orientation"] as? String) == "portrait" ? "portrait" : nil, tags: tags)
+        let epCount = (o["episodeCount"] as? NSNumber)?.intValue ?? 0
+        let playCount = (o["playCount"] as? NSNumber)?.intValue ?? 0
+        let followCount = (o["followCount"] as? NSNumber)?.intValue ?? 0
+        let rank = (o["rank"] as? NSNumber)?.intValue
+        let isNew = (o["isNew"] as? Bool) ?? false
+        let orient = (o["orientation"] as? String)
+        return HGSeries(source: source, seriesId: id, title: title, cover: cover, rank: rank,
+                        subtitle: PluginOut.s(o["remarks"], max: 40).nilIfEmpty,
+                        author: PluginOut.s(o["author"], max: 80).nilIfEmpty,
+                        actors: PluginOut.strings(o["actors"]),
+                        episodeCount: epCount, playCount: playCount, followCount: followCount,
+                        orientation: orient == "portrait" || orient == "landscape" ? orient : nil,
+                        isNew: isNew, tags: tags)
     }
 
     private func page(_ v: Any, _ p: Int) -> HGPage {
         let o = v as? [String: Any] ?? [:]
         let items = PluginOut.unique(((o["items"] as? [[String: Any]]) ?? []).prefix(500).compactMap(series)) { $0.id }
-        return HGPage(items: items, hasMore: (o["hasMore"] as? Bool ?? false) && !items.isEmpty, nextOffset: p + 1)
+        let nextOff = (o["nextOffset"] as? NSNumber)?.intValue ?? (p + 1)
+        let nextCur = PluginOut.s(o["nextCursor"], max: 500).nilIfEmpty
+        let sess = PluginOut.s(o["sessionId"], max: 500).nilIfEmpty
+        return HGPage(items: items, hasMore: (o["hasMore"] as? Bool ?? false) && !items.isEmpty,
+                      nextOffset: nextOff, nextCursor: nextCur, sessionId: sess)
     }
 
     func list(_ c: SiteCategory, page p: Int) async throws -> HGPage {
@@ -336,6 +339,110 @@ struct JSVideoProvider: SiteProvider {
         return page(try await PluginRuntime.call(pluginID, "category", ["id": c.id, "page": p, "filters": [String: String]()]), p)
     }
 
+    /// Optional multi-dimensional filter panel (`filterPanel({ genre })`).
+    func filterPanel(genre: String = "") async throws -> HGPanel {
+        let o = try await PluginRuntime.call(pluginID, "filterPanel", ["genre": genre]) as? [String: Any] ?? [:]
+        let rows: [HGFilterRow] = ((o["rows"] as? [[String: Any]]) ?? []).prefix(20).compactMap { r in
+            let type = PluginOut.s(r["type"], max: 60)
+            let name = PluginOut.s(r["name"], max: 40)
+            let items: [HGFilterOption] = ((r["items"] as? [[String: Any]]) ?? []).prefix(100).compactMap { it in
+                let id = PluginOut.s(it["id"], max: 80)
+                let label = PluginOut.s(it["name"], max: 40)
+                guard !id.isEmpty, !label.isEmpty, !ContentFilter.isBlocked([label]) else { return nil }
+                return HGFilterOption(id: id, name: label)
+            }
+            guard !type.isEmpty, !items.isEmpty else { return nil }
+            let stRaw = r["selectType"]
+            let st: Int? = (stRaw as? NSNumber)?.intValue ?? ((stRaw as? String) == "single" ? 2 : ((stRaw as? String) == "multi" ? 1 : nil))
+            return HGFilterRow(type: type, name: name.isEmpty ? type : name, selectType: st, items: items)
+        }
+        return HGPanel(rows: rows)
+    }
+
+    /// Optional multi-dimensional filtered query (`category({ id: "__filter", filters, offset, sessionId, seenIds })`).
+    func filteredList(filterIds: [String], offset: Int = 0, sessionId: String? = nil, seenIds: [String] = []) async throws -> HGPage {
+        var arg: [String: Any] = [
+            "id": "__filter",
+            "page": max(1, offset / 12 + 1),
+            "filters": filterIds,
+            "offset": offset,
+            "seenIds": Array(seenIds.prefix(200)),
+        ]
+        if let sessionId, !sessionId.isEmpty { arg["sessionId"] = sessionId }
+        return page(try await PluginRuntime.call(pluginID, "category", arg), max(1, offset / 12 + 1))
+    }
+
+    /// Optional search suggestions (`suggestions({ keyword, limit })`).
+    func suggestions(_ keyword: String, limit: Int = 10) async throws -> [HGSeries] {
+        let raw = try await PluginRuntime.call(pluginID, "suggestions", ["keyword": keyword, "limit": limit], timeout: 8, countWatchdog: false)
+        let list: [[String: Any]]
+        if let o = raw as? [String: Any], let arr = o["items"] as? [[String: Any]] {
+            list = arr
+        } else if let arr = raw as? [[String: Any]] {
+            list = arr
+        } else {
+            return []
+        }
+        return PluginOut.unique(list.prefix(limit).compactMap(series)) { $0.id }
+    }
+
+    /// Optional people / actor ranking (`peopleRank({ offset, sessionId, startRank })`).
+    func peopleRank(offset: Int = 0, sessionId: String = "", limit: Int = 20, startRank: Int = 0) async throws -> HGActorRankPage {
+        let o = try await PluginRuntime.call(pluginID, "peopleRank", [
+            "offset": offset, "sessionId": sessionId, "limit": limit, "startRank": startRank
+        ], timeout: 15) as? [String: Any] ?? [:]
+        var actors: [HGRankedActor] = []
+        for (idx, raw) in ((o["items"] as? [[String: Any]]) ?? []).prefix(100).enumerated() {
+            let id = PluginOut.s(raw["id"], max: 80)
+            let name = PluginOut.s(raw["name"], max: 80)
+            guard !id.isEmpty, !name.isEmpty, !ContentFilter.isBlocked([name]) else { continue }
+            let avatar = PluginMedia.ref(plugin: pluginID, url: PluginOut.url(raw["avatar"]), headers: PluginOut.headers(raw["avatarHeaders"]))
+            let rank = (raw["rank"] as? NSNumber)?.intValue ?? (startRank + idx + 1)
+            let score = PluginOut.s(raw["score"] ?? raw["heat"], max: 80)
+            let intro = PluginOut.s(raw["intro"], max: 500)
+            let subTitles = PluginOut.strings(raw["subTitles"], max: 10)
+            let changeInt = (raw["change"] as? NSNumber)?.intValue ?? 3
+            let changeNum = (raw["changeNum"] as? NSNumber)?.intValue ?? 0
+            let gStr = PluginOut.s(raw["gender"], max: 16).lowercased()
+            let gender: HGRankedActor.Gender = gStr == "male" ? .male : (gStr == "female" ? .female : ActorGender.infer(name: name, intro: intro))
+            actors.append(HGRankedActor(rank: rank, id: id, name: name, avatar: avatar, score: score, intro: intro,
+                                        subTitles: subTitles, change: .init(rawValue: changeInt) ?? .flat,
+                                        changeNum: changeNum, gender: gender))
+        }
+        let nextOff = (o["nextOffset"] as? NSNumber)?.intValue ?? (offset + actors.count)
+        let sess = PluginOut.s(o["sessionId"], max: 500)
+        return HGActorRankPage(
+            actors: actors,
+            rankDate: PluginOut.s(o["rankDate"], max: 40),
+            hasMore: (o["hasMore"] as? Bool ?? false) && !actors.isEmpty,
+            nextOffset: nextOff,
+            sessionId: sess.isEmpty ? sessionId : sess
+        )
+    }
+
+    /// Optional person / actor profile + filmography (`person({ id })`).
+    func person(id: String) async throws -> (profile: HGActorProfile, works: HGActorWorks) {
+        let o = try await PluginRuntime.call(pluginID, "person", ["id": id], timeout: 15) as? [String: Any] ?? [:]
+        let p = (o["person"] as? [String: Any]) ?? o
+        let pid = PluginOut.s(p["id"], max: 80).nonEmptyOr(id)
+        let name = PluginOut.s(p["name"], max: 80)
+        let avatar = PluginMedia.ref(plugin: pluginID, url: PluginOut.url(p["avatar"]), headers: PluginOut.headers(p["avatarHeaders"]))
+        let actor = HGCelebrity(id: pid, name: name, avatar: avatar, role: PluginOut.s(p["role"], max: 80),
+                                intro: PluginOut.s(p["intro"], max: 2000), pluginID: pluginID)
+        let related: [HGCelebrity] = ((o["related"] as? [[String: Any]]) ?? []).prefix(40).compactMap { r in
+            let rid = PluginOut.s(r["id"], max: 80)
+            let rname = PluginOut.s(r["name"], max: 80)
+            guard !rid.isEmpty, !rname.isEmpty else { return nil }
+            return HGCelebrity(id: rid, name: rname,
+                               avatar: PluginMedia.ref(plugin: pluginID, url: PluginOut.url(r["avatar"])),
+                               role: PluginOut.s(r["role"], max: 80), intro: PluginOut.s(r["intro"], max: 500),
+                               pluginID: pluginID)
+        }
+        let worksList = PluginOut.unique(((o["works"] as? [[String: Any]]) ?? []).prefix(300).compactMap(series)) { $0.id }
+        let total = max((o["total"] as? NSNumber)?.intValue ?? 0, worksList.count)
+        return (HGActorProfile(actor: actor, related: related), HGActorWorks(items: worksList, total: total))
+    }
+
     func search(_ q: String, page p: Int) async throws -> HGPage {
         page(try await PluginRuntime.call(pluginID, "search", ["keyword": q, "page": p]), p)
     }
@@ -345,22 +452,60 @@ struct JSVideoProvider: SiteProvider {
         let title = PluginOut.s(o["title"], max: 200).nonEmptyOr(s.title)
         let tags = PluginOut.strings(o["tags"])
         guard !ContentFilter.isBlocked([title] + tags) else { throw ProviderError.unsupported("该内容已被过滤") }
-        let lines = ((o["lines"] as? [[String: Any]]) ?? []).prefix(20)
-        var eps: [HGEpisode] = []
-        if let line = lines.first {
-            let lineName = PluginOut.s(line["name"], max: 40)
+        let rawLines = ((o["lines"] as? [[String: Any]]) ?? []).prefix(20)
+        var playLines: [HGPlayLine] = []
+        for (li, line) in rawLines.enumerated() {
+            let lineName = PluginOut.s(line["name"], max: 40).nonEmptyOr("线路 \(li + 1)")
+            var lineEps: [HGEpisode] = []
             for (i, e) in ((line["episodes"] as? [[String: Any]]) ?? []).prefix(3000).enumerated() {
                 let id = PluginOut.s(e["id"], max: 2000)
                 guard !id.isEmpty else { continue }
-                eps.append(HGEpisode(ep: i + 1, vid: id, duration: e["duration"] as? Int ?? 0, title: PluginOut.s(e["name"], max: 80).nonEmptyOr("第\(i + 1)集"), page: lineName))
+                lineEps.append(HGEpisode(ep: lineEps.count + 1, vid: id, duration: (e["duration"] as? NSNumber)?.intValue ?? 0,
+                                         title: PluginOut.s(e["name"], max: 80).nonEmptyOr("第\(i + 1)集"), page: lineName))
             }
+            if !lineEps.isEmpty { playLines.append(HGPlayLine(id: "l\(li)", name: lineName, episodes: lineEps)) }
         }
+        let eps = playLines.first?.episodes ?? []
         let cover = PluginOut.url(o["cover"])
-        return HGSeriesDetail(source: source, seriesId: s.seriesId, title: title,
-                              cover: cover.isEmpty ? s.cover : PluginMedia.ref(plugin: pluginID, url: cover, headers: PluginOut.headers(o["coverHeaders"])),
-                              desc: PluginOut.s(o["desc"], max: 4000), author: PluginOut.s(o["director"], max: 80).nilIfEmpty,
-                              actors: PluginOut.strings(o["actors"]), onlineTime: 0, totalEps: eps.count, episodes: eps, tags: tags,
-                              episodeLabel: eps.count > 1 ? "共\(eps.count)集" : "长视频")
+        let cast: [HGCelebrity] = ((o["cast"] as? [[String: Any]]) ?? []).prefix(40).compactMap { c in
+            let cname = PluginOut.s(c["name"], max: 80)
+            guard !cname.isEmpty else { return nil }
+            return HGCelebrity(
+                id: PluginOut.s(c["id"], max: 80),
+                name: cname,
+                avatar: PluginMedia.ref(plugin: pluginID, url: PluginOut.url(c["avatar"])),
+                role: PluginOut.s(c["role"], max: 80),
+                intro: PluginOut.s(c["intro"], max: 500),
+                pluginID: pluginID
+            )
+        }
+        let rawSeasons = PluginOut.unique(((o["seasons"] as? [[String: Any]]) ?? []).prefix(30).compactMap(series)) { $0.id }
+        let seasons = rawSeasons.contains(where: { SeasonParser.parse($0.title).explicit })
+            ? SeasonParser.sorted(rawSeasons)
+            : rawSeasons
+        let actorNames = !cast.isEmpty ? cast.map(\.name) : PluginOut.strings(o["actors"])
+        let epLabel = PluginOut.s(o["episodeLabel"], max: 40)
+        let totalEps = max((o["totalEps"] as? NSNumber)?.intValue ?? 0, eps.count)
+        var det = HGSeriesDetail(
+            source: source, seriesId: s.seriesId, title: title,
+            cover: cover.isEmpty ? s.cover : PluginMedia.ref(plugin: pluginID, url: cover, headers: PluginOut.headers(o["coverHeaders"])),
+            desc: PluginOut.s(o["desc"], max: 4000),
+            author: PluginOut.s(o["director"] ?? o["author"], max: 80).nilIfEmpty,
+            actors: actorNames,
+            onlineTime: (o["onlineTime"] as? NSNumber)?.intValue ?? 0,
+            totalEps: totalEps,
+            episodes: eps,
+            relatedSeries: seasons,
+            cast: cast,
+            tags: tags,
+            favoriteCount: (o["favoriteCount"] as? NSNumber)?.intValue ?? 0,
+            episodeLabel: epLabel.isEmpty ? (eps.count > 1 ? "共\(eps.count)集" : "长视频") : epLabel,
+            lines: playLines.count > 1 ? playLines : []
+        )
+        det.rating = (o["rating"] as? NSNumber)?.doubleValue ?? 0
+        det.ratingCount = PluginOut.s(o["ratingCount"], max: 40)
+        det.hotText = PluginOut.s(o["hotText"], max: 40)
+        return det
     }
 
     func resolve(_ s: HGSeries, _ ep: HGEpisode) async throws -> HGResolvedVideo {
@@ -384,12 +529,653 @@ struct JSVideoProvider: SiteProvider {
                                     kind: (!key.isEmpty || fmt == "cenc") ? .mp4Cenc : (fmt == "hls" ? .hls : .mp4Clear), headers: h))
         }
         guard let first = streams.first else { throw ProviderError.upstream("插件没有返回可播放的地址（需 https 且在 media 白名单内）") }
-        let danmaku = PluginOut.url(o["danmaku"])
+        let danmakuURL = PluginDanmaku.capturePlayDanmaku(
+            raw: o["danmaku"],
+            pluginID: pluginID,
+            seriesId: s.seriesId,
+            vid: ep.vid,
+            rec: rec
+        )
         return HGResolvedVideo(vid: ep.vid, url: first.url, key: nil, duration: nil, expiresAt: (o["expiresAt"] as? Int), err: nil, streams: streams,
-                               danmaku: danmaku.isEmpty ? nil : danmaku)
+                               danmaku: danmakuURL)
     }
 }
 
 extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
+// MARK: - Generic Plugin Account & Cloud Sync (idj1 optional auth/account exports)
+
+struct PluginAccountProfile: Codable, Equatable {
+    var id: String = ""
+    var nickname: String
+    var avatarUrl: String = ""
+    var subtitle: String = ""
+}
+
+struct PluginQrSession: @unchecked Sendable {
+    let pluginID: String
+    let token: String
+    let qrImageBase64: String?
+    let qrUrl: String?
+    let expiresIn: Int
+    let extra: [String: Any]
+}
+
+enum PluginQrStatus: Equatable {
+    case waiting
+    case scanned
+    case confirmed
+    case expired
+    case failed(String)
+}
+
+/// Manages login sessions and cloud watch-history / favorite sync generically for ANY installed idj1 plugin
+/// declaring `permissions.login: true`. Contains zero site-specific logic.
+@MainActor
+final class PluginAccountManager: ObservableObject {
+    static let shared = PluginAccountManager()
+
+    private static let profilesKey = "stv.plugin.account.profiles"
+    private static let reportThrottle: TimeInterval = 30
+    private static let pullThrottle: TimeInterval = 120
+
+    @Published private(set) var profiles: [String: PluginAccountProfile] = [:]
+    @Published private(set) var lastSyncNote: [String: String] = [:]
+    @Published private(set) var syncing: Set<String> = []
+
+    private var lastReportedAt: [String: Date] = [:]
+    private var lastPullAt: [String: Date] = [:]
+
+    private init() {
+        if let d = UserDefaults.standard.data(forKey: Self.profilesKey),
+           let map = try? JSONDecoder().decode([String: PluginAccountProfile].self, from: d) {
+            profiles = map
+        }
+    }
+
+    private func persistProfiles() {
+        if let d = try? JSONEncoder().encode(profiles) {
+            UserDefaults.standard.set(d, forKey: Self.profilesKey)
+        }
+    }
+
+    func profile(for pluginID: String) -> PluginAccountProfile? { profiles[pluginID] }
+    func isLoggedIn(_ pluginID: String) -> Bool { profiles[pluginID] != nil }
+
+    func supportsQrLogin(_ pluginID: String) -> Bool {
+        guard let rec = PluginStore.snapshot(pluginID), rec.manifest.allowsLogin else { return false }
+        return PluginRuntime.supportsCapability(pluginID, "authQrStart")
+            && PluginRuntime.supportsCapability(pluginID, "authQrPoll")
+    }
+
+    func loginURL(for pluginID: String) -> URL? {
+        guard let rec = PluginStore.snapshot(pluginID), rec.manifest.allowsLogin else { return nil }
+        if let raw = rec.manifest.loginUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty, let u = URL(string: raw) {
+            return u
+        }
+        if let host = rec.manifest.httpDomains.first(where: { !$0.hasPrefix("*.") }) {
+            return URL(string: "https://\(host)/")
+        }
+        return nil
+    }
+
+    func onPluginRemoved(_ pluginID: String) {
+        profiles.removeValue(forKey: pluginID)
+        lastSyncNote.removeValue(forKey: pluginID)
+        syncing.remove(pluginID)
+        persistProfiles()
+    }
+
+    func onPluginDataCleared(_ pluginID: String) {
+        profiles.removeValue(forKey: pluginID)
+        lastSyncNote.removeValue(forKey: pluginID)
+        persistProfiles()
+    }
+
+    func startQrLogin(_ pluginID: String) async throws -> PluginQrSession {
+        let o = try await PluginRuntime.call(pluginID, "authQrStart", [:], timeout: 15, countWatchdog: false) as? [String: Any] ?? [:]
+        let token = PluginOut.s(o["token"], max: 500)
+        var rawImg = (o["qrImage"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let img = rawImg, let comma = img.range(of: "base64,") {
+            rawImg = String(img[comma.upperBound...])
+        }
+        let qrUrl = PluginOut.url(o["qrUrl"]).nilIfEmpty
+        guard !token.isEmpty || rawImg?.isEmpty == false || qrUrl != nil else {
+            throw PluginError.runtime(code: "E_PARSE", message: "插件未返回有效的登录二维码")
+        }
+        return PluginQrSession(
+            pluginID: pluginID,
+            token: token,
+            qrImageBase64: rawImg?.isEmpty == false ? rawImg : nil,
+            qrUrl: qrUrl,
+            expiresIn: max(30, (o["expiresIn"] as? NSNumber)?.intValue ?? 180),
+            extra: (o["extra"] as? [String: Any]) ?? [:]
+        )
+    }
+
+    func pollQrLogin(_ session: PluginQrSession) async -> PluginQrStatus {
+        do {
+            let o = try await PluginRuntime.call(
+                session.pluginID,
+                "authQrPoll",
+                ["token": session.token, "extra": session.extra],
+                timeout: 15,
+                countWatchdog: false
+            ) as? [String: Any] ?? [:]
+            let st = PluginOut.s(o["status"], max: 32).lowercased()
+            let msg = PluginOut.s(o["message"], max: 200)
+            switch st {
+            case "waiting": return .waiting
+            case "scanned": return .scanned
+            case "confirmed": return .confirmed
+            case "expired": return .expired
+            default: return .failed(msg.isEmpty ? "登录状态异常" : msg)
+            }
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    @discardableResult
+    func refreshProfile(_ pluginID: String, pullAfter: Bool = true) async -> PluginAccountProfile? {
+        guard let rec = PluginStore.snapshot(pluginID), rec.enabled, rec.manifest.allowsLogin else { return nil }
+        guard PluginRuntime.supportsCapability(pluginID, "accountProfile") || PluginRuntime.supportsCapability(pluginID, "account") else {
+            return profiles[pluginID]
+        }
+        syncing.insert(pluginID)
+        defer { syncing.remove(pluginID) }
+        do {
+            let o = try await PluginRuntime.call(pluginID, "accountProfile", [:], timeout: 15, countWatchdog: false) as? [String: Any] ?? [:]
+            let loggedIn = (o["loggedIn"] as? Bool) ?? false
+            let nick = PluginOut.s(o["nickname"] ?? o["name"], max: 80)
+            if loggedIn, !nick.isEmpty {
+                let rawAvatar = PluginOut.url(o["avatar"] ?? o["avatarUrl"])
+                let avatar = rawAvatar.isEmpty ? "" : PluginMedia.ref(plugin: pluginID, url: rawAvatar)
+                let prof = PluginAccountProfile(
+                    id: PluginOut.s(o["id"], max: 120),
+                    nickname: nick,
+                    avatarUrl: avatar,
+                    subtitle: PluginOut.s(o["subtitle"], max: 120)
+                )
+                profiles[pluginID] = prof
+                persistProfiles()
+                if pullAfter {
+                    Task { await self.syncAccount(pluginID, force: false) }
+                }
+                return prof
+            } else if o["loggedIn"] as? Bool == false {
+                profiles.removeValue(forKey: pluginID)
+                persistProfiles()
+                return nil
+            }
+        } catch {
+            PluginLog.add(pluginID, "账号状态刷新失败：\(error.localizedDescription)")
+        }
+        return profiles[pluginID]
+    }
+
+    func syncAccount(_ pluginID: String, force: Bool = false) async {
+        guard isLoggedIn(pluginID) else { return }
+        let now = Date()
+        if !force, let prev = lastPullAt[pluginID], now.timeIntervalSince(prev) < Self.pullThrottle { return }
+        lastPullAt[pluginID] = now
+        syncing.insert(pluginID)
+        defer { syncing.remove(pluginID) }
+
+        var syncedHist = 0
+        var syncedFav = 0
+        var firstErr: String?
+        let src = DramaSource.plugin(pluginID)
+
+        if PluginRuntime.supportsCapability(pluginID, "accountHistory") || PluginRuntime.supportsCapability(pluginID, "account") {
+            do {
+                let o = try await PluginRuntime.call(pluginID, "accountHistory", ["page": 1], timeout: 20, countWatchdog: false) as? [String: Any] ?? [:]
+                let rawItems = (o["items"] as? [[String: Any]]) ?? []
+                var cloudProgress: [WatchProgress] = []
+                for it in rawItems.prefix(200) {
+                    let sid = PluginOut.s(it["seriesId"] ?? it["id"], max: 120)
+                    let title = PluginOut.s(it["title"], max: 200)
+                    guard !sid.isEmpty, !ContentFilter.isBlocked([title]) else { continue }
+                    let rawCover = PluginOut.url(it["cover"])
+                    let cover = rawCover.isEmpty ? "" : PluginMedia.ref(plugin: pluginID, url: rawCover)
+                    let ep = max(1, (it["episodeNumber"] as? NSNumber)?.intValue ?? 1)
+                    let epCount = (it["episodeCount"] as? NSNumber)?.intValue ?? 0
+                    let posMs = (it["positionMs"] as? NSNumber)?.doubleValue ?? 0
+                    let durMs = (it["durationMs"] as? NSNumber)?.doubleValue ?? 0
+                    let updMs = (it["updatedAtMs"] as? NSNumber)?.doubleValue ?? 0
+                    let updatedAt = updMs > 1_000_000_000_000 ? Date(timeIntervalSince1970: updMs / 1000.0)
+                        : (updMs > 1_000_000_000 ? Date(timeIntervalSince1970: updMs) : Date())
+                    let series = HGSeries(source: src, seriesId: sid, title: title.isEmpty ? sid : title, cover: cover, episodeCount: epCount)
+                    cloudProgress.append(WatchProgress(series: series, episodeIndex: max(0, ep - 1), episodeNumber: ep,
+                                                       seconds: max(0, posMs / 1000.0), duration: max(0, durMs / 1000.0), updatedAt: updatedAt))
+                }
+                if !cloudProgress.isEmpty {
+                    LibraryStore.shared.mergeCloudWatchHistory(cloudProgress)
+                    syncedHist = cloudProgress.count
+                }
+            } catch {
+                firstErr = error.localizedDescription
+                PluginLog.add(pluginID, "拉取观看历史失败：\(error.localizedDescription)")
+            }
+        }
+
+        if PluginRuntime.supportsCapability(pluginID, "accountFavorites") || PluginRuntime.supportsCapability(pluginID, "account") {
+            do {
+                let o = try await PluginRuntime.call(pluginID, "accountFavorites", ["page": 1], timeout: 20, countWatchdog: false) as? [String: Any] ?? [:]
+                let rawItems = (o["items"] as? [[String: Any]]) ?? []
+                var cloudFavs: [(HGSeries, Int64)] = []
+                for it in rawItems.prefix(200) {
+                    let sid = PluginOut.s(it["id"] ?? it["seriesId"], max: 120)
+                    let title = PluginOut.s(it["title"], max: 200)
+                    guard !sid.isEmpty, !title.isEmpty, !ContentFilter.isBlocked([title]) else { continue }
+                    let rawCover = PluginOut.url(it["cover"])
+                    let cover = rawCover.isEmpty ? "" : PluginMedia.ref(plugin: pluginID, url: rawCover)
+                    let epCount = (it["episodeCount"] as? NSNumber)?.intValue ?? 0
+                    let updMs = (it["updatedAtMs"] as? NSNumber)?.intValue ?? 0
+                    let series = HGSeries(source: src, seriesId: sid, title: title, cover: cover,
+                                          subtitle: PluginOut.s(it["remarks"], max: 40).nilIfEmpty, episodeCount: epCount)
+                    cloudFavs.append((series, Int64(updMs)))
+                }
+                if !cloudFavs.isEmpty {
+                    LibraryStore.shared.mergeCloudFavorites(cloudFavs)
+                    syncedFav = cloudFavs.count
+                }
+            } catch {
+                if firstErr == nil { firstErr = error.localizedDescription }
+                PluginLog.add(pluginID, "拉取云端收藏失败：\(error.localizedDescription)")
+            }
+        }
+
+        var syncedPlaylists = 0
+        if PluginRuntime.supportsCapability(pluginID, "accountPlaylists") {
+            let count = await MusicStore.shared.syncCloudPlaylists()
+            syncedPlaylists = count
+        }
+
+        if syncedHist > 0 || syncedFav > 0 || syncedPlaylists > 0 {
+            var parts: [String] = []
+            if syncedHist > 0 { parts.append("历史 \(syncedHist) 条") }
+            if syncedFav > 0 { parts.append("收藏 \(syncedFav) 条") }
+            if syncedPlaylists > 0 { parts.append("歌单 \(syncedPlaylists) 个") }
+            lastSyncNote[pluginID] = "已同步 " + parts.joined(separator: " · ")
+        } else if let err = firstErr, force {
+            lastSyncNote[pluginID] = "同步未生效：\(err)"
+        } else if force {
+            lastSyncNote[pluginID] = "已是最新状态"
+        }
+    }
+
+    func reportProgressAsync(
+        pluginID: String,
+        seriesId: String,
+        episodeId: String,
+        episodeNumber: Int,
+        positionMs: Int64,
+        durationMs: Int64,
+        accumulatedMs: Int64,
+        force: Bool = false
+    ) {
+        guard isLoggedIn(pluginID), !seriesId.isEmpty, episodeNumber > 0, positionMs > 0 else { return }
+        guard PluginRuntime.supportsCapability(pluginID, "accountReportProgress") || PluginRuntime.supportsCapability(pluginID, "account") else { return }
+        let key = "\(pluginID):\(seriesId):\(episodeId)"
+        let now = Date()
+        if !force, let prev = lastReportedAt[key], now.timeIntervalSince(prev) < Self.reportThrottle { return }
+        lastReportedAt[key] = now
+        Task { [weak self] in
+            do {
+                let o = try await PluginRuntime.call(pluginID, "accountReportProgress", [
+                    "seriesId": seriesId,
+                    "episodeId": episodeId,
+                    "episodeNumber": episodeNumber,
+                    "positionMs": positionMs,
+                    "durationMs": durationMs,
+                    "accumulatedMs": max(1000, accumulatedMs),
+                ], timeout: 15, countWatchdog: false) as? [String: Any] ?? [:]
+                let ok = (o["ok"] as? Bool) ?? false
+                let msg = PluginOut.s(o["message"], max: 120)
+                await MainActor.run {
+                    if ok {
+                        self?.lastSyncNote[pluginID] = msg.isEmpty ? "已同步第 \(episodeNumber) 集" : msg
+                    } else if !msg.isEmpty {
+                        self?.lastSyncNote[pluginID] = "同步未生效（\(msg)）"
+                    }
+                }
+            } catch {
+                PluginLog.add(pluginID, "上报进度失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func syncFavoriteAsync(pluginID: String, seriesId: String, favorite: Bool) {
+        guard isLoggedIn(pluginID), !seriesId.isEmpty else { return }
+        guard PluginRuntime.supportsCapability(pluginID, "accountSetFavorite") || PluginRuntime.supportsCapability(pluginID, "account") else { return }
+        Task {
+            do {
+                _ = try await PluginRuntime.call(pluginID, "accountSetFavorite", [
+                    "seriesId": seriesId,
+                    "favorite": favorite,
+                ], timeout: 15, countWatchdog: false)
+            } catch {
+                PluginLog.add(pluginID, "同步收藏失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func logout(_ pluginID: String) async {
+        if PluginRuntime.supportsCapability(pluginID, "accountLogout") || PluginRuntime.supportsCapability(pluginID, "account") {
+            _ = try? await PluginRuntime.call(pluginID, "accountLogout", [:], timeout: 10, countWatchdog: false)
+        }
+        profiles.removeValue(forKey: pluginID)
+        lastSyncNote.removeValue(forKey: pluginID)
+        lastPullAt.removeValue(forKey: pluginID)
+        persistProfiles()
+        PluginRuntime.clearCookies(pluginID)
+        await PluginCF.removeStore(pluginID)
+        if PluginStore.snapshot(pluginID)?.manifest.type == .music {
+            _ = await MusicStore.shared.syncCloudPlaylists()
+        }
+    }
+}
+
+// MARK: - Generic idj1 Music Plugin Bridge (`type: "music"`)
+
+/// Runs any installed `type: "music"` idj1 plugin inside the QuickJS sandbox and translates its
+/// standard JSON payloads into `MusicTrack`, `MusicChart`, `MusicPlaylist`, `MusicArtistDetail`,
+/// `MusicAlbumDetail`, `MusicLyricLine`, and validated `MusicProviderHub.ResolvedAudio`.
+struct JSMusicProvider: Sendable {
+    let pluginID: String
+
+    private var pluginName: String {
+        PluginStore.snapshot(pluginID)?.manifest.name ?? pluginID
+    }
+
+    private func mediaPolicy() -> DomainPolicy? {
+        guard let rec = PluginStore.snapshot(pluginID) else { return nil }
+        return DomainPolicy(rec.manifest.mediaDomains + rec.manifest.httpDomains + rec.extraDomains)
+    }
+
+    private func coverURL(_ raw: Any?) -> String {
+        let u = PluginOut.url(raw)
+        guard !u.isEmpty else { return "" }
+        return u
+    }
+
+    private func parseTrack(_ o: [String: Any]) -> MusicTrack? {
+        let songId = PluginOut.s(o["id"], max: 200)
+        let title = PluginOut.s(o["title"] ?? o["name"], max: 200)
+        guard !songId.isEmpty, !title.isEmpty else { return nil }
+        let artist = PluginOut.s(o["artist"], max: 160).nonEmptyOr("未知歌手")
+        let album = PluginOut.s(o["album"], max: 160)
+        let cover = coverURL(o["cover"])
+        let dur = (o["duration"] as? NSNumber)?.doubleValue ?? 0
+        let quality = PluginOut.s(o["quality"], max: 40).nonEmptyOr("标准")
+        let entRaw = PluginOut.s(o["entitlement"], max: 20).lowercased()
+        let entitlement: MusicEntitlement = entRaw == "preview" ? .preview : (entRaw == "unavailable" ? .unavailable : .full)
+        let directUrl = PluginOut.url(o["url"]).nilIfEmpty
+        let headers = PluginOut.headers(o["headers"])
+        let extraHash = PluginOut.s(o["extraHash"], max: 200).nilIfEmpty
+        let artistId = PluginOut.s(o["artistId"], max: 120).nilIfEmpty
+        let albumId = PluginOut.s(o["albumId"], max: 120).nilIfEmpty
+        let lxPlatform = PluginOut.s(o["lxPlatform"], max: 20).lowercased().nilIfEmpty
+        return MusicTrack(
+            id: "plugin:\(pluginID):\(songId)",
+            source: .plugin,
+            sourceId: songId,
+            title: title,
+            artist: artist,
+            album: album,
+            coverURL: cover,
+            durationSec: dur > 10_000 ? dur / 1000.0 : dur,
+            qualityLabel: quality,
+            entitlement: entitlement,
+            streamURL: directUrl,
+            streamHeaders: headers.isEmpty ? nil : headers,
+            pluginId: pluginID,
+            extraHash: extraHash,
+            artistId: artistId,
+            albumId: albumId,
+            lxPlatform: lxPlatform
+        )
+    }
+
+    private func parseTracks(_ raw: Any?, limit: Int = 200) -> [MusicTrack] {
+        guard let arr = raw as? [[String: Any]] else { return [] }
+        return PluginOut.unique(arr.prefix(limit).compactMap(parseTrack)) { $0.id }
+    }
+
+    func search(_ query: String, limit: Int = 20) async -> [MusicTrack] {
+        guard PluginRuntime.supportsCapability(pluginID, "search") else { return [] }
+        guard let raw = try? await PluginRuntime.call(pluginID, "search", ["keyword": query, "page": 1, "limit": limit], timeout: 15) else { return [] }
+        if let o = raw as? [String: Any] { return parseTracks(o["items"], limit: limit) }
+        return parseTracks(raw, limit: limit)
+    }
+
+    func charts(limit: Int = 10) async -> [MusicChart] {
+        guard PluginRuntime.supportsCapability(pluginID, "charts") else { return [] }
+        guard let raw = try? await PluginRuntime.call(pluginID, "charts", ["limit": limit], timeout: 20) else { return [] }
+        let arr: [[String: Any]] = (raw as? [String: Any])?["items"] as? [[String: Any]] ?? (raw as? [[String: Any]]) ?? []
+        return arr.prefix(limit).compactMap { o -> MusicChart? in
+            let cid = PluginOut.s(o["id"], max: 120)
+            let name = PluginOut.s(o["name"], max: 120)
+            guard !cid.isEmpty, !name.isEmpty else { return nil }
+            let tracks = parseTracks(o["tracks"], limit: 100)
+            var covers: [String] = []
+            let mainCover = coverURL(o["cover"])
+            if !mainCover.isEmpty { covers.append(mainCover) }
+            for t in tracks where !t.coverURL.isEmpty && !covers.contains(t.coverURL) {
+                covers.append(t.coverURL)
+                if covers.count >= 4 { break }
+            }
+            return MusicChart(
+                id: "plugin:\(pluginID):chart:\(cid)",
+                source: .plugin,
+                name: name,
+                updateFrequency: PluginOut.s(o["subtitle"] ?? o["updateFrequency"], max: 60).nonEmptyOr(pluginName),
+                updatedLabel: PluginOut.s(o["updatedLabel"], max: 60).nonEmptyOr("实时更新"),
+                coverURLs: covers,
+                previewTracks: Array(tracks.prefix(3)),
+                tracks: tracks,
+                pluginId: pluginID
+            )
+        }
+    }
+
+    func playlists(limit: Int = 12) async -> (playlists: [MusicPlaylist], personalized: Bool) {
+        guard PluginRuntime.supportsCapability(pluginID, "playlists") else { return ([], false) }
+        guard let o = try? await PluginRuntime.call(pluginID, "playlists", ["limit": limit], timeout: 20) as? [String: Any] else { return ([], false) }
+        let personalized = (o["personalized"] as? Bool) ?? false
+        let arr = (o["items"] as? [[String: Any]]) ?? []
+        let list = arr.prefix(limit).compactMap { item -> MusicPlaylist? in
+            let rid = PluginOut.s(item["id"], max: 120)
+            let name = PluginOut.s(item["name"], max: 160)
+            guard !rid.isEmpty, !name.isEmpty else { return nil }
+            let tracks = parseTracks(item["tracks"], limit: 200)
+            let cnt = (item["trackCount"] as? NSNumber)?.intValue ?? tracks.count
+            let playCount = PluginOut.s(item["playCountText"], max: 40).nilIfEmpty
+            let sub = PluginOut.s(item["subtitle"], max: 120).nonEmptyOr("\(pluginName)\(playCount.map { " · \($0)" } ?? "")")
+            return MusicPlaylist(
+                id: "plugin:\(pluginID):pl:\(rid)",
+                name: name,
+                subtitle: sub,
+                tracks: tracks,
+                coverURL: coverURL(item["cover"]).nilIfEmpty,
+                source: .plugin,
+                remoteId: rid,
+                trackCountHint: cnt > 0 ? cnt : nil,
+                playCountText: playCount,
+                isSubscribed: item["isSubscribed"] as? Bool,
+                pluginId: pluginID
+            )
+        }
+        return (list, personalized)
+    }
+
+    func playlistDetail(id: String) async -> [MusicTrack] {
+        guard PluginRuntime.supportsCapability(pluginID, "playlistDetail") else { return [] }
+        guard let raw = try? await PluginRuntime.call(pluginID, "playlistDetail", ["id": id], timeout: 20) else { return [] }
+        if let o = raw as? [String: Any] { return parseTracks(o["tracks"] ?? o["items"], limit: 500) }
+        return parseTracks(raw, limit: 500)
+    }
+
+    func accountPlaylists() async -> [MusicPlaylist] {
+        guard PluginRuntime.supportsCapability(pluginID, "accountPlaylists") else { return [] }
+        guard let raw = try? await PluginRuntime.call(pluginID, "accountPlaylists", [:], timeout: 20, countWatchdog: false) else { return [] }
+        let arr: [[String: Any]] = (raw as? [String: Any])?["items"] as? [[String: Any]] ?? (raw as? [[String: Any]]) ?? []
+        return arr.prefix(100).compactMap { item -> MusicPlaylist? in
+            let rid = PluginOut.s(item["id"], max: 120)
+            let name = PluginOut.s(item["name"], max: 160)
+            guard !rid.isEmpty, !name.isEmpty else { return nil }
+            let tracks = parseTracks(item["tracks"], limit: 300)
+            let cnt = (item["trackCount"] as? NSNumber)?.intValue ?? tracks.count
+            return MusicPlaylist(
+                id: "cloud:plugin:\(pluginID):\(rid)",
+                name: name,
+                subtitle: PluginOut.s(item["subtitle"], max: 120).nonEmptyOr("\(pluginName) · 云端歌单\(cnt > 0 ? " · \(cnt) 首" : "")"),
+                tracks: tracks,
+                coverURL: coverURL(item["cover"]).nilIfEmpty,
+                source: .plugin,
+                remoteId: rid,
+                trackCountHint: cnt > 0 ? cnt : nil,
+                isSubscribed: item["isSubscribed"] as? Bool,
+                pluginId: pluginID
+            )
+        }
+    }
+
+    func daily(limit: Int = 30) async -> (tracks: [MusicTrack], personalized: Bool) {
+        guard PluginRuntime.supportsCapability(pluginID, "daily") else { return ([], false) }
+        guard let o = try? await PluginRuntime.call(pluginID, "daily", ["limit": limit], timeout: 20) as? [String: Any] else { return ([], false) }
+        return (parseTracks(o["items"], limit: limit), (o["personalized"] as? Bool) ?? false)
+    }
+
+    func fm(limit: Int = 15) async -> (tracks: [MusicTrack], personalized: Bool, sourceLabel: String) {
+        guard PluginRuntime.supportsCapability(pluginID, "fm") else { return ([], false, "私人 FM") }
+        guard let o = try? await PluginRuntime.call(pluginID, "fm", ["limit": limit], timeout: 20) as? [String: Any] else { return ([], false, "私人 FM") }
+        let label = PluginOut.s(o["sourceLabel"], max: 60).nonEmptyOr("\(pluginName) 私人 FM")
+        return (parseTracks(o["items"], limit: limit), (o["personalized"] as? Bool) ?? false, label)
+    }
+
+    func lyrics(for track: MusicTrack) async -> [MusicLyricLine] {
+        guard PluginRuntime.supportsCapability(pluginID, "lyrics") else { return [] }
+        guard let raw = try? await PluginRuntime.call(
+            pluginID, "lyrics",
+            ["id": track.sourceId, "title": track.title, "artist": track.artist, "extraHash": track.extraHash ?? ""],
+            timeout: 12
+        ) else { return [] }
+        if let str = raw as? String, !str.isEmpty {
+            return MusicLyricsParser.parse(lrc: str)
+        }
+        if let o = raw as? [String: Any] {
+            let lrc = (o["lrc"] as? String) ?? (o["lyric"] as? String) ?? ""
+            let t = (o["tlyric"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let r = (o["romalrc"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !lrc.isEmpty { return MusicLyricsParser.parse(lrc: lrc, translation: t, romaji: r) }
+        }
+        return []
+    }
+
+    func artist(id: String?, name: String) async -> MusicArtistDetail? {
+        guard PluginRuntime.supportsCapability(pluginID, "artist") else { return nil }
+        guard let o = try? await PluginRuntime.call(pluginID, "artist", ["id": id ?? "", "name": name], timeout: 18) as? [String: Any] else { return nil }
+        let songs = parseTracks(o["hotSongs"] ?? o["tracks"], limit: 100)
+        let albums = ((o["albums"] as? [[String: Any]]) ?? []).prefix(50).compactMap { a -> MusicAlbumSummary? in
+            let aid = PluginOut.s(a["id"], max: 120)
+            let aname = PluginOut.s(a["name"], max: 160)
+            guard !aname.isEmpty else { return nil }
+            return MusicAlbumSummary(
+                id: aid.isEmpty ? aname : aid,
+                name: aname,
+                artist: PluginOut.s(a["artist"], max: 120).nonEmptyOr(name),
+                artistId: id,
+                source: .plugin,
+                coverURL: coverURL(a["cover"]),
+                yearText: PluginOut.s(a["yearText"], max: 30).nilIfEmpty,
+                trackCount: (a["trackCount"] as? NSNumber)?.intValue ?? 0
+            )
+        }
+        guard !songs.isEmpty || !albums.isEmpty || !(o["bio"] as? String ?? "").isEmpty else { return nil }
+        return MusicArtistDetail(
+            id: PluginOut.s(o["id"], max: 120).nonEmptyOr(id ?? name),
+            name: PluginOut.s(o["name"], max: 160).nonEmptyOr(name),
+            source: .plugin,
+            coverURL: coverURL(o["cover"]).nonEmptyOr(songs.first?.coverURL ?? ""),
+            bio: PluginOut.s(o["bio"], max: 3000),
+            hotSongs: songs,
+            albums: albums
+        )
+    }
+
+    func album(id: String?, name: String, artist: String) async -> MusicAlbumDetail? {
+        guard PluginRuntime.supportsCapability(pluginID, "album") else { return nil }
+        guard let o = try? await PluginRuntime.call(pluginID, "album", ["id": id ?? "", "name": name, "artist": artist], timeout: 18) as? [String: Any] else { return nil }
+        let songs = parseTracks(o["tracks"] ?? o["items"], limit: 200)
+        guard !songs.isEmpty else { return nil }
+        return MusicAlbumDetail(
+            id: PluginOut.s(o["id"], max: 120).nonEmptyOr(id ?? name),
+            name: PluginOut.s(o["name"], max: 160).nonEmptyOr(name),
+            artist: PluginOut.s(o["artist"], max: 160).nonEmptyOr(artist),
+            artistId: PluginOut.s(o["artistId"], max: 120).nilIfEmpty,
+            source: .plugin,
+            coverURL: coverURL(o["cover"]).nonEmptyOr(songs.first?.coverURL ?? ""),
+            releaseDate: PluginOut.s(o["releaseDate"], max: 40).nilIfEmpty,
+            company: PluginOut.s(o["company"], max: 120).nilIfEmpty,
+            description: PluginOut.s(o["description"], max: 3000),
+            tracks: songs
+        )
+    }
+
+    func play(track: MusicTrack, quality: MusicAudioQuality) async -> MusicProviderHub.ResolvedAudio? {
+        guard let pol = mediaPolicy() else { return nil }
+        guard let o = try? await PluginRuntime.call(
+            pluginID, "play",
+            [
+                "id": track.sourceId,
+                "title": track.title,
+                "artist": track.artist,
+                "quality": quality.rawValue,
+                "extraHash": track.extraHash ?? "",
+            ],
+            timeout: 20
+        ) as? [String: Any] else { return nil }
+
+        var candidates: [(url: String, headers: [String: String], q: String, ent: MusicEntitlement)] = []
+        let topUrl = PluginOut.url(o["url"])
+        if !topUrl.isEmpty {
+            let entRaw = PluginOut.s(o["entitlement"], max: 20).lowercased()
+            let ent: MusicEntitlement = entRaw == "preview" ? .preview : .full
+            candidates.append((topUrl, PluginOut.headers(o["headers"]), PluginOut.s(o["quality"], max: 40), ent))
+        }
+        for st in ((o["streams"] as? [[String: Any]]) ?? []).prefix(8) {
+            let u = PluginOut.url(st["url"])
+            guard !u.isEmpty else { continue }
+            let entRaw = PluginOut.s(st["entitlement"], max: 20).lowercased()
+            let ent: MusicEntitlement = entRaw == "preview" ? .preview : .full
+            candidates.append((u, PluginOut.headers(st["headers"]), PluginOut.s(st["quality"] ?? st["name"], max: 40), ent))
+        }
+
+        for cand in candidates {
+            guard let url = URL(string: cand.url), let host = url.host,
+                  (url.scheme == "https" || url.scheme == "http"),
+                  url.user == nil, url.password == nil,
+                  pol.allows(host), !NetGuard.isIPLiteral(host) else {
+                PluginLog.add(pluginID, "✕ 丢弃未授权音乐流地址 \(URL(string: cand.url)?.host ?? "")")
+                continue
+            }
+            let blocked = await Task.detached { NetGuard.resolvesToBlocked(host) }.value
+            if blocked { continue }
+            let qLabel = cand.q.isEmpty ? "\(quality.label) · \(pluginName)" : "\(cand.q) · \(pluginName)"
+            return MusicProviderHub.ResolvedAudio(
+                url: url,
+                headers: cand.headers,
+                qualityLabel: qLabel,
+                entitlement: cand.ent,
+                actualSource: .plugin,
+                isCached: false
+            )
+        }
+        return nil
+    }
 }

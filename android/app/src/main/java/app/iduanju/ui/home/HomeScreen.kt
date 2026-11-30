@@ -1,17 +1,24 @@
 package app.iduanju.ui.home
 
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import app.iduanju.ui.components.*
+import dev.chrisbanes.haze.hazeSource
 
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -22,7 +29,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
@@ -35,6 +44,14 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.DragHandle
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.VerticalAlignTop
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.zIndex
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
@@ -154,24 +171,45 @@ object HomeFmt {
 
 fun formatCount(n: Long) = HomeFmt.count(n)
 
-/** One home page: a built-in source, a 采集站 or a plugin. [key] is stable across label / order changes. */
-private data class HomePageRef(val key: String, val label: String, val target: Any)
+private enum class HomePageKind(val label: String) {
+    BUILTIN("内置"), CMS("采集站"), PLUGIN("插件"), FEATURE("功能");
+    val isImported: Boolean get() = this == CMS || this == PLUGIN
+}
 
-private fun homePages(): List<HomePageRef> {
-    // Pure plugin-driven shell: only show tabs for installed plugins / CMS / user-imported content.
+/** One home page: a built-in source, a 采集站 or a plugin. [key] is stable across label / order changes. */
+private data class HomePageRef(val key: String, val label: String, val target: Any, val kind: HomePageKind) {
+    val canHideFromHome: Boolean get() = key != "empty-plugins"
+}
+
+/** All enabled sources/features eligible for Home, including folded ones, in user's persisted custom order. */
+private fun allManageableHomePages(): List<HomePageRef> {
     val app = IdjApp.instance
     val adult = app.cms.adultUnlocked
-    fun built(s: HomeSource) = HomePageRef(s.name, s.label, s)
-    val novelPrefs = app.getSharedPreferences("novel", android.content.Context.MODE_PRIVATE)
-    val hasNovel = (novelPrefs.getString("sources", "[]") ?: "[]").length > 2 ||
-        (novelPrefs.getString("books", "[]") ?: "[]").length > 2
-    return buildList {
-        app.cms.visibleSites.filterNot { it.origin.equals("TVBox", ignoreCase = true) || it.origin.startsWith("TVBox") }.forEach { add(HomePageRef("cms:" + it.key, it.name, it)) }
-        app.plugins.visible(adult).filter { it.type == "video" || it.type == "shortdrama" }.forEach { add(HomePageRef("plugin:" + it.id, it.name, it)) }
-        if (app.tg.visible(adult).isNotEmpty()) add(built(HomeSource.channels))
-        if (app.manga.providers.isNotEmpty()) add(built(HomeSource.manga))
-        if (hasNovel) add(built(HomeSource.novel))
+    fun built(s: HomeSource, kind: HomePageKind = HomePageKind.FEATURE) = HomePageRef(s.name, s.label, s, kind)
+    val dynamicSources = buildList {
+        app.plugins.visible(adult).filter { it.type == "video" || it.type == "shortdrama" }
+            .forEach { add(HomePageRef("plugin:" + it.id, it.name, it, HomePageKind.PLUGIN)) }
+        if (app.settings.enableCMS) {
+            app.cms.visibleSites.filterNot { it.origin.equals("TVBox", ignoreCase = true) || it.origin.startsWith("TVBox") }
+                .forEach { add(HomePageRef("cms:" + it.key, it.name, it, HomePageKind.CMS)) }
+        }
     }
+    val raw = buildList {
+        if (dynamicSources.isEmpty()) add(HomePageRef("empty-plugins", "发现", "empty-plugins", HomePageKind.FEATURE))
+        else addAll(dynamicSources)
+        if (app.settings.showChannelsTab) add(built(HomeSource.channels, HomePageKind.FEATURE))
+        if (app.settings.showMangaTab) add(built(HomeSource.manga, HomePageKind.FEATURE))
+        if (app.settings.showNovelTab) add(built(HomeSource.novel, HomePageKind.FEATURE))
+    }
+    val byKey = raw.associateBy { it.key }
+    return app.settings.orderedKeys(raw.map { it.key }).mapNotNull { byKey[it] }
+}
+
+private fun homePages(): List<HomePageRef> {
+    val settings = IdjApp.instance.settings
+    val all = allManageableHomePages()
+    val visible = all.filterNot { settings.isHiddenOnHome(it.key) }
+    return visible.ifEmpty { all.take(1) }
 }
 
 /** A feed tells the home header whether it is scrolled; the header then pins (iOS `onScrolled`). */
@@ -195,39 +233,33 @@ internal fun rootBottomInset(): Dp =
 @Composable
 fun HomeScreen(onOpenDetail: (String) -> Unit, onSearch: () -> Unit = {}, onPlay: (String) -> Unit = {}, onOpenManga: (String) -> Unit = {}, onImmersiveChanged: (Boolean) -> Unit = {}) {
     val c = IdjThemeColors
+    val allManageable by remember { derivedStateOf { allManageableHomePages() } }
     val pages by remember { derivedStateOf { homePages() } }
-    if (pages.isEmpty()) {
-        val go = app.iduanju.ui.LocalNavigate.current
-        LaunchedEffect(Unit) { onImmersiveChanged(false) }
-        Box(Modifier.fillMaxSize().background(c.bg).statusBarsPadding().padding(bottom = rootBottomInset()), contentAlignment = Alignment.Center) {
-            Column(
-                Modifier.padding(horizontal = 28.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                Text("暂无已注入的插件或片源", color = c.text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                Text(
-                    "本应用仅提供播放与阅读框架，不含任何内置片源。导入 .idjplugin 插件、订阅或配置后，对应功能会自动出现。",
-                    color = c.secondary, fontSize = 14.sp, lineHeight = 20.sp, textAlign = TextAlign.Center,
-                )
-                Spacer(Modifier.height(4.dp))
-                GlassButton("导入插件 / 订阅", onClick = { go("plugins") })
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    GlassButton("导入 TVBox", tone = ButtonTone.Glass, size = ButtonSize.Small, onClick = { go("tvbox/config") })
-                    GlassButton("小说/书源", tone = ButtonTone.Glass, size = ButtonSize.Small, onClick = { go("novel") })
-                    GlassButton("添加频道", tone = ButtonTone.Glass, size = ButtonSize.Small, onClick = { go("channels") })
-                }
-            }
-        }
-        return
-    }
     val pager = rememberPagerState { pages.size }
+    LaunchedEffect(pages.size) {
+        if (pages.isNotEmpty() && pager.currentPage >= pages.size) {
+            pager.scrollToPage(pages.lastIndex)
+        }
+    }
     LaunchedEffect(HomeJump.label, pages.size) {
         val label = HomeJump.label ?: return@LaunchedEffect
         val i = pages.indexOfFirst { it.label == label }
         if (i >= 0) { pager.scrollToPage(i); HomeJump.label = null }
     }
     val scope = rememberCoroutineScope()
+    var tabScrollJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val jumpToPage: (Int) -> Unit = { target ->
+        val clamped = target.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+        tabScrollJob?.cancel()
+        tabScrollJob = scope.launch {
+            // Direct jump across >1 tab prevents sweeping intermediate plugin tabs and cancelled-animation snap-backs.
+            if (kotlin.math.abs(clamped - pager.currentPage) <= 1) {
+                pager.animateScrollToPage(clamped)
+            } else {
+                pager.scrollToPage(clamped)
+            }
+        }
+    }
     val scrolled = remember { mutableStateMapOf<String, Boolean>() }
     val current by remember { derivedStateOf { pages[pager.currentPage.coerceIn(0, pages.size - 1)] } }
     val density = LocalDensity.current
@@ -260,44 +292,106 @@ fun HomeScreen(onOpenDetail: (String) -> Unit, onSearch: () -> Unit = {}, onPlay
         drawRect(bgColor)
         drawContent()
     }
+    val haze = remember { dev.chrisbanes.haze.HazeState() }
     Box(Modifier.fillMaxSize().background(c.bg)) {
         Box(Modifier.fillMaxSize().layerBackdrop(homeBackdrop)) { AmbientGlow(visible = !pinned) }
+        val metrics = LocalLayoutMetrics.current
         Column(Modifier.fillMaxSize().then(if (immersive) Modifier else Modifier.statusBarsPadding())) {
-            // header: search + filter capsule
-            if (!immersive) Column(Modifier.dsPinned(pinned).padding(top = 6.dp)) {
-                Row(
-                    Modifier.padding(horizontal = 16.dp).fillMaxWidth().height(IntrinsicSize.Min)
-                        // same glass material as the dock / detail chrome (follows 我的 → 玻璃质感)
-                        .glassSurface(RoundedCornerShape(50), backdrop = homeBackdrop, shadowRadius = 0.dp, fallbackAlpha = if (c.dark) 0.60f else 0.80f)
-                        .heightIn(min = 46.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(Modifier.weight(1f).fillMaxHeight().testTag("home.search").pressClick(0.98f, label = "搜索", onClick = onSearch).padding(start = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.Search, null, tint = c.secondary, modifier = Modifier.size(20.dp))
+            // header: compact single-row bar on Expanded tablets (72dp rail has top search), 2-row bar on compact/medium.
+            if (!immersive) Column(Modifier.dsPinned(pinned, haze).padding(top = 6.dp)) {
+                val selectedPage = pager.currentPage.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+                val hasCustomChannels = allManageable.size > 7 || allManageable.size > pages.size
+                val channelBtnLabel = if (hasCustomChannels) "频道 · ${allManageable.size}" else "频道"
+                if (metrics.useRail) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(end = metrics.pagePadding),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.weight(1f)) {
+                            ChannelBar(pages, selectedPage) { jumpToPage(it) }
+                        }
                         Spacer(Modifier.width(10.dp))
-                        Text("搜索你想看的作品", color = c.secondary, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Row(
+                            Modifier.height(38.dp)
+                                .ymControlSurface(CircleShape, floating = true)
+                                .testTag("home.filter").pressClick(label = "筛选与全部频道") { HomeChannelSheetOpen.value = true }
+                                .padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Filled.FilterList, null, tint = if (hasCustomChannels) c.accent else c.secondary, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(channelBtnLabel, color = c.text, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        }
                     }
-                    Row(Modifier.fillMaxHeight().testTag("home.filter").pressClick(label = "筛选与全部频道") { HomeChannelSheetOpen.value = true }.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.FilterList, null, tint = c.text, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("筛选", color = c.text, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                } else {
+                    Row(
+                        Modifier.padding(horizontal = metrics.pagePadding).fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            Modifier
+                                .weight(1f)
+                                .height(42.dp)
+                                .ymControlSurface(CircleShape, floating = true)
+                                .testTag("home.search")
+                                .pressClick(0.98f, label = "搜索", onClick = onSearch)
+                                .padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Filled.Search, null, tint = c.secondary, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("搜索你想看的作品", color = c.secondary, fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Row(
+                            Modifier
+                                .height(42.dp)
+                                .ymControlSurface(CircleShape, floating = true)
+                                .testTag("home.filter")
+                                .pressClick(label = "筛选与全部频道") { HomeChannelSheetOpen.value = true }
+                                .padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Filled.FilterList, null, tint = if (hasCustomChannels) c.accent else c.secondary, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(channelBtnLabel, color = c.text, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        }
                     }
+                    Spacer(Modifier.height(10.dp))
+                    ChannelBar(pages, selectedPage) { jumpToPage(it) }
                 }
-                Spacer(Modifier.height(10.dp))
-                ChannelBar(pages, pager.currentPage, onMore = { HomeChannelSheetOpen.value = true }) { scope.launch { pager.animateScrollToPage(it) } }
-                if (HomeChannelSheetOpen.value) ChannelSheet(pages, pager.currentPage, onDismiss = { HomeChannelSheetOpen.value = false }) { page, sub ->
-                    HomeChannelSheetOpen.value = false
-                    if (sub != null) HomeSubSel.map[pages[page].label] = sub
-                    scope.launch { pager.animateScrollToPage(page) }
-                }
+                if (HomeChannelSheetOpen.value) ChannelSheet(
+                    allItems = allManageable,
+                    visibleItems = pages,
+                    currentKey = pages.getOrNull(selectedPage)?.key.orEmpty(),
+                    onDismiss = { HomeChannelSheetOpen.value = false },
+                    onPickKey = { key, sub ->
+                        val settings = IdjApp.instance.settings
+                        if (settings.isHiddenOnHome(key)) settings.setHomeHidden(key, false)
+                        HomeChannelSheetOpen.value = false
+                        val updated = homePages()
+                        val idx = updated.indexOfFirst { it.key == key }
+                        if (idx >= 0) {
+                            if (sub != null) HomeSubSel.map[updated[idx].label] = sub
+                            jumpToPage(idx)
+                        }
+                    },
+                )
             }
-            HorizontalPager(pager, Modifier.fillMaxSize().nestedScroll(feedScrollConnection), userScrollEnabled = !immersive, beyondViewportPageCount = 0,
-                key = { pages.getOrNull(it)?.key ?: it }) { index ->
+            HorizontalPager(
+                pager,
+                Modifier.fillMaxSize()
+                    .then(if (android.os.Build.VERSION.SDK_INT >= 31) Modifier.hazeSource(haze) else Modifier)
+                    .nestedScroll(feedScrollConnection),
+                userScrollEnabled = !immersive,
+                beyondViewportPageCount = 0,
+                key = { pages.getOrNull(it)?.key ?: it },
+            ) { index ->
                 val page = pages.getOrElse(index) { pages.first() }
                 val report = remember(page.key) { { on: Boolean -> if ((scrolled[page.key] == true) != on) scrolled[page.key] = on } }
                 CompositionLocalProvider(LocalFeedScrolled provides report) {
                     when (val target = page.target) {
+                        "empty-plugins" -> HomePluginsEmptyPage()
                         is CMSSite -> SiteFeedPage(target, onOpenDetail)
                         is PluginStore.Installed -> PluginFeedPage(target, onOpenDetail)
                         HomeSource.huangguo -> app.iduanju.huangguo.HuangguoFeedPage(onOpenDetail)
@@ -313,19 +407,36 @@ fun HomeScreen(onOpenDetail: (String) -> Unit, onSearch: () -> Unit = {}, onPlay
     }
 }
 
+/** Empty onboarding page shown on 发现 when no video/shortdrama plugins or CMS sites are installed yet. */
+@Composable
+private fun HomePluginsEmptyPage() {
+    val go = app.iduanju.ui.LocalNavigate.current
+    Box(Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            EmptyState(
+                "暂未安装片源插件",
+                note = "App 保持纯净，不内置第三方片源与插件。请前往「我的 → 插件」导入 .idjplugin 插件包或添加订阅，也可向右滑动使用频道、漫画与小说。",
+                icon = Icons.Filled.FilterList,
+            )
+            GlassButton("前往安装插件") { go("plugins") }
+        }
+    }
+}
+
 /** iOS AI剧: 红果 AI剧 | 黄果 AI 站 (the latter only behind the adult gate). */
 @Composable
 private fun AiPage(onOpen: (String) -> Unit) {
     if (!IdjApp.instance.cms.adultUnlocked) { FeedPage(HomeSource.ai, onOpen); return }
     val aiTabs = remember { listOf("红果 AI剧", "黄果 AI 站") }
     val sel = (HomeSubSel.map[HomeSource.ai.label] ?: 0).coerceIn(0, 1)
+    val metrics = LocalLayoutMetrics.current
     Column(Modifier.fillMaxSize()) {
         SegmentedTabs(
             items = aiTabs,
             selected = aiTabs[sel],
             label = { it },
             onSelect = { HomeSubSel.map[HomeSource.ai.label] = aiTabs.indexOf(it) },
-            modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 12.dp),
+            modifier = Modifier.padding(horizontal = metrics.pagePadding).padding(bottom = 12.dp),
         )
         Box(Modifier.weight(1f)) {
             if (sel == 1) app.iduanju.huangguo.HuangguoFeedPage(onOpen, aiOnly = true)
@@ -342,37 +453,409 @@ object HomeSubSel { val map = androidx.compose.runtime.mutableStateMapOf<String,
 /** One-shot request from another tab (我的 → Telegram 频道 / 漫画) to show a home source page. */
 object HomeJump { var label by androidx.compose.runtime.mutableStateOf<String?>(null) }
 
-/** iOS HomeChannelSheet: 「频道」 title + 完成, one section per page with its sub-channels as a 3-column grid of chips. */
+/** Unified Home Channel & Source Manager sheet: search, category filter, fold-from-home, batch cleanup, pin & reorder. */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-private fun ChannelSheet(pages: List<HomePageRef>, current: Int, onDismiss: () -> Unit, onPick: (Int, Int?) -> Unit) {
+private fun ChannelSheet(
+    allItems: List<HomePageRef>,
+    visibleItems: List<HomePageRef>,
+    currentKey: String,
+    onDismiss: () -> Unit,
+    onPickKey: (String, Int?) -> Unit,
+) {
     val c = IdjThemeColors
-    GlassBottomSheet(onDismiss, title = "频道", doneText = "完成", scroll = true) {
-        Column(Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
-            pages.forEachIndexed { pi, page ->
-                val p = page.target
-                val subs: List<String> = when (p) {
-                    is HomeSource -> when (p) {
-                        HomeSource.huangguo -> listOf("视频站", "App 源")
-                        HomeSource.ai -> p.subs().map { it.subLabel } + if (IdjApp.instance.cms.adultUnlocked) listOf("黄果 AI 站") else emptyList()
-                        HomeSource.channels, HomeSource.manga -> emptyList()
-                        else -> p.subs().map { it.subLabel }
+    val settings = IdjApp.instance.settings
+    var manageMode by remember { mutableStateOf(false) }
+    var search by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf("全部") }
+
+    val hiddenItems = remember(allItems, settings.homeHidden) { allItems.filter { settings.isHiddenOnHome(it.key) } }
+    val importedItems = remember(allItems) { allItems.filter { it.kind.isImported } }
+    val cmsCount = remember(allItems) { allItems.count { it.kind == HomePageKind.CMS } }
+    val pluginCount = remember(allItems) { allItems.count { it.kind == HomePageKind.PLUGIN } }
+    val filterTabs = remember(allItems, visibleItems.size, hiddenItems.size, cmsCount, pluginCount) {
+        buildList {
+            add("全部" to allItems.size)
+            add("首页显示" to visibleItems.size)
+            if (hiddenItems.isNotEmpty()) add("已收起" to hiddenItems.size)
+            if (cmsCount > 0 || pluginCount > 0) {
+                add("内置" to allItems.count { !it.kind.isImported })
+                if (cmsCount > 0) add("采集站" to cmsCount)
+                if (pluginCount > 0) add("插件" to pluginCount)
+            }
+        }
+    }
+    val q = search.trim()
+    fun matches(item: HomePageRef): Boolean {
+        if (q.isNotEmpty() && !item.label.contains(q, true) && !item.kind.label.contains(q, true)) return false
+        return when (filter) {
+            "首页显示" -> !settings.isHiddenOnHome(item.key)
+            "已收起" -> settings.isHiddenOnHome(item.key)
+            "内置" -> !item.kind.isImported
+            "采集站" -> item.kind == HomePageKind.CMS
+            "插件" -> item.kind == HomePageKind.PLUGIN
+            else -> true
+        }
+    }
+    val filteredVisible = remember(visibleItems, q, filter, settings.homeHidden) { visibleItems.filter(::matches) }
+    val filteredHidden = remember(hiddenItems, q, filter, settings.homeHidden) { hiddenItems.filter(::matches) }
+
+    GlassBottomSheet(onDismiss, title = "频道管理", doneText = "完成", scroll = true) {
+        Column(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Text(
+                "首页显示 ${visibleItems.size} 个 · 已收起 ${hiddenItems.size} 个（收起后搜索仍可用）",
+                color = c.secondary,
+                fontSize = 12.5.sp,
+            )
+
+            SegmentedTabs(
+                items = listOf(false, true),
+                selected = manageMode,
+                label = { if (it) "管理与排序" else "快速直达" },
+                onSelect = { manageMode = it },
+            )
+
+            GlassSearchField(search, { search = it }, Modifier.fillMaxWidth(), placeholder = "搜索频道或片源名称…")
+
+            if (filterTabs.size > 2) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(filterTabs, key = { it.first }) { (tab, count) ->
+                        ToneChip(tab, filter == tab, neutral = tab == "全部", small = true, count = count) { filter = tab }
                     }
-                    else -> listOf(page.label)
                 }
-                if (subs.isEmpty()) return@forEachIndexed
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(page.label, color = c.secondary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
-                    subs.chunked(3).forEach { row ->
-                        Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            row.forEach { t ->
-                                val si = subs.indexOf(t)
-                                val on = pi == current && (HomeSubSel.map[page.label] ?: 0) == si
-                                SheetTile(t, on, Modifier.weight(1f).fillMaxHeight()) { onPick(pi, if (p is HomeSource && p != HomeSource.huangguo) si else null) }
+            }
+
+            if (manageMode) {
+                if (importedItems.isNotEmpty() || settings.homeOrder.isNotEmpty() || hiddenItems.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("一键整理首页顶栏", color = c.secondary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (importedItems.isNotEmpty()) {
+                                val allImportedHidden = importedItems.all { settings.isHiddenOnHome(it.key) }
+                                SheetTile(
+                                    if (allImportedHidden) "展开导入源" else "仅保留内置",
+                                    !allImportedHidden,
+                                    Modifier.weight(1f).fillMaxHeight(),
+                                ) {
+                                    settings.setHomeHiddenBatch(importedItems.map { it.key }, !allImportedHidden)
+                                }
                             }
-                            repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                            if (hiddenItems.isNotEmpty()) {
+                                SheetTile("全部显示", false, Modifier.weight(1f).fillMaxHeight()) { settings.clearHomeHidden() }
+                            }
+                            if (settings.homeOrder.isNotEmpty()) {
+                                SheetTile("默认顺序", false, Modifier.weight(1f).fillMaxHeight()) { settings.resetHomeOrder() }
+                            }
                         }
                     }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("功能频道开关", color = c.secondary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SheetTile("频道", settings.showChannelsTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowChannelsTab(!settings.showChannelsTab) }
+                        SheetTile("漫画", settings.showMangaTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowMangaTab(!settings.showMangaTab) }
+                        SheetTile("小说", settings.showNovelTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowNovelTab(!settings.showNovelTab) }
+                        SheetTile("底部音乐", settings.showMusicTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowMusicTab(!settings.showMusicTab) }
+                    }
+                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SheetTile("底部 TVBox", settings.showTVBoxTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowTVBoxTab(!settings.showTVBoxTab) }
+                        SheetTile("苹果 CMS", settings.enableCMS, Modifier.weight(1f).fillMaxHeight()) { settings.updateEnableCMS(!settings.enableCMS) }
+                    }
+                }
+
+                if (filteredVisible.isNotEmpty()) {
+                    var draggingKey by remember { mutableStateOf<String?>(null) }
+                    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+                    val latestVisible by rememberUpdatedState(visibleItems)
+                    val latestFiltered by rememberUpdatedState(filteredVisible)
+                    val rowHeightPx = with(LocalDensity.current) { 52.dp.toPx() }
+                    val haptic = LocalHapticFeedback.current
+
+                    fun onDragDelta(itemKey: String, dy: Float) {
+                        dragOffsetY += dy
+                        val filt = latestFiltered
+                        val curFiltIdx = filt.indexOfFirst { it.key == itemKey }
+                        if (curFiltIdx < 0) return
+                        val targetFiltIdx = when {
+                            dragOffsetY > rowHeightPx * 0.52f && curFiltIdx + 1 < filt.size -> curFiltIdx + 1
+                            dragOffsetY < -rowHeightPx * 0.52f && curFiltIdx - 1 >= 0 -> curFiltIdx - 1
+                            else -> -1
+                        }
+                        if (targetFiltIdx >= 0) {
+                            val full = latestVisible
+                            val fromFull = full.indexOfFirst { it.key == itemKey }
+                            val toFull = full.indexOfFirst { it.key == filt[targetFiltIdx].key }
+                            if (fromFull >= 0 && toFull >= 0) {
+                                val next = full.toMutableList()
+                                val tmp = next[fromFull]; next[fromFull] = next[toFull]; next[toFull] = tmp
+                                settings.updateHomeOrder(next.map { it.key })
+                                dragOffsetY += if (targetFiltIdx > curFiltIdx) -rowHeightPx else rowHeightPx
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                        }
+                    }
+
+                    DisposableEffect(Unit) { onDispose { draggingKey = null; dragOffsetY = 0f } }
+                    fun moveBy(itemKey: String, delta: Int) {
+                        val filt = latestFiltered
+                        val curFiltIdx = filt.indexOfFirst { it.key == itemKey }
+                        val targetFiltIdx = curFiltIdx + delta
+                        if (curFiltIdx < 0 || targetFiltIdx !in filt.indices) return
+                        val full = latestVisible
+                        val fromFull = full.indexOfFirst { it.key == itemKey }
+                        val toFull = full.indexOfFirst { it.key == filt[targetFiltIdx].key }
+                        if (fromFull >= 0 && toFull >= 0) {
+                            val next = full.toMutableList()
+                            val tmp = next[fromFull]; next[fromFull] = next[toFull]; next[toFull] = tmp
+                            settings.updateHomeOrder(next.map { it.key })
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("首页已显示（${filteredVisible.size}）", color = c.secondary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text("点 ↑↓ 调序，或拖右侧 ≡", color = c.tertiary, fontSize = 11.5.sp)
+                        }
+                        Column(Modifier.fillMaxWidth().dsCard(16.dp)) {
+                            filteredVisible.forEachIndexed { idx, item ->
+                                key(item.key) {
+                                    val fullIdx = visibleItems.indexOfFirst { it.key == item.key }
+                                    val isDragging = draggingKey == item.key
+                                    Box(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .height(52.dp)
+                                            .zIndex(if (isDragging) 10f else 0f)
+                                            .graphicsLayer {
+                                                translationY = if (isDragging) dragOffsetY else 0f
+                                                scaleX = if (isDragging) 1.02f else 1f
+                                                scaleY = if (isDragging) 1.02f else 1f
+                                            }
+                                            .then(
+                                                if (isDragging) Modifier
+                                                    .shadow(10.dp, RoundedCornerShape(14.dp))
+                                                    .clip(RoundedCornerShape(14.dp))
+                                                    .background(c.card)
+                                                    .border(1.2.dp, c.accent.copy(alpha = 0.8f), RoundedCornerShape(14.dp))
+                                                else Modifier
+                                            ),
+                                    ) {
+                                        Row(
+                                            Modifier.fillMaxSize().padding(horizontal = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            Text(
+                                                "${idx + 1}",
+                                                color = if (idx == 0) c.accent else c.tertiary,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.width(22.dp),
+                                                textAlign = TextAlign.Center,
+                                            )
+                                            Text(
+                                                item.label,
+                                                color = c.text,
+                                                fontSize = 14.5.sp,
+                                                fontWeight = if (isDragging) FontWeight.SemiBold else FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+                                            )
+                                            if (item.kind.isImported) DSTag(item.kind.label)
+                                            PlainIconButton(
+                                                Icons.Rounded.KeyboardArrowUp,
+                                                "上移 ${item.label}",
+                                                tint = if (idx > 0) c.secondary else c.tertiary.copy(alpha = 0.3f),
+                                                iconSize = 18.dp,
+                                            ) { if (idx > 0) moveBy(item.key, -1) }
+                                            PlainIconButton(
+                                                Icons.Rounded.KeyboardArrowDown,
+                                                "下移 ${item.label}",
+                                                tint = if (idx < filteredVisible.lastIndex) c.secondary else c.tertiary.copy(alpha = 0.3f),
+                                                iconSize = 18.dp,
+                                            ) { if (idx < filteredVisible.lastIndex) moveBy(item.key, 1) }
+                                            PlainIconButton(
+                                                Icons.Rounded.VerticalAlignTop,
+                                                "置顶 ${item.label}",
+                                                tint = if (fullIdx > 0) c.secondary else c.tertiary.copy(alpha = 0.3f),
+                                                iconSize = 17.dp,
+                                            ) {
+                                                if (fullIdx > 0) {
+                                                    val next = visibleItems.toMutableList()
+                                                    val picked = next.removeAt(fullIdx)
+                                                    next.add(0, picked)
+                                                    settings.updateHomeOrder(next.map { it.key })
+                                                }
+                                            }
+                                            if (item.canHideFromHome) {
+                                                PlainIconButton(
+                                                    Icons.Rounded.VisibilityOff,
+                                                    "从首页收起 ${item.label}",
+                                                    tint = c.secondary,
+                                                    iconSize = 16.dp,
+                                                ) {
+                                                    settings.setHomeHidden(item.key, true)
+                                                }
+                                            }
+                                            // Dedicated trailing drag grip (isolated so row body always scrolls smoothly)
+                                            Box(
+                                                Modifier
+                                                    .size(30.dp, 48.dp)
+                                                    .pointerInput(item.key) {
+                                                        detectVerticalDragGestures(
+                                                            onDragStart = {
+                                                                draggingKey = item.key
+                                                                dragOffsetY = 0f
+                                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            },
+                                                            onVerticalDrag = { change, dragAmount ->
+                                                                change.consume()
+                                                                onDragDelta(item.key, dragAmount)
+                                                            },
+                                                            onDragEnd = { draggingKey = null; dragOffsetY = 0f },
+                                                            onDragCancel = { draggingKey = null; dragOffsetY = 0f },
+                                                        )
+                                                    },
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.DragHandle,
+                                                    "拖动排序 ${item.label}",
+                                                    tint = if (isDragging) c.accent else c.tertiary,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                        }
+                                        if (!isDragging && idx < filteredVisible.lastIndex) {
+                                            Hairline(Modifier.align(Alignment.BottomCenter).padding(start = 34.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (filteredHidden.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("已从首页收起（${filteredHidden.size} · 搜索仍可用）", color = c.secondary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                        Column(Modifier.fillMaxWidth().dsCard(16.dp)) {
+                            filteredHidden.forEachIndexed { idx, item ->
+                                Row(
+                                    Modifier.fillMaxWidth().heightIn(min = 46.dp).padding(horizontal = 14.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        item.label,
+                                        color = c.secondary,
+                                        fontSize = 14.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    DSTag(item.kind.label)
+                                    Row(
+                                        Modifier.clip(CircleShape).background(c.accentSoft)
+                                            .pressClick(0.96f) { settings.setHomeHidden(item.key, false) }
+                                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.Add, null, tint = c.accent, modifier = Modifier.size(14.dp))
+                                        Text("放回首页", color = c.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                                if (idx < filteredHidden.lastIndex) Hairline(Modifier.padding(start = 14.dp))
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Mode 1: 快速直达
+                if (filteredVisible.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("首页频道（${filteredVisible.size}）", color = c.secondary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
+                            if (importedItems.isNotEmpty()) {
+                                GlassTextButton("管理 / 收起 ›", color = c.accent, fontSize = 13.sp) { manageMode = true }
+                            }
+                        }
+                        filteredVisible.chunked(3).forEach { row ->
+                            Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                row.forEach { item ->
+                                    SheetTile(item.label, item.key == currentKey, Modifier.weight(1f).fillMaxHeight()) { onPickKey(item.key, null) }
+                                }
+                                repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                            }
+                        }
+                    }
+                }
+
+                // Built-in multi-sub sections only (eliminates 50 duplicate single-chip CMS sections)
+                if (q.isEmpty() && (filter == "全部" || filter == "内置" || filter == "首页显示")) {
+                    visibleItems.filter(::matches).forEach { page ->
+                        val p = page.target as? HomeSource ?: return@forEach
+                        val subs: List<String> = when (p) {
+                            HomeSource.huangguo -> listOf("视频站", "App 源")
+                            HomeSource.ai -> p.subs().map { it.subLabel } + if (IdjApp.instance.cms.adultUnlocked) listOf("黄果 AI 站") else emptyList()
+                            HomeSource.hongguo -> p.subs().map { it.subLabel }
+                            else -> emptyList()
+                        }
+                        if (subs.size <= 1) return@forEach
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text("${page.label} · 板块", color = c.secondary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
+                            subs.chunked(3).forEach { row ->
+                                Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    row.forEach { t ->
+                                        val si = subs.indexOf(t)
+                                        val on = page.key == currentKey && (HomeSubSel.map[page.label] ?: 0) == si
+                                        SheetTile(t, on, Modifier.weight(1f).fillMaxHeight()) { onPickKey(page.key, if (p != HomeSource.huangguo) si else null) }
+                                    }
+                                    repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (filteredHidden.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("已收起的片源（${filteredHidden.size} · 点按放回并打开）", color = c.secondary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                        filteredHidden.chunked(3).forEach { row ->
+                            Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                row.forEach { item ->
+                                    Box(
+                                        Modifier.weight(1f).fillMaxHeight()
+                                            .pressClick(0.97f) { onPickKey(item.key, null) }
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(c.glass.copy(alpha = 0.65f))
+                                            .dashedCapsuleBorder(c.hairline, width = 1.dp, dash = 4.dp, gap = 3.dp)
+                                            .heightIn(min = 42.dp)
+                                            .padding(horizontal = 6.dp, vertical = 8.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(item.label, color = c.secondary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                            }
+                        }
+                    }
+                }
+
+                if (filteredVisible.isEmpty() && filteredHidden.isEmpty()) {
+                    Text(
+                        "没有匹配的频道或片源",
+                        color = c.tertiary,
+                        fontSize = 14.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                    )
                 }
             }
         }
@@ -383,17 +866,18 @@ private fun ChannelSheet(pages: List<HomePageRef>, current: Int, onDismiss: () -
 @Composable
 private fun SheetTile(text: String, on: Boolean, modifier: Modifier, onClick: () -> Unit) {
     val c = IdjThemeColors
-    Box(modifier.pressClick(0.97f, onClick = onClick).clip(RoundedCornerShape(10.dp)).background(if (on) c.accentSoft else c.glass)
+    Box(modifier.pressClick(0.97f, onClick = onClick).clip(RoundedCornerShape(12.dp))
+        .background(if (on) c.text else c.glass)
+        .border(0.9.dp, if (on) c.accent.copy(alpha = 0.55f) else c.hairline, RoundedCornerShape(12.dp))
         .semantics { selected = on }.heightIn(min = 44.dp).padding(horizontal = 6.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
-        Text(text, color = if (on) c.accent else c.text, fontSize = 15.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+        Text(text, color = if (on) c.bg else c.text, fontSize = 14.5.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
             textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 
-/** iOS HomeChannelBar: unselected 17 secondary, selected 24 heavy + 26x4 accent capsule; selected auto-centred. */
+/** iOS HomeChannelBar parity: unselected 17 secondary, selected 24 heavy + 26x4 accent capsule; redundant chevron removed. */
 @Composable
-private fun ChannelBar(items: List<HomePageRef>, selected: Int, onMore: () -> Unit, onSelect: (Int) -> Unit) {
-    val c = IdjThemeColors
+private fun ChannelBar(items: List<HomePageRef>, selected: Int, onSelect: (Int) -> Unit) {
     val state = rememberLazyListState()
     LaunchedEffect(selected) {
         val info = state.layoutInfo
@@ -403,28 +887,91 @@ private fun ChannelBar(items: List<HomePageRef>, selected: Int, onMore: () -> Un
             state.animateScrollBy((item.offset + item.size / 2 - center).toFloat(), DS.select())
         } else state.animateScrollToItem(selected)
     }
-    Row(Modifier.fillMaxWidth().padding(bottom = 12.dp, start = 20.dp), verticalAlignment = Alignment.Bottom) {
-        LazyRow(state = state, modifier = Modifier.weight(1f).fadeEnd(0.9f), horizontalArrangement = Arrangement.spacedBy(22.dp), verticalAlignment = Alignment.Bottom) {
-            itemsIndexed(items, key = { _, p -> p.key }, contentType = { _, _ -> "channel" }) { i, page -> ChannelTab(page.label, i == selected) { onSelect(i) } }
-            item("end") { Spacer(Modifier.width(12.dp)) }
+    LazyRow(
+        state = state,
+        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp).fadeEnd(0.92f),
+        contentPadding = PaddingValues(start = 20.dp, end = 24.dp),
+        horizontalArrangement = Arrangement.spacedBy(22.dp),
+        verticalAlignment = Alignment.Bottom,
+    ) {
+        itemsIndexed(items, key = { _, p -> p.key }, contentType = { _, _ -> "channel" }) { i, page ->
+            ChannelTab(page.label, i == selected) { onSelect(i) }
         }
-        PlainIconButton(Icons.Filled.KeyboardArrowDown, "展开全部频道", tint = c.secondary, iconSize = 24.dp, onClick = onMore)
     }
 }
 
-/** `.ttabs`: selected 24 sp heavy with a 26×4 accent bar under its leading edge. */
+/** Yimeng-inspired editorial channel tab: 24 sp heavy ink + hand-drawn scribble ring & wavy crayon underline. */
 @Composable
 private fun ChannelTab(label: String, on: Boolean, onClick: () -> Unit) {
     val c = IdjThemeColors
-    val bar = animateFloatAsState(if (on) 1f else 0f, DS.select(), label = "channelBar")
-    Box(Modifier.heightIn(min = 44.dp).selectable(on, remember { MutableInteractionSource() }, null, role = Role.Tab, onClick = onClick)
-        .semantics { contentDescription = "home.channel.$label" }, contentAlignment = Alignment.BottomStart) {
-        Text(label, color = if (on) c.text else c.secondary,
-            fontSize = if (on) 24.sp else 17.sp, fontWeight = if (on) FontWeight.ExtraBold else FontWeight.Normal,
-            modifier = Modifier.padding(bottom = 6.dp), maxLines = 1)
-        Box(Modifier.offset(x = 1.dp).size(26.dp, 4.dp).graphicsLayer {
-            alpha = bar.value.coerceIn(0f, 1f); scaleX = bar.value.coerceAtLeast(0f); transformOrigin = TransformOrigin(0f, 0.5f)
-        }.clip(CircleShape).background(c.accent))
+    val drawn = remember { Animatable(if (on) 1f else 0f) }
+    LaunchedEffect(on) {
+        if (on) {
+            drawn.snapTo(0.02f)
+            drawn.animateTo(1f, tween(460, easing = FastOutSlowInEasing))
+        } else {
+            drawn.snapTo(0f)
+        }
+    }
+    Box(
+        Modifier.heightIn(min = 44.dp)
+            .selectable(on, remember { MutableInteractionSource() }, null, role = Role.Tab, onClick = onClick)
+            .semantics { contentDescription = "home.channel.$label" },
+        contentAlignment = Alignment.BottomStart,
+    ) {
+        Box(
+            Modifier.padding(bottom = 7.dp).drawBehind {
+                val p = drawn.value.coerceIn(0f, 1f)
+                if (p > 0.03f) {
+                    val cx = size.width / 2f
+                    val cy = size.height / 2f
+                    val rx = size.width * 0.56f + 6.dp.toPx()
+                    val ry = size.height * 0.54f + 2.dp.toPx()
+                    val fullPath = androidx.compose.ui.graphics.Path()
+                    for (k in 0..32) {
+                        val t = k.toFloat() / 32f
+                        val ang = t * 2.0 * kotlin.math.PI * 1.08 - 0.35
+                        val wob = (1.0 + 0.045 * kotlin.math.sin(ang * 3.0 + label.hashCode())).toFloat()
+                        val x = cx + kotlin.math.cos(ang).toFloat() * wob * rx
+                        val y = cy + kotlin.math.sin(ang).toFloat() * wob * ry
+                        if (k == 0) fullPath.moveTo(x, y) else fullPath.lineTo(x, y)
+                    }
+                    val pm = androidx.compose.ui.graphics.PathMeasure()
+                    pm.setPath(fullPath, false)
+                    val seg = androidx.compose.ui.graphics.Path()
+                    pm.getSegment(0f, pm.length * p, seg, true)
+                    drawPath(seg, color = c.accent.copy(alpha = 0.28f), style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.4.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round))
+                }
+            },
+        ) {
+            Text(
+                label,
+                color = if (on) c.text else c.secondary,
+                fontSize = if (on) 24.sp else 17.sp,
+                fontWeight = if (on) FontWeight.ExtraBold else FontWeight.Normal,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        if (drawn.value > 0.03f) {
+            androidx.compose.foundation.Canvas(
+                Modifier.offset(x = 1.dp).size(34.dp, 7.dp),
+            ) {
+                val fullPath = androidx.compose.ui.graphics.Path().apply {
+                    moveTo(2f, size.height * 0.72f)
+                    quadraticTo(size.width * 0.48f, size.height * 0.12f, size.width - 2f, size.height * 0.52f)
+                }
+                val pm = androidx.compose.ui.graphics.PathMeasure()
+                pm.setPath(fullPath, false)
+                val seg = androidx.compose.ui.graphics.Path()
+                pm.getSegment(0f, pm.length * drawn.value.coerceIn(0f, 1f), seg, true)
+                drawPath(
+                    path = seg,
+                    color = c.accent,
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3.2.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round),
+                )
+            }
+        }
     }
 }
 
@@ -446,6 +993,7 @@ private fun FeedPage(source: HomeSource, onOpen: (String) -> Unit) {
         app.iduanju.ui.profile.ActorRankList(rootBottomInset() + 16.dp, list) { subTabs(Modifier.padding(bottom = 6.dp)) }
         return
     }
+    val metrics = LocalLayoutMetrics.current
     val library = IdjApp.instance.library
     val watching by remember { derivedStateOf { library.continueWatching.take(10) } }
     val scope = rememberCoroutineScope()
@@ -457,7 +1005,7 @@ private fun FeedPage(source: HomeSource, onOpen: (String) -> Unit) {
         }
     }, Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize(), list, PaddingValues(bottom = rootBottomInset() + 16.dp)) {
-            if (subs.size > 1) item("tabs", "tabs") { subTabs(Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp)) }
+            if (subs.size > 1) item("tabs", "tabs") { subTabs(Modifier.padding(horizontal = metrics.pagePadding).padding(bottom = 16.dp)) }
             item("hero", "hero") { FeedHero(boards.firstOrNull(), onOpen) }
             if (source == HomeSource.hongguo && watching.isNotEmpty()) item("watching", "watching") {
                 Box(Modifier.padding(top = 24.dp)) { ContinueRow(watching, onOpen) }
@@ -531,11 +1079,15 @@ private fun PosterHero(board: String, picks: List<HGSeries>, onOpen: (String) ->
     // Tablet: the hero card takes ~62 % and a 「热播速览」 stack fills the rest, so a wide window never shows one
     // small poster in front of an empty dark gradient.
     val withSide = metrics.tier != SizeTier.Compact && picks.size > 1
-    BoxWithConstraints(Modifier.padding(horizontal = 16.dp).fillMaxWidth()) {
-        val sideGap = 14.dp
-        val heroWidth = if (withSide) (maxWidth - sideGap) * 0.62f else maxWidth
-        // Preserve the spec's 112 dp poster on phones (132 dp on tablets); narrow windows keep a usable info column.
-        val posterMax = if (metrics.tier == SizeTier.Compact) 112.dp else 132.dp
+    BoxWithConstraints(Modifier.padding(horizontal = metrics.pagePadding).fillMaxWidth()) {
+        val sideGap = 16.dp
+        val heroWidth = if (withSide) (maxWidth - sideGap) * 0.64f else maxWidth
+        // Ambient Glass Stage cinema proportions on tablets; exact 112 dp poster preserved on phones.
+        val posterMax = when (metrics.tier) {
+            SizeTier.Expanded -> 152.dp
+            SizeTier.Medium -> 134.dp
+            SizeTier.Compact -> 112.dp
+        }
         val m = remember(picks, board, heroWidth, posterMax, density, measurer, buttonStyle) {
             val posterWidth = minOf(posterMax, (heroWidth - 28.dp - 14.dp - 160.dp).coerceAtLeast(80.dp))
             val infoWidth = heroWidth - 28.dp - posterWidth - 14.dp
@@ -595,14 +1147,18 @@ private fun HeroPage(i: Int, s: HGSeries, board: String, count: Int, pager: Page
         PosterArt(s.cover, Modifier.size(m.poster, m.poster * 4 / 3), badge = HomeFmt.progress(s)?.let { DS.spaced(it) })
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f).fillMaxHeight().padding(top = 3.dp, bottom = 1.dp)) {
-            Text(heroKicker(board, i), Modifier.testTag("home.hero.kicker.$i"), color = HeroGold, style = HeroKicker, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                app.iduanju.ui.components.DoodleSparkle(Color(0xFFC8F542), size = 9.dp)
+                Text(heroKicker(board, i), Modifier.testTag("home.hero.kicker.$i"), color = Color(0xFFC8F542), style = HeroKicker, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             Text(s.title, Modifier.padding(top = 6.dp).testTag("home.hero.title.$i"), color = Color.White, style = HeroTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
             heroMeta(s).forEachIndexed { j, line ->
                 Text(line, Modifier.padding(top = if (j == 0) 7.dp else 0.dp).testTag("home.hero.meta.$i.$j"),
                     color = Color.White.copy(0.74f), style = HeroMeta, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Spacer(Modifier.weight(1f).heightIn(min = 8.dp))
-            val cta: @Composable () -> Unit = { HeroCta(i, m, buttonStyle) { onOpen(s.seriesId) } }
+            val prog = remember(s.seriesId) { IdjApp.instance.library.progress(s.seriesId) }
+            val cta: @Composable () -> Unit = { HeroCta(i, m, buttonStyle, prog?.fraction ?: 0f) { onOpen(s.seriesId) } }
             if (m.stackedFooter) Column(Modifier.fillMaxWidth().height(m.footerHeight)) {
                 cta()
                 Box(Modifier.fillMaxWidth().height(12.dp), contentAlignment = Alignment.CenterEnd) { HeroDots(i, count, pager) }
@@ -613,18 +1169,35 @@ private fun HeroPage(i: Int, s: HGSeries, board: String, count: Int, pager: Page
     }
 }
 
-/** Explicit 48 dp hit slot; the spec's 32 dp pill stays visually compact. */
+/** Explicit 48 dp hit slot; Ambient Glass Stage crisp white pill with embedded #286DEF progress rail on tablets. */
 @Composable
-private fun HeroCta(i: Int, m: HeroMetrics, style: TextStyle, onClick: () -> Unit) {
+private fun HeroCta(i: Int, m: HeroMetrics, style: TextStyle, resumeFraction: Float = 0f, onClick: () -> Unit) {
+    val tablet = LocalLayoutMetrics.current.tier != SizeTier.Compact
     Box(Modifier.height(m.touchHeight).width(m.ctaWidth).testTag("home.hero.cta.$i")
         .pressClick(0.98f, label = HERO_CTA, onClick = onClick), contentAlignment = Alignment.Center) {
-        // Glass CTA over the blurred hero, following 我的 → 液态玻璃 / 毛玻璃.
-        Row(Modifier.fillMaxWidth().height(m.pillHeight).testTag("home.hero.pill.$i")
-            .glassSurface(CircleShape, dark = true, shadowRadius = 6.dp, fallbackAlpha = 0.70f, activeOverlay = Color.White.copy(alpha = 0.10f))
-            .padding(horizontal = CtaPad),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(CtaGap)) {
-            Icon(Icons.Filled.PlayArrow, null, Modifier.size(CtaIcon), tint = Color.White)
-            Text(HERO_CTA, Modifier.weight(1f).testTag("home.hero.ctaText.$i"), color = Color.White, style = style, maxLines = 1, softWrap = false)
+        if (tablet) {
+            Box(Modifier.fillMaxWidth().height(m.pillHeight.coerceAtLeast(38.dp)).testTag("home.hero.pill.$i")
+                .clip(CircleShape).background(Color(0xFFF8FAFD))) {
+                Row(Modifier.fillMaxSize().padding(horizontal = CtaPad),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(CtaGap)) {
+                    Icon(Icons.Filled.PlayArrow, null, Modifier.size(CtaIcon), tint = Color(0xFF111317))
+                    Text(HERO_CTA, Modifier.weight(1f).testTag("home.hero.ctaText.$i"), color = Color(0xFF111317), style = style, maxLines = 1, softWrap = false)
+                }
+                if (resumeFraction > 0.01f) {
+                    Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.5.dp).background(Color(0xFFC8F542).copy(alpha = 0.24f))) {
+                        Box(Modifier.fillMaxHeight().fillMaxWidth(resumeFraction.coerceIn(0.06f, 1f)).background(Color(0xFFC8F542)))
+                    }
+                }
+            }
+        } else {
+            // Glass CTA over the blurred hero on phones, following 我的 → 液态玻璃 / 毛玻璃.
+            Row(Modifier.fillMaxWidth().height(m.pillHeight).testTag("home.hero.pill.$i")
+                .glassSurface(CircleShape, dark = true, shadowRadius = 6.dp, fallbackAlpha = 0.70f, activeOverlay = Color.White.copy(alpha = 0.10f))
+                .padding(horizontal = CtaPad),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(CtaGap)) {
+                Icon(Icons.Filled.PlayArrow, null, Modifier.size(CtaIcon), tint = Color.White)
+                Text(HERO_CTA, Modifier.weight(1f).testTag("home.hero.ctaText.$i"), color = Color.White, style = style, maxLines = 1, softWrap = false)
+            }
         }
     }
 }
@@ -635,8 +1208,8 @@ private fun HeroDots(i: Int, count: Int, pager: PagerState) {
     val current = pager.currentPage
     Row(Modifier.testTag("home.hero.dots.$i").semantics { contentDescription = "第 ${current + 1} 部，共 $count 部" }, horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
         repeat(count) { n ->
-            val w by animateDpAsState(if (n == current) 14.dp else 5.dp, DS.select(), label = "dot")
-            Box(Modifier.size(w, 5.dp).clip(CircleShape).background(if (n == current) Color.White else Color.White.copy(0.4f)))
+            val w by animateDpAsState(if (n == current) 16.dp else 5.dp, DS.select(), label = "dot")
+            Box(Modifier.size(w, 5.dp).clip(CircleShape).background(if (n == current) Color(0xFFC8F542) else Color.White.copy(0.38f)))
         }
     }
 }
@@ -707,17 +1280,51 @@ private fun BoardShelf(b: BoardSpec, first: Boolean, onOpen: (String) -> Unit) {
     LaunchedEffect(b.id) { BoardCache.load(b) }
     val items = BoardCache.items[b.id]
     val failed = items == null && BoardCache.failed.containsKey(b.id)
-    // 第一个榜单一律跳过 hero 里已展示的剧
-    val list = remember(items, first, metrics.shelfItemCount) { items?.drop(if (first) HERO_PICKS else 0)?.take(metrics.shelfItemCount) }
-    // Tablet: larger cells and up to 16 items so a 1100 dp shelf fills edge to edge instead of stopping at 60 %.
+    val useTabletMatrix = first && metrics.tier != SizeTier.Compact
+    val cols = metrics.posterCols
+    // 第一个榜单一律跳过 hero 里已展示的剧；平板端首榜按列数整行截断为无框海报矩阵，消除第二行大面积空位。
+    val list = remember(items, first, useTabletMatrix, cols, metrics.shelfItemCount) {
+        val rem = items?.drop(if (first) HERO_PICKS else 0)
+        if (rem == null) null
+        else if (useTabletMatrix) {
+            val fullRows = (rem.size / cols) * cols
+            val count = if (fullRows > 0) minOf(fullRows, cols * 2) else cols
+            rem.take(count)
+        } else {
+            rem.take(metrics.shelfItemCount)
+        }
+    }
     val cell = metrics.shelfCardWidth
     val gap = if (metrics.tier == SizeTier.Compact) 10.dp else 14.dp
     Column(Modifier.padding(top = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        SectionHeader2(b.title, if (failed) "加载失败，下拉重试" else null) { MoreLink { go("board/${b.genre.name}/${b.sub.name}") } }
-        if (!failed) LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(gap), userScrollEnabled = list != null) {
-            if (list == null) items(if (metrics.tier == SizeTier.Compact) 4 else 9, key = { "skeleton$it" }, contentType = { "skeleton" }) { PosterSkeleton(Modifier.width(cell)) }
-            else items(list, key = { it.seriesId }, contentType = { "poster" }) { s ->
-                app.iduanju.ui.category.PosterCell(s, null, homeShelfMeta(s), onOpen, Modifier.width(cell))
+        SectionHeader2(b.title, if (failed) "加载失败，下拉重试" else null, inset = metrics.pagePadding) { MoreLink { go("board/${b.genre.name}/${b.sub.name}") } }
+        if (!failed) {
+            if (useTabletMatrix) {
+                val cols = metrics.posterCols
+                val rows = (list ?: emptyList()).chunked(cols)
+                Column(Modifier.padding(horizontal = metrics.pagePadding), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+                    if (list == null) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                            repeat(cols) { PosterSkeleton(Modifier.weight(1f)) }
+                        }
+                    } else {
+                        rows.forEach { rowItems ->
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                                rowItems.forEach { s ->
+                                    app.iduanju.ui.category.PosterCell(s, null, homeShelfMeta(s), onOpen, Modifier.weight(1f))
+                                }
+                                repeat(cols - rowItems.size) { Spacer(Modifier.weight(1f)) }
+                            }
+                        }
+                    }
+                }
+            } else {
+                LazyRow(contentPadding = PaddingValues(horizontal = metrics.pagePadding), horizontalArrangement = Arrangement.spacedBy(gap), userScrollEnabled = list != null) {
+                    if (list == null) items(if (metrics.tier == SizeTier.Compact) 4 else 9, key = { "skeleton$it" }, contentType = { "skeleton" }) { PosterSkeleton(Modifier.width(cell)) }
+                    else items(list, key = { it.seriesId }, contentType = { "poster" }) { s ->
+                        app.iduanju.ui.category.PosterCell(s, null, homeShelfMeta(s), onOpen, Modifier.width(cell))
+                    }
+                }
             }
         }
     }
@@ -751,20 +1358,80 @@ fun HomePosterCard(s: HGSeries, onOpen: (String) -> Unit) {
 @Composable
 fun PosterCard(s: HGSeries, onOpen: (String) -> Unit) = HomePosterCard(s, onOpen)
 
-/** ui-redesign 10 `.cw`: 296 dp cards — cover, title, 看到第 N 集 · 共 M 集, progress, round play button; long press deletes the record. */
+/** ui-redesign 10 `.cw`: 296 dp cards on phones; equal-width 4-col (Expanded) / 2-col (Medium) cinema grid on tablets. */
 @Composable
 internal fun ContinueRow(list: List<WatchProgress>, onOpen: (String) -> Unit, onPlay: ((WatchProgress) -> Unit)? = null) {
     val go = app.iduanju.ui.LocalNavigate.current
     val metrics = LocalLayoutMetrics.current
     val play: (WatchProgress) -> Unit = onPlay ?: { p -> go(Routes.resume(p)) }
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        SectionHeader2("继续观看") { MoreLink { go("library/history") } }
-        // A full shelf of recent dramas; tablets get 280 dp cards with a wider gap.
-        LazyRow(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(if (metrics.tier == SizeTier.Compact) 10.dp else 14.dp)) {
-            items(list.take(10), key = { it.seriesId }, contentType = { "watching" }) { p ->
-                ContinueCard(p, onOpen, play, Modifier.animateItem().width(metrics.continueCardWidth))
+        SectionHeader2("继续观看", inset = metrics.pagePadding) { MoreLink { go("library/history") } }
+        if (metrics.continueGridCols > 0) {
+            val cols = metrics.continueGridCols
+            val visible = list.take(cols)
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = metrics.pagePadding),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                visible.forEach { p ->
+                    TabletContinueCard(p, onOpen, play, Modifier.weight(1f))
+                }
+                repeat(cols - visible.size) { Spacer(Modifier.weight(1f)) }
             }
+        } else {
+            LazyRow(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(list.take(10), key = { it.seriesId }, contentType = { "watching" }) { p ->
+                    ContinueCard(p, onOpen, play, Modifier.animateItem().width(metrics.continueCardWidth))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TabletContinueCard(p: WatchProgress, onOpen: (String) -> Unit, onPlay: (WatchProgress) -> Unit, modifier: Modifier) {
+    val c = IdjThemeColors
+    var menu by remember { mutableStateOf(false) }
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        Box(
+            Modifier.fillMaxWidth().aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Brush.linearGradient(listOf(Color(0xFF232836), Color(0xFF141720))))
+                .pressLongClick(0.98f, label = p.title, longLabel = "删除观看记录", onLongClick = { menu = true }) { onOpen(p.seriesId) },
+        ) {
+            if (p.cover.isNotBlank()) {
+                AsyncImage(p.cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, alignment = Alignment.TopCenter)
+            } else {
+                Icon(Icons.Filled.PlayArrow, null, Modifier.align(Alignment.Center).size(30.dp), tint = Color.White.copy(0.22f))
+            }
+            Box(
+                Modifier.fillMaxSize().background(
+                    Brush.verticalGradient(
+                        0f to Color.Black.copy(0.04f),
+                        0.54f to Color.Black.copy(0.20f),
+                        1f to Color.Black.copy(0.68f),
+                    ),
+                ),
+            )
+            Box(
+                Modifier.align(Alignment.BottomEnd).padding(end = 10.dp, bottom = 11.dp).size(36.dp)
+                    .glassSurface(CircleShape, dark = true, shadowRadius = 6.dp, fallbackAlpha = 0.65f, activeOverlay = Color.White.copy(0.10f))
+                    .pressClick(label = "继续播放 ${p.title}") { onPlay(p) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Filled.PlayArrow, null, Modifier.size(18.dp).offset(x = 1.dp), tint = Color.White)
+            }
+            Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(Color.White.copy(0.22f))) {
+                Box(Modifier.fillMaxHeight().fillMaxWidth(p.fraction.coerceIn(0.04f, 1f)).background(c.accent))
+            }
+            GlassMenu(menu, { menu = false }) {
+                GlassMenuItem("删除观看记录", icon = Icons.Outlined.Delete, destructive = true) { menu = false; IdjApp.instance.library.removeProgress(p.seriesId) }
+            }
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(p.title, color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(remember(p.resumeLabel) { DS.spaced(p.resumeLabel) }, color = c.secondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

@@ -3,7 +3,7 @@ import SwiftUI
 /// 漫画 home: source switch, category chips, cover grid, search, 继续阅读 / 收藏.
 struct MangaHomeView: View {
     var embedded = false
-    @State private var source: MangaSourceID = MangaSourceID.allCases.first ?? .plugin("none")
+    @State private var source: MangaSourceID? = nil
     @State private var category: MangaCategory?
     @State private var items: [MangaItem] = []
     @State private var page = 1
@@ -16,60 +16,83 @@ struct MangaHomeView: View {
     @State private var sources: [MangaSourceID] = []
     @Environment(\.layoutMetrics) private var layout
 
-    private var provider: MangaProvider { MangaFixtures.provider ?? source.provider }
-    /// Built-ins + enabled comic plugins; adult ones only behind the 成人漫画 switch.
+    private var activeProvider: MangaProvider? { MangaFixtures.provider ?? source?.provider }
+    /// Enabled comic plugins only; adult ones only behind the 成人漫画 switch.
     private static func visibleSources() -> [MangaSourceID] {
         MangaSourceID.allCases.filter { !$0.isAdult || SourceGate.shared.showAdultManga }
     }
 
     var body: some View {
         let list = ScrollView {
-            if sources.isEmpty {
-                DSEmptyState("暂无漫画插件", systemImage: "book.closed", message: "请前往「我的 → 插件」导入漫画插件。").padding(.top, 56)
-            } else {
             VStack(alignment: .leading, spacing: 14) {
-                if embedded { sourceRow }
-                SearchField(text: $query, placeholder: "搜索\(source.label)", onSubmit: { searching = query.isEmpty ? nil : query; reload() },
-                            onCancel: searching == nil ? nil : { query = ""; searching = nil; reload() })
-                    .padding(.horizontal, 16)
-                if searching == nil { categoryRow }
-                if searching == nil { MangaContinueRow() }
-                if let error { Text(error).dsFont(13, relativeTo: .footnote).foregroundStyle(STVTheme.accentWarm).padding(.horizontal, 16) }
-                LazyVGrid(columns: layout.posterGridItems(spacing: 10), spacing: 16) {
-                    ForEach(items) { m in
-                        NavigationLink(value: Route.manga(m)) { MangaCell(item: m) }.buttonStyle(PressScale(scale: 0.97))
-                            .accessibilityIdentifier("manga.cell.\(m.mangaId)")
-                            .onAppear { if hasMore, !loading, m.id == items.last?.id { Task { await load(more: true) } } }
-                    }
-                    if loading && items.isEmpty {
-                        ForEach(0..<9, id: \.self) { _ in
-                            VStack(alignment: .leading, spacing: 6) { ShimmerBlock(corner: 10).aspectRatio(3 / 4, contentMode: .fit); ShimmerBlock(corner: 5).frame(height: 12) }
+                if embedded && !sources.isEmpty { sourceRow }
+                if let src = source, let prov = activeProvider {
+                    SearchField(text: $query, placeholder: "搜索\(src.label)", onSubmit: { searching = query.isEmpty ? nil : query; reload() },
+                                onCancel: searching == nil ? nil : { query = ""; searching = nil; reload() })
+                        .padding(.horizontal, 16)
+                    if searching == nil { categoryRow(prov) }
+                    if searching == nil { MangaContinueRow() }
+                    if let error { Text(error).dsFont(13, relativeTo: .footnote).foregroundStyle(STVTheme.accentWarm).padding(.horizontal, 16) }
+                    LazyVGrid(columns: layout.posterGridItems(spacing: 10), spacing: 16) {
+                        ForEach(items) { m in
+                            NavigationLink(value: Route.manga(m)) { MangaCell(item: m) }.buttonStyle(PressScale(scale: 0.97))
+                                .accessibilityIdentifier("manga.cell.\(m.mangaId)")
+                                .onAppear { if hasMore, !loading, m.id == items.last?.id { Task { await load(more: true) } } }
+                        }
+                        if loading && items.isEmpty {
+                            ForEach(0..<9, id: \.self) { _ in
+                                VStack(alignment: .leading, spacing: 6) { ShimmerBlock(corner: 10).aspectRatio(3 / 4, contentMode: .fit); ShimmerBlock(corner: 5).frame(height: 12) }
+                            }
                         }
                     }
+                    .padding(.horizontal, 16)
+                    if loading && !items.isEmpty { DSLoading() }
+                    if !loading && items.isEmpty && error == nil { DSEmptyState("没有找到漫画", systemImage: "book.closed") }
+                    Text("来源：\(src.note)").dsFont(11, relativeTo: .caption2).foregroundStyle(STVTheme.tertiary).padding(.horizontal, 16)
+                } else if let prov = MangaFixtures.provider {
+                    categoryRow(prov)
+                    LazyVGrid(columns: layout.posterGridItems(spacing: 10), spacing: 16) {
+                        ForEach(items) { m in
+                            NavigationLink(value: Route.manga(m)) { MangaCell(item: m) }.buttonStyle(PressScale(scale: 0.97))
+                                .accessibilityIdentifier("manga.cell.\(m.mangaId)")
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                } else {
+                    MangaContinueRow()
+                    VStack(spacing: 18) {
+                        DSEmptyState(
+                            "暂未安装漫画插件",
+                            systemImage: "book.closed",
+                            message: "App 保持纯净，不内置第三方漫画源。请前往「插件管理」导入外部漫画插件（.idjplugin）或添加订阅。"
+                        )
+                        HStack(spacing: 12) {
+                            NavigationLink(value: Route.plugins) {
+                                PillButtonLabel(title: "前往安装插件")
+                            }
+                            .buttonStyle(PressScale())
+                            NavigationLink(value: Route.mangaLibrary) {
+                                PillButtonPlain(title: "漫画书架")
+                            }
+                            .buttonStyle(PressScale())
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 36)
+                    .padding(.horizontal, 24)
                 }
-                .padding(.horizontal, 16)
-                if loading && !items.isEmpty { DSLoading() }
-                if !loading && items.isEmpty && error == nil { DSEmptyState("没有找到漫画", systemImage: "book.closed") }
-                Text("来源：\(source.note)").dsFont(11, relativeTo: .caption2).foregroundStyle(STVTheme.tertiary).padding(.horizontal, 16)
             }
             .padding(.top, 4).padding(.bottom, 24)
             .compatScrollContent()
-            }
         }
         .scrollIndicators(.hidden)
-        .refreshable { if !sources.isEmpty { await load(more: false) } }
+        .refreshable { await load(more: false) }
         Group {
             if embedded { list.homePageInset() }
-            else { list.liquidTopBar { VStack(spacing: 0) { MangaNavBar(); sourceRow.padding(.bottom, 8) } }.background(STVTheme.bg.ignoresSafeArea()).toolbar(.hidden, for: .navigationBar) }
+            else { list.liquidTopBar { VStack(spacing: 0) { MangaNavBar(); if !sources.isEmpty { sourceRow.padding(.bottom, 8) } } }.background(STVTheme.bg.ignoresSafeArea()).toolbar(.hidden, for: .navigationBar) }
         }
-        .task(id: "\(source.rawValue)|\(category?.id ?? "")") {
-            sources = Self.visibleSources()
-            if !sources.isEmpty {
-                if !sources.contains(source), let first = sources.first { source = first }
-                await load(more: false)
-            }
-        }
-        .onAppear { sources = Self.visibleSources() }
+        .task(id: "\(source?.rawValue ?? "")|\(category?.id ?? "")") { await load(more: false) }
+        .onAppear { refreshSources() }
         .onReceive(PluginStore.shared.objectWillChange.receive(on: DispatchQueue.main)) { _ in refreshSources() }
         .onReceive(SourceGate.shared.objectWillChange.receive(on: DispatchQueue.main)) { _ in refreshSources() }
         .accessibilityElement(children: .contain)
@@ -84,7 +107,10 @@ struct MangaHomeView: View {
     private func refreshSources() {
         let now = Self.visibleSources()
         if now != sources { sources = now }
-        if !now.contains(source), let first = now.first { category = nil; source = first }
+        if let s = source, now.contains(s) { return }
+        category = nil
+        items = []
+        source = now.first
     }
 
     private var sourceRow: some View {
@@ -106,7 +132,7 @@ struct MangaHomeView: View {
         }
     }
 
-    private var categoryRow: some View {
+    private func categoryRow(_ provider: MangaProvider) -> some View {
         let cats = provider.categories
         return ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 8) {
@@ -120,6 +146,7 @@ struct MangaHomeView: View {
     private func reload() { Task { await load(more: false) } }
 
     private func load(more: Bool) async {
+        guard let provider = activeProvider else { items = []; loading = false; hasMore = false; return }
         if more && (loading || !hasMore) { return }
         loading = true; error = nil
         let p = more ? page + 1 : 1
@@ -302,8 +329,16 @@ struct MangaDetailView: View {
                 if let d = detail, !d.chapters.isEmpty { readButton(d) }
                 let on = store.isFavorite(item)
                 Button { withAnimation(DS.press) { store.toggleFavorite(detail?.item ?? item) } } label: {
-                    Image(systemName: on ? "heart.fill" : "heart").font(.system(size: 19, weight: .medium)).foregroundStyle(on ? STVTheme.accent : STVTheme.text)
-                        .compatSymbolReplace().frame(width: 50, height: 50).liquidGlass(Circle(), interactive: true).contentShape(Circle())
+                    Image(systemName: on ? "heart.fill" : "heart").font(.system(size: 19, weight: .semibold)).foregroundStyle(on ? STVTheme.favorite : STVTheme.text)
+                        .compatSymbolReplace().frame(width: 50, height: 50)
+                        .background {
+                            if on {
+                                Circle().fill(STVTheme.favoriteSoft).overlay(Circle().strokeBorder(STVTheme.favoriteLine, lineWidth: 1))
+                            } else {
+                                Circle().fill(Color.clear).liquidGlass(Circle(), interactive: true)
+                            }
+                        }
+                        .contentShape(Circle())
                 }
                 .buttonStyle(GlassPress()).accessibilityLabel(on ? "取消收藏" : "收藏").accessibilityIdentifier("manga.favorite")
             }
@@ -314,7 +349,7 @@ struct MangaDetailView: View {
     @ViewBuilder private func readButton(_ d: MangaDetail) -> some View {
         let p = store.progress[item.id], resume = p.flatMap { p in d.chapters.firstIndex { $0.chapterId == p.chapterId } }
         Button { reader = ReaderTarget(chapters: d.chapters, index: resume ?? 0, page: resume == nil ? 0 : p?.page ?? 0) } label: {
-            PillButtonLabel(title: resume == nil ? "开始阅读" : "续读 \((p?.chapterTitle ?? "").prefix(8))", icon: "book.fill", tone: .accent, height: 50, expand: true, glass: true)
+            PillButtonLabel(title: resume == nil ? "开始阅读" : "续读 \((p?.chapterTitle ?? "").prefix(8))", icon: "book.fill", tone: .ink, height: 50, expand: true)
         }
         .buttonStyle(GlassPress()).accessibilityIdentifier("manga.read")
     }
@@ -370,6 +405,7 @@ struct MangaReaderView: View {
     @State private var visible: Set<Int> = []
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutMetrics) private var layout
     /// Not observed: the reader writes progress here on every page, and nothing on screen reads it back.
     private var store: MangaStore { .shared }
     private var provider: MangaProvider { MangaFixtures.provider ?? item.source.provider }
@@ -398,14 +434,17 @@ struct MangaReaderView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("manga.reader")
-        .preferredColorScheme(.dark)
+        .stvLocalColorScheme(.dark)
         .compatOnChange(of: vertical) { visible = [] }
+        .onAppear { MusicPlayerEngine.shared.enterImmersive("mangaReader") }
+        .onDisappear { MusicPlayerEngine.shared.leaveImmersive("mangaReader") }
     }
 
     private var verticalReader: some View {
         ScrollViewReader { proxy in
-            // Zoom = wider content (pages fit width × scale), so both axes scroll to every edge.
+            // Zoom = wider content (pages fit width × scale), centered at comfortable webtoon width on tablets.
             GeometryReader { geo in
+                let baseW = layout.mangaMaxWidth.map { min(geo.size.width, $0) } ?? geo.size.width
                 ScrollView(scale > 1.01 ? [.vertical, .horizontal] : .vertical) {
                     LazyVStack(spacing: 0) {
                         ForEach(pages.indices, id: \.self) { i in
@@ -418,7 +457,8 @@ struct MangaReaderView: View {
                         }
                         chapterEnd
                     }
-                    .frame(width: geo.size.width * scale)
+                    .frame(width: baseW * scale)
+                    .frame(minWidth: geo.size.width)
                 }
             }
             .gesture(MagnificationGesture().onChanged { scale = max(1, min(3, baseScale * $0)) }.onEnded { _ in baseScale = scale })
@@ -493,6 +533,10 @@ struct MangaReaderView: View {
             }
             .padding(.horizontal, 14)
             Spacer()
+            ReaderMusicMiniBar()
+                .padding(.horizontal, 16)
+                .frame(maxWidth: 520)
+                .padding(.bottom, 8)
             HStack(spacing: 4) {
                 transport("backward.end.fill", "上一章", enabled: index > 0) { index -= 1 }
                 Text(pages.isEmpty ? "" : "\(min(page, pages.count - 1) + 1) / \(pages.count)").font(.system(size: 14, weight: .medium).monospacedDigit())
@@ -512,15 +556,18 @@ struct MangaReaderView: View {
     }
 
     private func load() async {
-        pages = []; error = nil; page = 0; visible = []
-        if let local = store.localPages(item, chapter) { pages = local }
+        pages = []; error = nil; visible = []
+        let loaded: [String]
+        if let local = store.localPages(item, chapter) { loaded = local }
         else {
-            do { pages = try await provider.pages(item, chapter) } catch { self.error = error.localizedDescription; return }
+            do { loaded = try await provider.pages(item, chapter) } catch { self.error = error.localizedDescription; return }
         }
         if startChapter == nil { startChapter = index }
-        page = index == startChapter ? min(startPage, max(0, pages.count - 1)) : 0
-        store.record(item, chapter, page: page, of: pages.count)
-        preload(from: page)
+        let initialPage = index == startChapter ? min(startPage, max(0, loaded.count - 1)) : 0
+        page = initialPage
+        pages = loaded
+        store.record(item, chapter, page: initialPage, of: loaded.count)
+        preload(from: initialPage)
     }
 
     /// Warm the image cache for the next few pages.

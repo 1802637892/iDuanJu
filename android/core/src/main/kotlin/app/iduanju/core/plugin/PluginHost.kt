@@ -47,14 +47,47 @@ class PluginHost(
 ) {
     val id get() = manifest.id
     private val policy = DomainPolicy(manifest.httpDomains + extraDomains)
+    private val cookiesFile = File(dir, "cookies.json")
     private val cookies = HashMap<String, MutableList<Cookie>>()
     private val jar = object : CookieJar {
-        override fun loadForRequest(url: HttpUrl): List<Cookie> = synchronized(cookies) { cookies.values.flatten().filter { it.matches(url) && it.expiresAt > System.currentTimeMillis() } }
-        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) = synchronized(this@PluginHost.cookies) {
-            for (c in cookies) { val l = this@PluginHost.cookies.getOrPut(c.domain) { ArrayList() }; l.removeAll { it.name == c.name && it.path == c.path }; l.add(c) }
+        override fun loadForRequest(url: HttpUrl): List<Cookie> = synchronized(cookies) {
+            val now = System.currentTimeMillis()
+            val matched = cookies.values.flatten().filter { it.matches(url) && it.expiresAt > now }.toMutableList()
+            if (manifest.cookieShare.isNotEmpty() && url.isHttps) {
+                val seen = matched.mapTo(HashSet()) { it.name }
+                val targetHost = url.host.lowercase()
+                for (rule in manifest.cookieShare) {
+                    val toHit = rule.to.any { DomainRule.parse(it)?.matches(targetHost) == true }
+                    val fromRule = DomainRule.parse(rule.from)
+                    if (!toHit || fromRule == null) continue
+                    val names = rule.names.toSet()
+                    for (c in cookies.values.flatten()) {
+                        if (c.expiresAt <= now) continue
+                        if (c.name !in names || c.name in seen) continue
+                        val cHost = c.domain.lowercase().trimStart('.')
+                        if (fromRule.matches(cHost)) {
+                            matched.add(c)
+                            seen.add(c.name)
+                        }
+                    }
+                }
+            }
+            matched
+        }
+        override fun saveFromResponse(url: HttpUrl, incoming: List<Cookie>) {
+            synchronized(this@PluginHost.cookies) {
+                val now = System.currentTimeMillis()
+                for (c in incoming) {
+                    val l = this@PluginHost.cookies.getOrPut(c.domain.lowercase()) { ArrayList() }
+                    l.removeAll { it.name == c.name && it.path == c.path }
+                    if (c.expiresAt > now) l.add(c)
+                }
+                persistCookiesLocked()
+            }
         }
     }
     private val baseHttp = OkHttpClient.Builder().cookieJar(jar).followRedirects(false).followSslRedirects(false).build()
+    private val directHttp = baseHttp.newBuilder().proxy(java.net.Proxy.NO_PROXY).build()
     private var requestsThisCall = 0
     private val window = ArrayDeque<Long>()
     private val html = HashMap<Int, Element>()
@@ -66,7 +99,113 @@ class PluginHost(
     /** Test hook: request → (status, headers, body). */
     @Volatile var fixture: ((String, String) -> Triple<Int, Map<String, String>, ByteArray>?)? = null
 
-    /** Import cookies (e.g. from Android WebView CookieManager) into this plugin's jar after user verification. */
+    init {
+        loadPersistedCookies()
+    }
+
+    private fun loadPersistedCookies() {
+        val text = runCatching { cookiesFile.takeIf { it.isFile }?.readText() }.getOrNull() ?: return
+        val arr = runCatching { JSONArray(text) }.getOrNull() ?: return
+        val now = System.currentTimeMillis()
+        synchronized(cookies) {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val name = o.optString("name"); if (name.isEmpty()) continue
+                val value = o.optString("value")
+                val domain = o.optString("domain"); if (domain.isEmpty()) continue
+                val path = o.optString("path", "/").ifEmpty { "/" }
+                val exp = o.optLong("expiresMs", now + 30L * 24 * 3600_000L)
+                if (exp <= now) continue
+                val b = Cookie.Builder().name(name).value(value).path(path).expiresAt(exp)
+                if (o.optBoolean("hostOnly", false)) b.hostOnlyDomain(domain.trimStart('.')) else b.domain(domain.trimStart('.'))
+                if (o.optBoolean("secure", false)) b.secure()
+                if (o.optBoolean("httpOnly", false)) b.httpOnly()
+                val built = runCatching { b.build() }.getOrNull() ?: continue
+                cookies.getOrPut(built.domain.lowercase()) { ArrayList() }.add(built)
+            }
+        }
+    }
+
+    private fun persistCookiesLocked() {
+        val now = System.currentTimeMillis()
+        val arr = JSONArray()
+        for (list in cookies.values) {
+            for (c in list) {
+                if (c.expiresAt <= now) continue
+                if (!manifest.login && !c.persistent) continue
+                val exp = if (c.persistent) c.expiresAt else (now + 30L * 24 * 3600_000L)
+                arr.put(JSONObject()
+                    .put("name", c.name)
+                    .put("value", c.value)
+                    .put("domain", c.domain)
+                    .put("path", c.path)
+                    .put("secure", c.secure)
+                    .put("httpOnly", c.httpOnly)
+                    .put("hostOnly", c.hostOnly)
+                    .put("expiresMs", exp))
+            }
+        }
+        runCatching {
+            dir.mkdirs()
+            if (arr.length() == 0) cookiesFile.delete() else cookiesFile.writeText(arr.toString())
+        }
+    }
+
+    fun clearCookies() {
+        synchronized(cookies) {
+            cookies.clear()
+            runCatching { cookiesFile.delete() }
+        }
+    }
+
+    fun cookiesForUrl(urlStr: String): List<Cookie> {
+        val url = urlStr.toHttpUrlOrNull() ?: return emptyList()
+        return jar.loadForRequest(url)
+    }
+
+    fun exportCookiesJson(): JSONArray {
+        val now = System.currentTimeMillis()
+        val arr = JSONArray()
+        synchronized(cookies) {
+            for (list in cookies.values) {
+                for (c in list) {
+                    if (c.expiresAt <= now) continue
+                    arr.put(JSONObject()
+                        .put("name", c.name)
+                        .put("value", c.value)
+                        .put("domain", c.domain)
+                        .put("path", c.path)
+                        .put("secure", c.secure)
+                        .put("expiresMs", c.expiresAt))
+                }
+            }
+        }
+        return arr
+    }
+
+    fun importCookiesJson(arr: JSONArray) {
+        val now = System.currentTimeMillis()
+        synchronized(cookies) {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val name = o.optString("name"); if (name.isEmpty()) continue
+                val value = o.optString("value")
+                val domain = o.optString("domain"); if (domain.isEmpty()) continue
+                val exp = o.optLong("expiresMs", now + 30L * 24 * 3600_000L)
+                if (exp <= now) continue
+                val b = Cookie.Builder().name(name).value(value).domain(domain.trimStart('.'))
+                    .path(o.optString("path", "/").ifEmpty { "/" }).expiresAt(exp)
+                if (o.optBoolean("secure", false)) b.secure()
+                val built = runCatching { b.build() }.getOrNull() ?: continue
+                val l = cookies.getOrPut(built.domain.lowercase()) { ArrayList() }
+                l.removeAll { it.name == built.name && it.path == built.path }
+                l.add(built)
+            }
+            persistCookiesLocked()
+        }
+    }
+
+    /** Import cookies (e.g. from Android WebView CookieManager) into this plugin's jar after user verification/login. */
     fun importCookies(urlStr: String, rawCookieHeader: String) {
         val url = urlStr.toHttpUrlOrNull() ?: return
         if (rawCookieHeader.isBlank()) return
@@ -82,7 +221,7 @@ class PluginHost(
                 .value(value)
                 .domain(url.host)
                 .path("/")
-                .expiresAt(System.currentTimeMillis() + 24 * 60 * 60_000L)
+                .expiresAt(System.currentTimeMillis() + 30L * 24 * 60 * 60_000L)
                 .build()
         }
         if (parsed.isNotEmpty()) jar.saveFromResponse(url, parsed)
@@ -133,7 +272,7 @@ class PluginHost(
         }
         return when (name) {
             "host.version" -> out(JSONObject().put("app", PluginManifest.APP_VERSION).put("spec", "idj1"))
-            "host.has" -> out(str("cap") in setOf("http", "html", "crypto.hash", "crypto.hmac", "crypto.aes", "crypto.rsa", "codec", "m3u8", "storage", "settings", "url"))
+            "host.has" -> out(str("cap") in setOf("http", "http.direct", "cookieShare", "html", "crypto.hash", "crypto.hmac", "crypto.aes", "crypto.rsa", "codec", "m3u8", "storage", "settings", "url"))
             "http.request" -> out(httpRequest(a))
             "http.allowed" -> out(allowed(str("url")))
             "html.parse" -> out(htmlParse(str("text"), str("base")))
@@ -218,8 +357,9 @@ class PluginHost(
         }
         val timeout = (a.optInt("timeout", 20_000) / 1000L).coerceIn(1, 60)
         val follow = a.optString("redirect", "follow") != "manual"
+        val direct = a.optBoolean("direct", false)
         val respType = a.optString("responseType", "text")
-        val client = baseHttp.newBuilder().callTimeout(timeout, TimeUnit.SECONDS).build()
+        val client = (if (direct) directHttp else baseHttp).newBuilder().callTimeout(timeout, TimeUnit.SECONDS).build()
         var hops = 0; var m = method; var bd = body; var retriedCf = false
         while (true) {
             rateLimit()
@@ -302,7 +442,7 @@ class PluginHost(
         const val MAX_BODY = 20 * 1024 * 1024
         const val STORAGE_LIMIT = 1 shl 20
         const val MAX_NODES = 300_000
-        val FORBIDDEN_HEADERS = setOf("cookie", "cookie2", "host", "authorization", "proxy-authorization", "connection",
+        val FORBIDDEN_HEADERS = setOf("cookie", "cookie2", "host", "proxy-authorization", "connection",
             "content-length", "transfer-encoding", "te", "upgrade", "proxy-connection", "keep-alive")
 
         fun fail(m: String) = PluginException("E_INTERNAL", m)

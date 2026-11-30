@@ -1,5 +1,14 @@
 import SwiftUI
 
+/// Unified native iOS cinema player color tokens:
+/// Crisp luminous white on dark smoked glass, native brand blue (`STVTheme.accent`) only for active highlights.
+enum PlayerPalette {
+    static let signal = STVTheme.accent
+    static let signalSoft = STVTheme.accent.opacity(0.20)
+    static let ivory = Color.white
+    static let hudSurface = Color.black.opacity(0.72)
+}
+
 /// Round Liquid Glass button floating over video (40 pt glass, 44 pt hit area).
 struct PlayerIconButton: View {
     let symbol: String
@@ -83,6 +92,7 @@ struct PlayerProgressBar: View {
     @State private var drag: Double?
     @State private var dragStart: Double = 0
     @State private var thumb: UIImage?
+    @GestureState private var dragGestureActive = false
 
     init(co: PlaybackCoordinator, scrubbing: Binding<Bool>, onInteract: @escaping () -> Void = {}, mini: Bool = false) {
         self.co = co
@@ -92,7 +102,7 @@ struct PlayerProgressBar: View {
         self.mini = mini
     }
 
-    private static let thin: CGFloat = 4, thick: CGFloat = 8, miniH: CGFloat = 2
+    private static let thin: CGFloat = 3.5, thick: CGFloat = 7, miniH: CGFloat = 2
 
     var body: some View {
         let sample = clock.sample
@@ -100,21 +110,27 @@ struct PlayerProgressBar: View {
         let played = sample.fraction
         let shown = drag ?? played
         let buffered = duration > 0 ? min(1, max(shown, sample.bufferedUntil / duration)) : 0
-        let h = mini ? Self.miniH : (drag != nil ? Self.thick : Self.thin)
+        let active = !mini && drag != nil
+        let h = mini ? Self.miniH : (active ? Self.thick : Self.thin)
         GeometryReader { g in
-            let w = g.size.width
+            let w = max(1, g.size.width)
+            let thumbX = min(max(0, w * shown), w)
             ZStack(alignment: .leading) {
                 Capsule().fill(.white.opacity(mini ? 0.16 : 0.22))
-                if !mini { Capsule().fill(.white.opacity(0.40)).frame(width: w * buffered) }
-                Capsule().fill(.white.opacity(mini ? 0.9 : 1)).frame(width: max(h, w * shown))
+                if !mini {
+                    Capsule().fill(.white.opacity(0.42)).frame(width: w * buffered)
+                }
+                Capsule().fill(.white.opacity(mini ? 0.85 : 1.0)).frame(width: max(h, thumbX))
             }
             .frame(height: h)
             .overlay(alignment: .leading) {
                 if !mini {
-                    let knob: CGFloat = drag != nil ? 20 : 14
-                    Circle().fill(.white).frame(width: knob, height: knob)
-                        .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
-                        .offset(x: w * shown - knob / 2)
+                    let knob: CGFloat = active ? 16 : 10
+                    Circle()
+                        .fill(.white)
+                        .frame(width: knob, height: knob)
+                        .shadow(color: .black.opacity(0.42), radius: active ? 4 : 2, y: 1)
+                        .offset(x: min(max(0, thumbX - knob / 2), w - knob))
                 }
             }
             .frame(maxHeight: .infinity)
@@ -123,36 +139,18 @@ struct PlayerProgressBar: View {
                 if let f = drag, duration > 0 {
                     bubble(f * duration, duration, delta: (f - dragStart) * duration)
                         .fixedSize()
-                        .position(x: min(max(w * f, 86), w - 86), y: thumbAvailable ? -82 : -26)
+                        .position(x: min(max(w * f, 86), w - 86), y: thumbAvailable ? -84 : -28)
                         .allowsHitTesting(false)
                         .accessibilityIdentifier("player.progress.bubble")
                 }
             }
-            .gesture(mini || duration <= 0 ? nil : DragGesture(minimumDistance: 3)
-                .onChanged { v in
-                    if drag == nil {
-                        dragStart = played; scrubbing = true
-                        UISelectionFeedbackGenerator().selectionChanged()
-                    }
-                    drag = min(1, max(0, v.location.x / max(1, w)))
-                    clock.scrubPreview = (drag ?? 0) * duration
-                    onInteract()
-                }
-                .onEnded { _ in
-                    if let f = drag { co.seek(fraction: f) }
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.9)) { drag = nil }
-                    clock.scrubPreview = nil
-                    scrubbing = false
-                    onInteract()
-                }
-                // A zero-distance drag can lose a stationary tap during SwiftUI gesture arbitration.
-                // Keep taps explicit and exclusive with scrubbing, so a release sends exactly one seek.
-                .exclusively(before: SpatialTapGesture().onEnded { v in
-                    co.seek(fraction: min(1, max(0, v.location.x / max(1, w))))
-                    onInteract()
-                }))
+            .gesture(mini || duration <= 0 ? nil : scrubGesture(width: w, duration: duration, played: played))
+            .compatOnChange(of: dragGestureActive) { active in
+                if !active { cancelInterruptedScrub() }
+            }
+            .onDisappear { cancelInterruptedScrub(animated: false) }
         }
-        .frame(height: mini ? Self.miniH : 22)
+        .frame(height: mini ? Self.miniH : 24)
         .task(id: drag.map { Int($0 * max(1, clock.sample.duration) / PlayerThumbnailer.bucket) }) {
             guard let f = drag, clock.sample.duration > 0, co.thumbnails.available else { return }
             let t = f * clock.sample.duration
@@ -187,6 +185,52 @@ struct PlayerProgressBar: View {
 
     private var thumbAvailable: Bool { thumb != nil && co.thumbnails.available }
 
+    private var isScrubDemoActive: Bool {
+        #if DEBUG
+        return co.scrubDemo != nil
+        #else
+        return false
+        #endif
+    }
+
+    private func cancelInterruptedScrub(animated: Bool = true) {
+        guard drag != nil, !isScrubDemoActive else { return }
+        if animated {
+            withAnimation(.spring(response: 0.25, dampingFraction: 0.9)) { drag = nil }
+        } else {
+            drag = nil
+        }
+        clock.scrubPreview = nil
+        scrubbing = false
+    }
+
+    private func scrubGesture(width w: CGFloat, duration: Double, played: Double) -> some Gesture {
+        let dragPart = DragGesture(minimumDistance: 3)
+            .updating($dragGestureActive) { _, active, _ in active = true }
+            .onChanged { v in
+                if drag == nil {
+                    dragStart = played; scrubbing = true
+                    UISelectionFeedbackGenerator().selectionChanged()
+                }
+                let next = min(1, max(0, v.location.x / max(1, w)))
+                drag = next
+                clock.scrubPreview = next * duration
+                onInteract()
+            }
+            .onEnded { _ in
+                if let f = drag { co.seek(fraction: f) }
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.9)) { drag = nil }
+                clock.scrubPreview = nil
+                scrubbing = false
+                onInteract()
+            }
+        let tapPart = SpatialTapGesture().onEnded { v in
+            co.seek(fraction: min(1, max(0, v.location.x / max(1, w))))
+            onInteract()
+        }
+        return dragPart.exclusively(before: tapPart)
+    }
+
     private func bubble(_ t: Double, _ d: Double, delta: Double) -> some View {
         VStack(spacing: 4) {
             if let thumb, co.thumbnails.available {
@@ -196,16 +240,19 @@ struct PlayerProgressBar: View {
                     .padding(.bottom, 4)
                     .accessibilityIdentifier("player.progress.thumb")
             }
-            (Text(Fmt.clock(Int(t))).foregroundColor(.white) + Text(" / " + Fmt.clock(Int(d))).foregroundColor(.white.opacity(0.7)))
-                .font(.system(size: 17, weight: .bold).monospacedDigit())
+            (Text(Fmt.clock(Int(t))).foregroundColor(PlayerPalette.ivory) + Text(" / " + Fmt.clock(Int(d))).foregroundColor(.white.opacity(0.62)))
+                .font(.system(size: 16, weight: .bold, design: .monospaced).monospacedDigit())
             Text(abs(delta) >= 1 ? (delta > 0 ? "+" : "−") + Fmt.clock(Int(abs(delta))) : " ")
-                .font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundStyle(STVTheme.accent)
+                .font(.system(size: 12, weight: .semibold, design: .monospaced).monospacedDigit()).foregroundStyle(PlayerPalette.signal)
         }
-        .shadow(color: .black.opacity(0.55), radius: 4)
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(PlayerPalette.hudSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.white.opacity(0.14), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.55), radius: 8, y: 4)
     }
 }
 
-/// Progress bar with its times. Portrait: times inline, 全屏 closes the row. Landscape: times inline only.
+/// Full-width precision timeline row: current timecode | filmstrip scrubber | duration (no duplicate buttons crowding the bar).
 struct PlayerTimelineV3: View {
     @ObservedObject var co: PlaybackCoordinator
     @ObservedObject private var clock: PlaybackClock
@@ -224,23 +271,16 @@ struct PlayerTimelineV3: View {
     var body: some View {
         let t = clock.scrubPreview ?? clock.sample.time
         HStack(spacing: 10) {
-            Button { co.togglePause(); onInteract() } label: {
-                Image(systemName: co.paused ? "play.fill" : "pause.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 30, height: 30)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(PressScale())
-            .accessibilityLabel(co.paused ? "播放" : "暂停")
-            .accessibilityIdentifier("player.playPause")
-            Text(Fmt.clock(Int(t))).accessibilityIdentifier("player.time")
+            Text(Fmt.clock(Int(t)))
+                .foregroundStyle(PlayerPalette.ivory)
+                .accessibilityIdentifier("player.time")
             PlayerProgressBar(co: co, scrubbing: $scrubbing, onInteract: onInteract)
-            Text("−" + Fmt.clock(Int(max(0, clock.sample.duration - t)))).accessibilityIdentifier("player.remaining")
+            Text(Fmt.clock(Int(max(0, clock.sample.duration))))
+                .foregroundStyle(.white.opacity(0.62))
+                .accessibilityIdentifier("player.remaining")
             if let onFullscreen { PlayerFullscreenButton(action: onFullscreen).padding(.leading, 2) }
         }
-        .font(.system(size: 12, weight: .medium).monospacedDigit())
-        .foregroundStyle(.white.opacity(0.8))
+        .font(.system(size: 11.5, weight: .medium, design: .monospaced).monospacedDigit())
     }
 }
 
@@ -248,26 +288,11 @@ struct PlayerFullscreenButton: View {
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.white).frame(width: 30, height: 30).contentShape(Rectangle())
+            Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(PlayerPalette.ivory).frame(width: 30, height: 30).contentShape(Rectangle())
         }
         .buttonStyle(PressScale())
         .accessibilityLabel("横屏全屏").accessibilityIdentifier("player.fullscreen")
-    }
-}
-
-/// 2 pt progress line while the chrome is hidden.
-struct PlayerCompactProgress: View {
-    @ObservedObject var clock: PlaybackClock
-    var body: some View {
-        GeometryReader { g in
-            ZStack(alignment: .leading) {
-                Color.white.opacity(0.18)
-                Color.white.opacity(0.6).frame(width: g.size.width * clock.sample.fraction)
-            }
-        }
-        .frame(height: 2)
-        .accessibilityIdentifier("player.compactProgress")
     }
 }
 
@@ -313,47 +338,64 @@ struct PlayerClockValue: ViewModifier {
     }
 }
 
-/// On-screen speed-control HUD while long-pressing.
+/// Ultra-compact top-edge speed pill while long-pressing (never blocks the center video frame).
 struct PlayerSpeedHUD: View {
     var rate: Double
     var pendingLock: Bool
     var pendingCancel: Bool
     var hasLockedRate: Bool
+    @State private var pulse = false
 
-    private var hint: String {
-        if pendingCancel { return "松开取消锁定 · 恢复 1x" }
-        if pendingLock { return "松开后锁定此倍速" }
-        if hasLockedRate { return "← → 调速 · ↑ 改锁定 · ↓ 取消锁定" }
-        return "← → 调速 · ↑ 锁定 · ↓ 取消"
+    private var statusTag: String {
+        if pendingCancel { return "松手恢复 1×" }
+        if pendingLock { return "松手锁定" }
+        return "倍速播放中"
+    }
+
+    private var tint: Color {
+        if pendingCancel { return Color(red: 1, green: 0.38, blue: 0.36) }
+        return pendingLock ? STVTheme.accent : .white
     }
 
     var body: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: pendingCancel ? "xmark.circle.fill"
-                      : (pendingLock || hasLockedRate ? "lock.fill" : "gauge.with.dots.needle.67percent"))
-                    .font(.system(size: 18, weight: .semibold))
-                Text(PlaybackCoordinator.formatRate(rate))
-                    .font(.system(size: 28, weight: .bold, design: .rounded).monospacedDigit())
+        HStack(spacing: 8) {
+            if pendingCancel {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(tint)
+            } else if pendingLock {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(tint)
+            } else {
+                HStack(spacing: -2) {
+                    Image(systemName: "play.fill").opacity(pulse ? 0.35 : 1)
+                    Image(systemName: "play.fill").opacity(pulse ? 1 : 0.45)
+                }
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(.white)
             }
-            .foregroundStyle(pendingCancel ? Color.orange : (pendingLock ? STVTheme.accent : .white))
 
-            Text(hint)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.white.opacity(0.72))
-                .multilineTextAlignment(.center)
+            Text(SpeedPopover.shortLabel(rate))
+                .font(.system(size: 14, weight: .bold).monospacedDigit())
+                .foregroundStyle(.white)
 
-            HStack(spacing: 14) {
-                Label("减慢", systemImage: "chevron.left")
-                Label("加快", systemImage: "chevron.right")
-            }
-            .font(.caption2)
-            .foregroundStyle(.white.opacity(0.45))
-            .labelStyle(.titleAndIcon)
+            Rectangle()
+                .fill(.white.opacity(0.18))
+                .frame(width: 1, height: 11)
+
+            Text(statusTag)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.white.opacity(0.76))
         }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 16)
-        .liquidGlass(corner: 22, tone: .panel, onMedia: true)
+        .padding(.horizontal, 14)
+        .frame(height: 34)
+        .liquidGlassCapsule(tone: .clear, onMedia: true)
+        .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+        .onAppear {
+            withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) { pulse = true }
+        }
+        .onDisappear { pulse = false }
     }
 }
 

@@ -35,10 +35,109 @@ class PluginHostTest {
         val b = PluginBundle.parse(JSONObject().put("manifest", JSONObject(manifestJSON)).put("files", JSONObject().put("main.js", "export default { home() {} }")).toString())
         assertTrue(PluginGlue.script(b.source).contains("globalThis.__plugin = { home"))
         try { PluginGlue.script("import x from 'y'\nexport default {}"); fail() } catch (_: PluginException) {}
-        // every bundled iOS plugin must parse + validate
-        File("../../../priv/STV/Resources/Plugins").takeIf { it.isDirectory }?.listFiles { f -> f.name.endsWith(".idjplugin") }?.forEach {
-            val pb = PluginBundle.parse(it.readText()); PluginGlue.script(pb.source); println("bundled ok: ${pb.manifest.id} ${pb.manifest.type}")
+        // Shorthand flat-string integrity (e.g. moytv plugin packs)
+        val src = "export default { home() {} }"
+        val goodHash = PluginManifest.fileHash(src.toByteArray())
+        val goodStr = JSONObject().put("manifest", JSONObject(manifestJSON).put("integrity", goodHash)).put("files", JSONObject().put("main.js", src)).toString()
+        assertEquals(goodHash, PluginBundle.parse(goodStr).manifest.integrityHash)
+        val badStr = JSONObject().put("manifest", JSONObject(manifestJSON).put("integrity", "sha256-AAAA")).put("files", JSONObject().put("main.js", src)).toString()
+        try { PluginBundle.parse(badStr); fail("mismatched string integrity must fail") } catch (_: PluginException) {}
+        assertFalse("authorization" in PluginHost.FORBIDDEN_HEADERS)
+        // Shipped app bundle must have zero bundled .idjplugin files
+        val bundledFiles = File("../../STV/Resources/Plugins").takeIf { it.isDirectory }
+            ?.listFiles { f -> f.name.endsWith(".idjplugin") }.orEmpty()
+        assertEquals("STV/Resources/Plugins must not contain bundled third-party plugins", 0, bundledFiles.size)
+
+        // Every external packed plugin in local-plugins/ must parse + validate, including hongguo v2
+        val localFiles = File("../../local-plugins").takeIf { it.isDirectory }
+            ?.listFiles { f -> f.name.endsWith(".idjplugin") }.orEmpty()
+        assertTrue("expected packed plugins in local-plugins/", localFiles.isNotEmpty())
+        var foundHongguo = false
+        val foundMusic = HashSet<String>()
+        val foundPureComics = HashSet<String>()
+        localFiles.forEach { f ->
+            val pb = PluginBundle.parse(f.readText())
+            assertEquals("manifest problems in ${f.name}", emptyList<String>(), pb.manifest.problems())
+            PluginGlue.script(pb.source)
+            if (pb.manifest.id == "com.iduanju.hongguo") {
+                foundHongguo = true
+                assertFalse(pb.manifest.adult)
+                assertEquals(PluginType.shortdrama, pb.manifest.type)
+                assertTrue(pb.manifest.login)
+                assertEquals("https://hongguoduanju.com/", pb.manifest.loginUrl)
+                assertTrue(pb.manifest.cookieShare.isNotEmpty())
+                val requiredCaps = setOf(
+                    "home", "category", "search", "suggestions", "detail", "play", "danmaku",
+                    "filterPanel", "peopleRank", "person",
+                    "authQrStart", "authQrPoll", "accountProfile", "accountLogout",
+                    "accountHistory", "accountReportProgress", "accountFavorites", "accountSetFavorite",
+                )
+                assertTrue("missing caps: ${requiredCaps - pb.manifest.capabilities}", pb.manifest.capabilities.containsAll(requiredCaps))
+            } else if (pb.manifest.type == PluginType.music) {
+                foundMusic += pb.manifest.id
+                assertFalse(pb.manifest.adult)
+                assertTrue(pb.manifest.capabilities.containsAll(setOf("play", "search", "charts", "lyrics")))
+            } else if (pb.manifest.id in setOf("com.iduanju.comic.baozimh", "com.iduanju.comic.mangadex")) {
+                foundPureComics += pb.manifest.id
+                assertFalse(pb.manifest.adult)
+                assertEquals(PluginType.comic, pb.manifest.type)
+            }
         }
+        assertTrue("local-plugins/hongguo.idjplugin must be present", foundHongguo)
+        assertEquals(
+            setOf("com.iduanju.music.netease", "com.iduanju.music.qq", "com.iduanju.music.kugou", "com.iduanju.music.qishui", "com.iduanju.music.catalog"),
+            foundMusic,
+        )
+        assertEquals(setOf("com.iduanju.comic.baozimh", "com.iduanju.comic.mangadex"), foundPureComics)
+    }
+
+    @Test fun loginUrlCookieShareAndSessionPersistence() {
+        val validJson = """{
+            "schema":1,"id":"com.example.login","name":"LoginTest","version":"1.0.0","author":{"name":"t"},
+            "type":"shortdrama","adult":false,"minAppVersion":"1.6","entry":"main.js",
+            "loginUrl":"https://auth.example.com/login",
+            "permissions":{
+                "http":["auth.example.com","api.example.com","other.example.com"],
+                "login":true,
+                "cookieShare":[{"from":"auth.example.com","to":["api.example.com"],"names":["sessionid","uid_tt"]}]
+            },
+            "capabilities":["home","detail","play"]
+        }"""
+        val m = PluginManifest.decode(validJson)
+        assertEquals(emptyList<String>(), m.problems())
+
+        // Invalid cases
+        assertTrue(PluginManifest.decode(validJson.replace("\"login\":true", "\"login\":false")).problems().isNotEmpty())
+        assertTrue(PluginManifest.decode(validJson.replace("\"api.example.com\"],\"names\"", "\"evil.net\"],\"names\"")).problems().isNotEmpty())
+        assertTrue(PluginManifest.decode(validJson.replace("\"sessionid\",\"uid_tt\"", "\"*\"")).problems().isNotEmpty())
+        assertTrue(PluginManifest.decode(validJson.replace("https://auth.example.com/login", "http://auth.example.com/login")).problems().isNotEmpty())
+        assertTrue(PluginManifest.decode(validJson.replace("https://auth.example.com/login", "https://evil.net/login")).problems().isNotEmpty())
+
+        // Runtime host: host.has + cookieShare forwarding + session persistence across reloads + clearCookies
+        val dir = Files.createTempDirectory("plg-login").toFile()
+        val h1 = PluginHost(m, dir)
+        assertEquals("true", h1.handle("host.has", JSONObject().put("cap", "http.direct").toString()))
+        assertEquals("true", h1.handle("host.has", JSONObject().put("cap", "cookieShare").toString()))
+
+        h1.importCookies("https://auth.example.com/", "sessionid=S1; uid_tt=U1; private_only=NOPE")
+        val apiCookies = h1.cookiesForUrl("https://api.example.com/v1/user").associate { it.name to it.value }
+        assertEquals(mapOf("sessionid" to "S1", "uid_tt" to "U1"), apiCookies)
+        assertTrue("other.example.com must not receive shared cookies", h1.cookiesForUrl("https://other.example.com/v1").isEmpty())
+
+        // Reload in a fresh PluginHost instance on the same directory
+        val h2 = PluginHost(m, dir)
+        val reloaded = h2.cookiesForUrl("https://api.example.com/v1/user").associate { it.name to it.value }
+        assertEquals(mapOf("sessionid" to "S1", "uid_tt" to "U1"), reloaded)
+
+        // Portable JSON export/import round-trip + clear
+        val exported = h2.exportCookiesJson()
+        val h3 = PluginHost(m, Files.createTempDirectory("plg-login-copy").toFile())
+        h3.importCookiesJson(exported)
+        assertEquals(mapOf("sessionid" to "S1", "uid_tt" to "U1"), h3.cookiesForUrl("https://api.example.com/v1/user").associate { it.name to it.value })
+
+        h2.clearCookies()
+        assertTrue(h2.cookiesForUrl("https://api.example.com/v1/user").isEmpty())
+        assertTrue(PluginHost(m, dir).cookiesForUrl("https://api.example.com/v1/user").isEmpty())
     }
 
     @Test fun domainPolicy() {
@@ -97,5 +196,26 @@ class PluginHostTest {
         h.beginCall()
         repeat(PluginHost.MAX_REQUESTS_PER_CALL) { runCatching { h.handle("http.request", JSONObject().put("url", "https://www.example.com/next").toString()) } }
         try { h.handle("http.request", JSONObject().put("url", "https://www.example.com/next").toString()); fail() } catch (e: PluginException) { assertEquals("E_RATE_LIMIT", e.code) }
+    }
+
+    @Test fun seasonParserHandlesSubtitleSuffixesAndSpinoffs() {
+        val sp = app.iduanju.core.hongguo.SeasonParser
+        val s1 = app.iduanju.core.hongguo.HGSeries(seriesId = "s1", title = "和离后我带女儿横扫魔域", episodeCount = 1000)
+        val s3 = app.iduanju.core.hongguo.HGSeries(seriesId = "s3", title = "和离后我带女儿横扫魔域第三季完结篇", episodeCount = 520)
+        val s2 = app.iduanju.core.hongguo.HGSeries(seriesId = "s2", title = "和离后我带女儿横扫魔域第二季", episodeCount = 521)
+        val spin = app.iduanju.core.hongguo.HGSeries(seriesId = "s_spin", title = "和离后我带女儿横扫魔域番外篇", episodeCount = 12)
+
+        val p3 = sp.parse(s3.title)
+        assertEquals("和离后我带女儿横扫魔域", p3.base)
+        assertEquals(3, p3.number)
+        assertTrue(p3.explicit)
+        assertFalse(sp.parse("春风四季").explicit)
+
+        val sorted = sp.sorted(listOf(s3, spin, s2, s1))
+        assertEquals(listOf("s1", "s2", "s3", "s_spin"), sorted.map { it.seriesId })
+        assertEquals("第1季", sp.label(s1, sorted))
+        assertEquals("第2季", sp.label(s2, sorted))
+        assertEquals("第3季", sp.label(s3, sorted))
+        assertEquals("番外", sp.label(spin, sorted))
     }
 }

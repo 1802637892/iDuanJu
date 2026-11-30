@@ -6,8 +6,11 @@ import Combine
 final class TGStore: ObservableObject {
     static let shared = TGStore()
 
-    /// No preset channels: user adds channels manually.
-    static let presets: [TGChannel] = []
+    /// Preset channels the user asked for. Both are adult → hidden until 片源管理 → 成人频道 is on.
+    static let presets: [TGChannel] = [
+        TGChannel(username: "bhg1232", title: "bhg1232", isAdult: true),
+        TGChannel(username: "NudefilmsTV", title: "NudefilmsTV", isAdult: true),
+    ]
 
     @Published private(set) var channels: [TGChannel] = []
     @Published private(set) var posts: [String: [TGPost]] = [:]
@@ -73,6 +76,15 @@ final class TGStore: ObservableObject {
         if let data = d.data(forKey: "stv.tg.rules"), let r = try? JSONDecoder().decode([TGRule].self, from: data) { rules = r }
         mode = TGFilterMode(rawValue: d.string(forKey: "stv.tg.mode") ?? "") ?? .fold
         heuristics = d.object(forKey: "stv.tg.heuristics") as? Bool ?? true
+    }
+
+    func reloadFromDefaults() {
+        if let data = d.data(forKey: "stv.tg.channels"), let c = try? JSONDecoder().decode([TGChannel].self, from: data) {
+            channels = c
+        } else {
+            channels = Self.presets
+        }
+        loadSettings()
     }
 
     // MARK: Visibility

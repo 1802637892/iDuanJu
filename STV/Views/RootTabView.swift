@@ -1,104 +1,134 @@
 import SwiftUI
 
-/// 动态根页面：默认仅「首页」「我的」，导入 TVBox 配置后才出现「TVBox」。
+/// 四个根页面 + 窄屏底部悬浮玻璃胶囊 / 平板宽屏左侧悬浮玻璃导航轨（系统 TabBar 隐藏）。
 /// 导航栏只在根页面显示；进入详情 / 播放器等二级页面时隐藏。
 struct RootTabView: View {
-    @ObservedObject private var tvbox = TVBoxStore.shared
-    @State private var tab = Int(ProcessInfo.processInfo.environment["STV_TAB"] ?? "") ?? 0
-    @State private var paths = [NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath()]
-    @State private var tabBarHidden = false
-    @State private var restoreTask: Task<Void, Never>?
+    struct TabItem: Identifiable, Equatable {
+        let id: Int
+        let title: String
+        let symbol: String
+    }
 
-    private var activeEntries: [(tag: Int, title: String, symbol: String)] {
-        var list: [(Int, String, String)] = [(0, "首页", "house.fill")]
-        if !tvbox.repos.isEmpty { list.append((1, "TVBox", "tv.fill")) }
-        list.append((3, "我的", "person.crop.circle.fill"))
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var musicPlayer = MusicPlayerEngine.shared
+    @ObservedObject private var gate = SourceGate.shared
+    @State private var tab: Int
+    @State private var mountedTabs: Set<Int>
+    @State private var paths = [NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath()]
+
+    static let tvboxTabId = 1
+    static let musicTabId = 3
+    static let profileTabId = 4
+    static let searchTabId = 5
+
+    static func visibleItems(showTVBox: Bool = false, showMusic: Bool) -> [TabItem] {
+        var list: [TabItem] = [
+            TabItem(id: 0, title: "首页", symbol: "house.fill"),
+        ]
+        if showTVBox {
+            list.append(TabItem(id: tvboxTabId, title: "TVBox", symbol: "tv.fill"))
+        }
+        list.append(TabItem(id: 2, title: "找剧", symbol: "square.grid.2x2.fill"))
+        if showMusic {
+            list.append(TabItem(id: musicTabId, title: "音乐", symbol: "music.note"))
+        }
+        list.append(TabItem(id: profileTabId, title: "我的", symbol: "person.crop.circle.fill"))
         return list
     }
 
+    init() {
+        let env = ProcessInfo.processInfo.environment
+        let initial: Int
+        if env["STV_HOME_TAB"] == "music" || env["STV_HOME_SRC"] == "music" {
+            initial = Self.musicTabId
+        } else if let raw = env["STV_TAB"], let idx = Int(raw), (0...Self.searchTabId).contains(idx) {
+            initial = idx
+        } else {
+            initial = 0
+        }
+        _tab = State(initialValue: initial)
+        _mountedTabs = State(initialValue: [initial])
+    }
     var body: some View {
-        let entries = activeEntries
-        let barItems = entries.map { ($0.title, $0.symbol) }
-        let barIndex = Binding<Int>(
-            get: { entries.firstIndex(where: { $0.tag == tab }) ?? 0 },
-            set: { idx in if entries.indices.contains(idx) { tab = entries[idx].tag } }
-        )
         GeometryReader { geo in
             let metrics = LayoutMetrics(width: geo.size.width, height: geo.size.height)
+            let navItems = Self.visibleItems(showTVBox: gate.showTVBoxTab, showMusic: gate.showMusicTab)
             let showNav = paths[tab].isEmpty
-            let showBottomBar = showNav && !metrics.useRail && !tabBarHidden
-            HStack(spacing: 0) {
-                // The spring belongs to the bars alone: attached to the whole tree (as it was) every push and pop animated
-                // the layout of all five tabs.
-                Group {
-                    if showNav && metrics.useRail {
-                        GlassNavigationRail(selection: barIndex, items: barItems) { i in
-                            if entries.indices.contains(i), entries[i].tag == tab { paths[tab] = NavigationPath() }
-                        }
-                        .transition(.move(edge: .leading).combined(with: .opacity))
+            let showRail = showNav && metrics.useRail
+            let showBottomBar = showNav && !metrics.useRail
+            let rootBg = (tab == Self.musicTabId) ? YMTheme.base(colorScheme) : STVTheme.bg
+            ZStack(alignment: .leading) {
+                // Deterministic lazy-mounted tab container: avoids UIKit TabView(.toolbar(.hidden)) selection
+                // desyncs on iOS 18/26 while keeping each visited tab's NavigationStack and scroll state alive.
+                ZStack {
+                    let railInset: CGFloat = metrics.useRail ? metrics.railWidth : 0
+                    tabSlot(0, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { HomeView() }
+                    if gate.showTVBoxTab {
+                        tabSlot(Self.tvboxTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { TVBoxHubView() }
                     }
-                }
-                .animation(DS.select, value: showNav && metrics.useRail)
-                TabView(selection: $tab) {
-                    Stack(path: $paths[0], reserveBottomBar: !metrics.useRail) { HomeView() }.tag(0)
-                    if !tvbox.repos.isEmpty {
-                        Stack(path: $paths[1], reserveBottomBar: !metrics.useRail) { TVBoxHubView() }.tag(1)
+                    tabSlot(2, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { CategoryView() }
+                    if gate.showMusicTab {
+                        tabSlot(Self.musicTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { MusicHomeView(isRootTab: true) }
                     }
-                    Stack(path: $paths[3], reserveBottomBar: !metrics.useRail) { ProfileView() }.tag(3)
-                    Stack(path: $paths[4], reserveBottomBar: !metrics.useRail) { SearchView() }.tag(4)
+                    tabSlot(Self.profileTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { ProfileView() }
+                    tabSlot(Self.searchTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { SearchView() }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(rootBg.ignoresSafeArea())
                 .tint(STVTheme.accent)
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 8)
-                        .onChanged { value in
-                            guard showNav && !metrics.useRail else { return }
-                            let dy = value.translation.height
-                            let dx = value.translation.width
-                            guard abs(dy) > abs(dx) * 1.2 else { return }
-                            if dy < -14 {
-                                restoreTask?.cancel()
-                                if !tabBarHidden { tabBarHidden = true }
-                            } else if dy > 14 {
-                                restoreTask?.cancel()
-                                if tabBarHidden { tabBarHidden = false }
-                            }
-                        }
-                        .onEnded { _ in
-                            guard tabBarHidden else { return }
-                            restoreTask?.cancel()
-                            restoreTask = Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 450_000_000)
-                                guard !Task.isCancelled else { return }
-                                tabBarHidden = false
-                            }
-                        }
-                )
                 .overlay(alignment: .bottom) {
-                    Group {
+                    VStack(spacing: 10) {
+                        if !metrics.useRail && musicPlayer.shouldShowGlobalMiniBar {
+                            MusicMiniPlayerBar()
+                                .padding(.horizontal, 14)
+                                .padding(.bottom, showBottomBar ? 0 : 10)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
                         if showBottomBar {
-                            GlassTabBar(selection: barIndex, items: barItems) { i in
-                                if entries.indices.contains(i), entries[i].tag == tab { paths[tab] = NavigationPath() }
+                            GlassTabBar(selection: $tab, items: navItems) { i in
+                                if i == tab { paths[i] = NavigationPath() }
                             }
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
                     }
                     .animation(DS.select, value: showBottomBar)
+                    .animation(DS.select, value: musicPlayer.shouldShowGlobalMiniBar)
                 }
-                .compatOnChange(of: tab) { _ in
-                    restoreTask?.cancel()
-                    tabBarHidden = false
-                }
-                .compatOnChange(of: tvbox.repos.isEmpty) { empty in
-                    if empty && tab == 1 { tab = 0 }
-                }
-                .compatOnChange(of: showNav) { visible in
-                    if !visible {
-                        restoreTask?.cancel()
-                        tabBarHidden = false
+                .overlay(alignment: .bottomTrailing) {
+                    if metrics.useRail && musicPlayer.shouldShowGlobalMiniBar {
+                        MusicMiniPlayerBar()
+                            .frame(maxWidth: 360)
+                            .padding(.trailing, 20)
+                            .padding(.bottom, 16)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
+                .compatOnChange(of: tab) { next in
+                    mountedTabs.insert(next)
+                }
+                .compatOnChange(of: gate.showMusicTab) { on in
+                    if !on && tab == Self.musicTabId { tab = 0 }
+                }
+                .compatOnChange(of: gate.showTVBoxTab) { on in
+                    if !on && tab == Self.tvboxTabId { tab = 0 }
+                }
+                .compatOnChange(of: colorScheme) { _ in
+                    StatusBarGate.shared.refreshAppearance()
+                }
+                Group {
+                    if showRail {
+                        GlassNavigationRail(selection: $tab, items: navItems, searchTag: Self.searchTabId) { i in
+                            if i == tab { paths[i] = NavigationPath() }
+                        }
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                    }
+                }
+                .animation(DS.select, value: showRail)
             }
             .environment(\.layoutMetrics, metrics)
+        }
+        .fullScreenCover(isPresented: $musicPlayer.showFullPlayer) {
+            MusicNowPlayingView()
         }
         .onAppear {
             Router.handler = { r in paths[tab].append(r) }
@@ -109,17 +139,34 @@ struct RootTabView: View {
         // Cold start: restore a saved TDLib login (no network login, nothing is sent).
         .task { await TDLibService.shared.bootstrap() }
     }
+
+    @ViewBuilder
+    private func tabSlot<V: View>(_ idx: Int, reserveBottomBar: Bool, leadingRail: CGFloat, @ViewBuilder content: () -> V) -> some View {
+        if mountedTabs.contains(idx) || tab == idx {
+            let active = tab == idx
+            Stack(path: $paths[idx], reserveBottomBar: reserveBottomBar, leadingRail: leadingRail, content: content)
+                .opacity(active ? 1 : 0)
+                .zIndex(active ? 1 : 0)
+                .allowsHitTesting(active)
+                .accessibilityHidden(!active)
+        }
+    }
 }
 
 private struct Stack<V: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Binding var path: NavigationPath
     var reserveBottomBar: Bool = true
+    var leadingRail: CGFloat = 0
     @ViewBuilder var content: V
     @Namespace private var ns
     var body: some View {
         NavigationStack(path: $path) {
             content
+                .environment(\.railLeadingInset, leadingRail)
+                .padding(.leading, leadingRail)
                 .toolbar(.hidden, for: .tabBar)
+                .toolbarColorScheme(colorScheme, for: .navigationBar)
                 .safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: reserveBottomBar ? GlassTabBar.clearance : 0) }
                 .routes()
         }.environment(\.zoomNS, ns)
@@ -129,56 +176,65 @@ private struct Stack<V: View>: View {
 struct GlassTabBar: View {
     static let clearance: CGFloat = 72
     @Binding var selection: Int
-    let items: [(String, String)]
+    let items: [RootTabView.TabItem]
     var searchTag: Int? = nil
     var onReselect: (Int) -> Void = { _ in }
     @Namespace private var ns
     var body: some View {
-        LiquidGlassGroup(spacing: 10) {
-            HStack(spacing: 10) {
-                HStack(spacing: 4) {
-                    ForEach(items.indices, id: \.self) { i in
-                        NavBarItem(title: items[i].0, symbol: items[i].1, on: i == selection, height: 48, ns: ns) { pick(i) }
-                            .accessibilityIdentifier("tab.\(i)")
-                    }
-                }
-                .padding(6)
-                .liquidGlassCapsule(interactive: true)
-
-                if let searchTag {
-                    NavSearchButton(on: selection == searchTag, size: 60) { pick(searchTag) }
+        HStack(spacing: 10) {
+            HStack(spacing: 2) {
+                ForEach(items) { item in
+                    NavBarItem(id: item.id, title: item.title, symbol: item.symbol, on: item.id == selection, height: 50, ns: ns) { pick(item.id) }
+                        .accessibilityIdentifier("tab.\(item.id)")
                 }
             }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .background(YMDockSurface(shape: Capsule(style: .continuous)))
+            .animation(.spring(response: 0.34, dampingFraction: 0.78), value: selection)
+
+            if let searchTag {
+                NavSearchButton(on: selection == searchTag, size: 60) { pick(searchTag) }
+            }
         }
-        .frame(maxWidth: 420)
+        .frame(maxWidth: 440)
         .padding(.horizontal, 16)
-        .padding(.bottom, -8)
+        .padding(.bottom, -6)
     }
 
     private func pick(_ i: Int) {
-        if i == selection { onReselect(i) } else { withAnimation(DS.select) { selection = i } }
+        if i == selection { onReselect(i) } else { selection = i }
     }
 }
 
-/// One destination of the tab bar / rail; the selection thumb slides between neighbours.
+/// One destination of the Yimeng-faithful tab bar / rail: hand-drawn double-pass crayon glyph + sliding obsidian/cream pill.
 private struct NavBarItem: View {
+    let id: Int
     let title: String
     let symbol: String
     let on: Bool
     let height: CGFloat
     let ns: Namespace.ID
     let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 2) {
-                Image(systemName: symbol).font(.system(size: 17, weight: on ? .semibold : .regular)).frame(height: 20)
-                Text(title).font(.system(size: 11, weight: on ? .semibold : .medium))
+            VStack(spacing: 3) {
+                if let glyph = YMTabGlyph(rawValue: id) {
+                    YMTabIcon(glyph: glyph, size: 21, active: on)
+                } else {
+                    Image(systemName: symbol).font(.system(size: 17, weight: on ? .semibold : .regular)).frame(height: 21)
+                }
+                Text(title).font(.system(size: 10, weight: on ? .bold : .medium))
             }
-            .foregroundStyle(on ? STVTheme.accent : STVTheme.secondary)
+            .foregroundStyle(on ? YMTheme.accent(scheme) : YMTheme.fg(scheme).opacity(0.68))
             .frame(maxWidth: .infinity).frame(height: height)
             .background {
                 if on {
-                    Capsule(style: .continuous).fill(STVTheme.glassBorder).matchedGeometryEffect(id: "pill", in: ns)
+                    Capsule(style: .continuous)
+                        .fill(scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.08))
+                        .matchedGeometryEffect(id: "pill", in: ns)
                 }
             }
             .contentShape(Capsule())
@@ -192,53 +248,58 @@ private struct NavBarItem: View {
 private struct NavSearchButton: View {
     let on: Bool
     let size: CGFloat
+    var accessibilityID: String = "tab.search"
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 19, weight: on ? .bold : .semibold))
-                .foregroundStyle(on ? STVTheme.accent : STVTheme.text)
+            YMTabIcon(glyph: .search, size: 20, active: on)
                 .frame(width: size, height: size)
-                .liquidGlass(Circle(), interactive: true)
+                .background(YMDockSurface(shape: Circle()))
                 .contentShape(Circle())
         }
         .buttonStyle(PressScale(scale: 0.94))
         .accessibilityLabel("搜索")
-        .accessibilityIdentifier("tab.search")
+        .accessibilityIdentifier(accessibilityID)
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 }
 
-/// Vertical floating glass navigation rail for Expanded iPad / Stage Manager widths (>= 840pt).
+/// Vertical floating 72pt Yimeng-styled navigation rail for Expanded iPad / Stage Manager widths (>= 840pt).
 struct GlassNavigationRail: View {
     @Binding var selection: Int
-    let items: [(String, String)]
+    let items: [RootTabView.TabItem]
     var searchTag: Int? = nil
     var onReselect: (Int) -> Void = { _ in }
     @Namespace private var ns
     var body: some View {
-        LiquidGlassGroup(spacing: 12) {
-            VStack(spacing: 12) {
-                if let searchTag {
-                    NavSearchButton(on: selection == searchTag, size: 56) { pick(searchTag) }
+        VStack(spacing: 12) {
+            if let searchTag {
+                NavSearchButton(on: selection == searchTag, size: 48, accessibilityID: "home.search") { pick(searchTag) }
+            }
+            Spacer(minLength: 8)
+            VStack(spacing: 6) {
+                ForEach(items) { item in
+                    NavBarItem(id: item.id, title: item.title, symbol: item.symbol, on: item.id == selection, height: 52, ns: ns) { pick(item.id) }
+                        .accessibilityIdentifier("tab.\(item.id)")
                 }
-                VStack(spacing: 6) {
-                    ForEach(items.indices, id: \.self) { i in
-                        NavBarItem(title: items[i].0, symbol: items[i].1, on: i == selection, height: 56, ns: ns) { pick(i) }
-                            .accessibilityIdentifier("tab.\(i)")
-                    }
-                }
-                .padding(6)
-                .liquidGlass(corner: 34, interactive: true)
-                Spacer()
+            }
+            .frame(width: 56)
+            .padding(.vertical, 6)
+            .padding(.horizontal, 4)
+            .background(YMDockSurface(shape: RoundedRectangle(cornerRadius: 30, style: .continuous)))
+            .animation(.spring(response: 0.34, dampingFraction: 0.78), value: selection)
+            Spacer(minLength: 8)
+            if searchTag != nil {
+                Color.clear.frame(height: 48)
             }
         }
-        .frame(width: 84)
-        .padding(.vertical, 16)
-        .padding(.leading, 8)
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .frame(width: 72, alignment: .leading)
+        .padding(.vertical, 14)
     }
 
     private func pick(_ i: Int) {
-        if i == selection { onReselect(i) } else { withAnimation(DS.select) { selection = i } }
+        if i == selection { onReselect(i) } else { selection = i }
     }
 }

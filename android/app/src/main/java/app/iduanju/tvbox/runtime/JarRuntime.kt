@@ -1,6 +1,8 @@
 package app.iduanju.tvbox.runtime
 
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.SharedPreferences
 import app.iduanju.core.tvbox.JarHost
 import app.iduanju.core.tvbox.NetRequest
 import app.iduanju.core.tvbox.ProxyReply
@@ -17,22 +19,82 @@ import app.iduanju.core.util.ProviderException
 import com.github.catvod.crawler.Spider
 import dalvik.system.DexClassLoader
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.lang.reflect.Method
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.ZipInputStream
 
 /**
- * Loads CatVod jars (dex) and runs their spiders. One class loader per jar; the app loader is the parent, so `crawler.*`,
- * gson, okhttp and jsoup come from the app, while helper packages a jar ships itself keep priority. Jars are only ever asked
- * for by [app.iduanju.core.tvbox.TVBoxEngine], which checks the config's trust first.
+ * Confinement wrapper handed to TVBox JAR spiders (`Init.init`, `spider.init`, `com.github.catvod.Init`).
+ * Redirects every filesystem directory (`filesDir`, `cacheDir`, `externalFilesDir`, `externalCacheDir`, `getDir`,
+ * `codeCacheDir`, `obbDir`) into a single cage (`files/tvbox/jar-sandbox/`) so wild JARs can never litter
+ * `Android/data/<pkg>/` or app root directories, and isolates `SharedPreferences` with a `tvbox_jar_` prefix
+ * so JARs cannot read or mutate the host app's `idj` settings, cookies, or WebDAV credentials.
  */
-class JarRuntime(private val ctx: Context) : JarHost {
+class SandboxedJarContext(
+    base: Context,
+    val sandboxRoot: File,
+) : ContextWrapper(base.applicationContext ?: base) {
+
+    private fun mkdir(dir: File): File = dir.apply { if (!exists()) mkdirs() }
+    private fun safeName(raw: String): String =
+        raw.replace(Regex("[^A-Za-z0-9._-]"), "_").trim('.').ifEmpty { "default" }
+    private fun prefName(name: String): String =
+        if (name.startsWith("tvbox_jar_")) name else "tvbox_jar_${safeName(name)}"
+
+    override fun getApplicationContext(): Context = this
+    override fun getFilesDir(): File = mkdir(File(sandboxRoot, "files"))
+    override fun getCacheDir(): File = mkdir(File(sandboxRoot, "cache"))
+    override fun getCodeCacheDir(): File = mkdir(File(sandboxRoot, "code_cache"))
+    override fun getNoBackupFilesDir(): File = mkdir(File(sandboxRoot, "no_backup"))
+
+    override fun getExternalFilesDir(type: String?): File =
+        mkdir(if (type.isNullOrBlank()) File(sandboxRoot, "ext_files") else File(sandboxRoot, "ext_files/${safeName(type)}"))
+
+    override fun getExternalFilesDirs(type: String?): Array<File> = arrayOf(getExternalFilesDir(type))
+    override fun getExternalCacheDir(): File = mkdir(File(sandboxRoot, "ext_cache"))
+    override fun getExternalCacheDirs(): Array<File> = arrayOf(getExternalCacheDir())
+    override fun getObbDir(): File = mkdir(File(sandboxRoot, "obb"))
+    override fun getObbDirs(): Array<File> = arrayOf(getObbDir())
+    override fun getDir(name: String, mode: Int): File = mkdir(File(sandboxRoot, "dirs/${safeName(name)}"))
+
+    override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+        super.getSharedPreferences(prefName(name), MODE_PRIVATE)
+
+    override fun deleteSharedPreferences(name: String): Boolean =
+        super.deleteSharedPreferences(prefName(name))
+
+    override fun getFileStreamPath(name: String): File = File(filesDir, safeName(name))
+    override fun openFileInput(name: String): FileInputStream = FileInputStream(getFileStreamPath(name))
+    override fun openFileOutput(name: String, mode: Int): FileOutputStream =
+        FileOutputStream(getFileStreamPath(name), (mode and MODE_APPEND) != 0)
+    override fun deleteFile(name: String): Boolean = getFileStreamPath(name).delete()
+    override fun fileList(): Array<String> = filesDir.list() ?: emptyArray()
+}
+
+/**
+ * Loads CatVod jars (dex) and runs their spiders inside [SandboxedJarContext].
+ * Gated by [jarAllowed] (default OFF in app settings) and optional [blockNativeSo] inspection (default ON).
+ */
+class JarRuntime(
+    private val ctx: Context,
+    private val jarAllowed: () -> Boolean = { true },
+    private val blockNativeSo: () -> Boolean = { true },
+) : JarHost {
     private val dir = File(ctx.filesDir, "tvbox/jar")
+    private val sandboxRoot = File(ctx.filesDir, "tvbox/jar-sandbox")
+    val sandboxContext: Context = SandboxedJarContext(ctx, sandboxRoot)
     private val loaded = ConcurrentHashMap<String, Loaded>()
     private val locks = ConcurrentHashMap<String, Any>()
     private val stale = ConcurrentHashMap.newKeySet<String>()
+
+    data class PurgeReport(val deletedFiles: Int, val freedBytes: Long)
 
     private class Loaded(val loader: ClassLoader, val file: File, val proxy: Method?)
 
@@ -54,17 +116,28 @@ class JarRuntime(private val ctx: Context) : JarHost {
     /** A refreshed config re-downloads its jar on next use (unless its md5 still matches). */
     fun invalidate() { stale.addAll(loaded.keys) }
 
+    fun unloadAll() {
+        loaded.clear()
+        stale.clear()
+    }
+
     private fun load(http: TVBoxHttp, ref: SpiderRef): Loaded {
+        if (!jarAllowed()) {
+            throw ProviderException.unsupported("TVBox JAR 代码执行默认已关闭（防止第三方源向手机写入 .so 与垃圾文件）。如需使用，请前往「TVBox 配置 → 安全与隔离」开启。")
+        }
         loaded[ref.id]?.let { if (ref.id !in stale) return it }
         synchronized(locks.getOrPut(ref.id) { Any() }) {
+            if (!jarAllowed()) {
+                throw ProviderException.unsupported("TVBox JAR 代码执行已关闭。")
+            }
             val old = loaded[ref.id]
             if (old != null && ref.id !in stale) return old
             val file = file(http, ref, forced = ref.id in stale)
             stale.remove(ref.id)
             if (old != null && old.file == file) return old
-            val loader = JarLoader(file.path, ctx.codeCacheDir.path, JarRuntime::class.java.classLoader!!)
+            val loader = JarLoader(file.path, sandboxContext.codeCacheDir.path, JarRuntime::class.java.classLoader!!)
             Thread.currentThread().contextClassLoader = loader
-            try { loader.loadClass("com.github.catvod.spider.Init").getMethod("init", Context::class.java).invoke(null, ctx) } catch (_: ClassNotFoundException) {} catch (_: NoSuchMethodException) {} catch (e: Throwable) { android.util.Log.w(TAG, "jar init failed: ${SpiderErrors.text(e)}", e) }
+            try { loader.loadClass("com.github.catvod.spider.Init").getMethod("init", Context::class.java).invoke(null, sandboxContext) } catch (_: ClassNotFoundException) {} catch (_: NoSuchMethodException) {} catch (e: Throwable) { android.util.Log.w(TAG, "jar init failed: ${SpiderErrors.text(e)}", e) }
             val proxy = try { loader.loadClass("com.github.catvod.spider.Proxy").getMethod("proxy", Map::class.java) } catch (_: Throwable) { null }
             return Loaded(loader, file, proxy).also { loaded[ref.id] = it }
         }
@@ -115,6 +188,13 @@ class JarRuntime(private val ctx: Context) : JarHost {
         if (!r.ok) throw IOException("HTTP ${r.code}")
         val body = if (ref.image || !isCode(r.body)) TVBoxDecoder.carried(r.body) ?: r.body else r.body
         if (!isCode(body)) throw IOException("返回的不是 JAR 文件")
+        if (blockNativeSo()) {
+            val nativeEntries = detectNativeBinaries(body)
+            if (nativeEntries.isNotEmpty()) {
+                val preview = nativeEntries.take(3).joinToString("、")
+                throw ProviderException.unsupported("已拦截包含原生库（$preview）的 TVBox JAR；如需放行，请在「TVBox 配置 → 安全与隔离」关闭「拦截内置 .so 的 JAR」。")
+            }
+        }
         return body
     }
 
@@ -127,8 +207,76 @@ class JarRuntime(private val ctx: Context) : JarHost {
         Thread.currentThread().contextClassLoader = jar.loader
         val spider = type.getDeclaredConstructor().apply { isAccessible = true }.newInstance() as? Spider ?: throw ProviderException.unsupported("${site.api} 不是 TVBox spider")
         spider.siteKey = site.key
-        spider.init(ctx, site.ext)
+        spider.init(sandboxContext, site.ext)
         return JarSpider(spider)
+    }
+
+    /** Total bytes currently held by TVBox JARs, sandbox cage, caches, and historical external residue. */
+    fun sandboxBytes(): Long {
+        var total = 0L
+        for (d in cleanupDirectories()) total += dirSize(d)
+        for (f in strayRootSoFiles()) total += f.length()
+        return total
+    }
+
+    /** Completely wipes the JAR sandbox cage, downloaded JARs, TVBox caches, and historical `Android/data` .so residue. */
+    fun purgeSandboxAndResidue(): PurgeReport {
+        unloadAll()
+        var filesDeleted = 0
+        var bytesFreed = 0L
+        fun wipeChildren(root: File, removeRoot: Boolean) {
+            if (!root.exists()) return
+            root.walkBottomUp().forEach { f ->
+                if (f == root && !removeRoot) return@forEach
+                if (f.isFile) {
+                    val sz = f.length()
+                    if (f.delete()) { filesDeleted++; bytesFreed += sz }
+                } else {
+                    f.delete()
+                }
+            }
+        }
+        for (d in listOf(
+            dir,
+            sandboxRoot,
+            File(ctx.filesDir, "tvbox/jar-data"),
+            File(ctx.cacheDir, "tvbox-jar"),
+            File(ctx.cacheDir, "tvbox"),
+            File(ctx.cacheDir, "tvbox-epg"),
+        )) {
+            wipeChildren(d, removeRoot = true)
+        }
+        // Historical residue dumped by older unconfined JARs into Android/data/<pkg>/{files,cache}
+        runCatching { ctx.getExternalFilesDir(null) }.getOrNull()?.let { wipeChildren(it, removeRoot = false) }
+        runCatching { ctx.externalCacheDir }.getOrNull()?.let { wipeChildren(it, removeRoot = false) }
+        // Stray top-level .so files dropped into app filesDir / cacheDir
+        for (f in strayRootSoFiles()) {
+            val sz = f.length()
+            if (f.delete()) { filesDeleted++; bytesFreed += sz }
+        }
+        return PurgeReport(filesDeleted, bytesFreed)
+    }
+
+    private fun cleanupDirectories(): List<File> = buildList {
+        add(dir)
+        add(sandboxRoot)
+        add(File(ctx.filesDir, "tvbox/jar-data"))
+        add(File(ctx.cacheDir, "tvbox-jar"))
+        add(File(ctx.cacheDir, "tvbox"))
+        add(File(ctx.cacheDir, "tvbox-epg"))
+        runCatching { ctx.getExternalFilesDir(null) }.getOrNull()?.let(::add)
+        runCatching { ctx.externalCacheDir }.getOrNull()?.let(::add)
+    }
+
+    private fun strayRootSoFiles(): List<File> =
+        (ctx.filesDir.listFiles()?.toList().orEmpty() + ctx.cacheDir.listFiles()?.toList().orEmpty())
+            .filter { it.isFile && it.name.lowercase(Locale.ROOT).endsWith(".so") }
+
+    private fun dirSize(root: File): Long {
+        if (!root.exists()) return 0L
+        var sum = 0L
+        root.walkTopDown().forEach { if (it.isFile) sum += it.length() }
+        return sum
     }
 
     override fun proxy(params: Map<String, String>): ProxyReply? {
@@ -177,6 +325,40 @@ class JarRuntime(private val ctx: Context) : JarHost {
         private const val TAG = "TVBoxJar"
         private const val FRESH_MS = 12 * 3600_000L
         private val MD5 = Regex("[0-9a-f]{32}")
+
+        /** Scans a JAR/ZIP payload for bundled native `.so` libraries or ELF binaries. */
+        fun detectNativeBinaries(bytes: ByteArray): List<String> {
+            if (bytes.size < 4 || bytes[0] != 'P'.code.toByte() || bytes[1] != 'K'.code.toByte()) return emptyList()
+            val hits = ArrayList<String>()
+            runCatching {
+                ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
+                    val hdr = ByteArray(4)
+                    while (true) {
+                        val entry = zis.nextEntry ?: break
+                        if (!entry.isDirectory) {
+                            val name = entry.name
+                            val lower = name.lowercase(Locale.ROOT)
+                            if (lower.endsWith(".so") || lower.contains(".so.") || lower.startsWith("lib/") || lower.startsWith("jni/")) {
+                                hits += name.substringAfterLast('/')
+                            } else if ((entry.size < 0L || entry.size in 16..50_000_000L) && !lower.endsWith(".class") && !lower.endsWith(".dex") && !lower.endsWith(".json") && !lower.endsWith(".js") && !lower.endsWith(".txt") && !lower.endsWith(".mf") && !lower.endsWith(".sf") && !lower.endsWith(".rsa")) {
+                                var off = 0
+                                while (off < 4) {
+                                    val n = zis.read(hdr, off, 4 - off)
+                                    if (n <= 0) break
+                                    off += n
+                                }
+                                if (off == 4 && hdr[0] == 0x7F.toByte() && hdr[1] == 'E'.code.toByte() && hdr[2] == 'L'.code.toByte() && hdr[3] == 'F'.code.toByte()) {
+                                    hits += name.substringAfterLast('/')
+                                }
+                            }
+                        }
+                        zis.closeEntry()
+                        if (hits.size >= 8) break
+                    }
+                }
+            }
+            return hits.distinct()
+        }
 
         /** `[code, mime, stream | bytes | text, headers?]` */
         fun reply(raw: Any?): ProxyReply? {

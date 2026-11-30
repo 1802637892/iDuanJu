@@ -116,20 +116,62 @@ internal fun MangaSourceStrip(
     }
 }
 
-/** 「漫画」 home page (iOS MangaHomeView, embedded): source chips, search, categories, 继续阅读, 3-column grid. */
+/** 「漫画」 home page (iOS MangaHomeView, embedded): plugin comic sources only, search, categories, 继续阅读, 3-column grid. */
 @Composable
 fun MangaHomePage(onOpen: (String) -> Unit) {
     val c = IdjThemeColors
     val store = IdjApp.instance.manga
-    val providers = store.providers
+    val go = app.iduanju.ui.LocalNavigate.current
+    val adult = IdjApp.instance.cms.adultUnlocked
+    val pluginSig = IdjApp.instance.plugins.plugins.joinToString(",") { "${it.id}:${it.enabled}:${it.type}" }
+    val providers = remember(pluginSig, adult) { store.providers }
+    val recent by remember { derivedStateOf { store.recent.take(10) } }
+
     if (providers.isEmpty()) {
-        EmptyState("暂无漫画插件，请前往「我的 → 插件」导入漫画插件", Modifier.padding(top = 80.dp))
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 120.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            if (recent.isNotEmpty()) {
+                item("recent") {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("继续阅读", color = c.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            items(recent, key = { it.item.id }, contentType = { "recent" }) { r ->
+                                val headers = remember(r.item.source) { store.provider(r.item.source).imageHeaders }
+                                Column(Modifier.width(84.dp).pressClick(0.97f) { onOpen(store.put(r.item)) }) {
+                                    Cover(r.item.cover, headers, Modifier.size(84.dp, 112.dp), 8, RecentSize)
+                                    Text(r.item.title, color = c.text, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
+                                    Text(r.chapterTitle, color = c.secondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            item("empty") {
+                Column(
+                    Modifier.fillMaxWidth().padding(top = 48.dp, start = 12.dp, end = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    EmptyState(
+                        "暂未安装漫画插件",
+                        note = "App 保持纯净，不内置第三方漫画源。请前往「我的 → 插件」导入外部漫画插件（.idjplugin）或添加订阅。",
+                        icon = Icons.Filled.MenuBook,
+                    )
+                    GlassButton("前往插件管理") { go("plugins") }
+                }
+            }
+        }
         return
     }
+
     var source by remember { mutableStateOf(providers[0].source) }
     LaunchedEffect(providers) { if (providers.none { it.source == source }) source = providers[0].source }
-    val p = store.provider(source) ?: return
-    var cat by remember(source) { mutableStateOf(p.categories[0]) }
+    val p = store.providerOrNull(source) ?: providers[0]
+    var cat by remember(source) { mutableStateOf(p.categories.firstOrNull() ?: MangaCategory("home", "首页")) }
     var query by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf<String?>(null) }
     val items = remember(source, cat, searching) { mutableStateListOf<MangaItem>() }
@@ -150,7 +192,6 @@ fun MangaHomePage(onOpen: (String) -> Unit) {
     val nearEnd by remember { derivedStateOf { (grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= grid.layoutInfo.totalItemsCount - 6 } }
     LaunchedEffect(nearEnd, items.size) { if (nearEnd && items.isNotEmpty()) more() }
     val scope = rememberCoroutineScope()
-    val recent by remember { derivedStateOf { store.recent.take(10) } }
     val cols = LocalLayoutMetrics.current.posterCols
 
     LazyVerticalGrid(GridCells.Fixed(cols), state = grid, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 120.dp),
@@ -170,7 +211,7 @@ fun MangaHomePage(onOpen: (String) -> Unit) {
                     Text("继续阅读", color = c.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         items(recent, key = { it.item.id }, contentType = { "recent" }) { r ->
-                            val headers = remember(r.item.source) { store.provider(r.item.source)?.imageHeaders ?: emptyMap() }
+                            val headers = remember(r.item.source) { store.provider(r.item.source).imageHeaders }
                             Column(Modifier.width(84.dp).pressClick(0.97f) { onOpen(store.put(r.item)) }) {
                                 Cover(r.item.cover, headers, Modifier.size(84.dp, 112.dp), 8, RecentSize)
                                 Text(r.item.title, color = c.text, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
@@ -211,7 +252,7 @@ fun MangaDetailScreen(id: String, onBack: () -> Unit, onRead: (String, Int, Int)
     val c = IdjThemeColors
     val store = IdjApp.instance.manga
     val item = store.cache[id] ?: store.progress[id]?.item ?: store.favorites.firstOrNull { it.id == id } ?: run { onBack(); return }
-    val p = remember(item.source) { store.provider(item.source) } ?: run { onBack(); return }
+    val p = remember(item.source) { store.provider(item.source) }
     var detail by remember { mutableStateOf<MangaDetail?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var asc by remember { mutableStateOf(true) }
@@ -328,8 +369,12 @@ object MangaReaderState { var detail: MangaDetail? = null }
 @Composable
 fun MangaReaderScreen(id: String, startIndex: Int, startPage: Int, onBack: () -> Unit) {
     val store = IdjApp.instance.manga
+    DisposableEffect(Unit) {
+        IdjApp.instance.musicPlayer.enterImmersive("mangaReader")
+        onDispose { IdjApp.instance.musicPlayer.leaveImmersive("mangaReader") }
+    }
     val d = MangaReaderState.detail?.takeIf { it.item.id == id } ?: run { onBack(); return }
-    val p = remember(d.item.source) { store.provider(d.item.source) } ?: run { onBack(); return }
+    val p = remember(d.item.source) { store.provider(d.item.source) }
     val ctx = LocalContext.current
     val sp = remember { ctx.getSharedPreferences("idj", android.content.Context.MODE_PRIVATE) }
     var vertical by remember { mutableStateOf(sp.getBoolean("stv.manga.vertical", true)) }
@@ -362,11 +407,17 @@ fun MangaReaderScreen(id: String, startIndex: Int, startPage: Int, onBack: () ->
                     } else GlassSpinner(color = Color.White)
                 }
             } else if (vertical) {
+                val mangaMax = LocalLayoutMetrics.current.mangaMaxWidth
                 val list = rememberLazyListState(initialFirstVisibleItemIndex = if (index == startIndex) startPage.coerceIn(0, pages.size - 1) else 0)
                 LaunchedEffect(list) { snapshotFlow { list.firstVisibleItemIndex }.collect { current = it.coerceAtMost(pages.size - 1) } }
-                LazyColumn(Modifier.fillMaxSize().clickable(interactionSource = null, indication = null) { chrome = !chrome }, state = list) {
-                    itemsIndexed(pages, key = { i, u -> "$i$u" }, contentType = { _, _ -> "page" }) { _, u -> PageImage(u, p.imageHeaders, ratios) }
-                    item(key = "end", contentType = "end") { ChapterEnd(d, index) { index = it } }
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                    LazyColumn(
+                        Modifier.widthIn(max = mangaMax).fillMaxSize().clickable(interactionSource = null, indication = null) { chrome = !chrome },
+                        state = list,
+                    ) {
+                        itemsIndexed(pages, key = { i, u -> "$i$u" }, contentType = { _, _ -> "page" }) { _, u -> PageImage(u, p.imageHeaders, ratios) }
+                        item(key = "end", contentType = "end") { ChapterEnd(d, index) { index = it } }
+                    }
                 }
             } else {
                 val pager = rememberPagerState(if (index == startIndex) startPage.coerceIn(0, pages.size - 1) else 0) { pages.size + 1 }
@@ -390,14 +441,21 @@ fun MangaReaderScreen(id: String, startIndex: Int, startPage: Int, onBack: () ->
                         backdrop = glass, size = 44.dp, iconSize = 22.dp, dark = true,
                     ) { vertical = !vertical; sp.edit().putBoolean("stv.manga.vertical", vertical).apply() }
                 }
-                Row(
-                    Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(horizontal = 30.dp, vertical = 10.dp).widthIn(max = 480.dp).fillMaxWidth()
-                        .glassSurface(RoundedCornerShape(50), backdrop = glass, dark = true, shadowRadius = 12.dp).padding(horizontal = 12.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                Column(
+                    Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(horizontal = 24.dp, vertical = 10.dp).widthIn(max = 480.dp).fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    PlainIconButton(Icons.Filled.SkipPrevious, "上一章", tint = Color.White, iconSize = 26.dp, enabled = index > 0) { index-- }
-                    Text(if (pages.isEmpty()) "" else "${current + 1} / ${pages.size}", color = Color.White, fontSize = 13.sp, textAlign = TextAlign.Center, style = Tabular, modifier = Modifier.weight(1f))
-                    PlainIconButton(Icons.Filled.SkipNext, "下一章", tint = Color.White, iconSize = 26.dp, enabled = index + 1 < d.chapters.size) { index++ }
+                    app.iduanju.music.ReaderMusicMiniBar(Modifier.fillMaxWidth())
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .glassSurface(RoundedCornerShape(50), backdrop = glass, dark = true, shadowRadius = 12.dp).padding(horizontal = 12.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        PlainIconButton(Icons.Filled.SkipPrevious, "上一章", tint = Color.White, iconSize = 26.dp, enabled = index > 0) { index-- }
+                        Text(if (pages.isEmpty()) "" else "${current + 1} / ${pages.size}", color = Color.White, fontSize = 13.sp, textAlign = TextAlign.Center, style = Tabular, modifier = Modifier.weight(1f))
+                        PlainIconButton(Icons.Filled.SkipNext, "下一章", tint = Color.White, iconSize = 26.dp, enabled = index + 1 < d.chapters.size) { index++ }
+                    }
                 }
             }
         }
