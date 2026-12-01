@@ -243,6 +243,8 @@ final class LocalHLSProxy: @unchecked Sendable {
 
     func setPosition(_ token: String, _ seconds: Double) { route(token)?.prefetcher?.setPosition(seconds) }
 
+    func setPaused(_ token: String, _ paused: Bool) { route(token)?.prefetcher?.setPaused(paused) }
+
     func status(_ token: String) -> (bytes: Int, until: Double, total: Int, lowStorage: Bool)? {
         guard let p = route(token)?.prefetcher else { return nil }
         let s = p.status()

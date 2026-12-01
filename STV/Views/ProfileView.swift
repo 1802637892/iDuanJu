@@ -21,7 +21,7 @@ struct ProfileView: View {
                             .frame(width: 15, height: 15)
                             .rotationEffect(.degrees(12))
                     }
-                    YMAnimatedWave(waves: 3, color: STVTheme.accent.opacity(0.75), lineWidth: 2.2, speed: 1.8)
+                    YMAnimatedWave(waves: 3, color: STVTheme.accent.opacity(0.75), lineWidth: 2.2, speed: 1.8, active: false)
                         .frame(width: 62, height: 8)
                 }
                 .padding(.horizontal, layout.tier == .compact ? 20 : layout.pagePadding)

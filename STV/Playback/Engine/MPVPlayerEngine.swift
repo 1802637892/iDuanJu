@@ -41,7 +41,7 @@ final class MPVMetalView: UIView {
         contentMode = .scaleAspectFit
         metalLayer.contentsScale = UIScreen.main.scale
         metalLayer.contentsGravity = .resizeAspect
-        metalLayer.wantsExtendedDynamicRangeContent = true
+        metalLayer.wantsExtendedDynamicRangeContent = false
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -103,6 +103,15 @@ final class MPVMetalView: UIView {
     private var suspendedForBackground = false
     private var savedVidForBackground = "auto"
     private var resumeAfterBackground = false
+    private var detectedHDR = false
+    private var sdrToHdrActive = false
+
+    private func syncEDR() {
+        let want = detectedHDR || sdrToHdrActive
+        if hostView.metalLayer.wantsExtendedDynamicRangeContent != want {
+            hostView.metalLayer.wantsExtendedDynamicRangeContent = want
+        }
+    }
 
     /// Playback state written straight from the mpv event thread. `time-pos` and `demuxer-cache-time` change on every
     /// frame; hopping each change onto the main actor flooded the main queue while playing.
@@ -327,11 +336,15 @@ final class MPVMetalView: UIView {
         guard let handle = mpv else { return }
         let state = self.state
         eventQueue.async { [weak self] in
-            while let self, !self.shuttingDown {
-                guard let eventPtr = mpv_wait_event(handle, 0.5) else { continue }
+            while true {
+                guard let eventPtr = mpv_wait_event(handle, -1) else { continue }
                 let event = eventPtr.pointee
-                if event.event_id == MPV_EVENT_NONE { continue }
+                if event.event_id == MPV_EVENT_NONE {
+                    guard let self, !self.shuttingDown else { break }
+                    continue
+                }
                 if event.event_id == MPV_EVENT_SHUTDOWN { break }
+                guard let self, !self.shuttingDown else { break }
 
                 switch event.event_id {
                 case MPV_EVENT_FILE_LOADED:
@@ -345,18 +358,18 @@ final class MPVMetalView: UIView {
 
                 case MPV_EVENT_PROPERTY_CHANGE:
                     let prop = event.data.assumingMemoryBound(to: mpv_event_property.self).pointee
-                    let name = String(cString: prop.name)
+                    let tag = event.reply_userdata
                     if prop.format == MPV_FORMAT_DOUBLE, let p = prop.data {
-                        Self.store(name, p.assumingMemoryBound(to: Double.self).pointee, in: state)
+                        Self.storeDouble(tag, p.assumingMemoryBound(to: Double.self).pointee, in: state)
                     } else if prop.format == MPV_FORMAT_FLAG, let p = prop.data {
                         let val = p.assumingMemoryBound(to: Int32.self).pointee != 0
-                        if Self.store(name, val, in: state) {
+                        if Self.storeFlag(tag, val, in: state) {
                             Task { @MainActor [weak self] in self?.handleEOF() }
                         }
                     } else if prop.format == MPV_FORMAT_INT64, let p = prop.data {
                         let val = p.assumingMemoryBound(to: Int64.self).pointee
-                        if !Self.store(name, val, in: state) {
-                            Task { @MainActor [weak self] in self?.handleTrackProp(name, val) }
+                        if !Self.storeInt(tag, val, in: state) {
+                            Task { @MainActor [weak self] in self?.handleTrackProp(tag, val) }
                         }
                     }
 
@@ -391,24 +404,24 @@ final class MPVMetalView: UIView {
         }
     }
 
-    nonisolated private static func store(_ name: String, _ val: Double, in state: State) {
+    nonisolated private static func storeDouble(_ tag: UInt64, _ val: Double, in state: State) {
         state.write { v in
-            switch name {
-            case "time-pos": if v.accepting { v.time = max(0, val) }
-            case "duration": v.duration = max(0, val)
-            case "demuxer-cache-time": v.buffered = max(0, val)
+            switch tag {
+            case 1: if v.accepting { v.time = max(0, val) }
+            case 2: v.duration = max(0, val)
+            case 3: v.buffered = max(0, val)
             default: break
             }
         }
     }
 
     /// True when the file reached its end (the only flag the main actor has to act on).
-    nonisolated private static func store(_ name: String, _ val: Bool, in state: State) -> Bool {
-        if name == "eof-reached" { return val }
+    nonisolated private static func storeFlag(_ tag: UInt64, _ val: Bool, in state: State) -> Bool {
+        if tag == 6 { return val }
         state.write { v in
-            switch name {
-            case "paused-for-cache": v.waiting = val
-            case "pause": v.paused = val
+            switch tag {
+            case 4: v.waiting = val
+            case 5: v.paused = val
             default: break
             }
         }
@@ -416,20 +429,20 @@ final class MPVMetalView: UIView {
     }
 
     /// False for properties the main actor owns (track selection).
-    nonisolated private static func store(_ name: String, _ val: Int64, in state: State) -> Bool {
-        guard name == "dwidth" || name == "dheight" else { return false }
+    nonisolated private static func storeInt(_ tag: UInt64, _ val: Int64, in state: State) -> Bool {
+        guard tag == 7 || tag == 8 else { return false }
         state.write { v in
-            if name == "dwidth" { v.size.width = CGFloat(max(0, val)) } else { v.size.height = CGFloat(max(0, val)) }
+            if tag == 7 { v.size.width = CGFloat(max(0, val)) } else { v.size.height = CGFloat(max(0, val)) }
         }
         return true
     }
 
     private func handleEOF() { if mounted { onEnded?() } }
 
-    private func handleTrackProp(_ name: String, _ val: Int64) {
-        switch name {
-        case "aid": cachedAudioID = val > 0 ? Int(val) : nil
-        case "sid": cachedSubtitleID = val > 0 ? Int(val) : nil
+    private func handleTrackProp(_ tag: UInt64, _ val: Int64) {
+        switch tag {
+        case 9: cachedAudioID = val > 0 ? Int(val) : nil
+        case 10: cachedSubtitleID = val > 0 ? Int(val) : nil
         default: break
         }
     }
@@ -497,6 +510,8 @@ final class MPVMetalView: UIView {
         }
         cachedAudioTracks = []
         cachedSubtitleTracks = []
+        detectedHDR = false
+        syncEDR()
         lastURL = u
 
         let merged = Self.headers(rawHeaders, for: u)
@@ -667,6 +682,8 @@ final class MPVMetalView: UIView {
     }
 
     func setSdrToHdr(_ enabled: Bool) {
+        sdrToHdrActive = enabled
+        syncEDR()
         guard let handle = mpv else { return }
         _ = mpv_set_property_string(handle, "inverse-tone-mapping", enabled ? "yes" : "no")
         var contrast: Int64 = enabled ? 5 : 0
@@ -783,6 +800,10 @@ final class MPVMetalView: UIView {
         if primaries.contains("bt.2020") || gamma.contains("pq") || gamma.contains("hlg") || sigPeak > 1.5 {
             t.hdr = true
             t.bitDepth = 10
+        }
+        if detectedHDR != t.hdr {
+            detectedHDR = t.hdr
+            syncEDR()
         }
         if let br = getDoubleProperty("video-bitrate"), br > 0 {
             t.bitrate = br / 1_000_000

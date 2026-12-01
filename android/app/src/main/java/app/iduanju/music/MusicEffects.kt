@@ -349,6 +349,7 @@ class MusicFXAudioProcessor : BaseAudioProcessor() {
     private var preamp = 1.0f
     private var limiterOn = true
     private var limiterGain = 1.0f
+    private var workBuf = FloatArray(0)
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT && inputAudioFormat.encoding != C.ENCODING_PCM_FLOAT) {
@@ -407,13 +408,15 @@ class MusicFXAudioProcessor : BaseAudioProcessor() {
             return
         }
 
-        val work = FloatArray(totalFrames * ch)
+        val needed = totalFrames * ch
+        if (workBuf.size < needed) workBuf = FloatArray(needed)
+        val work = workBuf
         val src = inputBuffer.slice().order(ByteOrder.nativeOrder())
         if (isFloat) {
-            for (i in work.indices) work[i] = src.float * preamp
+            for (i in 0 until needed) work[i] = src.float * preamp
         } else {
             val inv = preamp / 32768f
-            for (i in work.indices) work[i] = src.short.toFloat() * inv
+            for (i in 0 until needed) work[i] = src.short.toFloat() * inv
         }
         inputBuffer.position(inputBuffer.limit())
 
@@ -477,9 +480,9 @@ class MusicFXAudioProcessor : BaseAudioProcessor() {
         }
 
         if (isFloat) {
-            for (v in work) out.putFloat(v.coerceIn(-1f, 1f))
+            for (i in 0 until needed) out.putFloat(work[i].coerceIn(-1f, 1f))
         } else {
-            for (v in work) out.putShort((v.coerceIn(-1f, 1f) * 32767f).toInt().toShort())
+            for (i in 0 until needed) out.putShort((work[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort())
         }
         out.flip()
     }
@@ -493,6 +496,7 @@ class MusicFXAudioProcessor : BaseAudioProcessor() {
     override fun onReset() {
         z1 = DoubleArray(0)
         z2 = DoubleArray(0)
+        workBuf = FloatArray(0)
         sectionCount = 0
         limiterGain = 1.0f
         version = -1

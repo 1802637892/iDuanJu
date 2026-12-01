@@ -230,7 +230,7 @@ class PluginStore(private val ctx: Context,
     /** Media allow-list for idjimg:// refs (manifest media + http domains); null when the plugin is missing or disabled. */
     fun mediaPolicy(id: String): app.iduanju.core.plugin.DomainPolicy? {
         if (plugins.none { it.id == id && it.enabled }) return null
-        return runCatching { video(id).inst.bundle.manifest }.getOrNull()?.let { app.iduanju.core.plugin.DomainPolicy(it.mediaDomains + it.httpDomains) }
+        return manifest(id)?.let { app.iduanju.core.plugin.DomainPolicy(it.mediaDomains + it.httpDomains) }
     }
 
     // MARK: subscriptions (iOS PluginStore.subscriptions, key stv.plugins.subscriptions)

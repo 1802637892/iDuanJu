@@ -321,7 +321,7 @@ struct DanmakuOverlay: View {
     @State private var timelineEpoch = 0
 
     var body: some View {
-        let shouldPause = !previewActive && (co.paused || placed.isEmpty || scenePhase == .background)
+        let shouldPause = !previewActive && (co.paused || co.waitingForMedia || co.pipActive || placed.isEmpty || scenePhase != .active)
         GeometryReader { geo in
             let size = geo.size
             TimelineView(.animation(minimumInterval: 1.0 / 60, paused: shouldPause)) { timeline in
@@ -348,6 +348,9 @@ struct DanmakuOverlay: View {
         }
         .compatOnChange(of: co.paused) { paused in
             if !paused { timelineEpoch &+= 1 }
+        }
+        .compatOnChange(of: co.waitingForMedia) { waiting in
+            if !waiting { timelineEpoch &+= 1 }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             timelineEpoch &+= 1
@@ -433,7 +436,6 @@ struct DanmakuOverlay: View {
 
         var contentCtx = ctx
         contentCtx.opacity = settings.opacity
-        contentCtx.addFilter(.shadow(color: .black.opacity(0.85), radius: 1.2, x: 0, y: 0.5))
 
         let t = co.playhead
         if t.isFinite, !placed.isEmpty {
@@ -455,11 +457,17 @@ struct DanmakuOverlay: View {
                 let merged = p.item.count > 1
                 let weight: Font.Weight = (merged || p.item.likes >= 50) ? .bold : .semibold
                 let color = blockColor ? Color.white : (idx < parsedColors.count ? parsedColors[idx] : .white)
-                let text = contentCtx.resolve(Text(p.text).font(.system(size: font, weight: weight)).foregroundColor(color))
+                var text = contentCtx.resolve(Text(p.text).font(.system(size: font, weight: weight)))
+                text.shading = .color(.black.opacity(0.78))
+                contentCtx.draw(text, at: CGPoint(x: x + 0.9, y: y + 0.9), anchor: .leading)
+                text.shading = .color(color)
                 contentCtx.draw(text, at: CGPoint(x: x, y: y), anchor: .leading)
                 if merged {
                     let tw = text.measure(in: CGSize(width: 2000, height: 100)).width
-                    let badge = contentCtx.resolve(Text(p.badge).font(.system(size: font * 0.8, weight: .heavy)).foregroundColor(STVTheme.accentWarm))
+                    var badge = contentCtx.resolve(Text(p.badge).font(.system(size: font * 0.8, weight: .heavy)))
+                    badge.shading = .color(.black.opacity(0.78))
+                    contentCtx.draw(badge, at: CGPoint(x: x + tw + 4.8, y: y + 0.8), anchor: .leading)
+                    badge.shading = .color(STVTheme.accentWarm)
                     contentCtx.draw(badge, at: CGPoint(x: x + tw + 4, y: y), anchor: .leading)
                 }
             }
@@ -477,10 +485,13 @@ struct DanmakuOverlay: View {
             for (idx, sample) in previewSamples.enumerated() {
                 let progress = CGFloat((phase + sample.phaseOffset).truncatingRemainder(dividingBy: 1.0))
                 let color = blockColor ? Color.white : sample.color
-                let resolved = contentCtx.resolve(Text(sample.text).font(.system(size: font, weight: .semibold)).foregroundColor(color))
+                var resolved = contentCtx.resolve(Text(sample.text).font(.system(size: font, weight: .semibold)))
                 let tw = resolved.measure(in: CGSize(width: 2000, height: 100)).width
                 let x = W - progress * (W + tw)
                 let y = topInset + laneHeight / 2 + CGFloat(previewLanes[idx]) * laneHeight
+                resolved.shading = .color(.black.opacity(0.78))
+                contentCtx.draw(resolved, at: CGPoint(x: x + 0.9, y: y + 0.9), anchor: .leading)
+                resolved.shading = .color(color)
                 contentCtx.draw(resolved, at: CGPoint(x: x, y: y), anchor: .leading)
             }
 

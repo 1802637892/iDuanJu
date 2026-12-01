@@ -713,20 +713,24 @@ class _ComicScreenState extends State<ComicScreen> {
   bool _showChapterDrawer = false;
   bool _hudVisible = true;
   Timer? _hudTimer;
+  String _lastComicSid = '';
   String _lastChapterKey = '';
+  int _maxWebtoonBuiltIdx = -1;
+  final Set<String> _precachedUrls = {};
+  DateTime _lastChapterJumpAt = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastWheelTurnAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   @override
   void initState() {
     super.initState();
     _mode = widget.ctrl.comicDualPage ? _ComicMode.dual : _ComicMode.webtoon;
     _scrollCtrl.addListener(_onWebtoonScroll);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _focusNode.requestFocus();
-    });
+    HardwareKeyboard.instance.addHandler(_onHardwareKey);
   }
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_onHardwareKey);
     _autoTimer?.cancel();
     _hudTimer?.cancel();
     _scrollCtrl.removeListener(_onWebtoonScroll);
@@ -743,10 +747,17 @@ class _ComicScreenState extends State<ComicScreen> {
 
   void _syncChapterChange() {
     final ctrl = widget.ctrl;
-    final key = '${ctrl.activeComic?.sid ?? ""}:${ctrl.activeComicChapterIndex}:${ctrl.comicImages.length}';
+    final sid = ctrl.activeComic?.sid ?? '';
+    if (sid != _lastComicSid) {
+      _lastComicSid = sid;
+      _showChapterDrawer = false;
+      _precachedUrls.clear();
+    }
+    final key = '$sid:${ctrl.activeComicChapterIndex}:${ctrl.comicImages.length}';
     if (key != _lastChapterKey) {
       _lastChapterKey = key;
       _currentPage = 0;
+      _maxWebtoonBuiltIdx = -1;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         if (_pageCtrl.hasClients) _pageCtrl.jumpToPage(0);
@@ -757,15 +768,45 @@ class _ComicScreenState extends State<ComicScreen> {
   }
 
   void _prefetchWindow(int slideIdx) {
-    final imgs = widget.ctrl.comicImages;
+    final ctrl = widget.ctrl;
+    final imgs = ctrl.comicImages;
     if (imgs.isEmpty || !mounted) return;
-    final imgStart = _mode == _ComicMode.dual ? slideIdx * 2 : slideIdx;
-    // Prefetch ONLY next 2 images ahead — never flood the whole book at once!
-    for (int i = imgStart + 1; i <= (imgStart + 2).clamp(0, imgs.length - 1); i++) {
-      final url = imgs[i].displayUrl;
-      if (url.isNotEmpty) {
-        unawaited(precacheImage(NetworkImage(url), context).catchError((_) {}));
+    // Start strictly AFTER the currently visible page/spread:
+    // Dual-page slideIdx displays [slideIdx*2, slideIdx*2+1], so next unshown image is (slideIdx+1)*2.
+    final nextStart = _mode == _ComicMode.dual ? (slideIdx + 1) * 2 : slideIdx + 1;
+    final rustLookahead = _mode == _ComicMode.webtoon ? 10 : 8;
+    final decodeLookahead = _mode == _ComicMode.webtoon ? 5 : 4;
+
+    if (nextStart < imgs.length) {
+      // 1) Warm Rust proxy LRU byte cache (downloads + stripe descrambling off UI thread)
+      final endRust = (nextStart + rustLookahead).clamp(0, imgs.length);
+      final batch = <String>[];
+      for (int i = nextStart; i < endRust; i++) {
+        final u = imgs[i].displayUrl;
+        if (u.isNotEmpty) batch.add(u);
       }
+      ctrl.prefetchComicImages(batch);
+
+      // 2) Pre-decode next 4-5 images into Flutter ImageCache for instant 0ms turns
+      final endDecode = (nextStart + decodeLookahead).clamp(0, imgs.length);
+      for (int i = nextStart; i < endDecode; i++) {
+        final u = imgs[i].displayUrl;
+        if (u.isNotEmpty && !_precachedUrls.contains(u)) {
+          if (_precachedUrls.length > 240) _precachedUrls.clear();
+          _precachedUrls.add(u);
+          unawaited(
+            precacheImage(NetworkImage(u), context).catchError((_) {
+              _precachedUrls.remove(u);
+            }),
+          );
+        }
+      }
+    }
+
+    // 3) Preload next chapter's page list + first 6 images when nearing the end of current chapter
+    final remaining = imgs.length - nextStart;
+    if (remaining <= 6 || (imgs.isNotEmpty && nextStart * 5 >= imgs.length * 3)) {
+      unawaited(ctrl.prefetchNextComicChapter(lookaheadPages: 6));
     }
   }
 
@@ -794,26 +835,45 @@ class _ComicScreenState extends State<ComicScreen> {
     }
   }
 
-  void _goToSlide(int target) {
+  void _jumpChapter(int delta, {bool fromRepeat = false}) {
     final ctrl = widget.ctrl;
+    if (ctrl.loadingComic || ctrl.activeComic == null) return;
+    final now = DateTime.now();
+    final minGapMs = fromRepeat ? 900 : 380;
+    if (now.difference(_lastChapterJumpAt).inMilliseconds < minGapMs) return;
+    final nextIdx = ctrl.activeComicChapterIndex + delta;
+    final chLen = ctrl.activeComic!.chapters.length;
+    if (nextIdx < 0) {
+      ctrl.showToast('已经是第一话第一页');
+      return;
+    }
+    if (nextIdx >= chLen) {
+      _stopAutoPlay();
+      ctrl.showToast('已经是最后一话');
+      return;
+    }
+    _lastChapterJumpAt = now;
+    ctrl.loadComicChapter(nextIdx);
+  }
+
+  void _goToSlide(int target, {bool fromRepeat = false}) {
+    final ctrl = widget.ctrl;
+    if (ctrl.loadingComic) return;
     final total = _totalSlides(ctrl.comicImages.length);
-    if (total <= 0) return;
-    if (target < 0) {
-      if (ctrl.activeComicChapterIndex > 0) {
-        ctrl.loadComicChapter(ctrl.activeComicChapterIndex - 1);
-      } else {
-        ctrl.showToast('已经是第一话第一页');
+    if (total <= 0) {
+      if (target > 0) {
+        _jumpChapter(1, fromRepeat: fromRepeat);
+      } else if (target < 0) {
+        _jumpChapter(-1, fromRepeat: fromRepeat);
       }
       return;
     }
+    if (target < 0) {
+      _jumpChapter(-1, fromRepeat: fromRepeat);
+      return;
+    }
     if (target >= total) {
-      final chLen = ctrl.activeComic?.chapters.length ?? 0;
-      if (ctrl.activeComicChapterIndex + 1 < chLen) {
-        ctrl.loadComicChapter(ctrl.activeComicChapterIndex + 1);
-      } else {
-        _stopAutoPlay();
-        ctrl.showToast('已经是最后一页');
-      }
+      _jumpChapter(1, fromRepeat: fromRepeat);
       return;
     }
     setState(() => _currentPage = target);
@@ -827,20 +887,37 @@ class _ComicScreenState extends State<ComicScreen> {
     _prefetchWindow(target);
   }
 
-  void _stepPage(int delta) {
+  void _stepPage(int delta, {bool fromRepeat = false}) {
+    final ctrl = widget.ctrl;
+    if (ctrl.loadingComic) return;
     if (_mode == _ComicMode.webtoon) {
-      if (_scrollCtrl.hasClients) {
-        final next = (_scrollCtrl.offset + delta * 520.0)
-            .clamp(0.0, _scrollCtrl.position.maxScrollExtent);
-        _scrollCtrl.animateTo(
-          next,
-          duration: const Duration(milliseconds: 220),
-          curve: Curves.easeOutCubic,
-        );
+      if (!_scrollCtrl.hasClients) {
+        if (delta > 0) {
+          _jumpChapter(1, fromRepeat: fromRepeat);
+        } else if (delta < 0) {
+          _jumpChapter(-1, fromRepeat: fromRepeat);
+        }
+        return;
       }
+      final pos = _scrollCtrl.position;
+      final max = pos.maxScrollExtent;
+      if (delta > 0 && (max <= 2 || pos.pixels >= max - 24)) {
+        _jumpChapter(1, fromRepeat: fromRepeat);
+        return;
+      }
+      if (delta < 0 && pos.pixels <= 24) {
+        _jumpChapter(-1, fromRepeat: fromRepeat);
+        return;
+      }
+      final next = (pos.pixels + delta * 520.0).clamp(0.0, max);
+      _scrollCtrl.animateTo(
+        next,
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOutCubic,
+      );
       return;
     }
-    _goToSlide(_currentPage + delta);
+    _goToSlide(_currentPage + delta, fromRepeat: fromRepeat);
   }
 
   void _toggleAutoPlay() {
@@ -868,7 +945,7 @@ class _ComicScreenState extends State<ComicScreen> {
         if (_scrollCtrl.offset >= max - 2) {
           final chLen = widget.ctrl.activeComic?.chapters.length ?? 0;
           if (widget.ctrl.activeComicChapterIndex + 1 < chLen) {
-            widget.ctrl.loadComicChapter(widget.ctrl.activeComicChapterIndex + 1);
+            _jumpChapter(1);
           } else {
             _stopAutoPlay();
           }
@@ -909,43 +986,68 @@ class _ComicScreenState extends State<ComicScreen> {
     });
     widget.ctrl.setComicDualPage(next == _ComicMode.dual);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _pageCtrl.hasClients) _pageCtrl.jumpToPage(0);
+      if (!mounted) return;
+      if (_pageCtrl.hasClients) _pageCtrl.jumpToPage(0);
+      _maxWebtoonBuiltIdx = -1;
+      _prefetchWindow(0);
       if (wasAuto) _startAutoPlay();
     });
   }
 
-  KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+  bool _onHardwareKey(KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) return false;
+    if (!mounted) return false;
     final ctrl = widget.ctrl;
+    if (ctrl.activeTab != NavTab.comic || ctrl.activeComic == null) return false;
+    if (ctrl.commandPaletteOpen ||
+        ctrl.sourceManageOpen ||
+        ctrl.musicNowPlayingOpen ||
+        ctrl.showOnboarding ||
+        ctrl.inspectingDetail != null ||
+        ctrl.inspectingActor != null) {
+      return false;
+    }
+    if (HardwareKeyboard.instance.isMetaPressed ||
+        HardwareKeyboard.instance.isControlPressed) {
+      return false;
+    }
+    final focusWidget = FocusManager.instance.primaryFocus?.context?.widget;
+    if (focusWidget is EditableText) return false;
+
+    final isRepeat = event is KeyRepeatEvent;
     final key = event.logicalKey;
     final rtl = _mode == _ComicMode.dual && ctrl.comicRtl;
 
-    if (key == LogicalKeyboardKey.arrowRight || key == LogicalKeyboardKey.keyD || key == LogicalKeyboardKey.pageDown) {
-      _stepPage(rtl ? -1 : 1);
-      return KeyEventResult.handled;
-    } else if (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.keyA || key == LogicalKeyboardKey.pageUp) {
-      _stepPage(rtl ? 1 : -1);
-      return KeyEventResult.handled;
-    } else if (key == LogicalKeyboardKey.arrowDown) {
-      _stepPage(1);
-      return KeyEventResult.handled;
-    } else if (key == LogicalKeyboardKey.arrowUp) {
-      _stepPage(-1);
-      return KeyEventResult.handled;
-    } else if (key == LogicalKeyboardKey.space) {
+    if (key == LogicalKeyboardKey.arrowRight || key == LogicalKeyboardKey.keyD) {
+      _stepPage(rtl ? -1 : 1, fromRepeat: isRepeat);
+      return true;
+    } else if (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.keyA) {
+      _stepPage(rtl ? 1 : -1, fromRepeat: isRepeat);
+      return true;
+    } else if (key == LogicalKeyboardKey.arrowDown ||
+        key == LogicalKeyboardKey.keyS ||
+        key == LogicalKeyboardKey.pageDown) {
+      _stepPage(1, fromRepeat: isRepeat);
+      return true;
+    } else if (key == LogicalKeyboardKey.arrowUp ||
+        key == LogicalKeyboardKey.keyW ||
+        key == LogicalKeyboardKey.pageUp) {
+      _stepPage(-1, fromRepeat: isRepeat);
+      return true;
+    } else if (!isRepeat && key == LogicalKeyboardKey.space) {
       _toggleAutoPlay();
-      return KeyEventResult.handled;
-    } else if (key == LogicalKeyboardKey.bracketLeft) {
-      ctrl.loadComicChapter(ctrl.activeComicChapterIndex - 1);
-      return KeyEventResult.handled;
-    } else if (key == LogicalKeyboardKey.bracketRight) {
-      ctrl.loadComicChapter(ctrl.activeComicChapterIndex + 1);
-      return KeyEventResult.handled;
-    } else if (key == LogicalKeyboardKey.keyF) {
+      return true;
+    } else if (!isRepeat && key == LogicalKeyboardKey.bracketLeft) {
+      _jumpChapter(-1);
+      return true;
+    } else if (!isRepeat && key == LogicalKeyboardKey.bracketRight) {
+      _jumpChapter(1);
+      return true;
+    } else if (!isRepeat && key == LogicalKeyboardKey.keyF) {
       ctrl.setComicImmersive(!ctrl.comicImmersive);
       _flashHud();
-      return KeyEventResult.handled;
-    } else if (key == LogicalKeyboardKey.escape) {
+      return true;
+    } else if (!isRepeat && key == LogicalKeyboardKey.escape) {
       if (_showChapterDrawer) {
         setState(() => _showChapterDrawer = false);
       } else if (ctrl.comicImmersive) {
@@ -955,9 +1057,9 @@ class _ComicScreenState extends State<ComicScreen> {
         _stopAutoPlay();
         ctrl.closeComic();
       }
-      return KeyEventResult.handled;
+      return true;
     }
-    return KeyEventResult.ignored;
+    return false;
   }
 
   @override
@@ -967,28 +1069,55 @@ class _ComicScreenState extends State<ComicScreen> {
     final detail = ctrl.activeComic;
 
     if (detail == null) {
+      final comicSources = ctrl.comicPlugins;
       return Center(
         child: Padding(
-          padding: const EdgeInsets.only(left: 72),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const YMTabIcon(glyph: YMTabGlyph.comic, size: 42, active: true),
-              const SizedBox(height: 16),
-              Text('宽屏漫画阅览室', style: TextStyle(color: c.text, fontSize: 20, fontWeight: FontWeight.w800)),
-              const SizedBox(height: 8),
-              Text(
-                '安装漫画类型 .idjplugin 后，在首页点开任意漫画即可使用单页、日漫双页或懒加载条漫阅览。',
-                style: TextStyle(color: c.secondary, fontSize: 13.5),
-              ),
-              const SizedBox(height: 18),
-              YMControlSurface(
-                radius: 999,
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
-                onTap: () => ctrl.setTab(NavTab.home),
-                child: Text('返回首页挑漫画', style: TextStyle(color: c.accent, fontSize: 13, fontWeight: FontWeight.w700)),
-              ),
-            ],
+          padding: const EdgeInsets.fromLTRB(92, 24, 36, 24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 680),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const YMTabIcon(glyph: YMTabGlyph.comic, size: 42, active: true),
+                const SizedBox(height: 16),
+                Text('宽屏漫画阅览室', style: TextStyle(color: c.text, fontSize: 20, fontWeight: FontWeight.w800)),
+                const SizedBox(height: 8),
+                Text(
+                  '选择下方任意漫画源进入书库，点开漫画即可使用单页、日漫双页或懒加载条漫阅览。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: c.secondary, fontSize: 13.5),
+                ),
+                if (comicSources.isNotEmpty) ...[
+                  const SizedBox(height: 18),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    alignment: WrapAlignment.center,
+                    children: comicSources.map((p) {
+                      return YMControlSurface(
+                        radius: 999,
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                        onTap: () {
+                          ctrl.setTab(NavTab.home);
+                          ctrl.selectHomeSource(p.id);
+                        },
+                        child: Text(
+                          p.name,
+                          style: TextStyle(color: c.text, fontSize: 13, fontWeight: FontWeight.w600),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ],
+                const SizedBox(height: 18),
+                YMControlSurface(
+                  radius: 999,
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+                  onTap: () => ctrl.setTab(NavTab.home),
+                  child: Text('返回首页挑漫画', style: TextStyle(color: c.accent, fontSize: 13, fontWeight: FontWeight.w700)),
+                ),
+              ],
+            ),
           ),
         ),
       );
@@ -1003,8 +1132,6 @@ class _ComicScreenState extends State<ComicScreen> {
 
     return Focus(
       focusNode: _focusNode,
-      autofocus: true,
-      onKeyEvent: _handleKey,
       child: MouseRegion(
         onHover: (_) {
           if (immersive) _flashHud();
@@ -1014,30 +1141,54 @@ class _ComicScreenState extends State<ComicScreen> {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              // Main Lazy Comic Stage
-              Padding(
+              // Main Lazy Comic Stage (smoothly yields right margin when chapter drawer opens)
+              AnimatedPadding(
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOutCubic,
                 padding: EdgeInsets.fromLTRB(
                   immersive ? 12 : 88,
                   immersive ? 10 : 104,
-                  immersive ? 12 : 24,
+                  _showChapterDrawer ? 318 : (immersive ? 12 : 24),
                   immersive ? 10 : 76,
                 ),
                 child: ctrl.loadingComic
                     ? YMComicPagesSkeleton(dualPage: _mode == _ComicMode.dual)
                     : ctrl.comicImages.isEmpty
                         ? Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text('当前章节暂无图片', style: TextStyle(color: c.secondary, fontSize: 14)),
-                                const SizedBox(height: 12),
-                                YMControlSurface(
-                                  radius: 999,
-                                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                                  onTap: () => ctrl.loadComicChapter(ctrl.activeComicChapterIndex, forceRefresh: true),
-                                  child: Text('重新加载', style: TextStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700)),
-                                ),
-                              ],
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 460),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    ctrl.comicError ?? '当前章节暂无图片',
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(color: c.secondary, fontSize: 14),
+                                  ),
+                                  const SizedBox(height: 12),
+                                  YMControlSurface(
+                                    radius: 999,
+                                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                                    onTap: () {
+                                      if (detail.chapters.isEmpty) {
+                                        ctrl.openComic(
+                                          MediaItem(
+                                            id: detail.id,
+                                            pluginId: detail.pluginId,
+                                            title: detail.title,
+                                            cover: detail.cover,
+                                            kind: 'comic',
+                                          ),
+                                          forceRefresh: true,
+                                        );
+                                      } else {
+                                        ctrl.loadComicChapter(ctrl.activeComicChapterIndex, forceRefresh: true);
+                                      }
+                                    },
+                                    child: Text('重新加载', style: TextStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700)),
+                                  ),
+                                ],
+                              ),
                             ),
                           )
                         : _buildComicCanvas(c, ctrl, totalSlides),
@@ -1242,7 +1393,9 @@ class _ComicScreenState extends State<ComicScreen> {
                               circle: true,
                               width: 30,
                               height: 30,
-                              tooltip: '上一页 (←)',
+                              tooltip: (_mode == _ComicMode.dual && ctrl.comicRtl)
+                                  ? '上一页 (→ / ↑ / PgUp)'
+                                  : '上一页 (← / ↑ / PgUp)',
                               onTap: () => _stepPage(-1),
                               child: Icon(Icons.chevron_left_rounded, size: 18, color: c.text),
                             ),
@@ -1294,7 +1447,9 @@ class _ComicScreenState extends State<ComicScreen> {
                               circle: true,
                               width: 30,
                               height: 30,
-                              tooltip: '下一页 (→)',
+                              tooltip: (_mode == _ComicMode.dual && ctrl.comicRtl)
+                                  ? '下一页 (← / ↓ / PgDn)'
+                                  : '下一页 (→ / ↓ / PgDn)',
                               onTap: () => _stepPage(1),
                               child: Icon(Icons.chevron_right_rounded, size: 18, color: c.text),
                             ),
@@ -1419,15 +1574,23 @@ class _ComicScreenState extends State<ComicScreen> {
           constraints: const BoxConstraints(maxWidth: 820),
           child: ListView.builder(
             controller: _scrollCtrl,
-            scrollCacheExtent: const ScrollCacheExtent.pixels(1400),
+            scrollCacheExtent: const ScrollCacheExtent.pixels(2600),
             addAutomaticKeepAlives: false,
             itemCount: ctrl.comicImages.length,
-            itemBuilder: (_, i) => _LazyComicPage(
-              key: ValueKey('comic_wt_${ctrl.activeComicChapterIndex}_$i'),
-              url: ctrl.comicImages[i].displayUrl,
-              pageNumber: i + 1,
-              webtoon: true,
-            ),
+            itemBuilder: (_, i) {
+              if (i > _maxWebtoonBuiltIdx) {
+                _maxWebtoonBuiltIdx = i;
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted) _prefetchWindow(i);
+                });
+              }
+              return _LazyComicPage(
+                key: ValueKey('comic_wt_${ctrl.activeComicChapterIndex}_$i'),
+                url: ctrl.comicImages[i].displayUrl,
+                pageNumber: i + 1,
+                webtoon: true,
+              );
+            },
           ),
         ),
       );
@@ -1437,9 +1600,13 @@ class _ComicScreenState extends State<ComicScreen> {
     return Listener(
       onPointerSignal: (sig) {
         if (sig is PointerScrollEvent) {
+          final now = DateTime.now();
+          if (now.difference(_lastWheelTurnAt).inMilliseconds < 220) return;
           if (sig.scrollDelta.dy > 36) {
+            _lastWheelTurnAt = now;
             _goToSlide(_currentPage + 1);
           } else if (sig.scrollDelta.dy < -36) {
+            _lastWheelTurnAt = now;
             _goToSlide(_currentPage - 1);
           }
         }

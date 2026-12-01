@@ -148,11 +148,9 @@ private fun PlayerStage(
     BoxWithConstraints(modifier.background(Color.Black).clipToBounds()) {
         val aspect = if (constraints.maxHeight > 0) constraints.maxWidth.toFloat() / constraints.maxHeight else 0.5625f
         val height = constraints.maxHeight.toFloat()
-        val controls = !inPip && (ui.showChrome || ui.panel != null || ui.channelDrawer || session.error != null || nextDrama.countdownOn)
-        // One backdrop layer for every glass surface over the video; recorded only while one of them shows.
-        val layer = rememberLayerBackdrop { drawRect(Color.Black); drawContent() }
-        val backdrop: Backdrop? = if (controls) layer else null
-        Box(Modifier.fillMaxSize().then(if (controls) Modifier.layerBackdrop(layer) else Modifier)) {
+        // Never wrap live video + danmaku in a full-screen offscreen layerBackdrop; player chrome uses smoked translucent surfaces.
+        val backdrop: Backdrop? = null
+        Box(Modifier.fillMaxSize()) {
             if (padCapable) {
                 val haloCover = session.detail?.cover.orEmpty()
                 if (haloCover.isNotEmpty()) {

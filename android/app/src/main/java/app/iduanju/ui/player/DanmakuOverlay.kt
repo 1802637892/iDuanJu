@@ -340,7 +340,22 @@ fun DanmakuOverlay(
     }
 
     var t by remember(player) { mutableDoubleStateOf(player.currentPosition / 1000.0) }
+    var exoPlaying by remember(player) { mutableStateOf(player.isPlaying) }
     var resumeEpoch by remember { mutableIntStateOf(0) }
+    DisposableEffect(player) {
+        val l = object : androidx.media3.common.Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) { exoPlaying = isPlaying }
+            override fun onPositionDiscontinuity(
+                oldPosition: androidx.media3.common.Player.PositionInfo,
+                newPosition: androidx.media3.common.Player.PositionInfo,
+                reason: Int,
+            ) {
+                t = player.currentPosition / 1000.0
+            }
+        }
+        player.addListener(l)
+        onDispose { player.removeListener(l) }
+    }
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val obs = androidx.lifecycle.LifecycleEventObserver { _, ev ->
@@ -349,13 +364,13 @@ fun DanmakuOverlay(
         lifecycleOwner.lifecycle.addObserver(obs)
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
     }
-    // Frame-clocked while playing (also re-seeded on ON_RESUME / PiP return so the clock never stalls).
-    val moving = (playing || player.isPlaying) && raw.isNotEmpty()
+    // Frame-clocked only while playing and comments exist; completely idle (0 Hz) when paused or empty.
+    val moving = (playing || exoPlaying) && raw.isNotEmpty()
     LaunchedEffect(player, moving, resumeEpoch) {
         t = player.currentPosition / 1000.0
+        if (!moving) return@LaunchedEffect
         while (isActive) {
-            val activeNow = moving || (player.isPlaying && raw.isNotEmpty())
-            if (activeNow) withFrameNanos { } else kotlinx.coroutines.delay(180)
+            withFrameNanos { }
             t = player.currentPosition / 1000.0
         }
     }
@@ -403,7 +418,7 @@ fun DanmakuOverlay(
         val normalStyle = remember(fontSp) { TextStyle(fontSize = fontSp.sp, fontWeight = FontWeight.SemiBold) }
         val boldStyle = remember(fontSp) { TextStyle(fontSize = fontSp.sp, fontWeight = FontWeight.Bold) }
         val badgeStyle = remember(fontSp) { TextStyle(fontSize = (fontSp * 0.8f).sp, fontWeight = FontWeight.Black) }
-        val textShadow = remember(opacity) { Shadow(Color.Black.copy(alpha = 0.85f * opacity), Offset(0f, 1f), 2.4f) }
+        val textShadow = remember(opacity) { Shadow(Color.Black.copy(alpha = 0.85f * opacity), Offset(1f, 1f), 0f) }
         val badgeColor = remember(opacity) { Color(0xFFFFB347).copy(alpha = opacity) }
 
         val areaLabel = DanmakuPrefs.AREA_LABELS[DanmakuPrefs.areaLevel.coerceIn(0, 4)]

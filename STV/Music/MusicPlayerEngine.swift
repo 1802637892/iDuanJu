@@ -76,7 +76,9 @@ final class MusicPlayerEngine: ObservableObject {
     @Published var playbackRate: Float = 1.0 {
         didSet { if isPlaying { player.rate = playbackRate } }
     }
-    @Published var showFullPlayer: Bool = false
+    @Published var showFullPlayer: Bool = false {
+        didSet { if showFullPlayer { updateActiveLyric(at: clock.currentTime) } }
+    }
     @Published var miniBarDismissed: Bool = false
     @Published private(set) var sleepRemainingSec: Int?
     @Published private(set) var immersiveHolders: Set<String> = []
@@ -680,7 +682,9 @@ final class MusicPlayerEngine: ObservableObject {
                 clock.duration = itemDur
             }
         }
-        updateActiveLyric(at: sec)
+        if showFullPlayer {
+            updateActiveLyric(at: sec)
+        }
 
         // Pre-resolve next track when <= 20s remain so background transition is gapless & never suspended.
         let remaining = clock.duration - sec

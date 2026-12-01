@@ -499,7 +499,7 @@ struct DSEmptyState: View {
             .padding(.bottom, 4)
             .accessibilityHidden(true)
             Text(title).dsFont(17, .bold, relativeTo: .headline).foregroundStyle(STVTheme.text).multilineTextAlignment(.center)
-            YMAnimatedWave(waves: 3, color: STVTheme.accent.opacity(0.50), lineWidth: 1.8, speed: 1.8)
+            YMAnimatedWave(waves: 3, color: STVTheme.accent.opacity(0.50), lineWidth: 1.8, speed: 1.8, active: false)
                 .frame(width: 54, height: 8)
             if let message {
                 Text(message).dsFont(13, relativeTo: .footnote).foregroundStyle(STVTheme.secondary).multilineTextAlignment(.center).lineSpacing(3)

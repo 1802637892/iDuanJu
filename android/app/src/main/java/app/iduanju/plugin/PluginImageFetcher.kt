@@ -4,9 +4,11 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Rect
+import android.graphics.drawable.BitmapDrawable
 import coil.ImageLoader
 import coil.decode.DataSource
 import coil.decode.ImageSource
+import coil.fetch.DrawableResult
 import coil.fetch.FetchResult
 import coil.fetch.Fetcher
 import coil.fetch.SourceResult
@@ -16,7 +18,6 @@ import app.iduanju.core.plugin.PluginMedia
 import app.iduanju.core.util.NetGuard
 import okio.Buffer
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
 
 /** Coil fetcher for `idjimg://` plugin image refs (iOS PluginMedia.load): allow-list per hop, allowed headers only, no cookies, ≤30 MB, transforms. */
@@ -44,11 +45,15 @@ class PluginImageFetcher(private val ref: String, private val options: Options) 
         var data = bytes ?: error("跳转过多")
         val t = r.transform
         if (t != null) {
-            data = when (t.optString("type")) {
-                "aes" -> PluginMedia.aes(t, data)
-                "xor" -> PluginMedia.xor(t, data)
-                "stripes" -> unscramble(data, t.optInt("segments"))
-                else -> data
+            when (t.optString("type")) {
+                "aes" -> data = PluginMedia.aes(t, data)
+                "xor" -> data = PluginMedia.xor(t, data)
+                "stripes" -> {
+                    val bmp = unscrambleBitmap(data, t.optInt("segments"))
+                    if (bmp != null) {
+                        return DrawableResult(BitmapDrawable(options.context.resources, bmp), false, DataSource.NETWORK)
+                    }
+                }
             }
         } else {
             val ck = app.iduanju.core.huangguo.CoverCrypto.kind(r.url)
@@ -59,14 +64,16 @@ class PluginImageFetcher(private val ref: String, private val options: Options) 
         return SourceResult(ImageSource(Buffer().write(data), options.context), null, DataSource.NETWORK)
     }
 
-    private fun unscramble(data: ByteArray, n: Int): ByteArray {
-        if (n <= 1) return data
+    private fun unscrambleBitmap(data: ByteArray, n: Int): Bitmap? {
+        if (n <= 1) return null
         val src = BitmapFactory.decodeByteArray(data, 0, data.size) ?: error("图片无法解码")
-        val plan = PluginMedia.stripes(src.height, n); if (plan.isEmpty()) return data
+        val plan = PluginMedia.stripes(src.height, n)
+        if (plan.isEmpty()) return src
         val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
         val c = Canvas(out)
         for ((sy, dy, h) in plan) c.drawBitmap(src, Rect(0, sy, src.width, sy + h), Rect(0, dy, src.width, dy + h), null)
-        return ByteArrayOutputStream().also { out.compress(Bitmap.CompressFormat.JPEG, 92, it) }.toByteArray()
+        src.recycle()
+        return out
     }
 
     class Factory : Fetcher.Factory<android.net.Uri> {

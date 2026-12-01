@@ -396,6 +396,8 @@ struct MangaReaderView: View {
     @State private var startChapter: Int?
     @AppStorage("stv.manga.vertical") private var vertical = true
     @State private var pages: [String] = []
+    @State private var chapterPagesCache: [String: [String]] = [:]
+    @State private var prefetchingChapters: Set<String> = []
     @State private var page = 0
     @State private var error: String?
     @State private var chrome = true
@@ -559,8 +561,12 @@ struct MangaReaderView: View {
         pages = []; error = nil; visible = []
         let loaded: [String]
         if let local = store.localPages(item, chapter) { loaded = local }
+        else if let cached = chapterPagesCache[chapter.chapterId], !cached.isEmpty { loaded = cached }
         else {
-            do { loaded = try await provider.pages(item, chapter) } catch { self.error = error.localizedDescription; return }
+            do {
+                loaded = try await provider.pages(item, chapter)
+                chapterPagesCache[chapter.chapterId] = loaded
+            } catch { self.error = error.localizedDescription; return }
         }
         if startChapter == nil { startChapter = index }
         let initialPage = index == startChapter ? min(startPage, max(0, loaded.count - 1)) : 0
@@ -570,11 +576,35 @@ struct MangaReaderView: View {
         preload(from: initialPage)
     }
 
-    /// Warm the image cache for the next few pages.
+    /// Warm the image cache for the next 6 pages, and silently preload the next chapter near the end.
     private func preload(from p: Int) {
-        let next = pages.dropFirst(p + 1).prefix(4)
+        let next = pages.dropFirst(p + 1).prefix(6)
         let h = provider.imageHeaders
-        for u in next { Task { _ = try? await CoverStore.shared.image(url: u, headers: h) } }
+        for u in next { Task { _ = try? await CoverStore.shared.image(url: u, headers: h, maxWidth: 1800) } }
+
+        guard index + 1 < chapters.count else { return }
+        let remaining = pages.count - (p + 1)
+        guard remaining <= 5 || pages.count <= 6 else { return }
+        let nextChapter = chapters[index + 1]
+        if let cached = chapterPagesCache[nextChapter.chapterId] {
+            for u in cached.prefix(4) { Task { _ = try? await CoverStore.shared.image(url: u, headers: h, maxWidth: 1800) } }
+            return
+        }
+        guard prefetchingChapters.insert(nextChapter.chapterId).inserted else { return }
+        let prov = provider
+        let manga = item
+        Task {
+            let list: [String]?
+            if let local = store.localPages(manga, nextChapter) { list = local }
+            else { list = try? await prov.pages(manga, nextChapter) }
+            await MainActor.run {
+                prefetchingChapters.remove(nextChapter.chapterId)
+                if let list, !list.isEmpty {
+                    chapterPagesCache[nextChapter.chapterId] = list
+                    for u in list.prefix(4) { Task { _ = try? await CoverStore.shared.image(url: u, headers: h, maxWidth: 1800) } }
+                }
+            }
+        }
     }
 }
 
@@ -596,7 +626,7 @@ struct MangaPageImage: View {
         .task(id: url) { await load() }
     }
     private func load() async {
-        do { image = try await CoverStore.shared.image(url: url, headers: headers) } catch { failed = true }
+        do { image = try await CoverStore.shared.image(url: url, headers: headers, maxWidth: 1800) } catch { failed = true }
     }
 }
 

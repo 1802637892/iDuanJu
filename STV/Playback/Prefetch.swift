@@ -5,11 +5,11 @@ import Foundation
 /// on our side instead: the loopback proxy (`LocalHLSProxy`) serves HLS segments / MP4 ranges from a disk
 /// cache and a per-stream prefetcher fills that cache ahead of the playhead until the configured bytes.
 enum BufferSettings {
-    static let options = [0, 200, 500, 750, 1000]
+    static let options = [0, 128, 256, 500, 1000]
     static let key = "stv.buffer.longVideoMB"
-    /// Long-video sources default to 500 MB. 短剧 keep the existing 3–4 episode warm-up instead.
+    /// Long-video sources default to 128 MB to keep radio / thermal draw moderate. 短剧 keep local next-episode warm-up.
     static var megabytes: Int {
-        get { UserDefaults.standard.object(forKey: key) as? Int ?? 500 }
+        get { UserDefaults.standard.object(forKey: key) as? Int ?? 128 }
         set { UserDefaults.standard.set(newValue, forKey: key) }
     }
     static func budget(for source: DramaSource) -> Int { source.isLongVideo ? megabytes * 1_048_576 : 0 }
@@ -17,7 +17,7 @@ enum BufferSettings {
     /// Total on-disk cap across streams (LRU), and the free-space floor below which we stop and purge.
     static let cacheCap: Int64 = 2 * 1_073_741_824
     static let lowStorage: Int64 = 1_073_741_824
-    static let concurrency = 3
+    static let concurrency = 2
     static let mp4Chunk = 2 * 1_048_576
 }
 
@@ -218,6 +218,7 @@ final class Prefetcher: @unchecked Sendable {
     private var inFlight: [Int: Task<Data, Error>] = [:]
     private var start = 0
     private var stopped = false
+    private var paused = false
     /// Units that failed twice are skipped (no hot retry loop on a dead CDN node).
     private var failures: [Int: Int] = [:]
     private(set) var lowStorage = false
@@ -252,6 +253,22 @@ final class Prefetcher: @unchecked Sendable {
                 t.cancel(); inFlight[i] = nil
                 if units.indices.contains(i) { feeds[units[i].key]?.cancelIfUnread() }
             }
+        }
+        lock.unlock()
+        pump()
+    }
+
+    func setPaused(_ value: Bool) {
+        lock.lock()
+        guard paused != value else { lock.unlock(); return }
+        paused = value
+        if value {
+            for (i, t) in inFlight {
+                t.cancel(); inFlight[i] = nil
+                if units.indices.contains(i) { feeds[units[i].key]?.cancelIfUnread() }
+            }
+            lock.unlock()
+            return
         }
         lock.unlock()
         pump()
@@ -320,7 +337,7 @@ final class Prefetcher: @unchecked Sendable {
 
     private func pump() {
         lock.lock()
-        guard !stopped, budget > 0, !units.isEmpty else { lock.unlock(); return }
+        guard !stopped, !paused, budget > 0, !units.isEmpty else { lock.unlock(); return }
         if PrefetchStore.recentFreeSpace() < BufferSettings.lowStorage {
             lowStorage = true; lock.unlock()
             store.trimLater(to: 0); return

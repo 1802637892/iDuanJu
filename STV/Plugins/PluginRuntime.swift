@@ -498,16 +498,31 @@ enum PluginLog {
         return rings[id] ?? []
     }
 
-    static func clear(_ id: String) { lock.lock(); rings[id] = []; lock.unlock(); persist(id) }
+    static func clear(_ id: String) {
+        lock.lock()
+        rings[id] = []
+        pendingPersist.remove(id)
+        lock.unlock()
+        queue.async { try? "".write(to: file(id), atomically: true, encoding: .utf8) }
+    }
 
     private static func file(_ id: String) -> URL { PluginPaths.dir(id).appendingPathComponent("log.txt") }
     private static func load(_ id: String) -> [String] {
         (try? String(contentsOf: file(id), encoding: .utf8))?.split(separator: "\n").map(String.init) ?? []
     }
     private static let queue = DispatchQueue(label: "stv.plugin.log", qos: .utility)
+    nonisolated(unsafe) private static var pendingPersist: Set<String> = []
     private static func persist(_ id: String) {
-        queue.async {
-            let text = lines(id).joined(separator: "\n")
+        lock.lock()
+        let scheduled = pendingPersist.insert(id).inserted
+        lock.unlock()
+        guard scheduled else { return }
+        queue.asyncAfter(deadline: .now() + 2.0) {
+            lock.lock()
+            pendingPersist.remove(id)
+            let snapshot = rings[id] ?? []
+            lock.unlock()
+            let text = snapshot.joined(separator: "\n")
             try? text.write(to: file(id), atomically: true, encoding: .utf8)
         }
     }

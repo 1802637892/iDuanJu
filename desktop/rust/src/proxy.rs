@@ -18,10 +18,90 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::Arc;
 use tokio::net::TcpListener;
+use tokio::sync::{broadcast, Semaphore};
 use url::Url;
 
 const HEAD_PREFETCH_BYTES: usize = 4 * 1024 * 1024;
 const FULL_SMALL_MP4_CAP: usize = 12 * 1024 * 1024;
+const IMAGE_CACHE_MAX_BYTES: usize = 96 * 1024 * 1024;
+const IMAGE_CACHE_MAX_ITEMS: usize = 180;
+const IMAGE_CACHE_SINGLE_CAP: usize = 16 * 1024 * 1024;
+const IMAGE_PREFETCH_CONCURRENCY: usize = 4;
+
+#[derive(Debug, Clone)]
+struct CachedImage {
+    content_type: String,
+    bytes: Bytes,
+    last_access: u64,
+}
+
+#[derive(Default)]
+struct ImageCacheState {
+    entries: HashMap<String, CachedImage>,
+    total_bytes: usize,
+    seq: u64,
+}
+
+impl ImageCacheState {
+    fn contains(&self, token: &str) -> bool {
+        self.entries.contains_key(token)
+    }
+
+    fn get(&mut self, token: &str) -> Option<(String, Bytes)> {
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        let entry = self.entries.get_mut(token)?;
+        entry.last_access = seq;
+        Some((entry.content_type.clone(), entry.bytes.clone()))
+    }
+
+    fn insert(&mut self, token: String, content_type: String, bytes: Bytes) {
+        let len = bytes.len();
+        if len == 0 || len > IMAGE_CACHE_SINGLE_CAP {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&token) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes.len());
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= IMAGE_CACHE_MAX_ITEMS
+                || self.total_bytes + len > IMAGE_CACHE_MAX_BYTES)
+        {
+            let oldest_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_access)
+                .map(|(k, _)| k.clone());
+            let Some(k) = oldest_key else { break };
+            if let Some(removed) = self.entries.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+            }
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.total_bytes += len;
+        self.entries.insert(
+            token,
+            CachedImage {
+                content_type,
+                bytes,
+                last_access: self.seq,
+            },
+        );
+    }
+}
+
+type ImageFetchResult = Result<(String, Bytes), String>;
+
+struct ImageInFlightGuard {
+    map: Arc<RwLock<HashMap<String, broadcast::Sender<ImageFetchResult>>>>,
+    token: String,
+}
+
+impl Drop for ImageInFlightGuard {
+    fn drop(&mut self) {
+        self.map.write().remove(&self.token);
+    }
+}
 
 #[derive(Debug, Clone)]
 struct PrefetchedHead {
@@ -49,6 +129,9 @@ pub struct ProxyServer {
     pub port: u16,
     tickets: Arc<RwLock<HashMap<String, ProxyTicket>>>,
     image_dedup: Arc<RwLock<HashMap<String, String>>>,
+    image_cache: Arc<RwLock<ImageCacheState>>,
+    image_in_flight: Arc<RwLock<HashMap<String, broadcast::Sender<ImageFetchResult>>>>,
+    image_prefetch_sem: Arc<Semaphore>,
     cenc_cache: Arc<RwLock<HashMap<String, Arc<Vec<u8>>>>>,
     hls_cache: Arc<RwLock<HashMap<String, String>>>,
     seg_cache: Arc<RwLock<HashMap<String, (String, Bytes)>>>,
@@ -79,6 +162,9 @@ impl ProxyServer {
             port,
             tickets: Arc::new(RwLock::new(HashMap::new())),
             image_dedup: Arc::new(RwLock::new(HashMap::new())),
+            image_cache: Arc::new(RwLock::new(ImageCacheState::default())),
+            image_in_flight: Arc::new(RwLock::new(HashMap::new())),
+            image_prefetch_sem: Arc::new(Semaphore::new(IMAGE_PREFETCH_CONCURRENCY)),
             cenc_cache: Arc::new(RwLock::new(HashMap::new())),
             hls_cache: Arc::new(RwLock::new(HashMap::new())),
             seg_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -141,8 +227,8 @@ impl ProxyServer {
         }
         let token = uuid::Uuid::new_v4().simple().to_string();
         let mut map = self.tickets.write();
-        if map.len() > 2048 {
-            let keys: Vec<String> = map.keys().take(256).cloned().collect();
+        if map.len() > 8192 {
+            let keys: Vec<String> = map.keys().take(512).cloned().collect();
             for k in keys {
                 map.remove(&k);
             }
@@ -150,7 +236,7 @@ impl ProxyServer {
         map.insert(token.clone(), ticket);
         drop(map);
         let mut dmap = self.image_dedup.write();
-        if dmap.len() > 2048 {
+        if dmap.len() > 8192 {
             dmap.clear();
         }
         dmap.insert(dedup_key, token.clone());
@@ -162,6 +248,152 @@ impl ProxyServer {
         self.hls_cache.write().clear();
         self.seg_cache.write().clear();
         self.head_cache.write().clear();
+    }
+
+    /// Background concurrent comic image prefetch into the bounded Rust LRU byte cache.
+    /// Deduplicates already-cached and in-flight tokens and caps upstream concurrency.
+    pub fn prefetch_images(&self, urls: Vec<String>) -> usize {
+        let mut queued = 0usize;
+        for raw in urls.into_iter().take(16) {
+            let Some(token) = extract_image_token(&raw) else {
+                continue;
+            };
+            if self.image_cache.read().contains(&token)
+                || self.image_in_flight.read().contains_key(&token)
+                || !self.tickets.read().contains_key(&token)
+            {
+                continue;
+            }
+            let srv = self.clone();
+            queued += 1;
+            tokio::spawn(async move {
+                let Ok(_permit) = srv.image_prefetch_sem.clone().acquire_owned().await else {
+                    return;
+                };
+                if srv.image_cache.read().contains(&token) {
+                    return;
+                }
+                let _ = srv.fetch_or_get_image(&token).await;
+            });
+        }
+        queued
+    }
+
+    async fn fetch_or_get_image(
+        &self,
+        token: &str,
+    ) -> Result<(String, Bytes, bool), (StatusCode, String)> {
+        if let Some((ct, bytes)) = self.image_cache.write().get(token) {
+            return Ok((ct, bytes, true));
+        }
+        let Some(ticket) = self.tickets.read().get(token).cloned() else {
+            return Err((StatusCode::NOT_FOUND, "image token expired".to_string()));
+        };
+
+        let existing_rx = {
+            let mut map = self.image_in_flight.write();
+            if let Some(tx) = map.get(token) {
+                Some(tx.subscribe())
+            } else {
+                let (tx, _) = broadcast::channel(1);
+                map.insert(token.to_string(), tx);
+                None
+            }
+        };
+
+        if let Some(mut rx) = existing_rx {
+            if let Some((ct, bytes)) = self.image_cache.write().get(token) {
+                return Ok((ct, bytes, true));
+            }
+            return match rx.recv().await {
+                Ok(Ok((ct, bytes))) => Ok((ct, bytes, true)),
+                Ok(Err(msg)) => Err((StatusCode::BAD_GATEWAY, msg)),
+                Err(_) => {
+                    if let Some((ct, bytes)) = self.image_cache.write().get(token) {
+                        Ok((ct, bytes, true))
+                    } else {
+                        Err((StatusCode::BAD_GATEWAY, "image prefetch interrupted".to_string()))
+                    }
+                }
+            };
+        }
+
+        let _guard = ImageInFlightGuard {
+            map: self.image_in_flight.clone(),
+            token: token.to_string(),
+        };
+
+        let fetched: ImageFetchResult = async {
+            let req = apply_headers(self.client.get(&ticket.url), &ticket.headers, &HeaderMap::new());
+            let resp = match req.send().await {
+                Ok(r) if r.status().is_success() => r,
+                Ok(r) => return Err(format!("upstream HTTP {}", r.status())),
+                Err(e) => return Err(e.to_string()),
+            };
+            let mut ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("image/jpeg")
+                .to_string();
+            let mut data = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+            if let Some(ref tf) = ticket.image_transform {
+                let kind = tf.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if kind == "stripes" {
+                    let segs = tf.get("segments").and_then(|v| v.as_u64()).unwrap_or(10) as u32;
+                    if let Ok(fixed) = descramble_stripes(&data, segs) {
+                        data = fixed;
+                        ct = "image/jpeg".to_string();
+                    }
+                } else if kind == "aes" {
+                    let mode = tf.get("mode").and_then(|v| v.as_str()).unwrap_or("cbc");
+                    let k_str = tf.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                    let iv_str = tf.get("iv").and_then(|v| v.as_str());
+                    let key_enc = tf
+                        .get("keyEncoding")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("utf8");
+                    let data_enc = tf.get("encoding").and_then(|v| v.as_str()).unwrap_or("raw");
+                    let padding = tf.get("padding").and_then(|v| v.as_str()).unwrap_or("pkcs7") != "none";
+                    let input_bytes = if data_enc == "base64" {
+                        decode_bytes(&String::from_utf8_lossy(&data), Some("base64")).unwrap_or(data.clone())
+                    } else {
+                        data.clone()
+                    };
+                    if let Ok(key) = decode_bytes(k_str, Some(key_enc)) {
+                        let iv = iv_str.and_then(|s| decode_bytes(s, Some(key_enc)).ok());
+                        if let Ok(dec) = aes_crypt(false, mode, &key, iv.as_deref(), &input_bytes, padding) {
+                            data = dec;
+                        }
+                    }
+                } else if kind == "xor" {
+                    let key = tf.get("key").and_then(|v| v.as_str()).unwrap_or("").as_bytes();
+                    let cap = tf.get("maxBytes").and_then(|v| v.as_u64()).map(|n| n as usize);
+                    apply_xor_transform(&mut data, key, cap);
+                }
+            } else {
+                // Legacy CoverCrypto fallback for older plugins that omit explicit coverTransform
+                let lower_u = ticket.url.to_ascii_lowercase();
+                if lower_u.contains("lkkwip.cn") || (lower_u.contains("/cf") && lower_u.contains("/image/")) {
+                    apply_xor_transform(&mut data, b"2019ysapp7527", Some(100));
+                }
+            }
+            Ok((ct, Bytes::from(data)))
+        }
+        .await;
+
+        if let Ok((ref ct, ref bytes)) = fetched {
+            self.image_cache
+                .write()
+                .insert(token.to_string(), ct.clone(), bytes.clone());
+        }
+        if let Some(tx) = self.image_in_flight.write().remove(token) {
+            let _ = tx.send(fetched.clone());
+        }
+        match fetched {
+            Ok((ct, bytes)) => Ok((ct, bytes, false)),
+            Err(msg) => Err((StatusCode::BAD_GATEWAY, msg)),
+        }
     }
 
     /// Background pre-buffering for upcoming episodes (CENC MP4 full decrypt, HLS playlist + first 3 segments,
@@ -376,6 +608,26 @@ impl ProxyServer {
         }
         .await;
         self.in_flight.write().remove(&tok_cleanup);
+    }
+}
+
+fn extract_image_token(url_or_token: &str) -> Option<String> {
+    let trimmed = url_or_token.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw = if let Some(idx) = trimmed.find("/image/") {
+        &trimmed[idx + 7..]
+    } else if !trimmed.contains("://") && !trimmed.contains('/') {
+        trimmed
+    } else {
+        return None;
+    };
+    let clean = raw.split(['?', '#', '/']).next().unwrap_or("").trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
     }
 }
 
@@ -934,89 +1186,19 @@ async fn handle_image(
     State(srv): State<ProxyServer>,
     Path(token): Path<String>,
 ) -> Response {
-    let Some(ticket) = srv.tickets.read().get(&token).cloned() else {
-        return Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(Body::from("image token expired"))
-            .unwrap();
-    };
-    let req = apply_headers(srv.client.get(&ticket.url), &ticket.headers, &HeaderMap::new());
-    let resp = match req.send().await {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            return Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .body(Body::from(format!("upstream HTTP {}", r.status())))
-                .unwrap();
-        }
-        Err(e) => {
-            return Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .body(Body::from(e.to_string()))
-                .unwrap();
-        }
-    };
-    let ct = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("image/jpeg")
-        .to_string();
-    let mut data = match resp.bytes().await {
-        Ok(b) => b.to_vec(),
-        Err(e) => {
-            return Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .body(Body::from(e.to_string()))
-                .unwrap();
-        }
-    };
-    if let Some(ref tf) = ticket.image_transform {
-        let kind = tf.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if kind == "stripes" {
-            let segs = tf.get("segments").and_then(|v| v.as_u64()).unwrap_or(10) as u32;
-            if let Ok(fixed) = descramble_stripes(&data, segs) {
-                data = fixed;
-            }
-        } else if kind == "aes" {
-            let mode = tf.get("mode").and_then(|v| v.as_str()).unwrap_or("cbc");
-            let k_str = tf.get("key").and_then(|v| v.as_str()).unwrap_or("");
-            let iv_str = tf.get("iv").and_then(|v| v.as_str());
-            let key_enc = tf
-                .get("keyEncoding")
-                .and_then(|v| v.as_str())
-                .unwrap_or("utf8");
-            let data_enc = tf.get("encoding").and_then(|v| v.as_str()).unwrap_or("raw");
-            let padding = tf.get("padding").and_then(|v| v.as_str()).unwrap_or("pkcs7") != "none";
-            let input_bytes = if data_enc == "base64" {
-                decode_bytes(&String::from_utf8_lossy(&data), Some("base64")).unwrap_or(data.clone())
-            } else {
-                data.clone()
-            };
-            if let Ok(key) = decode_bytes(k_str, Some(key_enc)) {
-                let iv = iv_str.and_then(|s| decode_bytes(s, Some(key_enc)).ok());
-                if let Ok(dec) = aes_crypt(false, mode, &key, iv.as_deref(), &input_bytes, padding) {
-                    data = dec;
-                }
-            }
-        } else if kind == "xor" {
-            let key = tf.get("key").and_then(|v| v.as_str()).unwrap_or("").as_bytes();
-            let cap = tf.get("maxBytes").and_then(|v| v.as_u64()).map(|n| n as usize);
-            apply_xor_transform(&mut data, key, cap);
-        }
-    } else {
-        // Legacy CoverCrypto fallback for older plugins that omit explicit coverTransform
-        let lower_u = ticket.url.to_ascii_lowercase();
-        if lower_u.contains("lkkwip.cn") || (lower_u.contains("/cf") && lower_u.contains("/image/")) {
-            apply_xor_transform(&mut data, b"2019ysapp7527", Some(100));
-        }
+    match srv.fetch_or_get_image(&token).await {
+        Ok((ct, bytes, hit)) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, ct)
+            .header(header::CACHE_CONTROL, "public, max-age=3600")
+            .header("X-Idj-Cache", if hit { "HIT" } else { "MISS" })
+            .body(Body::from(bytes))
+            .unwrap(),
+        Err((status, msg)) => Response::builder()
+            .status(status)
+            .body(Body::from(msg))
+            .unwrap(),
     }
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, ct)
-        .header(header::CACHE_CONTROL, "public, max-age=3600")
-        .body(Body::from(data))
-        .unwrap()
 }
 
 fn rewrite_uri_attribute(
@@ -1269,5 +1451,22 @@ seg001.m4s
         let out_media = rewrite_m3u8(media, &media_base, 59080, "tok123", None);
         assert!(out_media.contains("#EXT-X-MAP:URI=\"http://127.0.0.1:59080/seg/tok123?u="), "EXT-X-MAP must be proxied:\n{out_media}");
         assert!(out_media.contains("seg001.m4s"), "segment URL must be resolved & encoded:\n{out_media}");
+    }
+
+    #[test]
+    fn test_image_cache_lru_and_token_extraction() {
+        assert_eq!(
+            extract_image_token("http://127.0.0.1:59123/image/abc123def"),
+            Some("abc123def".to_string())
+        );
+        assert_eq!(extract_image_token("https://example.com/a.jpg"), None);
+
+        let mut cache = ImageCacheState::default();
+        cache.insert("t1".into(), "image/jpeg".into(), Bytes::from_static(b"1111"));
+        cache.insert("t2".into(), "image/webp".into(), Bytes::from_static(b"222222"));
+        assert_eq!(cache.total_bytes, 10);
+        let hit = cache.get("t1").expect("t1 should hit");
+        assert_eq!(hit.0, "image/jpeg");
+        assert_eq!(hit.1.as_ref(), b"1111");
     }
 }

@@ -134,12 +134,6 @@ fun RootScreen(initialRoute: String? = null) {
         }
     }
     val atRoot = route in RootRoutes
-    /** Backdrop for the floating liquid-glass navigation bar: everything the NavHost draws. */
-    val bgColor = IdjThemeColors.bg
-    val backdrop = rememberLayerBackdrop {
-        drawRect(bgColor)
-        drawContent()
-    }
     val cfg = androidx.compose.ui.platform.LocalConfiguration.current
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -152,8 +146,6 @@ fun RootScreen(initialRoute: String? = null) {
         }
         val musicPlayer = app.iduanju.IdjApp.instance.musicPlayer
         val showChromeNav = atRoot && !(route == "home" && novelImmersive)
-        // Pause full-screen LayerBackdrop offscreen capture while the opaque full-screen music player covers the screen.
-        val captureBackdrop = showChromeNav && !musicPlayer.showFullPlayer
         val navItems = buildList<Pair<String, @Composable (Boolean) -> Unit>> {
             add("首页" to { on -> YMTabIcon(YMTabGlyph.HOME, size = 21.dp, active = on) })
             if (showTVBoxTab) {
@@ -203,8 +195,8 @@ fun RootScreen(initialRoute: String? = null) {
         androidx.compose.runtime.CompositionLocalProvider(
             LocalNavigate provides navigate,
             LocalLayoutMetrics provides metrics,
-            // Root backdrop is only active while the NavHost is recorded into it (chrome nav visible and not covered by full music player).
-            LocalRootBackdrop provides (if (captureBackdrop) backdrop else null),
+            // Dock & rail render with flat ymDockSurface; skip recording the entire NavHost into an offscreen LayerBackdrop.
+            LocalRootBackdrop provides null,
         ) {
             Row(Modifier.fillMaxSize().background(if (route == "music") app.iduanju.music.YMColors.base else IdjThemeColors.bg)) {
                 if (showChromeNav && metrics.useRail) {
@@ -212,17 +204,15 @@ fun RootScreen(initialRoute: String? = null) {
                         selected = tab,
                         items = navItems,
                         onSelect = onSelectTab,
-                        backdrop = LocalRootBackdrop.current,
+                        backdrop = null,
                         onSearch = { nav.navigate("search") },
                         searchIcon = { on -> YMTabIcon(YMTabGlyph.SEARCH, size = 20.dp, active = on) },
                     )
                 }
-                // NavHost content is drawn INSIDE layerBackdrop(backdrop): never hand it the root backdrop (feedback loop).
-                androidx.compose.runtime.CompositionLocalProvider(LocalRootBackdrop provides null) {
-                    NavHost(
-                        nav,
-                        startDestination = "home",
-                        modifier = Modifier.weight(1f).fillMaxHeight().then(if (captureBackdrop) Modifier.layerBackdrop(backdrop) else Modifier),
+                NavHost(
+                    nav,
+                    startDestination = "home",
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
                         // The library default is a 700 ms cross-fade; back stack and predictive back are untouched.
                         // Keep underlying page 100% opaque when popping back from dark player / manga reader (eliminates light-mode black flash).
                         enterTransition = { if (targetState.destination.route in RootRoutes) Motion.tabEnter else Motion.pagePushEnter },
@@ -414,7 +404,6 @@ fun RootScreen(initialRoute: String? = null) {
                     }
                 }
             }
-        }
         val showGlobalMiniBar = musicPlayer.shouldShowGlobalMiniBar && !(route == "home" && novelImmersive)
         Column(
             modifier = Modifier
@@ -446,7 +435,7 @@ fun RootScreen(initialRoute: String? = null) {
                     selected = tab,
                     items = navItems,
                     onSelect = onSelectTab,
-                    backdrop = if (captureBackdrop) backdrop else null,
+                    backdrop = null,
                 )
             }
         }
@@ -466,7 +455,7 @@ fun RootScreen(initialRoute: String? = null) {
         GlassToastHost(
             Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
                 .padding(start = 20.dp, end = 20.dp, bottom = if (showChromeNav && !metrics.useRail) 82.dp else 28.dp),
-            backdrop = if (captureBackdrop) backdrop else null,
+            backdrop = null,
         )
         androidx.compose.runtime.CompositionLocalProvider(
             LocalNavigate provides navigate,

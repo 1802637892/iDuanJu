@@ -142,11 +142,16 @@ class AppController extends ChangeNotifier {
   MediaDetail? activeComic;
   int activeComicChapterIndex = 0;
   List<ComicImageItem> comicImages = [];
+  String? comicError;
   bool comicDualPage = true;
   bool comicRtl = true;
   bool comicImmersive = false;
   bool loadingComic = false;
+  int _homeGen = 0;
+  int _comicGen = 0;
   final Map<String, List<ComicImageItem>> _comicChapterCache = {};
+  final Set<String> _prefetchingComicChapters = {};
+  final Set<String> _prefetchedComicImageUrls = {};
 
   // TVBox Immersive Theater state
   bool tvImmersive = false;
@@ -1030,6 +1035,7 @@ class AppController extends ChangeNotifier {
 
   Future<void> selectHomeSource(String sourceId) async {
     if (core == null) return;
+    final gen = ++_homeGen;
     activeSourceId = sourceId;
     activeHomeGroup = null;
     activeCategoryId = null;
@@ -1040,6 +1046,7 @@ class AppController extends ChangeNotifier {
     notifyListeners();
     try {
       final res = await core!.invoke('plugin.home', {'pluginId': sourceId}) as Map<String, dynamic>;
+      if (gen != _homeGen) return;
       homeCategories = ((res['categories'] as List?) ?? const [])
           .map((e) => CategoryDef.fromJson(Map<String, dynamic>.from(e as Map)))
           .toList();
@@ -1055,14 +1062,17 @@ class AppController extends ChangeNotifier {
         homeHasMore = true;
       }
       if (homeItems.isEmpty && activeCategoryId != null) {
-        await selectHomeCategory(activeCategoryId!);
+        await selectHomeCategory(activeCategoryId!, generation: gen);
       }
     } catch (e) {
+      if (gen != _homeGen) return;
       homeError = e.toString();
       homeItems = [];
     } finally {
-      loadingHome = false;
-      notifyListeners();
+      if (gen == _homeGen) {
+        loadingHome = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -1075,8 +1085,9 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> selectHomeCategory(String categoryId) async {
+  Future<void> selectHomeCategory(String categoryId, {int? generation}) async {
     if (core == null || activeSourceId == null) return;
+    final gen = generation ?? ++_homeGen;
     activeCategoryId = categoryId;
     homePage = 1;
     homeOffset = 0;
@@ -1092,6 +1103,7 @@ class AppController extends ChangeNotifier {
         'page': 1,
         'offset': 0,
       }) as Map<String, dynamic>;
+      if (gen != _homeGen) return;
       homeItems = ((res['items'] as List?) ?? const [])
           .map((e) => MediaItem.fromJson(Map<String, dynamic>.from(e as Map)))
           .toList();
@@ -1099,10 +1111,13 @@ class AppController extends ChangeNotifier {
       homeSessionId = res['sessionId']?.toString();
       homeHasMore = res['hasMore'] == true;
     } catch (e) {
+      if (gen != _homeGen) return;
       homeError = e.toString();
     } finally {
-      loadingHome = false;
-      notifyListeners();
+      if (gen == _homeGen) {
+        loadingHome = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -2032,17 +2047,40 @@ class AppController extends ChangeNotifier {
 
   // ==================== Comic ====================
 
-  Future<void> openComic(MediaItem item) async {
+  Future<void> openComic(MediaItem item, {bool forceRefresh = false}) async {
     if (core == null) return;
     if (activeTab != NavTab.comic) _returnTab = activeTab;
     inspectingDetail = null;
     comicImmersive = false;
     activeTab = NavTab.comic;
     // Reuse already-loaded comic instantly when clicking back into the same book
-    if (activeComic != null && activeComic!.id == item.id && activeComic!.pluginId == item.pluginId && comicImages.isNotEmpty) {
+    if (!forceRefresh &&
+        activeComic != null &&
+        activeComic!.id == item.id &&
+        activeComic!.pluginId == item.pluginId &&
+        comicImages.isNotEmpty) {
       notifyListeners();
       return;
     }
+    final gen = ++_comicGen;
+    final incomingSid = '${item.pluginId}:${item.id}';
+    if (activeComic?.sid != incomingSid) {
+      _prefetchedComicImageUrls.clear();
+    }
+    activeComic = MediaDetail(
+      id: item.id,
+      pluginId: item.pluginId,
+      title: item.title,
+      cover: item.cover,
+      desc: '',
+      tags: item.tags,
+      actors: item.actors,
+      lines: const [],
+      chapters: const [],
+    );
+    activeComicChapterIndex = 0;
+    comicImages = [];
+    comicError = null;
     loadingComic = true;
     notifyListeners();
     try {
@@ -2050,38 +2088,139 @@ class AppController extends ChangeNotifier {
         'pluginId': item.pluginId,
         'id': item.id,
       }) as Map<String, dynamic>;
-      activeComic = MediaDetail.fromJson(detailJson);
+      if (gen != _comicGen) return;
+      final loaded = MediaDetail.fromJson(detailJson);
+      activeComic = loaded.title.isEmpty
+          ? MediaDetail(
+              id: loaded.id,
+              pluginId: loaded.pluginId,
+              title: item.title,
+              cover: loaded.cover.isNotEmpty ? loaded.cover : item.cover,
+              desc: loaded.desc,
+              author: loaded.author,
+              tags: loaded.tags.isNotEmpty ? loaded.tags : item.tags,
+              actors: loaded.actors,
+              lines: loaded.lines,
+              chapters: loaded.chapters,
+            )
+          : loaded;
       activeComicChapterIndex = 0;
       if (activeComic!.chapters.isNotEmpty) {
-        await loadComicChapter(0);
+        await loadComicChapter(0, forceRefresh: forceRefresh, generation: gen);
+      } else {
+        comicError = '该漫画暂无可读章节';
       }
     } catch (e) {
-      showToast('打开漫画失败：$e');
+      if (gen != _comicGen) return;
+      comicError = '打开漫画失败：$e';
+      showToast(comicError!);
     } finally {
-      loadingComic = false;
-      notifyListeners();
+      if (gen == _comicGen) {
+        loadingComic = false;
+        notifyListeners();
+      }
     }
   }
 
-  Future<void> loadComicChapter(int idx, {bool forceRefresh = false}) async {
+  bool isComicChapterCached(int idx) {
+    final comic = activeComic;
+    if (comic == null || idx < 0 || idx >= comic.chapters.length) return false;
+    return _comicChapterCache.containsKey('${comic.sid}:${comic.chapters[idx].id}');
+  }
+
+  void prefetchComicImages(List<String> urls) {
+    if (core == null || urls.isEmpty) return;
+    final fresh = <String>[];
+    for (final raw in urls) {
+      final u = raw.trim();
+      if (u.isEmpty || _prefetchedComicImageUrls.contains(u)) continue;
+      if (_prefetchedComicImageUrls.length > 512) {
+        _prefetchedComicImageUrls.clear();
+      }
+      _prefetchedComicImageUrls.add(u);
+      fresh.add(u);
+    }
+    if (fresh.isEmpty) return;
+    unawaited(
+      core!.invoke('proxy.prefetch_images', {'urls': fresh}).catchError((_) => null),
+    );
+  }
+
+  Future<void> prefetchNextComicChapter({int lookaheadPages = 6}) async {
+    final comic = activeComic;
+    if (core == null || comic == null) return;
+    final nextIdx = activeComicChapterIndex + 1;
+    if (nextIdx >= comic.chapters.length) return;
+    final nextChapterId = comic.chapters[nextIdx].id;
+    final cacheKey = '${comic.sid}:$nextChapterId';
+    final cached = _comicChapterCache[cacheKey];
+    if (cached != null) {
+      if (cached.isNotEmpty) {
+        prefetchComicImages(
+          cached.take(lookaheadPages).map((e) => e.displayUrl).toList(),
+        );
+      }
+      return;
+    }
+    if (!_prefetchingComicChapters.add(cacheKey)) return;
+    try {
+      final res = await core!.invoke('plugin.pages', {
+        'pluginId': comic.pluginId,
+        'id': comic.id,
+        'mangaId': comic.id,
+        'chapterId': nextChapterId,
+      }) as Map<String, dynamic>;
+      final imgs = ((res['images'] as List?) ?? const [])
+          .map((e) => ComicImageItem.fromJson(Map<String, dynamic>.from(e as Map)))
+          .toList();
+      if (imgs.isNotEmpty) {
+        if (_comicChapterCache.length > 24) {
+          _comicChapterCache.remove(_comicChapterCache.keys.first);
+        }
+        _comicChapterCache[cacheKey] = imgs;
+        prefetchComicImages(
+          imgs.take(lookaheadPages).map((e) => e.displayUrl).toList(),
+        );
+      }
+    } catch (_) {
+      // Silent background prefetch failure — foreground load will retry normally.
+    } finally {
+      _prefetchingComicChapters.remove(cacheKey);
+    }
+  }
+
+  Future<void> loadComicChapter(int idx, {bool forceRefresh = false, int? generation}) async {
     if (core == null || activeComic == null) return;
     if (idx < 0 || idx >= activeComic!.chapters.length) return;
+    final gen = generation ?? ++_comicGen;
     activeComicChapterIndex = idx;
     final chapterId = activeComic!.chapters[idx].id;
     final cacheKey = '${activeComic!.sid}:$chapterId';
     if (!forceRefresh && _comicChapterCache.containsKey(cacheKey)) {
       comicImages = _comicChapterCache[cacheKey]!;
+      comicError = null;
       loadingComic = false;
       notifyListeners();
+      if (comicImages.isNotEmpty) {
+        prefetchComicImages(comicImages.take(8).map((e) => e.displayUrl).toList());
+        if (comicImages.length <= 6) {
+          unawaited(prefetchNextComicChapter());
+        }
+      }
       return;
     }
+    comicImages = [];
+    comicError = null;
     loadingComic = true;
     notifyListeners();
     try {
       final res = await core!.invoke('plugin.pages', {
         'pluginId': activeComic!.pluginId,
+        'id': activeComic!.id,
+        'mangaId': activeComic!.id,
         'chapterId': chapterId,
       }) as Map<String, dynamic>;
+      if (gen != _comicGen) return;
       final imgs = ((res['images'] as List?) ?? const [])
           .map((e) => ComicImageItem.fromJson(Map<String, dynamic>.from(e as Map)))
           .toList();
@@ -2091,12 +2230,22 @@ class AppController extends ChangeNotifier {
           _comicChapterCache.remove(_comicChapterCache.keys.first);
         }
         _comicChapterCache[cacheKey] = imgs;
+        prefetchComicImages(imgs.take(8).map((e) => e.displayUrl).toList());
+        if (imgs.length <= 6) {
+          unawaited(prefetchNextComicChapter());
+        }
+      } else {
+        comicError = '当前章节未返回图片';
       }
     } catch (e) {
-      showToast('加载章节失败：$e');
+      if (gen != _comicGen) return;
+      comicError = '加载章节失败：$e';
+      showToast(comicError!);
     } finally {
-      loadingComic = false;
-      notifyListeners();
+      if (gen == _comicGen) {
+        loadingComic = false;
+        notifyListeners();
+      }
     }
   }
 

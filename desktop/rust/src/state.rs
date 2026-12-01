@@ -160,6 +160,19 @@ impl CoreEngine {
                 }
                 Ok(json!(true))
             }
+            "proxy.prefetch_images" => {
+                let urls: Vec<String> = p
+                    .get("urls")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let queued = self.proxy.prefetch_images(urls);
+                Ok(json!({ "queued": queued }))
+            }
             "proxy.clear_cache" => {
                 self.proxy.clear_prefetch_caches();
                 Ok(json!(true))
@@ -427,8 +440,14 @@ impl CoreEngine {
             }
             "plugin.pages" => {
                 let pid = str_p("pluginId");
+                let manga_id = p
+                    .get("mangaId")
+                    .or_else(|| p.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let chapter_id = str_p("chapterId");
-                self.run_comic_pages(&pid, &chapter_id).await
+                self.run_comic_pages(&pid, &manga_id, &chapter_id).await
             }
             "plugin.test" => {
                 let pid = str_p("pluginId");
@@ -956,18 +975,22 @@ impl CoreEngine {
                 }
             }
         }
-        // Anti-hotlink protection on NetEase / QQ / Kugou / Douyin CDNs rejects default Dart UA without Referer.
+        // Anti-hotlink protection on Music / Comic CDNs rejects default Dart UA without browser UA/Referer.
         let lower_u = u.to_ascii_lowercase();
         let needs_anti_hotlink = plugin.manifest.kind == PluginType::Music
+            || plugin.manifest.kind == PluginType::Comic
             || lower_u.contains("music.126.net")
             || lower_u.contains(".126.net/")
             || lower_u.contains("y.gtimg.cn")
             || lower_u.contains("kugou.com")
             || lower_u.contains("kgimg.com");
         if needs_anti_hotlink {
-            headers.entry("User-Agent".to_string()).or_insert_with(|| {
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15".to_string()
-            });
+            if !headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
+                headers.insert(
+                    "User-Agent".to_string(),
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15".to_string(),
+                );
+            }
             if lower_u.contains("126.net") {
                 headers
                     .entry("Referer".to_string())
@@ -2143,15 +2166,20 @@ impl CoreEngine {
     async fn run_comic_pages(
         &self,
         pid: &str,
+        manga_id: &str,
         chapter_id: &str,
     ) -> Result<Value, (String, String)> {
         let (plugin, script, dir) = self.load_plugin_bundle(pid)?;
         let raw = invoke_idj1(
             plugin.clone(),
             script,
-            dir,
+            dir.clone(),
             "pages".into(),
-            json!({ "chapterId": chapter_id }),
+            json!({
+                "id": manga_id,
+                "mangaId": manga_id,
+                "chapterId": chapter_id,
+            }),
             self.log_sink(),
         )
         .await?;
@@ -2163,37 +2191,56 @@ impl CoreEngine {
                 }
             }
         }
+        let cookies = load_plugin_cookies(&dir);
+        let share_rules = plugin
+            .manifest
+            .permissions
+            .cookie_share
+            .as_deref()
+            .unwrap_or(&[]);
         let mut images = Vec::new();
         if let Some(arr) = raw.get("images").and_then(|v| v.as_array()) {
             for item in arr {
-                let url = str_field(item.get("url"));
-                if url.is_empty() {
+                let (url, tf, item_hdrs) = if let Some(u) = item.as_str() {
+                    (u.trim().to_string(), None, None)
+                } else {
+                    (
+                        str_field(item.get("url")),
+                        item.get("transform").filter(|v| v.is_object()).cloned(),
+                        item.get("headers").and_then(|v| v.as_object()),
+                    )
+                };
+                if url.is_empty() || (!url.starts_with("http://") && !url.starts_with("https://")) {
                     continue;
                 }
-                let tf = item.get("transform").cloned();
-                let merged_hdrs = {
-                    let mut h = base_headers.clone();
-                    if let Some(ih) = item.get("headers").and_then(|v| v.as_object()) {
-                        for (k, v) in ih {
-                            if let Some(vs) = v.as_str() {
-                                h.insert(k.clone(), vs.to_string());
-                            }
+                let mut merged_hdrs = base_headers.clone();
+                if let Some(ih) = item_hdrs {
+                    for (k, v) in ih {
+                        if let Some(vs) = v.as_str() {
+                            merged_hdrs.insert(k.clone(), vs.to_string());
                         }
                     }
-                    h
-                };
-                let needs_proxy = tf.is_some() || !merged_hdrs.is_empty();
-                let proxied = if needs_proxy {
-                    Some(self.proxy.register_image(ProxyTicket {
-                        url: url.clone(),
-                        headers: merged_hdrs.clone(),
-                        format: "image".into(),
-                        image_transform: tf.clone(),
-                        ..Default::default()
-                    }))
-                } else {
-                    Some(url.clone())
-                };
+                }
+                if !merged_hdrs.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
+                    merged_hdrs.insert(
+                        "User-Agent".to_string(),
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15".to_string(),
+                    );
+                }
+                if !cookies.is_empty() && !merged_hdrs.keys().any(|k| k.eq_ignore_ascii_case("cookie")) {
+                    if let Ok(parsed) = Url::parse(&url) {
+                        if let Some(ck) = cookie_header_for_url(&cookies, &parsed, share_rules) {
+                            merged_hdrs.insert("Cookie".to_string(), ck);
+                        }
+                    }
+                }
+                let proxied = Some(self.proxy.register_image(ProxyTicket {
+                    url: url.clone(),
+                    headers: merged_hdrs.clone(),
+                    format: "image".into(),
+                    image_transform: tf.clone(),
+                    ..Default::default()
+                }));
                 images.push(ComicImageItem {
                     url,
                     proxied_url: proxied,

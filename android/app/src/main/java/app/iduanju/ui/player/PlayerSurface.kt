@@ -88,7 +88,7 @@ private fun VideoView(session: PlayerSession, enhance: EnhanceState, modifier: M
                 }
                 player = session.player
                 (videoSurfaceView as? android.view.TextureView)?.let { tv ->
-                    tv.isOpaque = false
+                    tv.isOpaque = true
                     enhance.textureView = tv
                 }
             }
@@ -99,7 +99,7 @@ private fun VideoView(session: PlayerSession, enhance: EnhanceState, modifier: M
             if (view.player !== session.player) view.player = session.player
             view.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_content_frame)?.requestLayout()
             val tv = view.videoSurfaceView as? android.view.TextureView
-            tv?.isOpaque = false
+            tv?.isOpaque = true
             if (tv !== enhance.textureView) enhance.textureView = tv
         },
         onRelease = { it.player = null },

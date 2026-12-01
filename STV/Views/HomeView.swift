@@ -205,6 +205,8 @@ private struct SpanReader: View {
 struct HomeHeader {
     /// False outside 发现, where the same pages have a bar of their own.
     var active = false
+    /// True only when this pager cell is the active source AND the home tab is visible.
+    var pageVisible = true
     /// From the header's lower edge to the floating tab bar, in window coordinates; nil until the first layout.
     var rest: VSpan?
     /// Where the pager starts, and how far it reaches under the tab bar.
@@ -284,6 +286,7 @@ struct HomeView: View {
     @Environment(\.layoutMetrics) private var layout
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.railLeadingInset) private var railInset
+    @Environment(\.rootTabActive) private var rootTabActive
     private var rest: VSpan? {
         guard let h = headerSpan, let s = safeSpan else { return nil }
         return VSpan(top: h.bottom, bottom: s.bottom)
@@ -330,7 +333,7 @@ struct HomeView: View {
             isPrimary: s == firstMediaSource,
             tab: Binding(get: { subs[s] ?? s.subs.first ?? .hongguo(.all) }, set: { subs[s] = $0 })
         )
-        .environment(\.homeHeader, HomeHeader(active: true, rest: rest, pagerTop: safeSpan?.top ?? 0, tabBar: bottomInset - indicator, onScrolled: { v in
+        .environment(\.homeHeader, HomeHeader(active: true, pageVisible: rootTabActive && s == source, rest: rest, pagerTop: safeSpan?.top ?? 0, tabBar: bottomInset - indicator, onScrolled: { v in
             guard s == source else { return }
             if scrolled[s] != v { scrolled[s] = v }
         }))
@@ -1876,6 +1879,9 @@ struct HomeChannelBar<T: Hashable>: View {
 private struct PosterHero: View {
     @Environment(\.zoomNS) private var ns
     @Environment(\.layoutMetrics) private var layout
+    @Environment(\.homeHeader) private var header
+    @Environment(\.rootTabActive) private var rootTabActive
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var library = LibraryStore.shared
     let board: String
     let picks: [HGSeries]
@@ -1910,13 +1916,17 @@ private struct PosterHero: View {
         )
         // Shadow of a plain shape behind the card: radius stays inside horizontal pagePadding so the pager never clips it.
         .background { RoundedRectangle(cornerRadius: corner, style: .continuous).fill(Color.black.shadow(.drop(color: .black.opacity(isTablet ? 0.20 : 0.22), radius: isTablet ? 14 : 15, y: isTablet ? 8 : 14))).padding(1) }
-        // Auto-advance; the timer restarts on every page change, so a manual swipe gets a full 6 s.
-        .task(id: "\(picks.count)-\(index)") {
-            guard picks.count > 1, Self.autoAdvance else { return }
+        // Auto-advance only when visible on screen and foregrounded; off-screen sources stay completely idle.
+        .task(id: "\(picks.count)-\(index)-\(canAutoAdvance)") {
+            guard canAutoAdvance else { return }
             try? await Task.sleep(for: .seconds(6))
             guard !Task.isCancelled else { return }
             withAnimation(.easeInOut(duration: 0.5)) { index = (index + 1) % picks.count }
         }
+    }
+
+    private var canAutoAdvance: Bool {
+        picks.count > 1 && Self.autoAdvance && scenePhase == .active && rootTabActive && (!header.active || header.pageVisible)
     }
 
     /// `.hero`: 14 pt padding around a 112 pt 3:4 poster (landscape sites: 16:9 at 176 pt).

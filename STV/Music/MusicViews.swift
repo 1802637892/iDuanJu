@@ -757,12 +757,9 @@ struct MusicHomeView: View {
             ZStack {
                 Color(red: 0.075, green: 0.078, blue: 0.095)
                 if !currentCover.isEmpty {
-                    YMCoverImage(url: currentCover, corner: 0)
+                    CoverBackdrop(url: currentCover)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .scaleEffect(1.24)
-                        .blur(radius: 30, opaque: true)
                         .opacity(0.76)
-                        .animation(.easeInOut(duration: 0.35), value: currentCover)
                 }
                 LinearGradient(
                     stops: [
@@ -1091,7 +1088,7 @@ struct MusicHomeView: View {
                     color: YMTheme.accent(scheme),
                     lineWidth: 2.2,
                     speed: player.isPlaying ? 3.4 : 1.6,
-                    active: !player.showFullPlayer && subTab == .discover
+                    active: player.isPlaying && !player.showFullPlayer && subTab == .discover
                 )
                     .frame(height: 16)
                 Text(subtitle)
@@ -2303,13 +2300,11 @@ private struct MusicHomeAmbientBackdrop: View, Equatable {
     let isDark: Bool
 
     var body: some View {
-        YMCoverImage(url: coverURL, corner: 0)
+        CoverBackdrop(url: coverURL)
             .frame(height: 320)
-            .blur(radius: 40)
             .opacity(isDark ? 0.34 : 0.16)
             .mask(
                 LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
             )
-            .drawingGroup()
     }
 }

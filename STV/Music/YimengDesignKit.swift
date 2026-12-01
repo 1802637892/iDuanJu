@@ -144,7 +144,11 @@ struct YMAnimatedWave: View {
     var speed: Double = 2.2
     var active: Bool = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.rootTabActive) private var rootTabActive
     @State private var phase: CGFloat = 0
+
+    private var shouldAnimate: Bool { active && rootTabActive && scenePhase == .active && !reduceMotion }
 
     var body: some View {
         ZStack {
@@ -155,18 +159,23 @@ struct YMAnimatedWave: View {
                 .stroke(color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
         }
         .onAppear { restartWave() }
+        .onDisappear { stopWave() }
         .compatOnChange(of: speed) { _ in restartWave() }
-        .compatOnChange(of: active) { _ in restartWave() }
-        .compatOnChange(of: reduceMotion) { _ in restartWave() }
+        .compatOnChange(of: shouldAnimate) { _ in restartWave() }
     }
 
-    private func restartWave() {
+    private func stopWave() {
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) { phase = 0 }
-        guard active && !reduceMotion else { return }
+    }
+
+    private func restartWave() {
+        stopWave()
+        guard shouldAnimate else { return }
         let period = max(0.8, (Double.pi * 2.0) / max(speed, 0.25))
         DispatchQueue.main.async {
+            guard shouldAnimate else { return }
             withAnimation(.linear(duration: period).repeatForever(autoreverses: false)) {
                 phase = .pi * 2
             }

@@ -968,7 +968,7 @@ private fun DiscoverTab(
                                 waves = 4,
                                 strokeWidth = 2.dp,
                                 durationMs = if (isPlayingFm) 1400 else 2800,
-                                active = !IdjApp.instance.musicPlayer.showFullPlayer,
+                                active = isPlayingFm && !IdjApp.instance.musicPlayer.showFullPlayer,
                                 modifier = Modifier.fillMaxWidth().height(12.dp),
                             )
                             Text(fmPreview, fontSize = 11.5.sp, color = sec, maxLines = 1, overflow = TextOverflow.Ellipsis)

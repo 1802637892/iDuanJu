@@ -27,14 +27,16 @@ enum CENCDecryptor {
         guard let (jobs, patches) = try collect(bytes) else { return false }
         try bytes.withUnsafeMutableBytes { raw in
             let base = raw.baseAddress!
+            let session = CtrSession(key: key)
+            var pieces: [(UnsafeMutableRawPointer, Int)] = []
             for job in jobs {
                 try Task.checkCancellation()
-                var pieces: [(UnsafeMutableRawPointer, Int)] = []
+                pieces.removeAll(keepingCapacity: true)
                 for (off, len) in job.ranges where len > 0 {
                     guard off >= 0, off + len <= raw.count else { throw Failure.malformed("样本越界") }
                     pieces.append((base + off, len))
                 }
-                try ctr(key: key, iv: job.iv, skip: 0, pieces)
+                try session.decrypt(iv: job.iv, skip: 0, pieces)
             }
         }
         for (off, val) in patches { for (i, v) in val.enumerated() { bytes[off + i] = v } }
@@ -76,30 +78,61 @@ enum CENCDecryptor {
         return (jobs, patches)
     }
 
-    /// AES-CTR in place over `pieces` as one continuous keystream that starts `skip` bytes past `iv`.
-    private static func ctr(key: [UInt8], iv raw: [UInt8], skip: Int, _ pieces: [(UnsafeMutableRawPointer, Int)]) throws {
-        var iv = raw
-        if iv.count < 16 { iv += [UInt8](repeating: 0, count: 16 - iv.count) }
-        var carry = skip / 16  // 128-bit big-endian counter += skip / 16
-        var i = 15
-        while carry > 0, i >= 0 {
-            let v = Int(iv[i]) + carry
-            iv[i] = UInt8(v & 0xFF); carry = v >> 8; i -= 1
+    /// Reuses a single `CCCryptorRef` (expanded AES key schedule) across all samples in a file or byte range,
+    /// falling back transparently if an OS build reports `kCCUnimplemented` for CTR reset.
+    private final class CtrSession {
+        private let key: [UInt8]
+        private var ref: CCCryptorRef?
+        private var resetSupported = true
+
+        init(key: [UInt8]) { self.key = key }
+        deinit { if let ref { CCCryptorRelease(ref) } }
+
+        func decrypt(iv raw: [UInt8], skip: Int, _ pieces: [(UnsafeMutableRawPointer, Int)]) throws {
+            var iv = raw
+            if iv.count < 16 { iv += [UInt8](repeating: 0, count: 16 - iv.count) }
+            var carry = skip / 16  // 128-bit big-endian counter += skip / 16
+            var i = 15
+            while carry > 0, i >= 0 {
+                let v = Int(iv[i]) + carry
+                iv[i] = UInt8(v & 0xFF); carry = v >> 8; i -= 1
+            }
+            let activeRef: CCCryptorRef
+            if let existing = ref, resetSupported {
+                let st = CCCryptorReset(existing, iv)
+                if st == kCCSuccess {
+                    activeRef = existing
+                } else if st == kCCUnimplemented {
+                    resetSupported = false
+                    CCCryptorRelease(existing)
+                    ref = nil
+                    activeRef = try makeRef(iv: iv)
+                } else {
+                    throw Failure.crypto(st)
+                }
+            } else {
+                if let existing = ref { CCCryptorRelease(existing); ref = nil }
+                activeRef = try makeRef(iv: iv)
+            }
+            var moved = 0
+            if skip % 16 > 0 {
+                var pad = [UInt8](repeating: 0, count: skip % 16)
+                let st = CCCryptorUpdate(activeRef, pad, pad.count, &pad, pad.count, &moved)
+                guard st == kCCSuccess else { throw Failure.crypto(st) }
+            }
+            for (p, len) in pieces {
+                let st = CCCryptorUpdate(activeRef, p, len, p, len, &moved)
+                guard st == kCCSuccess else { throw Failure.crypto(st) }
+            }
         }
-        var ref: CCCryptorRef?
-        var st = CCCryptorCreateWithMode(CCOperation(kCCEncrypt), CCMode(kCCModeCTR), CCAlgorithm(kCCAlgorithmAES),
-                                         CCPadding(ccNoPadding), iv, key, 16, nil, 0, 0, 0, &ref)
-        guard st == kCCSuccess, let ref else { throw Failure.crypto(st) }
-        defer { CCCryptorRelease(ref) }
-        var moved = 0
-        if skip % 16 > 0 {
-            var pad = [UInt8](repeating: 0, count: skip % 16)
-            st = CCCryptorUpdate(ref, pad, pad.count, &pad, pad.count, &moved)
-            guard st == kCCSuccess else { throw Failure.crypto(st) }
-        }
-        for (p, len) in pieces {
-            st = CCCryptorUpdate(ref, p, len, p, len, &moved)
-            guard st == kCCSuccess else { throw Failure.crypto(st) }
+
+        private func makeRef(iv: [UInt8]) throws -> CCCryptorRef {
+            var created: CCCryptorRef?
+            let st = CCCryptorCreateWithMode(CCOperation(kCCEncrypt), CCMode(kCCModeCTR), CCAlgorithm(kCCAlgorithmAES),
+                                             CCPadding(ccNoPadding), iv, key, 16, nil, 0, 0, 0, &created)
+            guard st == kCCSuccess, let created else { throw Failure.crypto(st) }
+            ref = created
+            return created
         }
     }
 
@@ -125,11 +158,12 @@ enum CENCDecryptor {
             }
             try data.withUnsafeMutableBytes { raw in
                 let base = raw.baseAddress!
+                let session = CENCDecryptor.CtrSession(key: key)
                 var k = lo
                 while k < runs.count, runs[k].start < end {
                     let r = runs[k]
                     let a = max(r.start, at), b = min(r.start + r.len, end)
-                    try CENCDecryptor.ctr(key: key, iv: ivs[r.iv], skip: r.ks + (a - r.start), [(base + (a - at), b - a)])
+                    try session.decrypt(iv: ivs[r.iv], skip: r.ks + (a - r.start), [(base + (a - at), b - a)])
                     k += 1
                 }
             }

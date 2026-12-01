@@ -161,16 +161,11 @@ fun FeedGrid(key: String, cats: List<Pair<String, String>>, load: (String, Int) 
 
     val cols = LocalLayoutMetrics.current.posterCols
     val full: LazyGridItemSpanScope.() -> GridItemSpan = { GridItemSpan(maxLineSpan) }
-    val pageColor = c.bg
-    val gridBackdrop = rememberLayerBackdrop {
-        drawRect(pageColor)
-        drawContent()
-    }
     Box(Modifier.fillMaxSize()) {
         GlassPullToRefresh(
             isRefreshing = refreshing,
             onRefresh = { scope.launch { more(reset = true) } },
-            modifier = Modifier.fillMaxSize().layerBackdrop(gridBackdrop),
+            modifier = Modifier.fillMaxSize(),
         ) {
             LazyVerticalGrid(GridCells.Fixed(cols), state = grid, modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = rootBottomInset() + 56.dp),
@@ -215,7 +210,7 @@ fun FeedGrid(key: String, cats: List<Pair<String, String>>, load: (String, Int) 
                 }
             }
         }
-        RefreshDisc(refreshing, !loading, gridBackdrop, Modifier.align(Alignment.BottomEnd).padding(end = 18.dp, bottom = rootBottomInset() + 12.dp)) {
+        RefreshDisc(refreshing, !loading, Modifier.align(Alignment.BottomEnd).padding(end = 18.dp, bottom = rootBottomInset() + 12.dp)) {
             scope.launch {
                 grid.animateScrollToItem(0)
                 more(reset = true)
@@ -236,11 +231,11 @@ private fun CategoryChips(cats: List<Pair<String, String>>, selected: Int, state
     }
 }
 
-/** Floating 刷新 disc (iOS `home.dynamic.refresh`), glass over the feed. */
+/** Floating 刷新 disc (iOS `home.dynamic.refresh`). */
 @Composable
-private fun RefreshDisc(refreshing: Boolean, enabled: Boolean, backdrop: Backdrop, modifier: Modifier, onClick: () -> Unit) {
+private fun RefreshDisc(refreshing: Boolean, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
     Box(
-        modifier.size(46.dp).glassSurface(CircleShape, backdrop = backdrop, shadowRadius = 10.dp)
+        modifier.size(46.dp).ymControlSurface(CircleShape, floating = true)
             .pressClick(0.92f, enabled, "刷新列表", onClick),
         contentAlignment = Alignment.Center,
     ) {

@@ -11,8 +11,9 @@ import WebKit
 
     private var inflight: [String: Task<Bool, Never>] = [:]
     private var failedAt: [String: Date] = [:]
-    /// One web view per host, kept after solving so `fetch` can reuse its origin + cookies.
+    /// One web view per host, kept briefly after solving so follow-up `fetch` can reuse its origin + cookies, then reaped.
     private var webs: [String: WKWebView] = [:]
+    private var reapTasks: [String: Task<Void, Never>] = [:]
 
     static func install() {
         CFSolverHook.solveImpl = { s, u in await CFSolver.shared.solve(s, u) }
@@ -23,6 +24,7 @@ import WebKit
     static func configuration() -> WKWebViewConfiguration {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .default()
+        cfg.mediaTypesRequiringUserActionForPlayback = .all
         let v = UIDevice.current.systemVersion.split(separator: ".").prefix(2).joined(separator: ".")
         cfg.applicationNameForUserAgent = "Version/\(v) Mobile/15E148 Safari/604.1"
         return cfg
@@ -49,6 +51,7 @@ import WebKit
     }
 
     private func webView(for host: String) -> WKWebView {
+        reapTasks.removeValue(forKey: host)?.cancel()
         if let w = webs[host] { return w }
         let window = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first { $0.isKeyWindow }
             ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.windows.first
@@ -80,11 +83,30 @@ import WebKit
             }
             SiteUA.set(snap.ua, for: s)
             SiteLog.add("[\(s.label)] 后台验证通过 \(String(format: "%.1f", elapsed))s · cf_clearance=\(v == .passed ? "有" : "无") · 同步 \(synced.count) 个 cookie · UA \(SiteLog.shortUA(snap.ua))")
+            scheduleReap(host)
             return true
         }
         let last = await snapshot(wv)
         SiteLog.add("[\(s.label)] 后台验证超时 \(Int(Self.timeout))s · title=\(last?.title ?? "-") · 改为弹出验证页")
+        reapNow(host)
         return false
+    }
+
+    private func reapNow(_ host: String) {
+        reapTasks.removeValue(forKey: host)?.cancel()
+        guard let wv = webs.removeValue(forKey: host) else { return }
+        wv.stopLoading()
+        wv.loadHTMLString("", baseURL: nil)
+        wv.removeFromSuperview()
+    }
+
+    private func scheduleReap(_ host: String) {
+        reapTasks.removeValue(forKey: host)?.cancel()
+        reapTasks[host] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(35))
+            guard let self, !Task.isCancelled, self.inflight[host] == nil else { return }
+            self.reapNow(host)
+        }
     }
 
     func snapshot(_ wv: WKWebView) async -> VerifySnapshot? {
@@ -105,6 +127,7 @@ import WebKit
             for _ in 0..<20 where wv.isLoading { try? await Task.sleep(for: .milliseconds(300)) }
         }
         let js = "const r = await fetch(u, {credentials: 'include'}); return await r.text();"
+        defer { scheduleReap(host) }
         do {
             let v = try await wv.callAsyncJavaScript(js, arguments: ["u": url], in: nil, contentWorld: .page)
             return v as? String

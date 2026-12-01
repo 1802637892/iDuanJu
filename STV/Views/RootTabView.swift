@@ -1,5 +1,13 @@
 import SwiftUI
 
+private struct RootTabActiveKey: EnvironmentKey { static let defaultValue = true }
+extension EnvironmentValues {
+    var rootTabActive: Bool {
+        get { self[RootTabActiveKey.self] }
+        set { self[RootTabActiveKey.self] = newValue }
+    }
+}
+
 /// 四个根页面 + 窄屏底部悬浮玻璃胶囊 / 平板宽屏左侧悬浮玻璃导航轨（系统 TabBar 隐藏）。
 /// 导航栏只在根页面显示；进入详情 / 播放器等二级页面时隐藏。
 struct RootTabView: View {
@@ -145,6 +153,7 @@ struct RootTabView: View {
         if mountedTabs.contains(idx) || tab == idx {
             let active = tab == idx
             Stack(path: $paths[idx], reserveBottomBar: reserveBottomBar, leadingRail: leadingRail, content: content)
+                .environment(\.rootTabActive, active)
                 .opacity(active ? 1 : 0)
                 .zIndex(active ? 1 : 0)
                 .allowsHitTesting(active)

@@ -35,6 +35,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -216,6 +218,8 @@ class PlayerSession internal constructor(
     private var cutAt = -1L
     private var renderedCount = 0L
     private var stillMs = 0L
+    private val pollWake = MutableStateFlow(0)
+    private fun wakePoll() { pollWake.value = pollWake.value + 1 }
 
     private val listener = object : Player.Listener {
         override fun onPlaybackStateChanged(state: Int) {
@@ -224,15 +228,21 @@ class PlayerSession internal constructor(
             if (state == Player.STATE_READY) {
                 error = null
                 stallJob?.cancel()
+                if (mediaReady) {
+                    clock.pos = player.currentPosition.coerceAtLeast(0L)
+                    clock.dur = if (live) 0L else player.duration.coerceAtLeast(0L)
+                    clock.buffered = player.bufferedPosition
+                }
                 // Radio channels and audio-only files never render a frame.
                 if (player.currentTracks.groups.isNotEmpty() && !player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) frameShown()
             }
             if (state == Player.STATE_BUFFERING && firstFrame && mediaReady) watchStall()
             if (state == Player.STATE_ENDED && mediaReady) onEnded()
             else if (state == Player.STATE_READY || state == Player.STATE_BUFFERING) ended = false
+            wakePoll()
         }
         override fun onPlayerError(e: PlaybackException) = onFailed(e)
-        override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
+        override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying; wakePoll() }
         override fun onTracksChanged(tracks: Tracks) {
             tags = TechTags.from(player, quality)
             audioTracks = choices(tracks, C.TRACK_TYPE_AUDIO)
@@ -241,7 +251,9 @@ class PlayerSession internal constructor(
         // videoFormat / audioFormat are populated once the renderers start, after onTracksChanged
         override fun onRenderedFirstFrame() = frameShown()
         override fun onPositionDiscontinuity(old: Player.PositionInfo, new: Player.PositionInfo, reason: Int) {
+            if (mediaReady) clock.pos = player.currentPosition.coerceAtLeast(0L)
             if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) seekTick++
+            wakePoll()
         }
         override fun onVideoSizeChanged(size: VideoSize) {
             tags = TechTags.from(player, quality)
@@ -917,6 +929,7 @@ class PlayerSession internal constructor(
     /** Re-sync Compose playing state with ExoPlayer after Activity resume / PiP transition. */
     fun syncPlayingState() {
         playing = player.isPlaying
+        wakePoll()
     }
 
     fun toggleMute() {
@@ -930,6 +943,7 @@ class PlayerSession internal constructor(
     fun setSleep(mode: Int, quiet: Boolean = false) {
         sleepMode = mode
         sleepEndMs = if (mode > 0) System.currentTimeMillis() + mode * 60_000L else 0L
+        wakePoll()
         if (!quiet) hint = when (mode) {
             0 -> "定时关闭：已取消"
             -1 -> "定时关闭：播完本集暂停"
@@ -995,7 +1009,14 @@ class PlayerSession internal constructor(
             }
             UiEvidence.playerPositionMs = clock.pos; UiEvidence.playerPlaying = isPlaying
             if (++tick % 20 == 0 && isPlaying && !channelList) recordProgress(force = false)
-            delay(250)
+            if (isPlaying || player.playbackState == Player.STATE_BUFFERING) {
+                delay(250)
+            } else if (sleepMode > 0 && sleepEndMs > 0L) {
+                delay(1000)
+            } else {
+                val snap = pollWake.value
+                pollWake.first { it != snap }
+            }
         }
     }
 

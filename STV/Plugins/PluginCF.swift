@@ -14,6 +14,7 @@ import SwiftUI
     private var policies: [String: DomainPolicy] = [:]
     private var inflight: [String: Task<Bool, Never>] = [:]
     private var failedAt: [String: Date] = [:]
+    private var reapTasks: [String: Task<Void, Never>] = [:]
 
     static func storeID(_ pluginID: String) -> UUID {
         var b = Array(Insecure.MD5.hash(data: Data(("stv.plugin.webstore." + pluginID).utf8)))
@@ -23,6 +24,7 @@ import SwiftUI
 
     static func configuration(_ pluginID: String) -> WKWebViewConfiguration {
         let cfg = WKWebViewConfiguration()
+        cfg.mediaTypesRequiringUserActionForPlayback = .all
         if #available(iOS 17.0, *) {
             cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: storeID(pluginID))
         } else {
@@ -77,6 +79,7 @@ import SwiftUI
     // MARK: Hidden web view
 
     private func webView(_ pluginID: String) -> WKWebView {
+        reapTasks.removeValue(forKey: pluginID)?.cancel()
         if let w = webs[pluginID] { return w }
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let window = scenes.flatMap(\.windows).first { $0.isKeyWindow } ?? scenes.first?.windows.first
@@ -109,7 +112,12 @@ import SwiftUI
         inflight[pluginID] = t
         let ok = await t.value
         inflight[pluginID] = nil
-        if !ok { failedAt[pluginID] = Date(); PluginLog.add(pluginID, "☁︎ 后台验证超时，需要手动「去验证」"); return (false, nil, []) }
+        if !ok {
+            failedAt[pluginID] = Date()
+            PluginLog.add(pluginID, "☁︎ 后台验证超时，需要手动「去验证」")
+            reapNow(pluginID)
+            return (false, nil, [])
+        }
         failedAt[pluginID] = nil
         let ua = (try? await wv.evaluateJavaScript("navigator.userAgent")) as? String
         let cookies = await wv.configuration.websiteDataStore.httpCookieStore.allCookies()
@@ -130,14 +138,22 @@ import SwiftUI
         return text
     }
 
+    private func reapNow(_ pluginID: String) {
+        reapTasks.removeValue(forKey: pluginID)?.cancel()
+        guard let wv = webs.removeValue(forKey: pluginID) else { return }
+        wv.stopLoading()
+        wv.navigationDelegate = nil
+        wv.loadHTMLString("", baseURL: nil)
+        wv.removeFromSuperview()
+    }
+
     /// Reclaims idle hidden WebViews (50–150 MB WebContent process each) once verification + follow-up fetch settle.
     private func scheduleReap(_ pluginID: String) {
-        Task { @MainActor [weak self] in
+        reapTasks.removeValue(forKey: pluginID)?.cancel()
+        reapTasks[pluginID] = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(45))
-            guard let self, self.inflight[pluginID] == nil, let wv = self.webs.removeValue(forKey: pluginID) else { return }
-            wv.stopLoading()
-            wv.navigationDelegate = nil
-            wv.removeFromSuperview()
+            guard let self, !Task.isCancelled, self.inflight[pluginID] == nil else { return }
+            self.reapNow(pluginID)
         }
     }
 

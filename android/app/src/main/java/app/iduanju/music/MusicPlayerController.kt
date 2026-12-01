@@ -198,6 +198,14 @@ class MusicPlayerController(
                 isPlaying = playing
                 if (playing) {
                     runCatching { appCtx.startService(Intent(appCtx, MusicPlaybackService::class.java)) }
+                    startPoller()
+                } else {
+                    stopPoller()
+                    val posSec = (p.currentPosition.coerceAtLeast(0L)) / 1000.0
+                    if (kotlin.math.abs(currentTime - posSec) >= 0.05) {
+                        currentTime = posSec
+                        if (showFullPlayer) updateActiveLyric(posSec)
+                    }
                 }
             }
 
@@ -279,43 +287,36 @@ class MusicPlayerController(
             .build()
 
         exo = p
-        startPoller()
         return p
     }
 
-    private fun startPoller() {
+    private fun stopPoller() {
         pollJob?.cancel()
+        pollJob = null
+    }
+
+    private fun startPoller() {
+        if (pollJob?.isActive == true) return
         pollJob = scope.launch {
             while (isActive) {
                 val p = exo
-                if (p != null && currentTrack != null) {
-                    val playing = p.isPlaying
-                    val posSec = (p.currentPosition.coerceAtLeast(0L)) / 1000.0
-                    if (playing) {
-                        if (kotlin.math.abs(currentTime - posSec) >= 0.05) {
-                            currentTime = posSec
-                        }
-                        val durMs = p.duration
-                        if (durMs > 1000L) {
-                            val durSec = durMs / 1000.0
-                            if (kotlin.math.abs(duration - durSec) >= 0.25) {
-                                duration = durSec
-                            }
-                        }
-                        updateActiveLyric(posSec)
-                        maybePreResolveNext(posSec)
-                        delay(250)
-                    } else {
-                        if (kotlin.math.abs(currentTime - posSec) >= 0.25) {
-                            currentTime = posSec
-                            updateActiveLyric(posSec)
-                        }
-                        delay(500)
-                    }
-                } else {
-                    delay(500)
+                if (p == null || currentTrack == null || !p.isPlaying) break
+                val posSec = (p.currentPosition.coerceAtLeast(0L)) / 1000.0
+                if (kotlin.math.abs(currentTime - posSec) >= 0.05) {
+                    currentTime = posSec
                 }
+                val durMs = p.duration
+                if (durMs > 1000L) {
+                    val durSec = durMs / 1000.0
+                    if (kotlin.math.abs(duration - durSec) >= 0.25) {
+                        duration = durSec
+                    }
+                }
+                if (showFullPlayer) updateActiveLyric(posSec)
+                maybePreResolveNext(posSec)
+                delay(250)
             }
+            pollJob = null
         }
     }
 

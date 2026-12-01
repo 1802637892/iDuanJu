@@ -9,7 +9,19 @@ private final class AudioClock: ObservableObject {
     @Published var duration = 0.0
     @Published var playing = false
     @Published var failed = false
-    weak var player: AVPlayer?
+    private var statusObs: NSKeyValueObservation?
+    weak var player: AVPlayer? {
+        didSet {
+            statusObs?.invalidate()
+            statusObs = player?.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] p, _ in
+                let now = p.timeControlStatus == .playing
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.playing != now { self.playing = now }
+                }
+            }
+        }
+    }
 
     func tick() {
         guard let player else { return }
@@ -21,7 +33,7 @@ private final class AudioClock: ObservableObject {
         if len != duration { duration = len }
         if player.currentItem?.status == .failed, !failed { failed = true }
     }
-    func reset() { player = nil; elapsed = 0; duration = 0; playing = false; failed = false }
+    func reset() { statusObs?.invalidate(); statusObs = nil; player = nil; elapsed = 0; duration = 0; playing = false; failed = false }
 }
 
 struct NovelMediaPlayer: View {
@@ -95,7 +107,16 @@ struct NovelMediaPlayer: View {
         }
         .stvLocalColorScheme(.dark)
         .task(id: "\(index)-\(retry)") { await playAudio() }
-        .onReceive(Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()) { _ in clock.tick() }
+        .task(id: "\(index)-\(retry)-\(clock.playing)") {
+            clock.tick()
+            guard clock.playing || (player != nil && failure == nil && clock.duration <= 0) else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { break }
+                clock.tick()
+                if !clock.playing && clock.duration > 0 { break }
+            }
+        }
         .onReceive(clock.$failed) { if $0 { failure = "本章暂时无法播放" } }
         .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)) { notification in
             if let item = notification.object as? AVPlayerItem, item === player?.currentItem, index + 1 < chapters.count { selected = index + 1 }

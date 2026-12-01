@@ -105,16 +105,43 @@ fun NovelMediaPlayer(state: NovelPlayback.State, onClose: () -> Unit) {
     }
     DisposableEffect(player) { onDispose { if (NovelPlayback.state?.video == true) NovelPlayback.stop() } }
     BackHandler(onBack = onClose)
-    // Written 4×/s: read in the status semantics and, through lambdas, in the audiobook timeline — never in this scope.
-    var position by remember(state.index) { mutableLongStateOf(0) }
-    var duration by remember(state.index) { mutableLongStateOf(0) }
-    var playing by remember { mutableStateOf(false) }
-    LaunchedEffect(player, state.index) {
+    // Written 4×/s only while audiobook audio is actively playing (0 Hz when paused or in video mode).
+    var position by remember(state.index) { mutableLongStateOf(player.currentPosition.coerceAtLeast(0L)) }
+    var duration by remember(state.index) { mutableLongStateOf(player.duration.coerceAtLeast(0L)) }
+    var playing by remember(player) { mutableStateOf(player.isPlaying) }
+    DisposableEffect(player, state.video) {
+        if (state.video) return@DisposableEffect onDispose {}
+        val l = object : androidx.media3.common.Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                playing = isPlaying
+                position = player.currentPosition.coerceAtLeast(0L)
+                duration = player.duration.coerceAtLeast(0L)
+            }
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                duration = player.duration.coerceAtLeast(0L)
+                position = player.currentPosition.coerceAtLeast(0L)
+            }
+            override fun onPositionDiscontinuity(
+                oldPosition: androidx.media3.common.Player.PositionInfo,
+                newPosition: androidx.media3.common.Player.PositionInfo,
+                reason: Int,
+            ) {
+                position = player.currentPosition.coerceAtLeast(0L)
+            }
+        }
+        player.addListener(l)
+        onDispose { player.removeListener(l) }
+    }
+    LaunchedEffect(player, state.index, state.video, playing) {
+        if (state.video) return@LaunchedEffect
+        position = player.currentPosition.coerceAtLeast(0L)
+        duration = player.duration.coerceAtLeast(0L)
+        if (!playing) return@LaunchedEffect
         while (isActive) {
-            position = player.currentPosition
-            duration = player.duration.coerceAtLeast(0)
-            playing = player.isPlaying
             delay(250)
+            position = player.currentPosition.coerceAtLeast(0L)
+            duration = player.duration.coerceAtLeast(0L)
+            playing = player.isPlaying
         }
     }
     Box(Modifier.fillMaxSize().testTag("novel.media.player")) {

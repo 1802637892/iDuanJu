@@ -412,9 +412,6 @@ struct PlayerScreen: View {
             .onAppear { if ins.top > stableSafeTop { stableSafeTop = ins.top } }
             .compatOnChange(of: ins.top) { newTop in if newTop > stableSafeTop { stableSafeTop = newTop } }
             .frame(width: full.width, height: full.height)
-            .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 14 / max(1, full.width)),
-                                         .init(color: .black, location: 1 - 14 / max(1, full.width)), .init(color: .clear, location: 1)],
-                                 startPoint: .leading, endPoint: .trailing))
             .allowsHitTesting(false)
             .overlay(alignment: .topLeading) {
                 // Invisible marker so UI tests can check the lane region (top / rows / bottom limit).

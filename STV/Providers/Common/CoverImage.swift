@@ -153,16 +153,21 @@ actor CoverStore {
         return nil
     }
 
-    func image(url raw: String, headers: [String: String] = [:], maxPixelSize: Int? = nil) async throws -> UIImage {
+    func image(url raw: String, headers: [String: String] = [:], maxPixelSize: Int? = nil, maxWidth: Int? = nil) async throws -> UIImage {
         let url = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = Self.key(url, maxPixelSize)
+        let key: NSString
+        if let maxWidth, maxPixelSize == nil {
+            key = (url + "|w\(maxWidth)") as NSString
+        } else {
+            key = Self.key(url, maxPixelSize)
+        }
         if let hit = memory.object(forKey: key) { return hit }
         let name = key as String
         let flight: CoverFlight<UIImage>
         if let running = images[name] {
             flight = running
         } else {
-            flight = CoverFlight(Task.detached(priority: .userInitiated) { try await self.load(url: url, headers: headers, px: maxPixelSize) })
+            flight = CoverFlight(Task.detached(priority: .userInitiated) { try await self.load(url: url, headers: headers, px: maxPixelSize, maxWidth: maxWidth) })
             images[name] = flight
         }
         flight.waiters += 1
@@ -189,25 +194,25 @@ actor CoverStore {
         if f.gone >= f.waiters { f.task.cancel(); bodies[url] = nil }
     }
 
-    private nonisolated func load(url: String, headers: [String: String], px: Int?) async throws -> UIImage {
+    private nonisolated func load(url: String, headers: [String: String], px: Int?, maxWidth: Int? = nil) async throws -> UIImage {
         #if DEBUG
         if url.hasPrefix("fixture://"), let art = CoverFixture.art(url) { return art }
         #endif
         if url.hasPrefix("tdfile://") {
             // Telegram media read through TDLib (restricted / private channels): downloadFile → local path.
             let local = try await TDLibService.shared.file(url)
-            return try await Self.offMain { try Self.decode(file: local, px: px) }
+            return try await Self.offMain { try Self.decode(file: local, px: px, maxWidth: maxWidth) }
         }
         if url.hasPrefix("file://"), let u = URL(string: url) {
             // Downloaded Telegram photos / offline manga pages / imported book covers.
-            return try await Self.offMain { try Self.decode(file: u, px: px) }
+            return try await Self.offMain { try Self.decode(file: u, px: px, maxWidth: maxWidth) }
         }
         let disk = Self.diskFile(url)
-        if let img = try? await Self.offMain({ try Self.decode(file: disk, px: px) }) { return img }
+        if let img = try? await Self.offMain({ try Self.decode(file: disk, px: px, maxWidth: maxWidth) }) { return img }
         try Task.checkCancellation()
         // One raw file on disk per URL, so another size reuses it without downloading again.
         let data = try await body(url: url, headers: headers, disk: disk)
-        return try await Self.offMain { try Self.decode(data: data, px: px) }
+        return try await Self.offMain { try Self.decode(data: data, px: px, maxWidth: maxWidth) }
     }
 
     /// Downloaded (and decrypted) bytes; also written to disk.
@@ -263,28 +268,42 @@ actor CoverStore {
 
     // MARK: Decode (decode queue only)
 
-    private static func decode(file: URL, px: Int?) throws -> UIImage {
+    private static func decode(file: URL, px: Int?, maxWidth: Int? = nil) throws -> UIImage {
         guard FileManager.default.fileExists(atPath: file.path), let source = CGImageSourceCreateWithURL(file as CFURL, nil) else {
             throw ProviderError.invalid("local image missing")
         }
-        return try decode(source, px: px)
+        return try decode(source, px: px, maxWidth: maxWidth)
     }
 
-    private static func decode(data: Data, px: Int?) throws -> UIImage {
+    private static func decode(data: Data, px: Int?, maxWidth: Int? = nil) throws -> UIImage {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { throw ProviderError.invalid("cover not an image") }
-        return try decode(source, px: px)
+        return try decode(source, px: px, maxWidth: maxWidth)
     }
 
     /// Bitmap with the EXIF orientation applied, decoded here and now: `UIImage(data:)` would decode lazily on the main thread.
-    private static func decode(_ source: CGImageSource, px: Int?) throws -> UIImage {
+    private static func decode(_ source: CGImageSource, px: Int?, maxWidth: Int? = nil) throws -> UIImage {
         let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         let w = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
         let h = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
         let full = max(w, h)
+        let effectivePx: Int?
+        if let px {
+            effectivePx = px
+        } else if let maxWidth, w > 0, h > 0 {
+            if w > maxWidth {
+                effectivePx = min(8192, max(maxWidth, Int((Double(full) * Double(maxWidth) / Double(w)).rounded())))
+            } else if full > 8192 {
+                effectivePx = 8192
+            } else {
+                effectivePx = nil
+            }
+        } else {
+            effectivePx = nil
+        }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(1, full > 0 ? min(px ?? full, full) : px ?? 4096),
+            kCGImageSourceThumbnailMaxPixelSize: max(1, full > 0 ? min(effectivePx ?? full, full) : effectivePx ?? 4096),
             kCGImageSourceShouldCacheImmediately: true,
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {

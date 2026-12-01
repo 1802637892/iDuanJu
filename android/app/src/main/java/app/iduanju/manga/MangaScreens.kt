@@ -60,6 +60,7 @@ import app.iduanju.ui.components.*
 import app.iduanju.ui.theme.IdjDarkColors
 import app.iduanju.ui.theme.IdjThemeColors
 import coil.compose.AsyncImage
+import coil.imageLoader
 import coil.request.ImageRequest
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
@@ -264,14 +265,9 @@ fun MangaDetailScreen(id: String, onBack: () -> Unit, onRead: (String, Int, Int)
     val pinAt = with(LocalDensity.current) { 60.dp.toPx() }
     val pinned by remember(pinAt) { derivedStateOf { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > pinAt } }
     val chapters = remember(detail, asc) { detail?.chapters.orEmpty().let { if (asc) it else it.reversed() } }
-    val ground = c.bg
-    val backdrop = rememberLayerBackdrop {
-        drawRect(ground)
-        drawContent()
-    }
     val maxWidth = LocalLayoutMetrics.current.detailMaxWidth
     Box(Modifier.fillMaxSize().background(c.bg), contentAlignment = Alignment.TopCenter) {
-        Box(Modifier.fillMaxSize().layerBackdrop(backdrop), contentAlignment = Alignment.TopCenter) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
             CoverGlow(shown.cover, p.imageHeaders)
             LazyColumn(
                 Modifier.then(if (maxWidth != Dp.Unspecified) Modifier.widthIn(max = maxWidth) else Modifier).fillMaxSize(),
@@ -328,7 +324,7 @@ fun MangaDetailScreen(id: String, onBack: () -> Unit, onRead: (String, Int, Int)
                 }
             }
         }
-        MangaNav(shown.title, pinned, backdrop, onBack)
+        MangaNav(shown.title, pinned, onBack)
     }
 }
 
@@ -336,11 +332,11 @@ private val DetailSize = DpSize(110.dp, 147.dp)
 
 /** Own scope, so the title fade recomposes the bar only. */
 @Composable
-private fun MangaNav(title: String, pinned: Boolean, backdrop: Backdrop, onBack: () -> Unit) {
+private fun MangaNav(title: String, pinned: Boolean, onBack: () -> Unit) {
     val alpha by animateFloatAsState(if (pinned) 1f else 0f, Motion.fade(), label = "mangaNav")
     Box(Modifier.fillMaxWidth().dsPinned(pinned)) {
         DSNavBar(title, Modifier.statusBarsPadding().padding(bottom = 6.dp), titleAlpha = alpha, leading = {
-            GlassIconButton(Icons.AutoMirrored.Rounded.ArrowBackIos, "返回", backdrop = backdrop, size = 36.dp, iconSize = 18.dp, onClick = onBack)
+            GlassIconButton(Icons.AutoMirrored.Rounded.ArrowBackIos, "返回", backdrop = null, size = 36.dp, iconSize = 18.dp, onClick = onBack)
         })
     }
 }
@@ -385,9 +381,68 @@ fun MangaReaderScreen(id: String, startIndex: Int, startPage: Int, onBack: () ->
     var chrome by remember { mutableStateOf(true) }
     var current by remember(index) { mutableIntStateOf(0) }
     val ratios = remember(index) { HashMap<String, Float>() }
+    val chapterPagesCache = remember(id) { HashMap<String, List<String>>() }
+    val prefetchingChapters = remember(id) { HashSet<String>() }
     val chapter = d.chapters[index]
-    LaunchedEffect(index, attempt) { runCatching { withContext(Dispatchers.IO) { p.pages(d.item, chapter) } }.onSuccess { pages = it }.onFailure { error = it.message } }
-    LaunchedEffect(current, pages.size) { if (pages.isNotEmpty()) store.record(d.item, chapter, current, pages.size) }
+    LaunchedEffect(index, attempt) {
+        val cached = chapterPagesCache[chapter.chapterId]
+        if (!cached.isNullOrEmpty() && attempt == 0) {
+            pages = cached
+        } else {
+            runCatching { withContext(Dispatchers.IO) { p.pages(d.item, chapter) } }
+                .onSuccess {
+                    chapterPagesCache[chapter.chapterId] = it
+                    pages = it
+                }
+                .onFailure { error = it.message }
+        }
+    }
+    LaunchedEffect(current, pages.size, index) {
+        if (pages.isEmpty()) return@LaunchedEffect
+        store.record(d.item, chapter, current, pages.size)
+        // Warm Coil memory/disk cache for next 6 pages (width-bounded to display width to avoid 4K bitmap bloat)
+        val pageSize = mangaPageTargetSize(ctx)
+        val end = minOf(pages.size, current + 7)
+        for (i in (current + 1) until end) {
+            ctx.imageLoader.enqueue(
+                ImageRequest.Builder(ctx).data(pages[i]).size(pageSize).apply {
+                    p.imageHeaders.forEach { (k, v) -> addHeader(k, v) }
+                }.build()
+            )
+        }
+        // Silently preload next chapter when nearing the end of current chapter
+        if (index + 1 < d.chapters.size && (pages.size - (current + 1) <= 5 || pages.size <= 6)) {
+            val nextChapter = d.chapters[index + 1]
+            val cachedNext = chapterPagesCache[nextChapter.chapterId]
+            if (!cachedNext.isNullOrEmpty()) {
+                cachedNext.take(4).forEach { u ->
+                    ctx.imageLoader.enqueue(
+                        ImageRequest.Builder(ctx).data(u).size(pageSize).apply {
+                            p.imageHeaders.forEach { (k, v) -> addHeader(k, v) }
+                        }.build()
+                    )
+                }
+            } else if (prefetchingChapters.add(nextChapter.chapterId)) {
+                launch {
+                    try {
+                        val nextPages = runCatching { withContext(Dispatchers.IO) { p.pages(d.item, nextChapter) } }.getOrNull()
+                        if (!nextPages.isNullOrEmpty()) {
+                            chapterPagesCache[nextChapter.chapterId] = nextPages
+                            nextPages.take(4).forEach { u ->
+                                ctx.imageLoader.enqueue(
+                                    ImageRequest.Builder(ctx).data(u).size(pageSize).apply {
+                                        p.imageHeaders.forEach { (k, v) -> addHeader(k, v) }
+                                    }.build()
+                                )
+                            }
+                        }
+                    } finally {
+                        prefetchingChapters.remove(nextChapter.chapterId)
+                    }
+                }
+            }
+        }
+    }
     val backdrop = rememberLayerBackdrop {
         drawRect(Color.Black)
         drawContent()
@@ -464,6 +519,11 @@ fun MangaReaderScreen(id: String, startIndex: Int, startPage: Int, onBack: () ->
 
 private val Tabular = TextStyle(fontFeatureSettings = "tnum")
 
+private fun mangaPageTargetSize(ctx: android.content.Context): coil.size.Size {
+    val w = ctx.resources.displayMetrics.widthPixels.coerceIn(720, 1800)
+    return coil.size.Size(coil.size.Dimension.Pixels(w), coil.size.Dimension.Undefined)
+}
+
 /** Full-width page. [ratios] keeps the aspect of pages already seen, so scrolling back never changes their height. */
 @Composable
 private fun PageImage(url: String, headers: Map<String, String>, ratios: MutableMap<String, Float>) {
@@ -471,7 +531,9 @@ private fun PageImage(url: String, headers: Map<String, String>, ratios: Mutable
     var retry by remember { mutableIntStateOf(0) }
     var phase by remember(url, retry) { mutableStateOf(PagePhase.Loading) }
     var ratio by remember(url) { mutableStateOf(ratios[url]) }
-    val req = remember(url, retry) { ImageRequest.Builder(ctx).data(url).apply { headers.forEach { (k, v) -> addHeader(k, v) } }.build() }
+    val req = remember(url, retry) {
+        ImageRequest.Builder(ctx).data(url).size(mangaPageTargetSize(ctx)).apply { headers.forEach { (k, v) -> addHeader(k, v) } }.build()
+    }
     val known = ratio
     Box(Modifier.fillMaxWidth().then(if (known != null) Modifier.aspectRatio(known) else Modifier.heightIn(min = 420.dp)), contentAlignment = Alignment.Center) {
         AsyncImage(

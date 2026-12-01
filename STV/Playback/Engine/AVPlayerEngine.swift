@@ -217,7 +217,7 @@ import UIKit
         guard let item = player.currentItem else { return PlayerTech() }
         var t = await PlayerTech.read(item, stream: stream)
         t.engine = kind.short
-        if let item = player.currentItem { await refreshTracks(item) }
+        if audioGroup == nil, legibleGroup == nil, let item = player.currentItem { await refreshTracks(item) }
         return t
     }
 

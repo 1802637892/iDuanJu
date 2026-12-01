@@ -201,18 +201,12 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
     val useTwoPane = isTabletLandscape && d != null
     val usePortraitEditorial = !useTwoPane && isTabletPortrait && d != null
     val isTabletLayout = useTwoPane || usePortraitEditorial
-    val bgColor = c.bg
-    val pageBackdrop = com.kyant.backdrop.backdrops.rememberLayerBackdrop {
-        drawRect(bgColor)
-        drawContent()
-    }
     val haze = remember { HazeState() }
 
     Box(Modifier.fillMaxSize().background(c.bg), contentAlignment = Alignment.TopCenter) {
         Box(
             Modifier.fillMaxSize()
-                .then(if (android.os.Build.VERSION.SDK_INT >= 31) Modifier.hazeSource(haze) else Modifier)
-                .layerBackdrop(pageBackdrop),
+                .then(if (android.os.Build.VERSION.SDK_INT >= 31) Modifier.hazeSource(haze) else Modifier),
             contentAlignment = Alignment.TopCenter,
         ) {
             when {
@@ -397,7 +391,7 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
                     val onHero = !(pinned || isTabletLayout)
                     GlassIconButton(
                         Icons.AutoMirrored.Rounded.ArrowBackIos, "返回",
-                        backdrop = pageBackdrop, size = 36.dp, iconSize = 18.dp,
+                        backdrop = null, size = 36.dp, iconSize = 18.dp,
                         dark = if (onHero) true else c.dark, fallbackAlpha = if (onHero) 0.34f else 0.72f,
                         onClick = onBack,
                     )
@@ -413,7 +407,7 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
             exit = slideOutVertically(DS.panel()) { it } + fadeOut(),
         ) {
             Row(
-                Modifier.fillMaxWidth().glassSurface(RoundedCornerShape(32.dp), backdrop = pageBackdrop, shadowRadius = 20.dp).padding(8.dp),
+                Modifier.fillMaxWidth().ymDockSurface(RoundedCornerShape(32.dp), shadowElevation = 18.dp).padding(8.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {

@@ -328,14 +328,30 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             }
         })
         bindTransportRequests(engine)
-        // One clock for both cores (AVPlayer periodic observers do not exist on Aether's software route).
+        observer = NSObject()
+        startTimer()
+        registerSharedCommands()
+    }
+
+    private func startTimer() {
+        guard !teardownCompleted, timer == nil else { return }
+        // One clock for both cores (AVPlayer periodic observers do not exist on MPV).
         let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t
-        observer = t
-        registerSharedCommands()
+    }
+
+    private func pauseTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func setPrefetchPaused(_ paused: Bool) {
+        for tok in prefetchTokens.values {
+            LocalHLSProxy.shared.setPaused(tok, paused)
+        }
     }
 
     /// Lock-screen / headset commands while Aether plays (AVPlayer's own MPNowPlayingSession covers the fallback).
@@ -664,6 +680,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             setPaused(true)
         } else {
             pausedByBackground = false
+            if !pipActive && !continuePiP { setPrefetchPaused(true) }
         }
     }
 
@@ -686,6 +703,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         audioSessionActive = false
         continuePiP = false
         if !pipActive { engine.setPiPActive(false) }
+        if readyIndex != nil { startTimer() }
         if pip?.isPictureInPictureActive == true {
             restoringPiP = true
             pipActive = false
@@ -824,6 +842,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     func activate(_ i: Int) {
         guard i == current, episodes.indices.contains(i), observer != nil else { return }
+        startTimer()
         save(force: true)
         let token = UUID()
         activation = token
@@ -1106,8 +1125,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         return true
     }
 
-    /// Pre-downloads and decrypts the next 1–2 short-drama episodes to local disk so episode transitions
-    /// open from `.file(...)` immediately without network stall or loading flash.
+    /// Pre-downloads and decrypts the immediate next short-drama episode to local disk so episode transitions
+    /// open from `.file(...)` immediately without network stall, avoiding duplicate proxy downloads.
     private func scheduleShortDramaPrefetch(after i: Int, token: UUID) {
         mediaPrefetchTask?.cancel()
         mediaPrefetchTask = Task { @MainActor [weak self] in
@@ -1115,14 +1134,23 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             if !self.series.source.isLongVideo, self.sourceResolver == nil {
                 try? await Task.sleep(for: .milliseconds(350))
                 guard !Task.isCancelled, self.activation == token else { return }
-                for target in [i + 1, i + 2] where self.episodes.indices.contains(target) {
-                    guard !Task.isCancelled, self.activation == token else { return }
-                    _ = try? await self.prepare(target)
-                    guard !Task.isCancelled, self.activation == token,
-                          let stream = self.chosen[target],
-                          stream.kind == .mp4Cenc || (stream.kind == .mp4Clear && !stream.url.hasPrefix("tdfile://") && !stream.url.hasPrefix("file://")) else {
-                        continue
+                let target = i + 1
+                guard self.episodes.indices.contains(target) else { return }
+                if self.chosen[target] == nil {
+                    let ep = self.episodes[target]
+                    let preferredId = SitePrefs.preferredStream[self.series.id]
+                    let wantedId = self.wanted[target]
+                    if let r = try? await Catalog.resolve(self.series, ep),
+                       let best = r.streams.first(where: { $0.id == wantedId }) ?? r.streams.first(where: { $0.id == preferredId }) ?? r.streams.first {
+                        guard !Task.isCancelled, self.activation == token else { return }
+                        self.streams[target] = r.streams
+                        self.chosen[target] = best
+                        self.resolvedAt[target] = Date()
+                        if let dm = r.danmaku, !dm.isEmpty { self.danmakuURL[target] = dm }
                     }
+                }
+                guard !Task.isCancelled, self.activation == token, let stream = self.chosen[target] else { return }
+                if stream.kind == .mp4Cenc || (stream.kind == .mp4Clear && !stream.url.hasPrefix("tdfile://") && !stream.url.hasPrefix("file://")) {
                     let vid = self.episodes[target].vid
                     if let local = try? await EpisodePlaybackLoader.playableFile(vid: vid, stream: stream) {
                         guard !Task.isCancelled, self.activation == token else { return }
@@ -1135,6 +1163,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                             self.firstFrames[target] = frame
                         }
                     }
+                } else {
+                    _ = try? await self.prepare(target)
                 }
             } else if !self.series.source.isTVBox, self.episodes.indices.contains(i + 1) {
                 // TVBox waits until the end is near (`tick`): resolving may need a hidden browser
@@ -1470,19 +1500,24 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         }
         if value {
             engine.pause()
+            setPrefetchPaused(true)
             save(force: true)
         } else if readyIndex != nil {
+            startTimer()
             // An explicit play wins over a stale interruption: iOS does not promise an `.ended` (another app's
             // audio, PiP interrupted by another app), and waiting for it left ▶ dead until the player was reopened.
             if duration > 0, engine.currentTime >= duration - 0.15, engine.kind == .avplayer { seek(fraction: 0) }
             play()
         } else if let current, errors[current] != nil {
+            startTimer()
             retry(current)
         }
         publishNowPlaying()
     }
 
     private func play() {
+        startTimer()
+        setPrefetchPaused(false)
         activateAudioSession()
         let rate = min(playbackRate, engine.maxRate)
         let recover = recoverInterruptedTransport
@@ -1549,6 +1584,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     func seek(fraction: Double) {
         guard duration > 0, !isLive else { return }
+        startTimer()
         let target = max(0, min(duration, duration * fraction))
         clock.update { $0.time = target }
         seekHold = (target, CACurrentMediaTime() + 2.5)
@@ -1638,6 +1674,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         let stopped = engine.isPaused && !waiting
         if stopped != transportPaused { transportPaused = stopped }
         if waiting != waitingForMedia { waitingForMedia = waiting }
+        if stopped && !wantsPlayback && seekHold == nil && seekTask == nil {
+            pauseTimer()
+            return
+        }
         let s = engine.presentationSize
         if s.width > 0, s != videoSize { videoSize = s }
         if !started, (s.width > 0 && !waiting) || t > startPosition + 0.5 {

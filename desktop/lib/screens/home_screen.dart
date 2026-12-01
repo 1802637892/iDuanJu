@@ -543,10 +543,16 @@ class _HomeScreenState extends State<HomeScreen> {
                                           child: Row(
                                             mainAxisSize: MainAxisSize.min,
                                             children: [
-                                              Icon(Icons.play_arrow_rounded, color: c.bg, size: 20),
+                                              Icon(
+                                                item.kind == 'comic'
+                                                    ? Icons.menu_book_rounded
+                                                    : Icons.play_arrow_rounded,
+                                                color: c.bg,
+                                                size: 20,
+                                              ),
                                               const SizedBox(width: 6),
                                               Text(
-                                                '立即播放',
+                                                item.kind == 'comic' ? '开始阅读' : '立即播放',
                                                 style: TextStyle(color: c.bg, fontSize: 14, fontWeight: FontWeight.w800),
                                               ),
                                             ],

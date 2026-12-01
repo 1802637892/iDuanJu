@@ -291,9 +291,16 @@ struct JSComicProvider: MangaProvider {
     }
 
     func pages(_ m: MangaItem, _ c: MangaChapter) async throws -> [String] {
-        let o = try await PluginRuntime.call(pluginID, "pages", ["chapterId": c.chapterId, "mangaId": m.mangaId]) as? [String: Any] ?? [:]
+        let o = try await PluginRuntime.call(pluginID, "pages", ["id": m.mangaId, "mangaId": m.mangaId, "chapterId": c.chapterId]) as? [String: Any] ?? [:]
         let common = PluginOut.headers(o["headers"])
-        let imgs = ((o["images"] as? [[String: Any]]) ?? []).prefix(2000).compactMap { i -> String? in
+        let rawImages = (o["images"] as? [Any]) ?? []
+        let imgs = rawImages.prefix(2000).compactMap { raw -> String? in
+            if let s = raw as? String {
+                let u = PluginOut.url(s)
+                guard !u.isEmpty else { return nil }
+                return PluginMedia.ref(plugin: pluginID, url: u, headers: common, transform: nil)
+            }
+            guard let i = raw as? [String: Any] else { return nil }
             let u = PluginOut.url(i["url"])
             guard !u.isEmpty else { return nil }
             let h = common.merging(PluginOut.headers(i["headers"])) { _, b in b }

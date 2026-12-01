@@ -29,12 +29,16 @@ object CENCDecryptor {
         val collected = collect(bytes) ?: return false
         val (jobs, patches) = collected
         val out = bytes.copyOf()
+        val cipher = Cipher.getInstance("AES/CTR/NoPadding")
+        val keySpec = SecretKeySpec(key, "AES")
+        val iv = ByteArray(16)
+        val pad = ByteArray(16)
         for (job in jobs) {
             var offsetInSample = 0
             for ((off, len) in job.ranges) {
                 if (len <= 0) continue
                 if (off < 0 || off + len > out.size) throw Failure("样本越界")
-                ctr(key, job.iv, offsetInSample, out, off, len)
+                ctr(cipher, keySpec, iv, pad, job.iv, offsetInSample, out, off, len)
                 offsetInSample += len
             }
         }
@@ -51,27 +55,35 @@ object CENCDecryptor {
         return out
     }
 
-    private fun ctr(key: ByteArray, ivRaw: ByteArray, skip: Int, buf: ByteArray, off: Int, len: Int) {
-        val iv = ByteArray(16)
+    private fun ctr(
+        cipher: Cipher,
+        keySpec: SecretKeySpec,
+        iv: ByteArray,
+        pad: ByteArray,
+        ivRaw: ByteArray,
+        skip: Int,
+        buf: ByteArray,
+        off: Int,
+        len: Int,
+    ) {
+        iv.fill(0)
         when {
             ivRaw.size >= 16 -> ivRaw.copyInto(iv, 0, 0, 16)
-            ivRaw.size == 8 -> { ivRaw.copyInto(iv, 0, 0, 8) }
+            ivRaw.size == 8 -> ivRaw.copyInto(iv, 0, 0, 8)
             else -> throw Failure("IV 长度异常")
         }
-        // AES-CTR: counter starts at IV; skip `skip` bytes into the keystream
-        val cipher = Cipher.getInstance("AES/CTR/NoPadding")
-        // Java CTR mode: IV is the initial counter block. For skip, advance counter.
-        val block = 16
-        val skipBlocks = skip / block
-        val skipRem = skip % block
+        val skipBlocks = skip / 16
+        val skipRem = skip % 16
         var carry = skipBlocks.toLong()
-        for (i in 15 downTo 0) { val sum = iv.u(i) + carry; iv[i] = sum.toByte(); carry = sum ushr 8 }
-        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
-        if (skipRem > 0) cipher.update(ByteArray(skipRem))
-        val plain = cipher.update(buf, off, len) ?: ByteArray(0)
-        val final = cipher.doFinal()
-        val all = plain + final
-        all.copyInto(buf, off, 0, minOf(all.size, len))
+        for (i in 15 downTo 0) {
+            val sum = iv.u(i) + carry
+            iv[i] = sum.toByte()
+            carry = sum ushr 8
+            if (carry == 0L) break
+        }
+        cipher.init(Cipher.ENCRYPT_MODE, keySpec, IvParameterSpec(iv))
+        if (skipRem > 0) cipher.update(pad, 0, skipRem, pad, 0)
+        cipher.doFinal(buf, off, len, buf, off)
     }
 
     private data class Box(val type: String, val start: Int, val body: Int, val end: Int)

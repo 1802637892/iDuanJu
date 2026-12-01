@@ -1,6 +1,6 @@
 use aes::Aes128;
 use cipher::{KeyIvInit, StreamCipher};
-use image::{GenericImageView, ImageFormat, RgbaImage};
+use image::{DynamicImage, GenericImageView, ImageFormat, RgbaImage};
 use std::io::Cursor;
 
 /// Strips fake PNG / GIF / JPEG header bytes prepended before MPEG-TS sync byte 0x47.
@@ -46,7 +46,8 @@ pub fn descramble_stripes(img_bytes: &[u8], segments: u32) -> Result<Vec<u8>, St
         dst_y += seg_h;
     }
     let mut encoded = Cursor::new(Vec::new());
-    out.write_to(&mut encoded, ImageFormat::Jpeg)
+    let rgb = DynamicImage::ImageRgba8(out).into_rgb8();
+    rgb.write_to(&mut encoded, ImageFormat::Jpeg)
         .map_err(|e| format!("图片重编码失败：{}", e))?;
     Ok(encoded.into_inner())
 }
@@ -460,4 +461,31 @@ fn parse_senc(
         }
     }
     Ok(jobs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    #[test]
+    fn test_descramble_stripes_outputs_valid_jpeg_from_rgba_png() {
+        // Build a 16x40 RGBA PNG with distinct stripe colors, then descramble into JPEG.
+        let mut src = RgbaImage::new(16, 40);
+        for y in 0..40u32 {
+            let v = (y * 6) as u8;
+            for x in 0..16u32 {
+                src.put_pixel(x, y, Rgba([v, 255 - v, 128, 255]));
+            }
+        }
+        let mut png_bytes = Cursor::new(Vec::new());
+        src.write_to(&mut png_bytes, ImageFormat::Png).unwrap();
+
+        let out_jpeg = descramble_stripes(&png_bytes.into_inner(), 10)
+            .expect("descramble_stripes must re-encode RGBA image to valid JPEG");
+        assert!(out_jpeg.len() > 20);
+        assert_eq!(&out_jpeg[0..2], &[0xFF, 0xD8], "output must start with JPEG SOI");
+        let decoded = image::load_from_memory(&out_jpeg).expect("output JPEG must decode");
+        assert_eq!(decoded.dimensions(), (16, 40));
+    }
 }
