@@ -479,6 +479,7 @@ class _PluginConfigDialogState extends State<PluginConfigDialog> {
                                           padding: const EdgeInsets.symmetric(horizontal: 12),
                                           onTap: () => setState(() => tc.text = opt),
                                           child: Center(
+                                            widthFactor: 1.0,
                                             child: Text(opt,
                                                 style: TextStyle(
                                                     color: on ? c.accent : c.secondary,

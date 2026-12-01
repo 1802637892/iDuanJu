@@ -239,6 +239,32 @@ class CategoryDef {
       );
 }
 
+/// Formats raw integer play/heat/follower counts (e.g. `7776837` -> `777.7万热度`)
+/// while preserving already formatted strings (e.g. `120.5万`, `1.2亿`).
+String formatCnCount(String raw, {String suffix = ''}) {
+  final s = raw.trim();
+  if (s.isEmpty) return '';
+  if (s.endsWith('万')) {
+    final wan = double.tryParse(s.substring(0, s.length - 1));
+    if (wan != null && wan >= 10000) {
+      final v = (wan / 10000).toStringAsFixed(1).replaceFirst(RegExp(r'\.0$'), '');
+      return '$v亿$suffix';
+    }
+    return s;
+  }
+  final n = double.tryParse(s);
+  if (n == null) return s;
+  if (n >= 100000000) {
+    final v = (n / 100000000).toStringAsFixed(1).replaceFirst(RegExp(r'\.0$'), '');
+    return '$v亿$suffix';
+  }
+  if (n >= 10000) {
+    final v = (n / 10000).toStringAsFixed(1).replaceFirst(RegExp(r'\.0$'), '');
+    return '$v万$suffix';
+  }
+  return '${n.round()}$suffix';
+}
+
 class MediaItem {
   final String id;
   final String pluginId;
@@ -281,9 +307,14 @@ class MediaItem {
   String get sid => '$pluginId:$id';
   bool get isLandscape => orientation == 'landscape';
 
+  String get formattedPlayCount =>
+      (playCount != null && playCount!.isNotEmpty) ? formatCnCount(playCount!, suffix: '热度') : '';
+
   String get displayMeta {
     final parts = <String>[];
-    if (playCount != null && playCount!.isNotEmpty) parts.add(playCount!);
+    if (playCount != null && playCount!.isNotEmpty) {
+      parts.add(formatCnCount(playCount!, suffix: '热度'));
+    }
     if (episodeCount != null && episodeCount! > 0) parts.add('$episodeCount集');
     if (parts.isEmpty && remarks.isNotEmpty) parts.add(remarks);
     if (parts.isEmpty && tags.isNotEmpty) parts.add(tags.take(2).join(' · '));
@@ -891,7 +922,7 @@ class MusicPlaylist {
         subtitle: (j['subtitle'] ?? '').toString(),
         cover: (j['cover'] ?? '').toString(),
         trackCount: (j['trackCount'] as num?)?.toInt() ?? 0,
-        playCountText: (j['playCountText'] ?? '').toString(),
+        playCountText: formatCnCount((j['playCountText'] ?? '').toString()),
         isSubscribed: j['isSubscribed'] == true,
         tracks: ((j['tracks'] as List?) ?? const [])
             .map((e) => MusicTrack.fromJson(Map<String, dynamic>.from(e as Map)))

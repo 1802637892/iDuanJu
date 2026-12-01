@@ -117,26 +117,31 @@ class _RankBoardTab extends StatelessWidget {
                     const SizedBox(height: 12),
                   ],
                   if (groups.isNotEmpty) ...[
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: groups.map((g) {
-                        final on = g == (ctrl.discoverRankGroup ?? groups.first);
-                        return YMControlSurface(
-                          radius: 12,
-                          focused: on,
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                          onTap: () => ctrl.selectDiscoverRankGroup(g),
-                          child: Text(
-                            g,
-                            style: TextStyle(
-                              color: on ? c.accent : c.text,
-                              fontSize: 13.5,
-                              fontWeight: on ? FontWeight.w800 : FontWeight.w600,
+                    HorizontalWheelScrollView(
+                      height: 36,
+                      child: Row(
+                        children: List.generate(groups.length, (i) {
+                          final g = groups[i];
+                          final on = g == (ctrl.discoverRankGroup ?? groups.first);
+                          return Padding(
+                            padding: EdgeInsets.only(right: i < groups.length - 1 ? 8 : 0),
+                            child: YMControlSurface(
+                              radius: 999,
+                              focused: on,
+                              padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 7),
+                              onTap: () => ctrl.selectDiscoverRankGroup(g),
+                              child: Text(
+                                g,
+                                style: TextStyle(
+                                  color: on ? c.accent : c.secondary,
+                                  fontSize: 13,
+                                  fontWeight: on ? FontWeight.w800 : FontWeight.w500,
+                                ),
+                              ),
                             ),
-                          ),
-                        );
-                      }).toList(),
+                          );
+                        }),
+                      ),
                     ),
                     const SizedBox(height: 10),
                   ],
@@ -314,9 +319,9 @@ class _RankListRow extends StatelessWidget {
                   ],
                 ),
               ),
-              if (item.playCount != null && item.playCount!.isNotEmpty)
+              if (item.formattedPlayCount.isNotEmpty)
                 Text(
-                  item.playCount!,
+                  item.formattedPlayCount,
                   style: TextStyle(color: c.accentWarm, fontSize: 12, fontWeight: FontWeight.w700, fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback),
                 ),
             ],
@@ -388,49 +393,39 @@ class _MultiFilterTab extends StatelessWidget {
                                     crossAxisAlignment: CrossAxisAlignment.center,
                                     children: [
                                       SizedBox(
-                                        width: 56,
+                                        width: 68,
                                         child: Text(
                                           row.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
                                           style: TextStyle(color: c.tertiary, fontSize: 12.5, fontWeight: FontWeight.w600),
                                         ),
                                       ),
                                       Expanded(
-                                        child: SizedBox(
-                                          height: 30,
-                                          child: ShaderMask(
-                                            shaderCallback: (bounds) => const LinearGradient(
-                                              begin: Alignment.centerLeft,
-                                              end: Alignment.centerRight,
-                                              colors: [Colors.white, Colors.white, Colors.transparent],
-                                              stops: [0.0, 0.92, 1.0],
-                                            ).createShader(bounds),
-                                            blendMode: BlendMode.dstIn,
-                                            child: ListView.separated(
-                                              scrollDirection: Axis.horizontal,
-                                              padding: const EdgeInsets.only(right: 28),
-                                              itemCount: allOpts.length,
-                                              separatorBuilder: (_, _) => const SizedBox(width: 6),
-                                              itemBuilder: (_, idx) {
-                                                final opt = allOpts[idx];
-                                                final on = currentVal == opt.id;
-                                                return YMControlSurface(
+                                        child: HorizontalWheelScrollView(
+                                          height: 32,
+                                          child: Row(
+                                            children: List.generate(allOpts.length, (idx) {
+                                              final opt = allOpts[idx];
+                                              final on = currentVal == opt.id;
+                                              return Padding(
+                                                padding: EdgeInsets.only(right: idx < allOpts.length - 1 ? 6 : 0),
+                                                child: YMControlSurface(
                                                   radius: 999,
-                                                  focused: on && opt.id.isNotEmpty,
+                                                  focused: on,
                                                   padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                                                   onTap: () => ctrl.selectFilterOption(row.type, opt.id),
                                                   child: Text(
                                                     opt.name,
                                                     style: TextStyle(
-                                                      color: on
-                                                          ? (opt.id.isEmpty ? c.text : c.accent)
-                                                          : c.secondary,
+                                                      color: on ? c.accent : c.secondary,
                                                       fontSize: 12.2,
                                                       fontWeight: on ? FontWeight.w700 : FontWeight.w500,
                                                     ),
                                                   ),
-                                                );
-                                              },
-                                            ),
+                                                ),
+                                              );
+                                            }),
                                           ),
                                         ),
                                       ),
@@ -460,6 +455,11 @@ class _MultiFilterTab extends StatelessWidget {
                           ),
                   ),
                   const SizedBox(height: 18),
+                  YMDoodleSectionHeader(
+                    title: '筛选结果',
+                    note: ctrl.filterItems.isNotEmpty ? '${ctrl.filterItems.length} 部' : null,
+                  ),
+                  const SizedBox(height: 12),
                 ],
               ),
             ),

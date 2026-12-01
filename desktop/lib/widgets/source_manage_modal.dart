@@ -67,6 +67,7 @@ class _SourceManageModalState extends State<SourceManageModal> {
               radius: 22,
               padding: const EdgeInsets.fromLTRB(22, 18, 22, 18),
               child: Column(
+                mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   // Header
@@ -137,6 +138,7 @@ class _SourceManageModalState extends State<SourceManageModal> {
                             padding: const EdgeInsets.symmetric(horizontal: 11),
                             onTap: ctrl.showAllHomeSources,
                             child: Center(
+                              widthFactor: 1.0,
                               child: Text('全部显示', style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700)),
                             ),
                           ),
@@ -149,6 +151,7 @@ class _SourceManageModalState extends State<SourceManageModal> {
                             padding: const EdgeInsets.symmetric(horizontal: 11),
                             onTap: ctrl.resetHomeSourceOrder,
                             child: Center(
+                              widthFactor: 1.0,
                               child: Text('恢复默认顺序', style: TextStyle(color: c.secondary, fontSize: 12)),
                             ),
                           ),
@@ -161,7 +164,8 @@ class _SourceManageModalState extends State<SourceManageModal> {
                   const SizedBox(height: 12),
 
                   // Content body
-                  Expanded(
+                  Flexible(
+                    fit: FlexFit.loose,
                     child: _mode == 0
                         ? _buildQuickJump(c, ctrl, filteredVisible, filteredHidden)
                         : _buildManageAndReorder(c, ctrl, visible, filteredVisible, filteredHidden, q.isEmpty),
@@ -185,6 +189,7 @@ class _SourceManageModalState extends State<SourceManageModal> {
       return Center(child: Text('未匹配到相关片源', style: TextStyle(color: c.tertiary, fontSize: 13.5)));
     }
     return ListView(
+      shrinkWrap: true,
       children: [
         if (visible.isNotEmpty) ...[
           Text('首页已显示 (${visible.length})', style: TextStyle(color: c.secondary, fontSize: 12.5, fontWeight: FontWeight.w700)),
@@ -277,6 +282,7 @@ class _SourceManageModalState extends State<SourceManageModal> {
     }
 
     return ListView(
+      shrinkWrap: true,
       children: [
         if (filteredVisible.isNotEmpty) ...[
           Row(
@@ -496,6 +502,7 @@ class _SourceManageModalState extends State<SourceManageModal> {
             tooltip: '从首页顶栏隐藏（全局搜索仍可用）',
             onTap: () => ctrl.setHomeSourceHidden(source.$1, true),
             child: Center(
+              widthFactor: 1.0,
               child: Text('收起', style: TextStyle(color: c.secondary, fontSize: 11.5)),
             ),
           ),

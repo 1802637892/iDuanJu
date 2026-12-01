@@ -386,6 +386,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
               padding: const EdgeInsets.symmetric(horizontal: 12),
               onTap: ctrl.togglePlayerDrawer,
               child: Center(
+                widthFactor: 1.0,
                 child: Text(
                   ctrl.playerDrawerOpen ? '收起侧栏' : '选集',
                   style: TextStyle(color: c.text, fontSize: 12.5, fontWeight: FontWeight.w600),
@@ -524,20 +525,25 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     child: LayoutBuilder(
                       builder: (_, stageBox) {
                         final areaH = (stageBox.maxHeight * ctrl.settings.danmakuTopRatio).clamp(96.0, 280.0);
+                        final areaW = ctrl.verticalDramaMode
+                            ? (stageBox.maxHeight * 9 / 16).clamp(240.0, stageBox.maxWidth)
+                            : stageBox.maxWidth;
                         return Align(
                           alignment: Alignment.topCenter,
                           child: Padding(
                             padding: const EdgeInsets.only(top: 12),
-                            child: SizedBox(
-                              width: stageBox.maxWidth,
-                              height: areaH,
-                              child: DanmakuOverlay(
-                                items: ctrl.activePlayResult!.danmaku,
-                                player: ctrl.videoPlayer,
-                                opacity: ctrl.settings.danmakuOpacity,
-                                fontSize: ctrl.settings.danmakuFontSize,
-                                topAreaRatio: ctrl.settings.danmakuTopRatio,
-                                fontPreset: ctrl.settings.fontPreset,
+                            child: ClipRect(
+                              child: SizedBox(
+                                width: areaW,
+                                height: areaH,
+                                child: DanmakuOverlay(
+                                  items: ctrl.activePlayResult!.danmaku,
+                                  player: ctrl.videoPlayer,
+                                  opacity: ctrl.settings.danmakuOpacity,
+                                  fontSize: ctrl.settings.danmakuFontSize,
+                                  topAreaRatio: ctrl.settings.danmakuTopRatio,
+                                  fontPreset: ctrl.settings.fontPreset,
+                                ),
                               ),
                             ),
                           ),
@@ -837,6 +843,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   key: const ValueKey('idj_video_surface'),
                   controller: ctrl.videoController,
                   controls: NoVideoControls,
+                  fit: BoxFit.cover,
                 ),
               ),
 
@@ -899,7 +906,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     opacity: chrome ? 1.0 : 0.0,
                     duration: const Duration(milliseconds: 180),
                     child: Container(
-                      padding: EdgeInsets.fromLTRB(12, Platform.isMacOS ? 34 : 12, 12, 16),
+                      padding: EdgeInsets.fromLTRB(12, Platform.isMacOS ? 42 : 12, 12, 16),
                       decoration: BoxDecoration(
                         gradient: LinearGradient(
                           begin: Alignment.topCenter,
@@ -991,7 +998,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
               // 4) Long-press 2.0x / OSD pill
               if (_longPressSpeedActive || _osdText != null)
                 Positioned(
-                  top: Platform.isMacOS ? 78 : 56,
+                  top: Platform.isMacOS ? 86 : 56,
                   left: 0,
                   right: 0,
                   child: Center(
@@ -1213,7 +1220,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       child: BackdropFilter(
         filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
         child: Container(
-          constraints: BoxConstraints(maxHeight: _miniSheet == _MiniSheet.episodes ? 370 : 210),
+          constraints: BoxConstraints(maxHeight: _miniSheet == _MiniSheet.episodes ? 420 : 210),
           padding: const EdgeInsets.fromLTRB(14, 14, 14, 16),
           decoration: BoxDecoration(
             color: const Color(0xE8101014),
@@ -1506,10 +1513,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          YMSegmentedTabs(
-            labels: const ['选集', '画质', '弹幕'],
-            selectedIndex: _drawerTab,
-            onChanged: (i) => setState(() => _drawerTab = i),
+          SizedBox(
+            width: double.infinity,
+            child: YMSegmentedTabs(
+              labels: const ['选集', '画质', '弹幕'],
+              selectedIndex: _drawerTab,
+              onChanged: (i) => setState(() => _drawerTab = i),
+            ),
           ),
           const SizedBox(height: 14),
           Expanded(
@@ -1773,10 +1783,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
           ],
         ),
         Slider(
-          value: ctrl.settings.danmakuTopRatio.clamp(0.15, 0.45),
+          value: ctrl.settings.danmakuTopRatio.clamp(0.15, 0.75),
           min: 0.15,
-          max: 0.45,
-          divisions: 6,
+          max: 0.75,
+          divisions: 12,
           activeColor: c.accent,
           onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuTopRatio: v)),
         ),

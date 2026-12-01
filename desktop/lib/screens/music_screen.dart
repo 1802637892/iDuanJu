@@ -163,9 +163,9 @@ class _MusicScreenState extends State<MusicScreen> {
                 }),
               ),
               const Spacer(),
-              if (_subTab != 3)
+              if (_subTab != 3 && _subTab != 4)
                 SizedBox(
-                  width: 268,
+                  width: 248,
                   child: YMTextField(
                     controller: _searchCtrl,
                     placeholder: '搜索歌曲、歌手或专辑',
@@ -365,9 +365,24 @@ class _MusicScreenState extends State<MusicScreen> {
     }
 
     final platforms = <String>{'all', ...ctrl.musicCharts.map((e) => e.pluginName)}.toList();
-    final shown = _chartPlatformFilter == 'all'
-        ? ctrl.musicCharts
-        : ctrl.musicCharts.where((e) => e.pluginName == _chartPlatformFilter).toList();
+    final List<MusicChart> shown;
+    if (_chartPlatformFilter == 'all') {
+      // Deduplicate identical charts when an aggregator mirrors a dedicated platform chart
+      final seen = <String>{};
+      final deduped = <MusicChart>[];
+      final ordered = [
+        ...ctrl.musicCharts.where((e) => !e.pluginName.contains('全平台')),
+        ...ctrl.musicCharts.where((e) => e.pluginName.contains('全平台')),
+      ];
+      for (final ch in ordered) {
+        final topKey = ch.tracks.isNotEmpty ? ch.tracks.first.title : '';
+        final sig = '${ch.name}::$topKey';
+        if (seen.add(sig)) deduped.add(ch);
+      }
+      shown = deduped;
+    } else {
+      shown = ctrl.musicCharts.where((e) => e.pluginName == _chartPlatformFilter).toList();
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -453,7 +468,7 @@ class _MusicScreenState extends State<MusicScreen> {
                   onTap: () {
                     ctrl.playMusicTrack(ctrl.musicFavorites.first, queue: ctrl.musicFavorites);
                   },
-                  child: Center(child: Text('播放全部', style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700))),
+                  child: Center(widthFactor: 1.0, child: Text('播放全部', style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700))),
                 )
               : null,
         ),
@@ -515,6 +530,7 @@ class _MusicScreenState extends State<MusicScreen> {
                         ),
                       ),
                       child: Center(
+                        widthFactor: 1.0,
                         child: Text(
                           '登录 ${s.name}',
                           style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700),
@@ -715,17 +731,20 @@ class _MusicScreenState extends State<MusicScreen> {
         YMDockSurface(
           radius: 16,
           padding: const EdgeInsets.all(14),
-          child: YMSegmentedTabs(
-            labels: const ['智能续播（3分钟内）', '总是自动续播', '不自动续播'],
-            selectedIndex: switch (ctrl.settings.musicResumePolicy) {
-              'always' => 1,
-              'never' => 2,
-              _ => 0,
-            },
-            onChanged: (i) {
-              final next = i == 1 ? 'always' : (i == 2 ? 'never' : 'smart');
-              ctrl.updateSettings(ctrl.settings.copyWith(musicResumePolicy: next));
-            },
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: YMSegmentedTabs(
+              labels: const ['智能续播（3分钟内）', '总是自动续播', '不自动续播'],
+              selectedIndex: switch (ctrl.settings.musicResumePolicy) {
+                'always' => 1,
+                'never' => 2,
+                _ => 0,
+              },
+              onChanged: (i) {
+                final next = i == 1 ? 'always' : (i == 2 ? 'never' : 'smart');
+                ctrl.updateSettings(ctrl.settings.copyWith(musicResumePolicy: next));
+              },
+            ),
           ),
         ),
       ],
@@ -784,15 +803,25 @@ class _MusicScreenState extends State<MusicScreen> {
                   Container(
                     width: 44,
                     height: 44,
+                    alignment: Alignment.center,
                     decoration: BoxDecoration(
                       color: s.enabled ? c.accentSoft : c.surface,
                       borderRadius: BorderRadius.circular(13),
                     ),
-                    child: Icon(
-                      s.allowsLogin ? Icons.account_circle_outlined : Icons.music_note_rounded,
-                      color: s.enabled ? c.accent : c.tertiary,
-                      size: 22,
-                    ),
+                    child: s.name.isNotEmpty
+                        ? Text(
+                            s.name.substring(0, 1).toUpperCase(),
+                            style: TextStyle(
+                              color: s.enabled ? c.accent : c.tertiary,
+                              fontSize: 18,
+                              fontWeight: FontWeight.w900,
+                            ),
+                          )
+                        : Icon(
+                            Icons.music_note_rounded,
+                            color: s.enabled ? c.accent : c.tertiary,
+                            size: 22,
+                          ),
                   ),
                 const SizedBox(width: 14),
                 Expanded(
@@ -858,10 +887,10 @@ class _MusicScreenState extends State<MusicScreen> {
                         ),
                       ] else ...[
                         Text(
-                          'v${s.version}  ·  ${s.capabilities.take(8).join(", ")}',
+                          'v${s.version}  ·  ${_localizeMusicCaps(s.capabilities)}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: IdjFonts.monoStyle(color: c.secondary, fontSize: 11.5),
+                          style: TextStyle(color: c.secondary, fontSize: 12),
                         ),
                       ],
                     ],
@@ -929,6 +958,7 @@ class _MusicScreenState extends State<MusicScreen> {
                         ),
                       ),
                       child: Center(
+                        widthFactor: 1.0,
                         child: Text('重新登录 / Cookie',
                             style: TextStyle(color: c.secondary, fontSize: 12, fontWeight: FontWeight.w600)),
                       ),
@@ -985,6 +1015,29 @@ class _MusicScreenState extends State<MusicScreen> {
         ),
       ),
     );
+  }
+
+  String _localizeMusicCaps(List<String> caps) {
+    const map = <String, String>{
+      'play': '播放',
+      'search': '搜歌',
+      'charts': '排行榜',
+      'playlists': '歌单',
+      'playlistDetail': '歌单详情',
+      'lyrics': '同步歌词',
+      'daily': '每日推荐',
+      'fm': '漫游 FM',
+      'accountProfile': '账号同步',
+      'accountPlaylists': '云歌单',
+      'accountLogin': '账号登录',
+      'lossless': '无损音质',
+    };
+    final out = <String>[];
+    for (final cap in caps) {
+      final label = map[cap];
+      if (label != null && !out.contains(label)) out.add(label);
+    }
+    return out.isEmpty ? '标准在线音源' : out.take(7).join(' · ');
   }
 
   Widget _buildNasSourceCard(IdjColors c, AppController ctrl, UnifiedMusicSource s) {

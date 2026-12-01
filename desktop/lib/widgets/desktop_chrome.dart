@@ -86,6 +86,7 @@ class HorizontalWheelScrollView extends StatefulWidget {
   final double height;
   final bool showArrows;
   final EdgeInsetsGeometry? padding;
+  final double? arrowTopOffset;
 
   const HorizontalWheelScrollView({
     super.key,
@@ -93,6 +94,7 @@ class HorizontalWheelScrollView extends StatefulWidget {
     this.height = 36,
     this.showArrows = true,
     this.padding,
+    this.arrowTopOffset,
   });
 
   @override
@@ -165,7 +167,52 @@ class _HorizontalWheelScrollViewState extends State<HorizontalWheelScrollView> {
   @override
   Widget build(BuildContext context) {
     final c = context.idj;
+    final leftFade = widget.showArrows && _canLeft;
+    final rightFade = widget.showArrows && _canRight;
+
+    Widget scrollView = ScrollConfiguration(
+      behavior: const DesktopScrollBehavior().copyWith(scrollbars: false),
+      child: SingleChildScrollView(
+        controller: _ctrl,
+        scrollDirection: Axis.horizontal,
+        padding: widget.padding ??
+            EdgeInsets.only(
+              left: leftFade ? 30 : 0,
+              right: rightFade ? 30 : 0,
+            ),
+        child: widget.child,
+      ),
+    );
+
+    if (leftFade || rightFade) {
+      scrollView = ShaderMask(
+        shaderCallback: (bounds) {
+          final w = bounds.width.clamp(120.0, 9999.0);
+          final lClear = leftFade ? (24.0 / w).clamp(0.01, 0.18) : 0.0;
+          final lFull = leftFade ? (54.0 / w).clamp(lClear + 0.01, 0.30) : 0.0;
+          final rClear = rightFade ? (1.0 - 24.0 / w).clamp(0.82, 0.99) : 1.0;
+          final rFull = rightFade ? (1.0 - 54.0 / w).clamp(0.70, rClear - 0.01) : 1.0;
+          return LinearGradient(
+            begin: Alignment.centerLeft,
+            end: Alignment.centerRight,
+            colors: [
+              leftFade ? Colors.transparent : Colors.white,
+              leftFade ? Colors.transparent : Colors.white,
+              Colors.white,
+              Colors.white,
+              rightFade ? Colors.transparent : Colors.white,
+              rightFade ? Colors.transparent : Colors.white,
+            ],
+            stops: [0.0, lClear, lFull, rFull, rClear, 1.0],
+          ).createShader(bounds);
+        },
+        blendMode: BlendMode.dstIn,
+        child: scrollView,
+      );
+    }
+
     return SizedBox(
+      width: double.infinity,
       height: widget.height,
       child: Listener(
         onPointerSignal: _onPointerSignal,
@@ -175,26 +222,19 @@ class _HorizontalWheelScrollViewState extends State<HorizontalWheelScrollView> {
             return false;
           },
           child: Stack(
-            alignment: Alignment.center,
+            alignment: Alignment.centerLeft,
             children: [
-              ScrollConfiguration(
-                behavior: const DesktopScrollBehavior().copyWith(scrollbars: false),
-                child: SingleChildScrollView(
-                  controller: _ctrl,
-                  scrollDirection: Axis.horizontal,
-                  padding: widget.padding ??
-                      EdgeInsets.only(
-                        left: widget.showArrows && _canLeft ? 28 : 0,
-                        right: widget.showArrows && _canRight ? 28 : 0,
-                      ),
-                  child: widget.child,
+              Positioned.fill(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: scrollView,
                 ),
               ),
-              if (widget.showArrows && _canLeft)
+              if (leftFade)
                 Positioned(
                   left: 0,
-                  top: 0,
-                  bottom: 0,
+                  top: widget.arrowTopOffset ?? 0,
+                  bottom: widget.arrowTopOffset == null ? 0 : null,
                   child: _EdgeScrollButton(
                     icon: Icons.chevron_left_rounded,
                     alignLeft: true,
@@ -202,11 +242,11 @@ class _HorizontalWheelScrollViewState extends State<HorizontalWheelScrollView> {
                     onTap: () => _scrollBy(-220),
                   ),
                 ),
-              if (widget.showArrows && _canRight)
+              if (rightFade)
                 Positioned(
                   right: 0,
-                  top: 0,
-                  bottom: 0,
+                  top: widget.arrowTopOffset ?? 0,
+                  bottom: widget.arrowTopOffset == null ? 0 : null,
                   child: _EdgeScrollButton(
                     icon: Icons.chevron_right_rounded,
                     alignLeft: false,
@@ -245,36 +285,33 @@ class _EdgeScrollButtonState extends State<_EdgeScrollButton> {
   @override
   Widget build(BuildContext context) {
     final c = context.idj;
-    return Container(
-      width: 34,
-      alignment: widget.alignLeft ? Alignment.centerLeft : Alignment.centerRight,
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: widget.alignLeft ? Alignment.centerLeft : Alignment.centerRight,
-          end: widget.alignLeft ? Alignment.centerRight : Alignment.centerLeft,
-          colors: [
-            widget.bg,
-            widget.bg.withValues(alpha: 0.85),
-            widget.bg.withValues(alpha: 0.0),
-          ],
-          stops: const [0.0, 0.6, 1.0],
-        ),
-      ),
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _hover = true),
-        onExit: (_) => setState(() => _hover = false),
-        child: GestureDetector(
-          onTap: widget.onTap,
-          child: Container(
-            width: 24,
-            height: 24,
-            decoration: BoxDecoration(
-              color: _hover ? c.elevated : c.surface.withValues(alpha: 0.92),
-              shape: BoxShape.circle,
-              border: Border.all(color: _hover ? c.accent : c.hairline, width: 0.9),
+    return SizedBox(
+      width: 28,
+      child: Align(
+        alignment: widget.alignLeft ? Alignment.centerLeft : Alignment.centerRight,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hover = true),
+          onExit: (_) => setState(() => _hover = false),
+          child: GestureDetector(
+            onTap: widget.onTap,
+            child: Container(
+              width: 24,
+              height: 24,
+              decoration: BoxDecoration(
+                color: _hover ? c.elevated : c.dockBg,
+                shape: BoxShape.circle,
+                border: Border.all(color: _hover ? c.accent : c.hairline, width: 0.9),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: c.dark ? 0.32 : 0.10),
+                    blurRadius: 8,
+                    offset: const Offset(0, 2),
+                  ),
+                ],
+              ),
+              child: Icon(widget.icon, size: 16, color: _hover ? c.accent : c.text),
             ),
-            child: Icon(widget.icon, size: 16, color: _hover ? c.accent : c.text),
           ),
         ),
       ),
@@ -649,7 +686,7 @@ class _YMAsyncButtonState extends State<YMAsyncButton> {
           focused: widget.focused || isBusy,
           padding: widget.padding,
           onTap: isBusy ? null : _handleTap,
-          child: Center(child: inner),
+          child: Center(widthFactor: 1.0, child: inner),
         ),
       );
     }

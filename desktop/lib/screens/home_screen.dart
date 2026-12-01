@@ -97,7 +97,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       if (groups.isNotEmpty)
                         Expanded(
                           child: HorizontalWheelScrollView(
-                            height: 36,
+                            height: 42,
                             child: Row(
                               children: groups.map((g) {
                                 final on = (ctrl.activeHomeGroup ?? groups.first) == g;
@@ -366,7 +366,7 @@ class _HomeScreenState extends State<HomeScreen> {
         .firstOrNull;
 
     return SizedBox(
-      height: 326,
+      height: 338,
       child: Stack(
         fit: StackFit.expand,
         children: [
@@ -378,7 +378,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 child: ImageFiltered(
                   imageFilter: ImageFilter.blur(sigmaX: 52, sigmaY: 52),
                   child: Opacity(
-                    opacity: c.dark ? 0.44 : 0.24,
+                    opacity: c.dark ? 0.44 : 0.16,
                     child: Image.network(
                       item.cover,
                       fit: BoxFit.cover,
@@ -407,12 +407,13 @@ class _HomeScreenState extends State<HomeScreen> {
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
                 colors: [
-                  c.bg.withValues(alpha: 0.62),
-                  c.bg.withValues(alpha: 0.26),
-                  c.bg.withValues(alpha: 0.78),
+                  c.bg.withValues(alpha: c.dark ? 0.62 : 0.74),
+                  c.bg.withValues(alpha: c.dark ? 0.26 : 0.46),
+                  c.bg.withValues(alpha: c.dark ? 0.78 : 0.90),
+                  c.bg,
                   c.bg,
                 ],
-                stops: const [0.0, 0.34, 0.78, 1.0],
+                stops: const [0.0, 0.30, 0.72, 0.92, 1.0],
               ),
             ),
           ),
@@ -424,7 +425,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 colors: [
                   c.bg.withValues(alpha: 0.88),
                   c.bg.withValues(alpha: 0.35),
-                  Colors.transparent,
+                  c.bg.withValues(alpha: 0.0),
                 ],
                 stops: const [0.0, 0.52, 1.0],
               ),
@@ -437,7 +438,7 @@ class _HomeScreenState extends State<HomeScreen> {
               left: 92,
               right: 36,
               top: 62,
-              bottom: 18,
+              bottom: 28,
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
@@ -575,6 +576,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               padding: const EdgeInsets.symmetric(horizontal: 18),
                               onTap: () => ctrl.openDetail(item),
                               child: Center(
+                                widthFactor: 1.0,
                                 child: Text(
                                   '详情与选集',
                                   style: TextStyle(color: c.text, fontSize: 13.5, fontWeight: FontWeight.w700),
@@ -773,7 +775,7 @@ class _HomeScreenState extends State<HomeScreen> {
               gradient: RadialGradient(
                 center: const Alignment(-0.4, -0.85),
                 radius: 1.2,
-                colors: [c.ambientStart, c.ambientMid, Colors.transparent],
+                colors: [c.ambientStart, c.ambientMid, c.bg.withValues(alpha: 0.0)],
               ),
             ),
           ),
@@ -1016,9 +1018,13 @@ class _HeroPosterCardState extends State<_HeroPosterCard> {
                 ),
                 boxShadow: [
                   BoxShadow(
-                    color: Colors.black.withValues(alpha: widget.active ? 0.50 : 0.32),
-                    blurRadius: widget.active ? 26 : 14,
-                    offset: const Offset(0, 12),
+                    color: Colors.black.withValues(
+                      alpha: c.dark
+                          ? (widget.active ? 0.50 : 0.32)
+                          : (widget.active ? 0.16 : 0.10),
+                    ),
+                    blurRadius: widget.active ? (c.dark ? 26 : 16) : (c.dark ? 14 : 10),
+                    offset: Offset(0, c.dark ? 10 : 6),
                   ),
                 ],
               ),

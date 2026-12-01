@@ -299,6 +299,7 @@ class _AddMusicSourceDialogState extends State<AddMusicSourceDialog> {
                               padding: const EdgeInsets.symmetric(horizontal: 16),
                               onTap: () => Navigator.of(context).pop(false),
                               child: Center(
+                                  widthFactor: 1.0,
                                   child: Text('取消', style: TextStyle(color: c.secondary, fontSize: 13))),
                             ),
                             const SizedBox(width: 10),
@@ -520,6 +521,7 @@ class _AddMusicSourceDialogState extends State<AddMusicSourceDialog> {
                               padding: const EdgeInsets.symmetric(horizontal: 16),
                               onTap: () => Navigator.of(context).pop(false),
                               child: Center(
+                                  widthFactor: 1.0,
                                   child: Text('取消', style: TextStyle(color: c.secondary, fontSize: 13))),
                             ),
                             const SizedBox(width: 10),

@@ -1235,7 +1235,7 @@ class _ComicScreenState extends State<ComicScreen> {
                               padding: const EdgeInsets.symmetric(horizontal: 10),
                               tooltip: '上一话 ([)',
                               onTap: () => ctrl.loadComicChapter(ctrl.activeComicChapterIndex - 1),
-                              child: Center(child: Text('上一话', style: TextStyle(color: c.text, fontSize: 12))),
+                              child: Center(widthFactor: 1.0, child: Text('上一话', style: TextStyle(color: c.text, fontSize: 12))),
                             ),
                             const SizedBox(width: 6),
                             YMControlSurface(
@@ -1282,6 +1282,7 @@ class _ComicScreenState extends State<ComicScreen> {
                               tooltip: '点击切换自动播放速度',
                               onTap: _cycleAutoSpeed,
                               child: Center(
+                                widthFactor: 1.0,
                                 child: Text(
                                   '${_autoIntervalSec}s',
                                   style: IdjFonts.monoStyle(color: c.secondary, fontSize: 11.5, fontWeight: FontWeight.w700),
@@ -1313,6 +1314,7 @@ class _ComicScreenState extends State<ComicScreen> {
                                 tooltip: '切换日漫右翻/左翻方向',
                                 onTap: () => ctrl.setComicRtl(!ctrl.comicRtl),
                                 child: Center(
+                                  widthFactor: 1.0,
                                   child: Text(
                                     ctrl.comicRtl ? '日漫 RTL' : '左→右',
                                     style: TextStyle(color: c.secondary, fontSize: 11.5, fontWeight: FontWeight.w600),
@@ -1329,6 +1331,7 @@ class _ComicScreenState extends State<ComicScreen> {
                               tooltip: '下一话 (])',
                               onTap: () => ctrl.loadComicChapter(ctrl.activeComicChapterIndex + 1),
                               child: Center(
+                                widthFactor: 1.0,
                                 child: Text('下一话', style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700)),
                               ),
                             ),

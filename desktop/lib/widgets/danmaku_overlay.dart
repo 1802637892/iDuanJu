@@ -110,6 +110,42 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> with SingleTickerProvid
     return widget.compact ? (base * 0.72).clamp(13.5, 17.5) : base;
   }
 
+  static const _emojiMap = <String, String>{
+    '[笑哭]': '😂',
+    '[赞]': '👍',
+    '[强]': '👍',
+    '[捂脸]': '🤦',
+    '[大哭]': '😭',
+    '[泪奔]': '😭',
+    '[流泪]': '😢',
+    '[比心]': '🫶',
+    '[爱心]': '❤️',
+    '[狗头]': '🐶',
+    '[玫瑰]': '🌹',
+    '[色]': '😍',
+    '[爱慕]': '🥰',
+    '[呲牙]': '😁',
+    '[偷笑]': '🤭',
+    '[发怒]': '😠',
+    '[惊呆]': '😲',
+    '[惊讶]': '😮',
+    '[鼓掌]': '👏',
+    '[思考]': '🤔',
+    '[好的]': '👌',
+    '[灵机一动]': '💡',
+    '[看]': '👀',
+    '[吃瓜]': '🍉',
+    '[打call]': '📣',
+  };
+
+  static String _formatDanmakuText(String raw) {
+    var s = raw.replaceAll(RegExp(r'[\r\n]+'), ' ').trim();
+    if (s.contains('[')) {
+      s = s.replaceAllMapped(RegExp(r'\[[^\]]{1,6}\]'), (m) => _emojiMap[m.group(0)] ?? m.group(0)!);
+    }
+    return s;
+  }
+
   void _ensureSchedule(double width, double height) {
     final fontSize = _effectiveFontSize;
     if (identical(_scheduledForItems, widget.items) &&
@@ -157,7 +193,7 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> with SingleTickerProvid
     final measurer = TextPainter(textDirection: ui.TextDirection.ltr, maxLines: 1);
 
     for (final dm in sorted) {
-      final cleanText = dm.text.replaceAll(RegExp(r'[\r\n]+'), ' ').trim();
+      final cleanText = _formatDanmakuText(dm.text);
       if (cleanText.isEmpty) continue;
       final isHot = dm.likes >= 50;
       final style = TextStyle(

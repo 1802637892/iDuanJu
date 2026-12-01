@@ -1058,6 +1058,7 @@ class _PluginsScreenState extends State<PluginsScreen> {
                           tooltip: p.desc,
                           onTap: () => ctrl.setMusicEqPreset(p.id),
                           child: Center(
+                            widthFactor: 1.0,
                             child: Text(
                               p.label,
                               style: TextStyle(

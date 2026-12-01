@@ -672,6 +672,7 @@ class _MusicNowPlayingBodyState extends State<MusicNowPlayingBody>
                                         tooltip: preset.desc,
                                         onTap: () => ctrl.setMusicEqPreset(preset.id),
                                         child: Center(
+                                          widthFactor: 1.0,
                                           child: Text(
                                             preset.label,
                                             style: TextStyle(
@@ -761,6 +762,7 @@ class _MusicNowPlayingBodyState extends State<MusicNowPlayingBody>
                     _scrollToActiveLine(activeIdx, force: true);
                   },
                   child: Center(
+                    widthFactor: 1.0,
                     child: Text('回到当前句', style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700)),
                   ),
                 )
@@ -776,6 +778,7 @@ class _MusicNowPlayingBodyState extends State<MusicNowPlayingBody>
                   padding: const EdgeInsets.symmetric(horizontal: 12),
                   onTap: () => setState(() => _rightTab = 0),
                   child: Center(
+                    widthFactor: 1.0,
                     child: Text('切回歌词', style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700)),
                   ),
                 ),
@@ -788,6 +791,7 @@ class _MusicNowPlayingBodyState extends State<MusicNowPlayingBody>
                     tooltip: '清空当前播放队列',
                     onTap: ctrl.clearMusicQueue,
                     child: Center(
+                      widthFactor: 1.0,
                       child: Text('清空', style: TextStyle(color: c.secondary, fontSize: 12, fontWeight: FontWeight.w600)),
                     ),
                   ),
@@ -867,12 +871,12 @@ class _MusicNowPlayingBodyState extends State<MusicNowPlayingBody>
               Colors.white,
               Colors.transparent,
             ],
-            stops: [0.0, 0.09, 0.90, 1.0],
+            stops: [0.0, 0.04, 0.90, 1.0],
           ).createShader(bounds),
           blendMode: BlendMode.dstIn,
           child: SingleChildScrollView(
             controller: _lyricScrollCtrl,
-            padding: const EdgeInsets.symmetric(vertical: 120, horizontal: 8),
+            padding: const EdgeInsets.fromLTRB(8, 36, 8, 140),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: List.generate(_parsedLines.length, (i) {
@@ -1455,7 +1459,7 @@ class _MetaChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.idj;
     final chip = Container(
-      constraints: const BoxConstraints(maxWidth: 168),
+      constraints: BoxConstraints(maxWidth: accent ? 310 : 185),
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
       decoration: BoxDecoration(
         color: accent ? c.accent.withValues(alpha: 0.14) : c.surface.withValues(alpha: 0.8),
@@ -1712,7 +1716,7 @@ class _StudioTonearmPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     canvas.save();
     canvas.translate(size.width * 0.72, 14);
-    canvas.rotate(playing ? 0.24 : -0.08);
+    canvas.rotate(playing ? 0.14 : -0.10);
     final arm = Paint()
       ..color = color.withValues(alpha: 0.82)
       ..strokeWidth = 3.2
@@ -1720,11 +1724,11 @@ class _StudioTonearmPainter extends CustomPainter {
       ..style = PaintingStyle.stroke;
     final path = Path()
       ..moveTo(0, 0)
-      ..lineTo(-10, 72)
-      ..lineTo(-25, 104);
+      ..lineTo(-8, 68)
+      ..lineTo(-18, 96);
     canvas.drawPath(path, arm);
     canvas.drawCircle(Offset.zero, 8, Paint()..color = color.withValues(alpha: 0.92));
-    canvas.drawCircle(const Offset(-25, 104), 4.5, Paint()..color = const Color(0xFFC8F542));
+    canvas.drawCircle(const Offset(-18, 96), 4.5, Paint()..color = const Color(0xFFC8F542));
     canvas.restore();
   }
 

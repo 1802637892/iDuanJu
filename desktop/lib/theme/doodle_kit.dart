@@ -102,10 +102,9 @@ class YMDockSurface extends StatelessWidget {
               gap: 4.0,
               circle: circle,
             ),
-            child: Container(
-              padding: padding,
+            child: Material(
               color: c.dockBg,
-              child: child,
+              child: padding != null ? Padding(padding: padding!, child: child) : child,
             ),
           ),
         ),
@@ -485,14 +484,14 @@ class YMDoodleTab extends StatelessWidget {
               ? _ScribbleCircleAndUnderlinePainter(color: c.accent, seed: label.hashCode)
               : null,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+            padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
             child: Text(
               label,
               style: TextStyle(
                 color: active ? c.text : c.secondary,
-                fontSize: active ? 16 : 14.5,
+                fontSize: active ? 15.5 : 14.5,
                 fontWeight: active ? FontWeight.w800 : FontWeight.w500,
-                height: 1.15,
+                height: 1.18,
               ),
             ),
           ),
@@ -510,17 +509,17 @@ class _ScribbleCircleAndUnderlinePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    // Organic hand-drawn looping oval behind label
+    // Subtle hand-drawn organic oval framing the active label cleanly without colliding with underline
     final cx = size.width / 2;
-    final cy = size.height / 2 - 1;
-    final rx = size.width * 0.50;
-    final ry = size.height * 0.48;
+    final cy = (size.height - 4) / 2;
+    final rx = size.width * 0.48;
+    final ry = (size.height - 6) * 0.45;
     final oval = Path();
     const steps = 36;
     for (int i = 0; i <= steps; i++) {
       final t = i / steps;
-      final a = t * 2 * math.pi * 1.07 - 0.35;
-      final wob = 1.0 + 0.045 * math.sin(a * 3 + (seed % 17));
+      final a = t * 2 * math.pi * 1.04 - 0.35;
+      final wob = 1.0 + 0.03 * math.sin(a * 3 + (seed % 17));
       final x = cx + math.cos(a) * wob * rx;
       final y = cy + math.sin(a) * wob * ry;
       if (i == 0) {
@@ -532,25 +531,25 @@ class _ScribbleCircleAndUnderlinePainter extends CustomPainter {
     canvas.drawPath(
       oval,
       Paint()
-        ..color = color.withValues(alpha: 0.34)
+        ..color = color.withValues(alpha: 0.26)
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.4
+        ..strokeWidth = 1.25
         ..strokeCap = StrokeCap.round,
     );
 
-    // Curved highlighter underline beneath label
-    final uw = math.min(34.0, size.width * 0.65);
+    // Crisp highlighter underline neatly beneath the oval
+    final uw = math.min(30.0, size.width * 0.56);
     final ux = (size.width - uw) / 2;
-    final uy = size.height - 1.5;
+    final uy = size.height - 1.8;
     final ul = Path()
-      ..moveTo(ux, uy + 1.2)
-      ..quadraticBezierTo(ux + uw / 2, uy - 2.4, ux + uw, uy - 0.6);
+      ..moveTo(ux, uy + 0.4)
+      ..quadraticBezierTo(ux + uw / 2, uy - 1.4, ux + uw, uy + 0.1);
     canvas.drawPath(
       ul,
       Paint()
         ..color = color
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.8
+        ..strokeWidth = 2.6
         ..strokeCap = StrokeCap.round,
     );
   }
@@ -644,9 +643,10 @@ class _ShortUnderlinePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    final w = math.min(40.0, size.width * 0.72);
     final p = Path()
-      ..moveTo(0, size.height)
-      ..quadraticBezierTo(12, size.height - 2.6, 24, size.height - 0.8);
+      ..moveTo(0, size.height - 0.4)
+      ..quadraticBezierTo(w * 0.5, size.height - 1.9, w, size.height - 0.6);
     canvas.drawPath(
       p,
       Paint()
@@ -900,50 +900,58 @@ class YMSegmentedTabs extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.idj;
-    return CustomPaint(
-      foregroundPainter: SketchRimPainter(
-        color: c.sketchRim,
-        radius: 999,
-        dash: 5.0,
-        gap: 3.5,
-      ),
-      child: Container(
-        height: height,
-        padding: const EdgeInsets.all(3),
-        decoration: BoxDecoration(
-          color: c.text.withValues(alpha: 0.06),
-          borderRadius: BorderRadius.circular(999),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: List.generate(labels.length, (i) {
-            final on = i == selectedIndex;
-            return MouseRegion(
-              cursor: SystemMouseCursors.click,
-              child: GestureDetector(
-                onTap: () => onChanged(i),
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 160),
-                  padding: const EdgeInsets.symmetric(horizontal: 13),
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: on ? c.text : Colors.transparent,
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Text(
-                    labels[i],
-                    style: TextStyle(
-                      color: on ? c.bg : c.secondary,
-                      fontSize: 12.5,
-                      fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+    return LayoutBuilder(
+      builder: (_, box) {
+        final stretch = box.hasTightWidth && box.maxWidth.isFinite;
+        return CustomPaint(
+          foregroundPainter: SketchRimPainter(
+            color: c.sketchRim,
+            radius: 999,
+            dash: 5.0,
+            gap: 3.5,
+          ),
+          child: Container(
+            height: height,
+            padding: const EdgeInsets.all(3),
+            decoration: BoxDecoration(
+              color: c.text.withValues(alpha: 0.06),
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Row(
+              mainAxisSize: stretch ? MainAxisSize.max : MainAxisSize.min,
+              children: List.generate(labels.length, (i) {
+                final on = i == selectedIndex;
+                final tab = MouseRegion(
+                  cursor: SystemMouseCursors.click,
+                  child: GestureDetector(
+                    onTap: () => onChanged(i),
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 160),
+                      padding: const EdgeInsets.symmetric(horizontal: 13),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: on ? c.text : Colors.transparent,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        labels[i],
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: on ? c.bg : c.secondary,
+                          fontSize: 12.5,
+                          fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                        ),
+                      ),
                     ),
                   ),
-                ),
-              ),
-            );
-          }),
-        ),
-      ),
+                );
+                return stretch ? Expanded(child: tab) : tab;
+              }),
+            ),
+          ),
+        );
+      },
     );
   }
 }
@@ -979,7 +987,7 @@ class YMTicketStub extends StatelessWidget {
         child: ClipPath(
           clipper: const _TicketClipper(notchX: 86, notchRadius: 6.5),
           child: Container(
-            height: 76,
+            constraints: const BoxConstraints(minHeight: 76),
             decoration: BoxDecoration(
               color: ticketBg,
               border: Border.all(
@@ -987,70 +995,82 @@ class YMTicketStub extends StatelessWidget {
                 width: 1,
               ),
             ),
-            child: Row(
-              children: [
-                SizedBox(
-                  width: 86,
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Text(
-                        tag,
-                        style: TextStyle(
-                          color: dark ? c.accent : ticketInk,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                      const SizedBox(height: 3),
-                      Text(
-                        serial,
-                        style: TextStyle(
-                          color: ticketInk.withValues(alpha: 0.48),
-                          fontSize: 10.5,
-                          fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                CustomPaint(
-                  size: const Size(1, 52),
-                  painter: _VerticalDashedPainter(ticketInk.withValues(alpha: 0.22)),
-                ),
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          quote,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: ticketInk,
-                            fontSize: 13.5,
-                            height: 1.35,
-                            fontWeight: FontWeight.w700,
+            child: LayoutBuilder(
+              builder: (_, box) {
+                final row = Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    SizedBox(
+                      width: 86,
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Text(
+                            tag,
+                            style: TextStyle(
+                              color: dark ? c.accent : ticketInk,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          subtitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: ticketInk.withValues(alpha: 0.58),
-                            fontSize: 11.5,
+                          const SizedBox(height: 3),
+                          Text(
+                            serial,
+                            style: TextStyle(
+                              color: ticketInk.withValues(alpha: 0.48),
+                              fontSize: 10.5,
+                              fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback,
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
-                  ),
-                ),
-              ],
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 11),
+                      child: SizedBox(
+                        width: 1,
+                        child: CustomPaint(
+                          painter: _VerticalDashedPainter(ticketInk.withValues(alpha: 0.24)),
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              quote,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: ticketInk,
+                                fontSize: 13.5,
+                                height: 1.35,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              subtitle,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: ticketInk.withValues(alpha: 0.58),
+                                fontSize: 11.5,
+                                height: 1.35,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+                return box.hasBoundedHeight ? row : IntrinsicHeight(child: row);
+              },
             ),
           ),
         ),

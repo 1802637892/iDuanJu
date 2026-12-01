@@ -350,6 +350,7 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
                                       ? Image.network(
                                           detail.cover,
                                           fit: BoxFit.cover,
+                                          gaplessPlayback: true,
                                           errorBuilder: (_, _, _) => Container(color: c.surface),
                                         )
                                       : Container(
@@ -436,8 +437,8 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
                               const SizedBox(height: 16),
                               // Inline Metrics Row
                               Wrap(
-                                spacing: 14,
-                                runSpacing: 8,
+                                spacing: 22,
+                                runSpacing: 10,
                                 children: [
                                   if (detail.rating > 0)
                                     _StatBadge(
@@ -448,7 +449,7 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
                                   if (detail.hotText.isNotEmpty)
                                     _StatBadge(
                                       label: '热度',
-                                      value: detail.hotText,
+                                      value: formatCnCount(detail.hotText),
                                       valueColor: c.accent,
                                     ),
                                   if (detail.totalEps > 0)
@@ -460,7 +461,7 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
                                   if (detail.favoriteCount > 0)
                                     _StatBadge(
                                       label: '追剧',
-                                      value: '${detail.favoriteCount}',
+                                      value: formatCnCount('${detail.favoriteCount}'),
                                       valueColor: c.text,
                                     ),
                                 ],
@@ -574,81 +575,83 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
                               const SizedBox(height: 24),
                               YMDoodleSectionHeader(title: '主演阵容', note: '${detail.cast.length} 位'),
                               const SizedBox(height: 12),
-                              SizedBox(
+                              HorizontalWheelScrollView(
                                 height: 108,
-                                child: ListView.separated(
-                                  scrollDirection: Axis.horizontal,
-                                  itemCount: detail.cast.length,
-                                  separatorBuilder: (_, _) => const SizedBox(width: 14),
-                                  itemBuilder: (_, i) {
+                                arrowTopOffset: 18,
+                                child: Row(
+                                  children: List.generate(detail.cast.length, (i) {
                                     final actor = detail.cast[i];
                                     final canPerson =
                                         actor.id.isNotEmpty && ctrl.pluginSupportsPerson(detail.pluginId);
-                                    return MouseRegion(
-                                      cursor: SystemMouseCursors.click,
-                                      child: Tooltip(
-                                        message: canPerson ? '查看演员主页' : '搜索「${actor.name}」相关作品',
-                                        child: GestureDetector(
-                                          onTap: () {
-                                            if (canPerson) {
-                                              ctrl.openActorProfile(
-                                                detail.pluginId,
-                                                actor.id,
-                                                fallbackName: actor.name,
-                                              );
-                                            } else {
-                                              ctrl.openSearch(actor.name, pluginId: detail.pluginId);
-                                            }
-                                          },
-                                          child: SizedBox(
-                                            width: 76,
-                                            child: Column(
-                                              children: [
-                                                Container(
-                                                  width: 60,
-                                                  height: 60,
-                                                  decoration: BoxDecoration(
-                                                    shape: BoxShape.circle,
-                                                    border: Border.all(
-                                                      color: c.text.withValues(alpha: 0.16),
-                                                      width: 1.5,
+                                    return Padding(
+                                      padding: EdgeInsets.only(right: i < detail.cast.length - 1 ? 14 : 0),
+                                      child: MouseRegion(
+                                        cursor: SystemMouseCursors.click,
+                                        child: Tooltip(
+                                          message: canPerson ? '查看演员主页' : '搜索「${actor.name}」相关作品',
+                                          child: GestureDetector(
+                                            onTap: () {
+                                              if (canPerson) {
+                                                ctrl.openActorProfile(
+                                                  detail.pluginId,
+                                                  actor.id,
+                                                  fallbackName: actor.name,
+                                                );
+                                              } else {
+                                                ctrl.openSearch(actor.name, pluginId: detail.pluginId);
+                                              }
+                                            },
+                                            child: SizedBox(
+                                              width: 76,
+                                              child: Column(
+                                                children: [
+                                                  Container(
+                                                    width: 60,
+                                                    height: 60,
+                                                    decoration: BoxDecoration(
+                                                      shape: BoxShape.circle,
+                                                      color: c.surface,
+                                                      border: Border.all(
+                                                        color: c.text.withValues(alpha: 0.22),
+                                                        width: 1.5,
+                                                      ),
+                                                    ),
+                                                    child: ClipOval(
+                                                      child: actor.avatar.isNotEmpty
+                                                          ? Image.network(
+                                                              actor.avatar,
+                                                              fit: BoxFit.cover,
+                                                              errorBuilder: (_, _, _) => _AvatarInitial(actor.name),
+                                                            )
+                                                          : _AvatarInitial(actor.name),
                                                     ),
                                                   ),
-                                                  child: ClipOval(
-                                                    child: actor.avatar.isNotEmpty
-                                                        ? Image.network(
-                                                            actor.avatar,
-                                                            fit: BoxFit.cover,
-                                                            errorBuilder: (_, _, _) => _AvatarInitial(actor.name),
-                                                          )
-                                                        : _AvatarInitial(actor.name),
-                                                  ),
-                                                ),
-                                                const SizedBox(height: 6),
-                                                Text(
-                                                  actor.name,
-                                                  maxLines: 1,
-                                                  overflow: TextOverflow.ellipsis,
-                                                  style: TextStyle(
-                                                    color: c.text,
-                                                    fontSize: 12,
-                                                    fontWeight: FontWeight.w600,
-                                                  ),
-                                                ),
-                                                if (actor.role.isNotEmpty)
+                                                  const SizedBox(height: 6),
                                                   Text(
-                                                    actor.role,
+                                                    actor.name,
                                                     maxLines: 1,
                                                     overflow: TextOverflow.ellipsis,
-                                                    style: TextStyle(color: c.tertiary, fontSize: 10.5),
+                                                    style: TextStyle(
+                                                      color: c.text,
+                                                      fontSize: 12,
+                                                      fontWeight: FontWeight.w600,
+                                                    ),
                                                   ),
-                                              ],
+                                                  if (actor.role.isNotEmpty)
+                                                    Text(
+                                                      actor.role,
+                                                      maxLines: 1,
+                                                      overflow: TextOverflow.ellipsis,
+                                                      style: TextStyle(color: c.tertiary, fontSize: 10.5),
+                                                    ),
+                                                ],
+                                              ),
                                             ),
                                           ),
                                         ),
                                       ),
                                     );
-                                  },
+                                  }),
                                 ),
                               ),
                             ] else if (detail.actors.isNotEmpty) ...[
@@ -704,62 +707,73 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
                               ],
                               if (groupCount > 1) ...[
                                 const SizedBox(height: 12),
-                                SizedBox(
+                                HorizontalWheelScrollView(
                                   height: 34,
-                                  child: ListView.separated(
-                                    scrollDirection: Axis.horizontal,
-                                    itemCount: groupCount,
-                                    separatorBuilder: (_, _) => const SizedBox(width: 8),
-                                    itemBuilder: (_, g) {
+                                  child: Row(
+                                    children: List.generate(groupCount, (g) {
                                       final lo = g * _groupSize + 1;
                                       final hi = ((g + 1) * _groupSize).clamp(1, eps.length);
                                       final on = g == safeGroup;
-                                      return YMControlSurface(
-                                        radius: 999,
-                                        focused: on,
-                                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                                        onTap: () => setState(() => _selectedGroup = g),
-                                        child: Text(
-                                          '$lo-$hi',
-                                          style: TextStyle(
-                                            color: on ? c.accent : c.secondary,
-                                            fontSize: 12,
-                                            fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback,
-                                            fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                                      return Padding(
+                                        padding: EdgeInsets.only(right: g < groupCount - 1 ? 8 : 0),
+                                        child: YMControlSurface(
+                                          radius: 999,
+                                          focused: on,
+                                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                                          onTap: () => setState(() => _selectedGroup = g),
+                                          child: Text(
+                                            '$lo-$hi',
+                                            style: TextStyle(
+                                              color: on ? c.accent : c.secondary,
+                                              fontSize: 12,
+                                              fontFamily: IdjFonts.mono, fontFamilyFallback: IdjFonts.monoFallback,
+                                              fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                                            ),
                                           ),
                                         ),
                                       );
-                                    },
+                                    }),
                                   ),
                                 ),
                               ],
                               const SizedBox(height: 14),
-                              Wrap(
-                                spacing: 8,
-                                runSpacing: 8,
-                                children: List.generate(endIdx - startIdx, (offset) {
+                              GridView.builder(
+                                shrinkWrap: true,
+                                physics: const NeverScrollableScrollPhysics(),
+                                itemCount: endIdx - startIdx,
+                                gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                                  maxCrossAxisExtent: 92,
+                                  mainAxisExtent: 38,
+                                  crossAxisSpacing: 8,
+                                  mainAxisSpacing: 8,
+                                ),
+                                itemBuilder: (_, offset) {
                                   final idx = startIdx + offset;
                                   final ep = eps[idx];
                                   final watched = historyItem != null && historyItem.epIndex == idx;
                                   return YMControlSurface(
                                     radius: 10,
                                     focused: watched,
-                                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                                    padding: const EdgeInsets.symmetric(horizontal: 8),
                                     onTap: () => ctrl.playFromDetail(
                                       detail,
                                       lineIndex: safeLine,
                                       episodeIndex: idx,
                                     ),
-                                    child: Text(
-                                      ep.name,
-                                      style: TextStyle(
-                                        color: watched ? c.accent : c.text,
-                                        fontSize: 12.5,
-                                        fontWeight: watched ? FontWeight.w800 : FontWeight.w500,
+                                    child: Center(
+                                      child: Text(
+                                        ep.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: watched ? c.accent : c.text,
+                                          fontSize: 12.5,
+                                          fontWeight: watched ? FontWeight.w800 : FontWeight.w500,
+                                        ),
                                       ),
                                     ),
                                   );
-                                }),
+                                },
                               ),
                             ],
                           ],
@@ -953,41 +967,42 @@ class ActorProfileScreen extends StatelessWidget {
                         const SizedBox(height: 24),
                         const YMDoodleSectionHeader(title: '常合作演员'),
                         const SizedBox(height: 12),
-                        SizedBox(
+                        HorizontalWheelScrollView(
                           height: 86,
-                          child: ListView.separated(
-                            scrollDirection: Axis.horizontal,
-                            itemCount: profile.related.length,
-                            separatorBuilder: (_, _) => const SizedBox(width: 14),
-                            itemBuilder: (_, i) {
+                          arrowTopOffset: 14,
+                          child: Row(
+                            children: List.generate(profile.related.length, (i) {
                               final r = profile.related[i];
-                              return MouseRegion(
-                                cursor: SystemMouseCursors.click,
-                                child: GestureDetector(
-                                  onTap: () => ctrl.openActorProfile(r.pluginId, r.id, fallbackName: r.name),
-                                  child: SizedBox(
-                                    width: 68,
-                                    child: Column(
-                                      children: [
-                                        ClipOval(
-                                          child: r.avatar.isNotEmpty
-                                              ? Image.network(r.avatar, width: 52, height: 52, fit: BoxFit.cover,
-                                                  errorBuilder: (_, _, _) => SizedBox(width: 52, height: 52, child: _AvatarInitial(r.name)))
-                                              : SizedBox(width: 52, height: 52, child: _AvatarInitial(r.name)),
-                                        ),
-                                        const SizedBox(height: 5),
-                                        Text(
-                                          r.name,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(color: c.text, fontSize: 11.5),
-                                        ),
-                                      ],
+                              return Padding(
+                                padding: EdgeInsets.only(right: i < profile.related.length - 1 ? 14 : 0),
+                                child: MouseRegion(
+                                  cursor: SystemMouseCursors.click,
+                                  child: GestureDetector(
+                                    onTap: () => ctrl.openActorProfile(r.pluginId, r.id, fallbackName: r.name),
+                                    child: SizedBox(
+                                      width: 68,
+                                      child: Column(
+                                        children: [
+                                          ClipOval(
+                                            child: r.avatar.isNotEmpty
+                                                ? Image.network(r.avatar, width: 52, height: 52, fit: BoxFit.cover,
+                                                    errorBuilder: (_, _, _) => SizedBox(width: 52, height: 52, child: _AvatarInitial(r.name)))
+                                                : SizedBox(width: 52, height: 52, child: _AvatarInitial(r.name)),
+                                          ),
+                                          const SizedBox(height: 5),
+                                          Text(
+                                            r.name,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(color: c.text, fontSize: 11.5),
+                                          ),
+                                        ],
+                                      ),
                                     ),
                                   ),
                                 ),
                               );
-                            },
+                            }),
                           ),
                         ),
                       ],
@@ -1061,8 +1076,8 @@ class ActorProfileScreen extends StatelessWidget {
                     gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                       crossAxisCount: cols,
                       crossAxisSpacing: 16,
-                      mainAxisSpacing: 22,
-                      childAspectRatio: 0.59,
+                      mainAxisSpacing: 14,
+                      childAspectRatio: 0.63,
                     ),
                   ),
                 ),

@@ -116,7 +116,7 @@ class _DesktopShellState extends State<DesktopShell> {
                       children: [
                         // Active Screen Canvas (keep-alive tabs + smooth fade/slide transitions)
                         Positioned.fill(
-                          child: _buildActiveScreen(ctrl),
+                          child: _buildActiveScreen(c, ctrl),
                         ),
 
                         // 42:58 Cinema Detail Overlay (smooth fade + gentle rise, preserves underlying scroll!)
@@ -403,7 +403,7 @@ class _DesktopShellState extends State<DesktopShell> {
         NavTab.player => const SizedBox.shrink(),
       };
 
-  Widget _buildActiveScreen(AppController ctrl) {
+  Widget _buildActiveScreen(IdjColors c, AppController ctrl) {
     if (!ctrl.initialized) {
       return const YMBootHomeSkeleton();
     }
@@ -411,29 +411,16 @@ class _DesktopShellState extends State<DesktopShell> {
     return Stack(
       fit: StackFit.expand,
       children: [
-        // Keep-alive animated tab stack: preserves Music/Comic/Home state & loaded covers across switches!
+        // Keep-alive tab layers: inactive tabs go strictly Offstage + TickerMode(false)
+        // so ZERO bleed-through or frozen opacity can EVER occur, while scroll/image state stays warm!
         for (final tab in _cachedTabs)
           if (_visitedTabs.contains(tab))
             Positioned.fill(
               key: ValueKey('keepalive_${tab.name}'),
-              child: IgnorePointer(
-                ignoring: inPlayer || ctrl.activeTab != tab,
-                child: TickerMode(
-                  enabled: !inPlayer && ctrl.activeTab == tab,
-                  child: AnimatedOpacity(
-                    opacity: (!inPlayer && ctrl.activeTab == tab) ? 1.0 : 0.0,
-                    duration: const Duration(milliseconds: 190),
-                    curve: Curves.easeOutCubic,
-                    child: AnimatedSlide(
-                      offset: (!inPlayer && ctrl.activeTab == tab)
-                          ? Offset.zero
-                          : const Offset(0, 0.012),
-                      duration: const Duration(milliseconds: 210),
-                      curve: Curves.easeOutCubic,
-                      child: _buildTabWidget(tab, ctrl),
-                    ),
-                  ),
-                ),
+              child: _KeepAliveTabLayer(
+                active: !inPlayer && ctrl.activeTab == tab,
+                bgColor: c.bg,
+                child: _buildTabWidget(tab, ctrl),
               ),
             ),
 
@@ -471,7 +458,7 @@ class _DesktopShellState extends State<DesktopShell> {
         children: [
           WindowDragSurface(ctrl: ctrl),
           Container(
-            padding: EdgeInsets.only(left: Platform.isMacOS ? 78 : 16, right: Platform.isMacOS ? 18 : 10),
+            padding: EdgeInsets.only(left: Platform.isMacOS ? 84 : 16, right: Platform.isMacOS ? 18 : 10),
             alignment: Alignment.center,
             child: Row(
             children: [
@@ -497,7 +484,7 @@ class _DesktopShellState extends State<DesktopShell> {
                           ),
                         )
                       : HorizontalWheelScrollView(
-                          height: 36,
+                          height: 42,
                           child: Row(
                             children: sources.map((s) {
                               return Padding(
@@ -739,7 +726,7 @@ class _DesktopShellState extends State<DesktopShell> {
     final t = ctrl.currentTrack!;
     final autoCompact = ctrl.activeTab == NavTab.comic;
     final collapsed = _miniBarManualCollapsed || autoCompact;
-    final dockW = collapsed ? 54.0 : 374.0;
+    final dockW = collapsed ? 54.0 : 388.0;
     final dockH = collapsed ? 54.0 : 58.0;
     final maxX = (bounds.width - dockW - 14).clamp(14.0, bounds.width);
     final maxY = (bounds.height - dockH - 14).clamp(56.0, bounds.height);
@@ -851,9 +838,9 @@ class _DesktopShellState extends State<DesktopShell> {
                       onTap: () => ctrl.setMusicNowPlayingOpen(true),
                       child: YMDockSurface(
                         radius: 22,
-                        padding: const EdgeInsets.fromLTRB(8, 7, 6, 5),
+                        padding: const EdgeInsets.fromLTRB(10, 7, 10, 6),
                         child: SizedBox(
-                          width: 360,
+                          width: 368,
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
@@ -941,14 +928,15 @@ class _DesktopShellState extends State<DesktopShell> {
                                     onPressed: ctrl.playNextMusic,
                                     icon: Icon(Icons.skip_next_rounded, color: c.secondary),
                                   ),
+                                  const SizedBox(width: 2),
                                   IconButton(
                                     visualDensity: VisualDensity.compact,
                                     padding: EdgeInsets.zero,
-                                    constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
-                                    iconSize: 15,
+                                    constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                                    iconSize: 16,
                                     tooltip: '收起为悬浮唱片小球',
                                     onPressed: () => setState(() => _miniBarManualCollapsed = true),
-                                    icon: Icon(Icons.unfold_less_rounded, color: c.tertiary),
+                                    icon: Icon(Icons.unfold_less_rounded, color: c.secondary),
                                   ),
                                 ],
                               ),
@@ -1214,6 +1202,79 @@ class _DesktopShellState extends State<DesktopShell> {
           ),
         ),
       );
+  }
+}
+
+class _KeepAliveTabLayer extends StatefulWidget {
+  final bool active;
+  final Color bgColor;
+  final Widget child;
+
+  const _KeepAliveTabLayer({
+    required this.active,
+    required this.bgColor,
+    required this.child,
+  });
+
+  @override
+  State<_KeepAliveTabLayer> createState() => _KeepAliveTabLayerState();
+}
+
+class _KeepAliveTabLayerState extends State<_KeepAliveTabLayer>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ac;
+  late final Animation<double> _fade;
+  late final Animation<Offset> _slide;
+
+  @override
+  void initState() {
+    super.initState();
+    _ac = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 170),
+      value: widget.active ? 1.0 : 0.0,
+    );
+    _fade = CurvedAnimation(parent: _ac, curve: Curves.easeOutCubic);
+    _slide = Tween<Offset>(
+      begin: const Offset(0, 0.010),
+      end: Offset.zero,
+    ).animate(CurvedAnimation(parent: _ac, curve: Curves.easeOutCubic));
+  }
+
+  @override
+  void didUpdateWidget(covariant _KeepAliveTabLayer old) {
+    super.didUpdateWidget(old);
+    if (widget.active && !old.active) {
+      _ac.forward(from: 0.0);
+    } else if (!widget.active && old.active) {
+      _ac.value = 0.0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _ac.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Offstage(
+      offstage: !widget.active,
+      child: TickerMode(
+        enabled: widget.active,
+        child: ColoredBox(
+          color: widget.bgColor,
+          child: FadeTransition(
+            opacity: _fade,
+            child: SlideTransition(
+              position: _slide,
+              child: widget.child,
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 

@@ -136,24 +136,31 @@ void main() {
     ctrl.setTab(NavTab.home);
     await tester.pump(const Duration(milliseconds: 500));
     debugPrint('STEP10: on Home, checking Mini Bar');
-    expect(find.byTooltip('点击原地展开歌词与播放详情（不切换当前页面）'), findsOneWidget);
+    const miniBarTip = '拖动可任意挪动位置 · 点击原地展开音乐播放页';
+    expect(find.byTooltip(miniBarTip), findsOneWidget);
     await tester.tap(find.text(sampleTrack.title).last);
     await tester.pump(const Duration(milliseconds: 600));
     debugPrint('STEP10: tapped Mini Bar, open=${ctrl.musicNowPlayingOpen}');
     expect(ctrl.musicNowPlayingOpen, isTrue, reason: 'Tapping Mini Bar opens global Now Playing overlay');
     expect(ctrl.activeTab, NavTab.home, reason: 'Tapping Mini Bar must NOT leave Home tab');
+    // Also expand EQ panel inside Now Playing to verify chips wrap cleanly!
+    final eqBtn = find.textContaining('音效 · ');
+    if (eqBtn.evaluate().isNotEmpty) {
+      await tester.tap(eqBtn.first);
+      await tester.pump(const Duration(milliseconds: 400));
+    }
     await capture(tester, rootKey, '18_music_minibar_overlay');
     await tester.tap(find.text('收起'));
     await tester.pump(const Duration(milliseconds: 400));
     expect(ctrl.musicNowPlayingOpen, isFalse);
-    expect(find.byTooltip('点击原地展开歌词与播放详情（不切换当前页面）'), findsOneWidget,
+    expect(find.byTooltip(miniBarTip), findsOneWidget,
         reason: 'Mini Bar stays visible after closing overlay');
 
     // Return to Music -> 发现 and confirm Mini Bar stays visible inside Music too!
     ctrl.setTab(NavTab.music);
     ctrl.setMusicSubTab(0);
     await tester.pump(const Duration(milliseconds: 500));
-    expect(find.byTooltip('点击原地展开歌词与播放详情（不切换当前页面）'), findsOneWidget,
+    expect(find.byTooltip(miniBarTip), findsOneWidget,
         reason: 'Mini Bar stays visible on Music Discover tab');
     await tester.tap(find.text('正在播放'));
     await tester.pump(const Duration(milliseconds: 600));
@@ -180,10 +187,46 @@ void main() {
     await tester.pump(const Duration(milliseconds: 500));
     await capture(tester, rootKey, '13_profile_plugins');
 
-    // 14. Profile -> 设置与同步
+    // 14. Profile -> 设置与同步 (also capture scrolled view to verify EQ Wrap & segmented controls)
     await tester.tap(find.text('设置与同步'));
     await tester.pump(const Duration(milliseconds: 500));
     await capture(tester, rootKey, '14_profile_settings');
+    final eqHeader = find.text('默认音乐音效 (EQ)');
+    if (eqHeader.evaluate().isNotEmpty) {
+      await tester.ensureVisible(eqHeader);
+      await tester.pump(const Duration(milliseconds: 400));
+      await capture(tester, rootKey, '14b_profile_settings_eq');
+    }
+
+    // 20-23. Modals & Light Mode verification on Home
+    ctrl.setTab(NavTab.home);
+    await tester.pump(const Duration(milliseconds: 500));
+    ctrl.setSourceManageOpen(true);
+    await tester.pump(const Duration(milliseconds: 500));
+    await capture(tester, rootKey, '20_source_manage_modal');
+    ctrl.setSourceManageOpen(false);
+    await tester.pump(const Duration(milliseconds: 400));
+
+    ctrl.setCommandPalette(true);
+    await tester.pump(const Duration(milliseconds: 500));
+    await capture(tester, rootKey, '22_command_palette');
+    ctrl.setCommandPalette(false);
+    await tester.pump(const Duration(milliseconds: 400));
+
+    ctrl.reopenOnboarding();
+    await tester.pump(const Duration(milliseconds: 500));
+    await capture(tester, rootKey, '21_onboarding');
+    ctrl.completeOnboarding();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    final wasDark = ctrl.settings.darkMode;
+    ctrl.toggleTheme();
+    await tester.pump(const Duration(milliseconds: 500));
+    await capture(tester, rootKey, '23_home_light_mode');
+    if (ctrl.settings.darkMode != wasDark) {
+      ctrl.toggleTheme();
+      await tester.pump(const Duration(milliseconds: 400));
+    }
 
     // 15. Also test live video playback (Hongguo v2.0.2 CENC proxy + libmpv!)
     if (ctrl.homeItems.isNotEmpty) {

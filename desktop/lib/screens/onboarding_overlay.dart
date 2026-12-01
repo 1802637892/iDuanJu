@@ -150,6 +150,7 @@ class _OnboardingOverlayState extends State<OnboardingOverlay> {
                       padding: const EdgeInsets.symmetric(horizontal: 16),
                       onTap: () => setState(() => _step--),
                       child: Center(
+                        widthFactor: 1.0,
                         child: Text('上一步', style: TextStyle(color: c.text, fontSize: 13, fontWeight: FontWeight.w600)),
                       ),
                     ),
