@@ -124,12 +124,22 @@ void main() {
   });
 
   test('Dart FFI -> Rust libidj_core end-to-end RPC works cleanly', () async {
+    final pubspec = File('pubspec.yaml').existsSync()
+        ? File('pubspec.yaml')
+        : File('desktop/pubspec.yaml');
+    final versionMatch = RegExp(
+      r'^version:\s*([0-9]+\.[0-9]+\.[0-9]+)',
+      multiLine: true,
+    ).firstMatch(pubspec.readAsStringSync());
+    final expectedVersion = versionMatch?.group(1);
+    expect(expectedVersion, isNotNull);
+
     final tmp = Directory.systemTemp.createTempSync('idj_dart_ffi_');
     try {
       final core = await IdjCoreBridge.initialize(tmp.path);
       expect(core.proxyPort, greaterThan(0));
       final status = await core.invoke('core.status') as Map<String, dynamic>;
-      expect(status['appVersion'], '1.0.4');
+      expect(status['appVersion'], expectedVersion);
       expect(status['pluginCount'], 0); // Clean zero-builtin shell!
     } finally {
       tmp.deleteSync(recursive: true);
