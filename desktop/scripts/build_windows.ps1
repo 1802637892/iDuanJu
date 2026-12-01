@@ -41,8 +41,20 @@ Push-Location $Root
 try {
   flutter pub get
   if ($LASTEXITCODE -ne 0) { throw "flutter pub get failed" }
-  flutter build windows --release
-  if ($LASTEXITCODE -ne 0) { throw "flutter build windows --release failed" }
+  $BuiltOk = $false
+  for ($attempt = 1; $attempt -le 3; $attempt++) {
+    flutter build windows --release
+    if ($LASTEXITCODE -eq 0) {
+      $BuiltOk = $true
+      break
+    }
+    Write-Warning "flutter build windows --release failed (attempt $attempt/3); cleaning cached media_kit archives before retry..."
+    Get-ChildItem -Path (Join-Path $Root "build\windows\x64") -Include "*.7z","*.zip" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    if ($attempt -lt 3) {
+      Start-Sleep -Seconds ($attempt * 10)
+    }
+  }
+  if (-not $BuiltOk) { throw "flutter build windows --release failed after 3 attempts" }
 } finally {
   Pop-Location
 }
