@@ -70,11 +70,7 @@ extension View {
     /// earlier systems get the app's sheet colour.
     @ViewBuilder
     func liquidSheetBackground() -> some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) { self } else { self.compatPresentationBackground(STVTheme.sheet) }
-        #else
         self.compatPresentationBackground(STVTheme.sheet)
-        #endif
     }
 
     /// Soft system edge effect where scrolling content passes under floating glass.

@@ -93,26 +93,11 @@ class _RankBoardTab extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   if (plugins.length > 1) ...[
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: plugins.map((p) {
-                        final on = p.id == (ctrl.discoverPluginId ?? plugins.first.id);
-                        return YMControlSurface(
-                          radius: 999,
-                          focused: on,
-                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                          onTap: () => ctrl.selectDiscoverRankPlugin(p.id),
-                          child: Text(
-                            p.name,
-                            style: TextStyle(
-                              color: on ? c.accent : c.secondary,
-                              fontSize: 13,
-                              fontWeight: on ? FontWeight.w700 : FontWeight.w500,
-                            ),
-                          ),
-                        );
-                      }).toList(),
+                    _CompactPluginPickerStrip(
+                      ctrl: ctrl,
+                      plugins: plugins,
+                      selectedId: ctrl.discoverPluginId ?? plugins.first.id,
+                      onSelect: ctrl.selectDiscoverRankPlugin,
                     ),
                     const SizedBox(height: 12),
                   ],
@@ -360,18 +345,11 @@ class _MultiFilterTab extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   if (plugins.length > 1) ...[
-                    Wrap(
-                      spacing: 8,
-                      children: plugins.map((p) {
-                        final on = p.id == (ctrl.filterPluginId ?? plugins.first.id);
-                        return YMControlSurface(
-                          radius: 999,
-                          focused: on,
-                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                          onTap: () => ctrl.selectFilterPlugin(p.id),
-                          child: Text(p.name, style: TextStyle(color: on ? c.accent : c.secondary, fontSize: 13)),
-                        );
-                      }).toList(),
+                    _CompactPluginPickerStrip(
+                      ctrl: ctrl,
+                      plugins: plugins,
+                      selectedId: ctrl.filterPluginId ?? plugins.first.id,
+                      onSelect: ctrl.selectFilterPlugin,
                     ),
                     const SizedBox(height: 12),
                   ],
@@ -810,6 +788,149 @@ class _ActorRankRowTile extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _CompactPluginPickerStrip extends StatefulWidget {
+  final AppController ctrl;
+  final List<InstalledPlugin> plugins;
+  final String selectedId;
+  final ValueChanged<String> onSelect;
+
+  const _CompactPluginPickerStrip({
+    required this.ctrl,
+    required this.plugins,
+    required this.selectedId,
+    required this.onSelect,
+  });
+
+  @override
+  State<_CompactPluginPickerStrip> createState() => _CompactPluginPickerStripState();
+}
+
+class _CompactPluginPickerStripState extends State<_CompactPluginPickerStrip> {
+  bool _pickerOpen = false;
+  final _filterCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _filterCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.idj;
+    final plugins = widget.plugins;
+    final visibleQuick = <InstalledPlugin>[];
+    final activeP = plugins.where((p) => p.id == widget.selectedId).firstOrNull;
+    if (activeP != null) visibleQuick.add(activeP);
+    for (final p in plugins) {
+      if (visibleQuick.length >= 6) break;
+      if (!visibleQuick.any((x) => x.id == p.id)) visibleQuick.add(p);
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: HorizontalWheelScrollView(
+                height: 36,
+                child: Row(
+                  children: visibleQuick.map((p) {
+                    final on = p.id == widget.selectedId;
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: YMControlSurface(
+                        radius: 999,
+                        focused: on,
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                        onTap: () => widget.onSelect(p.id),
+                        child: Text(
+                          widget.ctrl.displaySourceName(p.id, p.name),
+                          style: TextStyle(
+                            color: on ? c.accent : c.secondary,
+                            fontSize: 13,
+                            fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ),
+            ),
+            if (plugins.length > 6) ...[
+              const SizedBox(width: 8),
+              YMControlSurface(
+                radius: 999,
+                focused: _pickerOpen,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                onTap: () => setState(() {
+                  _pickerOpen = !_pickerOpen;
+                  if (_pickerOpen) _filterCtrl.clear();
+                }),
+                child: Text(
+                  '全部片源 (${plugins.length}) ${_pickerOpen ? "▴" : "▾"}',
+                  style: TextStyle(color: c.text, fontSize: 12.5, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ],
+        ),
+        if (_pickerOpen && plugins.length > 6) ...[
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: c.surface,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: c.hairline),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                YMTextField(
+                  controller: _filterCtrl,
+                  placeholder: '搜索片源名称或 ID 秒选…',
+                  leadingIcon: Icons.search_rounded,
+                  onChanged: (_) => setState(() {}),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: plugins.where((p) {
+                    final q = _filterCtrl.text.trim().toLowerCase();
+                    if (q.isEmpty) return true;
+                    return widget.ctrl.displaySourceName(p.id, p.name).toLowerCase().contains(q) ||
+                        p.name.toLowerCase().contains(q) ||
+                        p.id.toLowerCase().contains(q);
+                  }).map((p) {
+                    final on = p.id == widget.selectedId;
+                    return YMControlSurface(
+                      radius: 999,
+                      focused: on,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                      onTap: () {
+                        setState(() => _pickerOpen = false);
+                        widget.onSelect(p.id);
+                      },
+                      child: Text(
+                        widget.ctrl.displaySourceName(p.id, p.name),
+                        style: TextStyle(color: on ? c.accent : c.text, fontSize: 12.5, fontWeight: on ? FontWeight.w700 : FontWeight.w500),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ],
     );
   }
 }

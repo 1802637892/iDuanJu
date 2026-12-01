@@ -76,7 +76,7 @@ fun SourcesScreen(onBack: () -> Unit) {
                 ia.settings.updateShowMangaTab(it)
             }
             RowDivider()
-            SwitchRow("小说", Icons.Filled.MenuBook, "显示首页「小说」标签", ia.settings.showNovelTab) {
+            SwitchRow("底部小说入口", Icons.Filled.MenuBook, "在底部导航栏（平板侧栏）显示独立「小说」标签，与音乐平级", ia.settings.showNovelTab) {
                 ia.settings.updateShowNovelTab(it)
             }
             RowDivider()

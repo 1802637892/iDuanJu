@@ -156,6 +156,7 @@ struct NovelPagedView: UIViewControllerRepresentable {
 struct NovelReaderView: View {
     @State private var book: NovelBook
     @Environment(\.layoutMetrics) private var layout
+    @Environment(\.colorScheme) private var appColorScheme
     @ObservedObject private var store = NovelStore.shared
     @ObservedObject private var prefs = NovelPrefs.shared
     @ObservedObject private var fonts = NovelFonts.shared
@@ -301,8 +302,12 @@ struct NovelReaderView: View {
             .compatOnChange(of: layoutKey(geo)) { scheduleRelayout(geo) }
             .compatOnChange(of: book.id) { configure(PageBox(geo)); restore(); if book.isWeb { loader.prefetch(book, around: ref.chapter) } }
         }
+        .stvLocalColorScheme(prefs.theme == .night ? .dark : .light)
         .statusBarHidden(!menu)
-        .sheet(isPresented: $showDownloads) { NovelDownloadView(book: book, chapter: ref.chapter) }
+        .sheet(isPresented: $showDownloads) {
+            NovelDownloadView(book: book, chapter: ref.chapter)
+                .stvSheetColorScheme(appColorScheme)
+        }
         .sheet(isPresented: $showPluginAudio) {
             if let pid = PluginNovelSource.pluginID(from: book.sourceURL), let urls = book.chapterURLs {
                 let item = PluginNovelItem(id: book.bookURL ?? book.id, title: book.title, author: book.author ?? "", cover: book.coverURL ?? "")
@@ -310,6 +315,7 @@ struct NovelReaderView: View {
                     PluginNovelChapter(id: pair.1, title: pair.0.title, index: idx)
                 }
                 PluginNovelAudioView(pluginID: pid, book: item, chapters: chs, startIndex: ref.chapter)
+                    .stvSheetColorScheme(appColorScheme)
             }
         }
         .sheet(isPresented: $showReviews) {
@@ -321,6 +327,7 @@ struct NovelReaderView: View {
                     bookTitle: book.title,
                     bookURL: book.bookURL ?? ""
                 )
+                .stvSheetColorScheme(appColorScheme)
             }
         }
         .sheet(isPresented: $showSources) {
@@ -335,12 +342,12 @@ struct NovelReaderView: View {
                         ready = false; version += 1
                     }, resumeFrom: book)
                 }
+                .stvSheetColorScheme(appColorScheme)
             }
         }
         .dsOptions(isPresented: $choosingVoice, title: "音色", options: voices.map(\.identifier),
                    selection: Binding(get: { speaker.voiceID ?? voices.first { $0.language == "zh-CN" }?.identifier ?? "" }, set: { speaker.voiceID = $0 }),
                    label: { id in voices.first { $0.identifier == id }.map(NovelSpeaker.label) ?? "系统默认" })
-        .stvLocalColorScheme(prefs.theme == .night ? .dark : .light)
         .compatOnChange(of: speaker.sentence) { s in if let s { follow(s) } }
         .compatOnChange(of: loader.lastEvent) { event in
             guard book.isWeb, event.bookID == nil || event.bookID == book.id else { return }

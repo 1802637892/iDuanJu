@@ -2,6 +2,15 @@ import Foundation
 import LocalAuthentication
 import Combine
 
+struct HomeFolder: Codable, Hashable, Identifiable {
+    var id: String
+    var name: String
+    var icon: String = "folder"
+    var sourceKeys: [String]
+    var lastActiveKey: String? = nil
+    var locked: Bool = false
+}
+
 /// Which extra sources are visible. Adult long-video sites are OFF by default and only appear after
 /// the user enables them in 我的 → 片源管理; an optional Face ID lock hides them again on every cold start.
 @MainActor
@@ -22,6 +31,14 @@ final class SourceGate: ObservableObject {
     @Published private(set) var homeOrder: [String]
     /// Sources folded off the Home top tab bar (still enabled for Search & 1-tap accessible in the Channel sheet).
     @Published private(set) var homeHidden: Set<String>
+    /// Telegram-style custom folders on the Home top tab bar.
+    @Published private(set) var homeFolders: [HomeFolder] = []
+    /// User-defined short aliases for Home / Search source labels (`HomeSource.key -> alias`).
+    @Published private(set) var homeAliases: [String: String] = [:]
+    /// Starred source keys (`DramaSource.rawValue`) pinned to the front of Search source strip.
+    @Published private(set) var pinnedSearchSources: [String] = []
+    /// Session-unlocked folder IDs for folders with `locked == true`.
+    @Published private(set) var unlockedFolderIDs: Set<String> = []
     /// User-configurable visibility for Home feature tabs (频道 / 漫画 / 小说 / 音乐 / TVBox) & MacCMS adapter.
     @Published private(set) var showChannelsTab: Bool
     @Published private(set) var showMangaTab: Bool
@@ -36,6 +53,11 @@ final class SourceGate: ObservableObject {
     private let d = UserDefaults.standard
     private static let homeOrderKey = "stv.home.sourceOrder"
     private static let homeHiddenKey = "stv.home.hiddenSources"
+    private static let homeFoldersKey = "stv.home.folders"
+    private static let homeAliasesKey = "stv.home.sourceAliases"
+    private static let pinnedSearchKey = "stv.search.pinnedSources"
+    nonisolated private static let aliasLock = NSLock()
+    nonisolated(unsafe) private static var aliasSnap: [String: String] = [:]
     private static let showChannelsKey = "stv.home.showChannels"
     private static let showMangaKey = "stv.home.showManga"
     private static let showNovelKey = "stv.home.showNovel"
@@ -53,6 +75,11 @@ final class SourceGate: ObservableObject {
         huangguo = d.bool(forKey: "stv.sources.huangguo")
         homeOrder = d.stringArray(forKey: Self.homeOrderKey) ?? []
         homeHidden = Set(d.stringArray(forKey: Self.homeHiddenKey) ?? [])
+        homeFolders = Self.decodeFolders(from: d.data(forKey: Self.homeFoldersKey))
+        let loadedAliases = (d.dictionary(forKey: Self.homeAliasesKey) as? [String: String]) ?? [:]
+        homeAliases = loadedAliases
+        Self.updateAliasSnap(loadedAliases)
+        pinnedSearchSources = d.stringArray(forKey: Self.pinnedSearchKey) ?? []
         showChannelsTab = (d.object(forKey: Self.showChannelsKey) as? Bool) ?? true
         showMangaTab = (d.object(forKey: Self.showMangaKey) as? Bool) ?? true
         showNovelTab = (d.object(forKey: Self.showNovelKey) as? Bool) ?? true
@@ -140,6 +167,11 @@ final class SourceGate: ObservableObject {
         huangguo = d.bool(forKey: "stv.sources.huangguo")
         homeOrder = d.stringArray(forKey: Self.homeOrderKey) ?? []
         homeHidden = Set(d.stringArray(forKey: Self.homeHiddenKey) ?? [])
+        homeFolders = Self.decodeFolders(from: d.data(forKey: Self.homeFoldersKey))
+        let loadedAliases = (d.dictionary(forKey: Self.homeAliasesKey) as? [String: String]) ?? [:]
+        homeAliases = loadedAliases
+        Self.updateAliasSnap(loadedAliases)
+        pinnedSearchSources = d.stringArray(forKey: Self.pinnedSearchKey) ?? []
         showChannelsTab = (d.object(forKey: Self.showChannelsKey) as? Bool) ?? true
         showMangaTab = (d.object(forKey: Self.showMangaKey) as? Bool) ?? true
         showNovelTab = (d.object(forKey: Self.showNovelKey) as? Bool) ?? true
@@ -228,7 +260,232 @@ final class SourceGate: ObservableObject {
         revision += 1
         return unlocked
     }
-    func relock() { if lockEnabled { unlocked = false; revision += 1 } }
+    func relock() {
+        unlockedFolderIDs.removeAll()
+        if lockEnabled { unlocked = false }
+        revision += 1
+    }
+
+    // MARK: - Home Folders, Aliases & Pinned Search Sources
+
+    nonisolated static func normalizeHomeKey(_ raw: String) -> String {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.hasPrefix("folder:") || t.hasPrefix("site:") || t.hasPrefix("builtin:") { return t }
+        switch t {
+        case "hongguo", "huangguo", "ai", "channels", "manga", "novel": return "builtin:" + t
+        default:
+            if t.hasPrefix("plugin:") || t.hasPrefix("cms:") { return "site:" + t }
+            if t.hasPrefix("cms_") { return "site:cms:" + t }
+            return "site:plugin:" + t
+        }
+    }
+
+    private static func decodeFolders(from data: Data?) -> [HomeFolder] {
+        guard let data, let list = try? JSONDecoder().decode([HomeFolder].self, from: data) else { return [] }
+        return list.map { f in
+            var copy = f
+            copy.sourceKeys = Array(NSOrderedSet(array: f.sourceKeys.map(Self.normalizeHomeKey))) as? [String] ?? f.sourceKeys.map(Self.normalizeHomeKey)
+            if let last = copy.lastActiveKey { copy.lastActiveKey = Self.normalizeHomeKey(last) }
+            return copy
+        }.filter { !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !$0.sourceKeys.isEmpty }
+    }
+
+    private func saveFolders() {
+        if let data = try? JSONEncoder().encode(homeFolders) {
+            d.set(data, forKey: Self.homeFoldersKey)
+        }
+    }
+
+    private static func updateAliasSnap(_ map: [String: String]) {
+        aliasLock.lock(); aliasSnap = map; aliasLock.unlock()
+    }
+
+    nonisolated static func displayLabelSnapshot(for key: String, fallback: String) -> String {
+        aliasLock.lock(); let a = aliasSnap[key]; aliasLock.unlock()
+        if let a = a?.trimmingCharacters(in: .whitespacesAndNewlines), !a.isEmpty { return a }
+        return fallback
+    }
+
+    func displayLabel(for key: String, fallback: String) -> String {
+        if let a = homeAliases[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !a.isEmpty { return a }
+        return fallback
+    }
+
+    func setAlias(for key: String, alias: String?) {
+        let trimmed = alias?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty { homeAliases.removeValue(forKey: key) }
+        else { homeAliases[key] = String(trimmed.prefix(24)) }
+        Self.updateAliasSnap(homeAliases)
+        d.set(homeAliases, forKey: Self.homeAliasesKey)
+        revision += 1
+    }
+
+    func folderContaining(_ sourceKey: String) -> HomeFolder? {
+        homeFolders.first { $0.sourceKeys.contains(sourceKey) }
+    }
+
+    @discardableResult
+    func createFolder(name: String, icon: String = "folder", sourceKeys: [String], locked: Bool = false, insertNearKey: String? = nil) -> HomeFolder {
+        let cleanName = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(20))
+        let finalName = cleanName.isEmpty ? "新建文件夹" : cleanName
+        let normKeys = Array(NSOrderedSet(array: sourceKeys.map(Self.normalizeHomeKey))) as? [String] ?? []
+        for i in homeFolders.indices {
+            homeFolders[i].sourceKeys.removeAll { normKeys.contains($0) }
+        }
+        homeFolders.removeAll { $0.sourceKeys.isEmpty }
+        homeHidden.subtract(normKeys)
+        d.set(homeHidden.sorted(), forKey: Self.homeHiddenKey)
+
+        let fid = "f_" + UUID().uuidString.prefix(8).lowercased()
+        let folder = HomeFolder(id: fid, name: finalName, icon: icon, sourceKeys: normKeys, lastActiveKey: normKeys.first, locked: locked)
+        homeFolders.append(folder)
+        if locked { unlockedFolderIDs.insert(fid) }
+        saveFolders()
+
+        let token = "folder:" + fid
+        var order = homeOrder
+        if let near = insertNearKey, let idx = order.firstIndex(of: near) {
+            order.insert(token, at: idx)
+        } else {
+            order.insert(token, at: 0)
+        }
+        homeOrder = order
+        d.set(order, forKey: Self.homeOrderKey)
+        revision += 1
+        return folder
+    }
+
+    func updateFolder(_ updated: HomeFolder) {
+        guard let idx = homeFolders.firstIndex(where: { $0.id == updated.id }) else { return }
+        let normKeys = Array(NSOrderedSet(array: updated.sourceKeys.map(Self.normalizeHomeKey))) as? [String] ?? []
+        if normKeys.isEmpty {
+            dissolveFolder(updated.id, foldMembers: false)
+            return
+        }
+        for i in homeFolders.indices where i != idx {
+            homeFolders[i].sourceKeys.removeAll { normKeys.contains($0) }
+        }
+        var copy = updated
+        copy.name = String(updated.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(20))
+        if copy.name.isEmpty { copy.name = "文件夹" }
+        copy.sourceKeys = normKeys
+        if let last = copy.lastActiveKey, normKeys.contains(last) {
+            copy.lastActiveKey = last
+        } else {
+            copy.lastActiveKey = normKeys.first
+        }
+        homeFolders[idx] = copy
+        homeFolders.removeAll { $0.sourceKeys.isEmpty }
+        homeHidden.subtract(normKeys)
+        d.set(homeHidden.sorted(), forKey: Self.homeHiddenKey)
+        saveFolders()
+        revision += 1
+    }
+
+    func moveSource(_ sourceKey: String, toFolder folderID: String) {
+        let norm = Self.normalizeHomeKey(sourceKey)
+        guard let targetIdx = homeFolders.firstIndex(where: { $0.id == folderID }) else { return }
+        for i in homeFolders.indices {
+            homeFolders[i].sourceKeys.removeAll { $0 == norm }
+        }
+        homeFolders[targetIdx].sourceKeys.append(norm)
+        homeFolders[targetIdx].lastActiveKey = norm
+        homeFolders.removeAll { $0.sourceKeys.isEmpty }
+        homeHidden.remove(norm)
+        d.set(homeHidden.sorted(), forKey: Self.homeHiddenKey)
+        saveFolders()
+        revision += 1
+    }
+
+    func removeSourceFromFolder(_ sourceKey: String) {
+        let norm = Self.normalizeHomeKey(sourceKey)
+        var changed = false
+        for i in homeFolders.indices where homeFolders[i].sourceKeys.contains(norm) {
+            homeFolders[i].sourceKeys.removeAll { $0 == norm }
+            if homeFolders[i].lastActiveKey == norm {
+                homeFolders[i].lastActiveKey = homeFolders[i].sourceKeys.first
+            }
+            changed = true
+        }
+        guard changed else { return }
+        let emptyIDs = homeFolders.filter(\.sourceKeys.isEmpty).map(\.id)
+        homeFolders.removeAll { $0.sourceKeys.isEmpty }
+        if !emptyIDs.isEmpty {
+            homeOrder.removeAll { emptyIDs.contains(String($0.dropFirst("folder:".count))) && $0.hasPrefix("folder:") }
+            d.set(homeOrder, forKey: Self.homeOrderKey)
+        }
+        saveFolders()
+        revision += 1
+    }
+
+    func setFolderLastActive(_ folderID: String, sourceKey: String) {
+        guard let idx = homeFolders.firstIndex(where: { $0.id == folderID }),
+              homeFolders[idx].lastActiveKey != sourceKey else { return }
+        homeFolders[idx].lastActiveKey = sourceKey
+        saveFolders()
+        revision += 1
+    }
+
+    func dissolveFolder(_ folderID: String, foldMembers: Bool = false) {
+        guard let idx = homeFolders.firstIndex(where: { $0.id == folderID }) else { return }
+        let members = homeFolders[idx].sourceKeys
+        homeFolders.remove(at: idx)
+        unlockedFolderIDs.remove(folderID)
+        saveFolders()
+
+        let token = "folder:" + folderID
+        if let pos = homeOrder.firstIndex(of: token) {
+            homeOrder.remove(at: pos)
+            let existing = Set(homeOrder)
+            let toInsert = members.filter { !existing.contains($0) }
+            homeOrder.insert(contentsOf: toInsert, at: min(pos, homeOrder.count))
+        }
+        d.set(homeOrder, forKey: Self.homeOrderKey)
+        if foldMembers {
+            homeHidden.formUnion(members)
+            d.set(homeHidden.sorted(), forKey: Self.homeHiddenKey)
+        }
+        revision += 1
+    }
+
+    func isFolderUnlocked(_ folder: HomeFolder) -> Bool {
+        !folder.locked || unlockedFolderIDs.contains(folder.id)
+    }
+
+    func unlockFolder(_ folderID: String) async -> Bool {
+        if unlockedFolderIDs.contains(folderID) { return true }
+        let ok = await authenticate(reason: "解锁私密文件夹")
+        if ok {
+            unlockedFolderIDs.insert(folderID)
+            revision += 1
+        }
+        return ok
+    }
+
+    func pinTopBarToken(_ token: String, allVisibleTokens: [String]) {
+        var next = allVisibleTokens.filter { $0 != token }
+        next.insert(token, at: 0)
+        if !token.hasPrefix("folder:") {
+            homeHidden.remove(token)
+            d.set(homeHidden.sorted(), forKey: Self.homeHiddenKey)
+        }
+        setHomeOrder(next)
+    }
+
+    func isPinnedSearch(_ source: DramaSource) -> Bool {
+        pinnedSearchSources.contains(source.rawValue)
+    }
+
+    func togglePinnedSearch(_ source: DramaSource) {
+        let raw = source.rawValue
+        if let i = pinnedSearchSources.firstIndex(of: raw) {
+            pinnedSearchSources.remove(at: i)
+        } else {
+            pinnedSearchSources.insert(raw, at: 0)
+        }
+        d.set(pinnedSearchSources, forKey: Self.pinnedSearchKey)
+        revision += 1
+    }
 
     private func authenticate(reason: String) async -> Bool {
         let ctx = LAContext()

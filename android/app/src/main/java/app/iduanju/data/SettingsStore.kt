@@ -5,6 +5,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
+data class HomeFolder(
+    val id: String,
+    val name: String,
+    val icon: String = "folder",
+    val sourceKeys: List<String> = emptyList(),
+    val lastActiveKey: String? = null,
+    val locked: Boolean = false,
+)
+
 /** Public hygiene: optional player device override "did,iid" — never hard-coded. */
 class SettingsStore(ctx: Context) {
     private val sp = ctx.getSharedPreferences("idj", Context.MODE_PRIVATE)
@@ -30,6 +39,14 @@ class SettingsStore(ctx: Context) {
     var homeOrder by mutableStateOf<List<String>>(readStringList(KEY_HOME_ORDER))
         private set
     var homeHidden by mutableStateOf<Set<String>>(readStringList(KEY_HOME_HIDDEN).toSet() - "hongguo")
+        private set
+    var homeFolders by mutableStateOf<List<HomeFolder>>(readFolders())
+        private set
+    var homeAliases by mutableStateOf<Map<String, String>>(readStringMap(KEY_HOME_ALIASES))
+        private set
+    var pinnedSearchSources by mutableStateOf<List<String>>(readStringList(KEY_PINNED_SEARCH))
+        private set
+    var unlockedFolderIds by mutableStateOf<Set<String>>(emptySet())
         private set
 
     fun updateShowChannelsTab(on: Boolean) { showChannelsTab = on; sp.edit().putBoolean("stv.home.showChannels", on).apply() }
@@ -111,11 +128,252 @@ class SettingsStore(ctx: Context) {
         blockTVBoxJarSo = sp.getBoolean("stv.tvbox.blockJarSo", true)
         homeOrder = readStringList(KEY_HOME_ORDER)
         homeHidden = readStringList(KEY_HOME_HIDDEN).toSet() - "hongguo"
+        homeFolders = readFolders()
+        homeAliases = readStringMap(KEY_HOME_ALIASES)
+        pinnedSearchSources = readStringList(KEY_PINNED_SEARCH)
+    }
+
+    fun displayLabel(key: String, fallback: String): String =
+        homeAliases[key]?.takeIf { it.isNotBlank() } ?: fallback
+
+    fun setSourceAlias(key: String, alias: String?) {
+        val clean = alias?.trim().orEmpty().take(24)
+        val next = LinkedHashMap(homeAliases)
+        if (clean.isEmpty()) next.remove(key) else next[key] = clean
+        homeAliases = next
+        writeStringMap(KEY_HOME_ALIASES, next)
+    }
+
+    fun setHomeAliasesBulk(incoming: Map<String, String>) {
+        if (incoming.isEmpty()) return
+        val next = LinkedHashMap(homeAliases)
+        incoming.forEach { (k, v) ->
+            val nk = normalizeHomeKey(k)
+            val cv = v.trim().take(24)
+            if (nk.isNotEmpty() && cv.isNotEmpty()) next[nk] = cv
+        }
+        homeAliases = next
+        writeStringMap(KEY_HOME_ALIASES, next)
+    }
+
+    fun createFolder(name: String, icon: String = "folder", sourceKeys: List<String>, locked: Boolean = false, insertNearKey: String? = null): HomeFolder {
+        val cleanName = name.trim().take(20).ifEmpty { "新建文件夹" }
+        val normKeys = sourceKeys.map(::normalizeHomeKey).filter { it.isNotBlank() }.distinct()
+        val fid = "f_" + java.util.UUID.randomUUID().toString().replace("-", "").take(8)
+        val cleanedExisting = homeFolders.map { f ->
+            f.copy(sourceKeys = f.sourceKeys.filterNot { it in normKeys })
+        }.filter { it.sourceKeys.isNotEmpty() }
+        val folder = HomeFolder(id = fid, name = cleanName, icon = icon, sourceKeys = normKeys, lastActiveKey = normKeys.firstOrNull(), locked = locked)
+        val nextFolders = cleanedExisting + folder
+        homeFolders = nextFolders
+        if (locked) unlockedFolderIds = unlockedFolderIds + fid
+        writeFolders(nextFolders)
+        setHomeHiddenBatch(normKeys, false)
+
+        val token = "folder:$fid"
+        val curOrder = homeOrder.toMutableList()
+        val idx = insertNearKey?.let { curOrder.indexOf(it) } ?: -1
+        if (idx >= 0) curOrder.add(idx, token) else curOrder.add(0, token)
+        homeOrder = curOrder
+        writeStringList(KEY_HOME_ORDER, curOrder)
+        return folder
+    }
+
+    fun updateFolder(updated: HomeFolder) {
+        val normKeys = updated.sourceKeys.map(::normalizeHomeKey).filter { it.isNotBlank() }.distinct()
+        if (normKeys.isEmpty()) {
+            dissolveFolder(updated.id, foldMembers = false)
+            return
+        }
+        val cleanName = updated.name.trim().take(20).ifEmpty { "文件夹" }
+        val resolvedLast = updated.lastActiveKey?.let(::normalizeHomeKey)?.takeIf { it in normKeys } ?: normKeys.first()
+        val next = homeFolders.mapNotNull { f ->
+            if (f.id == updated.id) {
+                updated.copy(name = cleanName, sourceKeys = normKeys, lastActiveKey = resolvedLast)
+            } else {
+                val rem = f.sourceKeys.filterNot { it in normKeys }
+                if (rem.isEmpty()) null else f.copy(sourceKeys = rem, lastActiveKey = f.lastActiveKey?.takeIf { it in rem } ?: rem.first())
+            }
+        }
+        homeFolders = next
+        writeFolders(next)
+        setHomeHiddenBatch(normKeys, false)
+    }
+
+    fun replaceFoldersFromSync(folders: List<HomeFolder>) {
+        val normalized = folders.mapNotNull { f ->
+            val keys = f.sourceKeys.map(::normalizeHomeKey).filter { it.isNotBlank() }.distinct()
+            if (keys.isEmpty()) null else f.copy(
+                name = f.name.trim().take(20).ifEmpty { "文件夹" },
+                sourceKeys = keys,
+                lastActiveKey = f.lastActiveKey?.let(::normalizeHomeKey)?.takeIf { it in keys } ?: keys.first(),
+            )
+        }
+        if (normalized.isNotEmpty()) {
+            homeFolders = normalized
+            writeFolders(normalized)
+        }
+    }
+
+    fun moveSourceToFolder(sourceKey: String, folderId: String) {
+        val norm = normalizeHomeKey(sourceKey)
+        if (homeFolders.none { it.id == folderId }) return
+        val next = homeFolders.mapNotNull { f ->
+            if (f.id == folderId) {
+                val keys = (f.sourceKeys.filterNot { it == norm } + norm).distinct()
+                f.copy(sourceKeys = keys, lastActiveKey = norm)
+            } else {
+                val rem = f.sourceKeys.filterNot { it == norm }
+                if (rem.isEmpty()) null else f.copy(sourceKeys = rem, lastActiveKey = f.lastActiveKey?.takeIf { it in rem } ?: rem.first())
+            }
+        }
+        homeFolders = next
+        writeFolders(next)
+        setHomeHidden(norm, false)
+    }
+
+    fun removeSourceFromFolder(sourceKey: String) {
+        val norm = normalizeHomeKey(sourceKey)
+        val next = homeFolders.mapNotNull { f ->
+            if (norm !in f.sourceKeys) f
+            else {
+                val rem = f.sourceKeys.filterNot { it == norm }
+                if (rem.isEmpty()) null else f.copy(sourceKeys = rem, lastActiveKey = f.lastActiveKey?.takeIf { it in rem } ?: rem.first())
+            }
+        }
+        if (next != homeFolders) {
+            val aliveTokens = next.map { "folder:${it.id}" }.toSet()
+            homeFolders = next
+            writeFolders(next)
+            val cleanedOrder = homeOrder.filter { !it.startsWith("folder:") || it in aliveTokens }
+            if (cleanedOrder != homeOrder) {
+                homeOrder = cleanedOrder
+                writeStringList(KEY_HOME_ORDER, cleanedOrder)
+            }
+        }
+    }
+
+    fun setFolderLastActive(folderId: String, sourceKey: String) {
+        val norm = normalizeHomeKey(sourceKey)
+        val next = homeFolders.map { f ->
+            if (f.id == folderId && f.lastActiveKey != norm) f.copy(lastActiveKey = norm) else f
+        }
+        if (next != homeFolders) {
+            homeFolders = next
+            writeFolders(next)
+        }
+    }
+
+    fun dissolveFolder(folderId: String, foldMembers: Boolean = false) {
+        val target = homeFolders.firstOrNull { it.id == folderId } ?: return
+        val next = homeFolders.filterNot { it.id == folderId }
+        homeFolders = next
+        unlockedFolderIds = unlockedFolderIds - folderId
+        writeFolders(next)
+        val token = "folder:$folderId"
+        val curOrder = homeOrder.toMutableList()
+        val pos = curOrder.indexOf(token)
+        if (pos >= 0) {
+            curOrder.removeAt(pos)
+            val toInsert = target.sourceKeys.filterNot { it in curOrder }
+            curOrder.addAll(pos.coerceAtMost(curOrder.size), toInsert)
+            homeOrder = curOrder
+            writeStringList(KEY_HOME_ORDER, curOrder)
+        }
+        if (foldMembers) setHomeHiddenBatch(target.sourceKeys, true)
+    }
+
+    fun markFolderUnlocked(folderId: String, unlocked: Boolean = true) {
+        unlockedFolderIds = if (unlocked) unlockedFolderIds + folderId else unlockedFolderIds - folderId
+    }
+
+    fun pinTopBarToken(token: String, visibleTokens: List<String>) {
+        val next = listOf(token) + visibleTokens.filterNot { it == token }
+        if (!token.startsWith("folder:")) setHomeHidden(token, false)
+        updateHomeOrder(next)
+    }
+
+    fun isPinnedSearch(sourceKey: String): Boolean = sourceKey in pinnedSearchSources
+
+    fun togglePinnedSearch(sourceKey: String) {
+        val next = if (sourceKey in pinnedSearchSources) pinnedSearchSources - sourceKey else listOf(sourceKey) + pinnedSearchSources
+        pinnedSearchSources = next
+        writeStringList(KEY_PINNED_SEARCH, next)
+    }
+
+    fun setPinnedSearchSourcesBulk(list: List<String>) {
+        if (list.isEmpty()) return
+        pinnedSearchSources = list.distinct()
+        writeStringList(KEY_PINNED_SEARCH, pinnedSearchSources)
+    }
+
+    private fun readFolders(): List<HomeFolder> = runCatching {
+        val arr = org.json.JSONArray(sp.getString(KEY_HOME_FOLDERS, "[]") ?: "[]")
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id").trim()
+                val name = o.optString("name").trim()
+                if (id.isEmpty() || name.isEmpty()) continue
+                val ks = o.optJSONArray("sourceKeys")?.let { ka ->
+                    (0 until ka.length()).mapNotNull { ka.optString(it).takeIf(String::isNotBlank)?.let(::normalizeHomeKey) }.distinct()
+                }.orEmpty()
+                if (ks.isEmpty()) continue
+                val last = o.optString("lastActiveKey").takeIf { it.isNotBlank() }?.let(::normalizeHomeKey)
+                add(HomeFolder(id = id, name = name, icon = o.optString("icon", "folder").ifBlank { "folder" }, sourceKeys = ks, lastActiveKey = last ?: ks.first(), locked = o.optBoolean("locked", false)))
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    private fun writeFolders(list: List<HomeFolder>) {
+        val arr = org.json.JSONArray()
+        for (f in list) {
+            arr.put(org.json.JSONObject()
+                .put("id", f.id)
+                .put("name", f.name)
+                .put("icon", f.icon)
+                .put("sourceKeys", org.json.JSONArray(f.sourceKeys))
+                .put("lastActiveKey", f.lastActiveKey ?: "")
+                .put("locked", f.locked))
+        }
+        sp.edit().putString(KEY_HOME_FOLDERS, arr.toString()).apply()
+    }
+
+    private fun readStringMap(key: String): Map<String, String> = runCatching {
+        val obj = org.json.JSONObject(sp.getString(key, "{}") ?: "{}")
+        val out = LinkedHashMap<String, String>()
+        val iter = obj.keys()
+        while (iter.hasNext()) {
+            val k = iter.next()
+            val v = obj.optString(k).trim()
+            if (k.isNotBlank() && v.isNotBlank()) out[normalizeHomeKey(k)] = v
+        }
+        out
+    }.getOrDefault(emptyMap())
+
+    private fun writeStringMap(key: String, map: Map<String, String>) {
+        val obj = org.json.JSONObject()
+        map.forEach { (k, v) -> obj.put(k, v) }
+        sp.edit().putString(key, obj.toString()).apply()
     }
 
     companion object {
         private const val KEY_HOME_ORDER = "stv.home.sourceOrder"
         private const val KEY_HOME_HIDDEN = "stv.home.hiddenSources"
+        private const val KEY_HOME_FOLDERS = "stv.home.folders"
+        private const val KEY_HOME_ALIASES = "stv.home.sourceAliases"
+        private const val KEY_PINNED_SEARCH = "stv.search.pinnedSources"
+
+        fun normalizeHomeKey(raw: String): String {
+            val t = raw.trim()
+            if (t.startsWith("folder:")) return t
+            if (t.startsWith("site:")) return t.removePrefix("site:")
+            if (t.startsWith("builtin:")) return t.removePrefix("builtin:")
+            if (t.startsWith("plugin:") || t.startsWith("cms:")) return t
+            if (t in setOf("hongguo", "channels", "manga", "novel", "music")) return t
+            if (t.startsWith("cms_")) return "cms:$t"
+            return "plugin:$t"
+        }
     }
 
     fun playerDeviceOverride(): Pair<String, String>? {

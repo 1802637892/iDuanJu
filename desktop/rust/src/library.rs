@@ -372,7 +372,10 @@ impl LibraryStore {
                         "adultManga": self.state.settings.show_adult,
                         "homeOrder": self.state.settings.home_source_order,
                         "homeHidden": self.state.settings.hidden_home_sources,
-                        "hiddenHomeSources": self.state.settings.hidden_home_sources
+                        "hiddenHomeSources": self.state.settings.hidden_home_sources,
+                        "homeFolders": self.state.settings.home_folders,
+                        "homeAliases": self.state.settings.home_aliases,
+                        "pinnedSearchSources": self.state.settings.pinned_search_sources
                     }),
                 );
                 if self.state.settings.show_adult {
@@ -930,6 +933,62 @@ impl LibraryStore {
                         .collect();
                     if !hidden.is_empty() {
                         self.state.settings.hidden_home_sources = hidden;
+                    }
+                }
+                if let Some(folders_val) = hp.get("homeFolders") {
+                    if let Ok(mut folders) = serde_json::from_value::<Vec<crate::models::HomeFolderConfig>>(folders_val.clone()) {
+                        for f in &mut folders {
+                            f.source_keys = f
+                                .source_keys
+                                .iter()
+                                .map(|k| {
+                                    k.trim()
+                                        .trim_start_matches("site:")
+                                        .trim_start_matches("plugin:")
+                                        .trim_start_matches("cms:")
+                                        .to_string()
+                                })
+                                .filter(|k| !k.is_empty())
+                                .collect();
+                            if let Some(last) = &f.last_active_key {
+                                f.last_active_key = Some(
+                                    last.trim()
+                                        .trim_start_matches("site:")
+                                        .trim_start_matches("plugin:")
+                                        .trim_start_matches("cms:")
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        folders.retain(|f| !f.source_keys.is_empty());
+                        if !folders.is_empty() {
+                            self.state.settings.home_folders = folders;
+                        }
+                    }
+                }
+                if let Some(aliases_obj) = hp.get("homeAliases").and_then(|v| v.as_object()) {
+                    for (k, v) in aliases_obj {
+                        if let Some(s) = v.as_str() {
+                            let nk = k
+                                .trim()
+                                .trim_start_matches("site:")
+                                .trim_start_matches("plugin:")
+                                .trim_start_matches("cms:")
+                                .to_string();
+                            if !nk.is_empty() && !s.trim().is_empty() {
+                                self.state.settings.home_aliases.insert(nk, s.trim().to_string());
+                            }
+                        }
+                    }
+                }
+                if let Some(arr) = hp.get("pinnedSearchSources").and_then(|v| v.as_array()) {
+                    let pinned: Vec<String> = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim_start_matches("plugin:").trim_start_matches("cms:").to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !pinned.is_empty() {
+                        self.state.settings.pinned_search_sources = pinned;
                     }
                 }
             }

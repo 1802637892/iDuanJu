@@ -17,12 +17,14 @@ struct DSSheet<Trailing: View, Content: View, Footer: View>: View {
     @ViewBuilder var content: Content
     @ViewBuilder var footer: Footer
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var sheetScheme
 
     var body: some View {
         content.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .modifier(SheetBars(header: header, footer: footer))
             .onGlassSurface()
             .tint(STVTheme.accent)
+            .stvSheetColorScheme(sheetScheme)
             .dynamicTypeSize(...DynamicTypeSize.accessibility2)
     }
 

@@ -274,11 +274,27 @@ class PluginHost(
     fun allowed(u: String) = try { check(u); true } catch (_: Exception) { false }
 
     private fun rateLimit() {
-        val now = System.currentTimeMillis()
-        synchronized(window) {
-            while (window.isNotEmpty() && now - window.first() > 60_000) window.removeFirst()
-            if (window.size >= PER_MINUTE) throw PluginException("E_RATE_LIMIT", "每分钟最多 $PER_MINUTE 个请求")
-            window.addLast(now)
+        val deadline = System.currentTimeMillis() + if (fixture == null) 15_000L else 0L
+        while (true) {
+            var waitMs = 0L
+            synchronized(window) {
+                val now = System.currentTimeMillis()
+                while (window.isNotEmpty() && now - window.first() > 60_000) window.removeFirst()
+                if (window.size < PER_MINUTE) {
+                    window.addLast(now)
+                    return
+                }
+                waitMs = (60_000L - (now - window.first())).coerceAtLeast(50L)
+            }
+            if (System.currentTimeMillis() + minOf(waitMs, 250L) > deadline) {
+                throw PluginException("E_RATE_LIMIT", "每分钟最多 $PER_MINUTE 个请求")
+            }
+            try {
+                Thread.sleep(minOf(waitMs, 250L))
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw PluginException("E_NETWORK", "请求已取消")
+            }
         }
     }
 
@@ -530,7 +546,7 @@ class PluginHost(
     companion object {
         const val DEFAULT_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
         const val MAX_REQUESTS_PER_CALL = 60
-        const val PER_MINUTE = 120
+        const val PER_MINUTE = 360
         const val MAX_BODY = 20 * 1024 * 1024
         const val STORAGE_LIMIT = 1 shl 20
         const val MAX_NODES = 300_000

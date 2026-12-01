@@ -1088,6 +1088,67 @@ class FavoriteMedia {
       );
 }
 
+class HomeFolderConfig {
+  final String id;
+  final String name;
+  final String icon;
+  final List<String> sourceKeys;
+  final String? lastActiveKey;
+  final bool locked;
+
+  const HomeFolderConfig({
+    required this.id,
+    required this.name,
+    this.icon = 'folder',
+    this.sourceKeys = const [],
+    this.lastActiveKey,
+    this.locked = false,
+  });
+
+  HomeFolderConfig copyWith({
+    String? id,
+    String? name,
+    String? icon,
+    List<String>? sourceKeys,
+    String? lastActiveKey,
+    bool? locked,
+  }) =>
+      HomeFolderConfig(
+        id: id ?? this.id,
+        name: name ?? this.name,
+        icon: icon ?? this.icon,
+        sourceKeys: sourceKeys ?? this.sourceKeys,
+        lastActiveKey: lastActiveKey ?? this.lastActiveKey,
+        locked: locked ?? this.locked,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'icon': icon,
+        'sourceKeys': sourceKeys,
+        'lastActiveKey': lastActiveKey,
+        'locked': locked,
+      };
+
+  factory HomeFolderConfig.fromJson(Map<String, dynamic> j) {
+    final keys = ((j['sourceKeys'] as List?) ?? const [])
+        .map((e) => e.toString().replaceFirst('site:', '').replaceFirst('plugin:', '').replaceFirst('cms:', '').trim())
+        .where((e) => e.isNotEmpty)
+        .toSet()
+        .toList();
+    final rawLast = j['lastActiveKey']?.toString().replaceFirst('site:', '').replaceFirst('plugin:', '').replaceFirst('cms:', '').trim();
+    return HomeFolderConfig(
+      id: (j['id'] ?? '').toString(),
+      name: (j['name'] ?? '文件夹').toString(),
+      icon: (j['icon'] ?? 'folder').toString(),
+      sourceKeys: keys,
+      lastActiveKey: (rawLast != null && rawLast.isNotEmpty && keys.contains(rawLast)) ? rawLast : keys.firstOrNull,
+      locked: j['locked'] == true,
+    );
+  }
+}
+
 class AppSettings {
   final bool darkMode;
   final bool enableTvbox;
@@ -1110,6 +1171,9 @@ class AppSettings {
   final bool onboardingCompleted;
   final List<String> homeSourceOrder;
   final List<String> hiddenHomeSources;
+  final List<HomeFolderConfig> homeFolders;
+  final Map<String, String> homeAliases;
+  final List<String> pinnedSearchSources;
   final String musicResumePolicy;
   final Map<String, dynamic>? webdav;
 
@@ -1135,6 +1199,9 @@ class AppSettings {
     this.onboardingCompleted = false,
     this.homeSourceOrder = const [],
     this.hiddenHomeSources = const [],
+    this.homeFolders = const [],
+    this.homeAliases = const {},
+    this.pinnedSearchSources = const [],
     this.musicResumePolicy = 'smart',
     this.webdav,
   });
@@ -1161,6 +1228,9 @@ class AppSettings {
     bool? onboardingCompleted,
     List<String>? homeSourceOrder,
     List<String>? hiddenHomeSources,
+    List<HomeFolderConfig>? homeFolders,
+    Map<String, String>? homeAliases,
+    List<String>? pinnedSearchSources,
     String? musicResumePolicy,
     Map<String, dynamic>? webdav,
   }) =>
@@ -1186,6 +1256,9 @@ class AppSettings {
         onboardingCompleted: onboardingCompleted ?? this.onboardingCompleted,
         homeSourceOrder: homeSourceOrder ?? this.homeSourceOrder,
         hiddenHomeSources: hiddenHomeSources ?? this.hiddenHomeSources,
+        homeFolders: homeFolders ?? this.homeFolders,
+        homeAliases: homeAliases ?? this.homeAliases,
+        pinnedSearchSources: pinnedSearchSources ?? this.pinnedSearchSources,
         musicResumePolicy: musicResumePolicy ?? this.musicResumePolicy,
         webdav: webdav ?? this.webdav,
       );
@@ -1212,6 +1285,9 @@ class AppSettings {
         'onboardingCompleted': onboardingCompleted,
         'homeSourceOrder': homeSourceOrder,
         'hiddenHomeSources': hiddenHomeSources,
+        'homeFolders': homeFolders.map((e) => e.toJson()).toList(),
+        'homeAliases': homeAliases,
+        'pinnedSearchSources': pinnedSearchSources,
         'musicResumePolicy': musicResumePolicy,
         'webdav': webdav,
       };
@@ -1238,6 +1314,17 @@ class AppSettings {
         onboardingCompleted: j['onboardingCompleted'] == true,
         homeSourceOrder: ((j['homeSourceOrder'] as List?) ?? const []).map((e) => e.toString()).toList(),
         hiddenHomeSources: ((j['hiddenHomeSources'] as List?) ?? const []).map((e) => e.toString()).toList(),
+        homeFolders: ((j['homeFolders'] as List?) ?? const [])
+            .whereType<Map>()
+            .map((e) => HomeFolderConfig.fromJson(Map<String, dynamic>.from(e)))
+            .where((f) => f.id.isNotEmpty && f.sourceKeys.isNotEmpty)
+            .toList(),
+        homeAliases: j['homeAliases'] is Map
+            ? Map<String, String>.fromEntries(
+                (j['homeAliases'] as Map).entries.map((e) => MapEntry(e.key.toString(), e.value.toString())).where((e) => e.value.trim().isNotEmpty),
+              )
+            : const {},
+        pinnedSearchSources: ((j['pinnedSearchSources'] as List?) ?? const []).map((e) => e.toString()).toList(),
         musicResumePolicy: (j['musicResumePolicy'] ?? 'smart').toString(),
         webdav: j['webdav'] is Map ? Map<String, dynamic>.from(j['webdav'] as Map) : null,
       );

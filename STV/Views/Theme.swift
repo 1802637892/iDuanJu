@@ -90,6 +90,57 @@ extension View {
         self.environment(\.colorScheme, scheme)
             .background(LocalInterfaceStyleHost(style: scheme == .dark ? .dark : .light))
     }
+
+    /// Locks a presented sheet's SwiftUI environment AND UIKit sheet/presentation controller style to `scheme`,
+    /// preventing reader paper overrides or full-height (`.large`) detent transitions from turning sheet text black in dark mode.
+    func stvSheetColorScheme(_ scheme: ColorScheme) -> some View {
+        self.environment(\.colorScheme, scheme)
+            .background(SheetInterfaceStyleHost(style: scheme == .dark ? .dark : .light))
+    }
+}
+
+private struct SheetInterfaceStyleHost: UIViewRepresentable {
+    let style: UIUserInterfaceStyle
+    func makeUIView(context: Context) -> ProbeView {
+        let v = ProbeView()
+        v.targetStyle = style
+        v.isUserInteractionEnabled = false
+        v.isHidden = true
+        return v
+    }
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        if uiView.targetStyle != style {
+            uiView.targetStyle = style
+            uiView.applyStyle()
+        }
+    }
+
+    final class ProbeView: UIView {
+        var targetStyle: UIUserInterfaceStyle = .dark
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            applyStyle()
+        }
+        override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+            super.traitCollectionDidChange(previousTraitCollection)
+            applyStyle()
+        }
+        func applyStyle() {
+            var responder: UIResponder? = self
+            while let cur = responder {
+                if let vc = cur as? UIViewController {
+                    if vc.overrideUserInterfaceStyle != targetStyle {
+                        vc.overrideUserInterfaceStyle = targetStyle
+                    }
+                    if let container = vc.presentationController?.containerView, container.overrideUserInterfaceStyle != targetStyle {
+                        container.overrideUserInterfaceStyle = targetStyle
+                    }
+                    if vc.presentingViewController != nil { break }
+                }
+                responder = cur.next
+            }
+        }
+    }
 }
 
 private struct LocalInterfaceStyleHost: UIViewRepresentable {

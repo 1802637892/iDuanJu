@@ -79,6 +79,10 @@ class _HomeScreenState extends State<HomeScreen> {
     return LayoutBuilder(
       builder: (context, box) {
         final cols = box.maxWidth >= 1360 ? 6 : (box.maxWidth >= 1040 ? 5 : 4);
+        final activeFolder = ctrl.activeHomeFolder;
+        final folderItem = activeFolder == null
+            ? null
+            : ctrl.homeTopBarItems.where((x) => x.kind == 'folder' && x.id == activeFolder.id).firstOrNull;
         return CustomScrollView(
           controller: _scrollCtrl,
           slivers: [
@@ -86,6 +90,83 @@ class _HomeScreenState extends State<HomeScreen> {
             SliverToBoxAdapter(
               child: _buildHero(context, c, ctrl, heroPicks, safeHeroIdx, box.maxWidth),
             ),
+
+            // Active Folder Secondary Member Strip (Remembers Last Active Source + Right-Click Member Menu)
+            if (folderItem != null && folderItem.members.isNotEmpty)
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(92, 12, 32, 0),
+                  child: HorizontalWheelScrollView(
+                    height: 36,
+                    child: Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.only(right: 10),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.folder_open_rounded, size: 14, color: c.accent),
+                              const SizedBox(width: 5),
+                              Text('${folderItem.label}:', style: TextStyle(color: c.secondary, fontSize: 12.5, fontWeight: FontWeight.w700)),
+                            ],
+                          ),
+                        ),
+                        ...folderItem.members.map((m) {
+                          final mOn = ctrl.activeSourceId == m.$1;
+                          return Padding(
+                            padding: const EdgeInsets.only(right: 7),
+                            child: GestureDetector(
+                              onSecondaryTapDown: (d) async {
+                                final act = await showMenu<String>(
+                                  context: context,
+                                  position: RelativeRect.fromLTRB(d.globalPosition.dx, d.globalPosition.dy, d.globalPosition.dx + 1, d.globalPosition.dy + 1),
+                                  color: c.elevated,
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12), side: BorderSide(color: c.hairline)),
+                                  items: [
+                                    PopupMenuItem(value: 'out', height: 34, child: Text('移出文件夹到顶栏', style: TextStyle(color: c.text, fontSize: 12.8))),
+                                    PopupMenuItem(value: 'disable', height: 34, child: const Text('停用该片源', style: TextStyle(color: Color(0xFFFF453A), fontSize: 12.8))),
+                                  ],
+                                );
+                                if (act == 'out') {
+                                  await ctrl.removeSourceFromHomeFolder(m.$1);
+                                } else if (act == 'disable') {
+                                  await ctrl.disableSourceById(m.$1);
+                                }
+                              },
+                              child: YMControlSurface(
+                                radius: 999,
+                                focused: mOn,
+                                padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 6),
+                                onTap: () {
+                                  setState(() => _heroIdx = 0);
+                                  ctrl.selectSourceInFolder(folderItem.id, m.$1);
+                                },
+                                child: Text(
+                                  m.$2,
+                                  style: TextStyle(
+                                    color: mOn ? c.accent : c.secondary,
+                                    fontSize: 12.5,
+                                    fontWeight: mOn ? FontWeight.w700 : FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
+                        }),
+                        YMControlSurface(
+                          radius: 999,
+                          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                          onTap: () {
+                            ctrl.editingHomeFolderId = folderItem.id;
+                            ctrl.setSourceManageOpen(true);
+                          },
+                          child: Text('+ 管理组', style: TextStyle(color: c.secondary, fontSize: 12, fontWeight: FontWeight.w600)),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
 
             // Grouped Board Tabs (e.g. 全部 / 真人剧 / 漫剧 / AI剧) + Quick Jump to 筛选 & 剧星榜
             if (groups.isNotEmpty || ctrl.filterCapablePlugins.isNotEmpty || ctrl.peopleRankPlugins.isNotEmpty)

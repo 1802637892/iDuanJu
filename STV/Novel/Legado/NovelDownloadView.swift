@@ -25,7 +25,20 @@ struct NovelDownloadView: View {
                                     Button { loader.stopDownload(book) } label: { MiniButtonLabel(title: "暂停下载", tint: DSTone.danger, ground: DSTone.dangerSoft) }.buttonStyle(PressScale())
                                 }
                             }
-                            if !state.message.isEmpty { Text(state.message).dsFont(12, relativeTo: .caption).foregroundStyle(state.failures > 0 ? DSTone.danger : STVTheme.secondary) }
+                            if !state.message.isEmpty {
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text(state.message)
+                                        .dsFont(12, relativeTo: .caption)
+                                        .foregroundStyle(state.failures > 0 ? DSTone.danger : STVTheme.secondary)
+                                    Spacer(minLength: 4)
+                                    if !state.active {
+                                        Button("清除") { loader.clearDownloadMessage(book.id) }
+                                            .dsFont(12, .semibold, relativeTo: .caption)
+                                            .foregroundStyle(STVTheme.accent)
+                                            .buttonStyle(.plain)
+                                    }
+                                }
+                            }
                         }
                     }
                     .padding(.horizontal, 20)

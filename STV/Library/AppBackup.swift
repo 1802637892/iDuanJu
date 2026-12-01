@@ -98,9 +98,20 @@ enum AppBackup {
             var avatarURL: String? = nil
             var subtitle: String? = nil
         }
+        struct HomeFolderItem: Codable {
+            var id: String
+            var name: String
+            var icon: String? = nil
+            var sourceKeys: [String]
+            var lastActiveKey: String? = nil
+            var locked: Bool? = nil
+        }
         struct HomePrefs: Codable {
             var homeOrder: [String]? = nil
             var homeHidden: [String]? = nil
+            var homeFolders: [HomeFolderItem]? = nil
+            var homeAliases: [String: String]? = nil
+            var pinnedSearchSources: [String]? = nil
             var showChannelsTab: Bool? = nil
             var showMangaTab: Bool? = nil
             var showNovelTab: Bool? = nil
@@ -1255,6 +1266,11 @@ enum AppBackup {
         let homePrefs = PortableData.HomePrefs(
             homeOrder: gate.homeOrder.isEmpty ? nil : gate.homeOrder,
             homeHidden: gate.homeHidden.isEmpty ? nil : gate.homeHidden.sorted(),
+            homeFolders: gate.homeFolders.isEmpty ? nil : gate.homeFolders.map {
+                PortableData.HomeFolderItem(id: $0.id, name: $0.name, icon: $0.icon, sourceKeys: $0.sourceKeys, lastActiveKey: $0.lastActiveKey, locked: $0.locked)
+            },
+            homeAliases: gate.homeAliases.isEmpty ? nil : gate.homeAliases,
+            pinnedSearchSources: gate.pinnedSearchSources.isEmpty ? nil : gate.pinnedSearchSources,
             showChannelsTab: gate.showChannelsTab,
             showMangaTab: gate.showMangaTab,
             showNovelTab: gate.showNovelTab,
@@ -1682,7 +1698,32 @@ enum AppBackup {
                 d.set(unionByID(incOrder, curOrder, id: { $0 }), forKey: "stv.home.sourceOrder")
             }
             if let incHidden = hp.homeHidden {
-                d.set(incHidden, forKey: "stv.home.hiddenSources")
+                d.set(incHidden.map(SourceGate.normalizeHomeKey), forKey: "stv.home.hiddenSources")
+            }
+            if let incFolders = hp.homeFolders, !incFolders.isEmpty {
+                let mapped = incFolders.map {
+                    HomeFolder(
+                        id: $0.id,
+                        name: $0.name,
+                        icon: $0.icon ?? "folder",
+                        sourceKeys: $0.sourceKeys.map(SourceGate.normalizeHomeKey),
+                        lastActiveKey: $0.lastActiveKey.map(SourceGate.normalizeHomeKey),
+                        locked: $0.locked ?? false
+                    )
+                }
+                if let encoded = try? JSONEncoder().encode(mapped) {
+                    d.set(encoded, forKey: "stv.home.folders")
+                }
+            }
+            if let incAliases = hp.homeAliases, !incAliases.isEmpty {
+                var mergedAliases = (d.dictionary(forKey: "stv.home.sourceAliases") as? [String: String]) ?? [:]
+                for (k, v) in incAliases where !v.isEmpty {
+                    mergedAliases[SourceGate.normalizeHomeKey(k)] = v
+                }
+                d.set(mergedAliases, forKey: "stv.home.sourceAliases")
+            }
+            if let incPinned = hp.pinnedSearchSources, !incPinned.isEmpty {
+                d.set(incPinned, forKey: "stv.search.pinnedSources")
             }
             if let v = hp.showChannelsTab { d.set(v, forKey: "stv.home.showChannels") }
             if let v = hp.showMangaTab { d.set(v, forKey: "stv.home.showManga") }

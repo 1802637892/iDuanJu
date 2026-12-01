@@ -32,6 +32,8 @@ class DesktopShell extends StatefulWidget {
 class _DesktopShellState extends State<DesktopShell> {
   bool _draggingFile = false;
   final _cmdSearchCtrl = TextEditingController();
+  final _cmdPickerFilterCtrl = TextEditingController();
+  bool _cmdPickerOpen = false;
   Timer? _suggestTimer;
   String _lastSyncedSearchQuery = '';
   final Set<NavTab> _visitedTabs = {NavTab.home};
@@ -42,6 +44,7 @@ class _DesktopShellState extends State<DesktopShell> {
   void dispose() {
     _suggestTimer?.cancel();
     _cmdSearchCtrl.dispose();
+    _cmdPickerFilterCtrl.dispose();
     super.dispose();
   }
 
@@ -447,6 +450,7 @@ class _DesktopShellState extends State<DesktopShell> {
 
   Widget _buildTopTitlebar(IdjColors c, AppController ctrl, bool inPlayer) {
     final sources = ctrl.videoSources;
+    final topItems = ctrl.homeTopBarItems;
     final allSources = ctrl.allVideoSources;
     final hiddenCount = (allSources.length - sources.length).clamp(0, 999);
     final showHomeSourceBar = ctrl.activeTab == NavTab.home &&
@@ -478,7 +482,7 @@ class _DesktopShellState extends State<DesktopShell> {
               // Source channels on Home (direct mouse-wheel horizontal scroll + left/right arrows + Manage modal!)
               if (showHomeSourceBar) ...[
                 Expanded(
-                  child: sources.isEmpty
+                  child: topItems.isEmpty
                       ? Align(
                           alignment: Alignment.centerLeft,
                           child: Text(
@@ -489,13 +493,76 @@ class _DesktopShellState extends State<DesktopShell> {
                       : HorizontalWheelScrollView(
                           height: 42,
                           child: Row(
-                            children: sources.map((s) {
+                            children: topItems.map((it) {
+                              final isFolder = it.kind == 'folder';
+                              final on = isFolder
+                                  ? it.members.any((m) => m.$1 == ctrl.activeSourceId)
+                                  : ctrl.activeSourceId == it.id;
                               return Padding(
                                 padding: const EdgeInsets.only(right: 6),
-                                child: YMDoodleTab(
-                                  label: s.$2,
-                                  active: ctrl.activeSourceId == s.$1,
-                                  onTap: () => ctrl.selectHomeSource(s.$1),
+                                child: GestureDetector(
+                                  onSecondaryTapDown: (details) => _showTopBarContextMenu(
+                                    context,
+                                    c,
+                                    ctrl,
+                                    details.globalPosition,
+                                    it,
+                                  ),
+                                  child: isFolder
+                                      ? YMControlSurface(
+                                          radius: 999,
+                                          height: 33,
+                                          focused: on,
+                                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                                          onTap: () {
+                                            if (on) {
+                                              ctrl.editingHomeFolderId = it.id;
+                                              ctrl.setSourceManageOpen(true);
+                                            } else {
+                                              ctrl.selectHomeFolder(it.id);
+                                            }
+                                          },
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Icon(
+                                                _folderIconData(it.icon),
+                                                size: 14,
+                                                color: on ? c.accent : c.secondary,
+                                              ),
+                                              const SizedBox(width: 5),
+                                              Text(
+                                                it.label,
+                                                style: TextStyle(
+                                                  color: on ? c.text : c.secondary,
+                                                  fontSize: 13.5,
+                                                  fontWeight: on ? FontWeight.w800 : FontWeight.w600,
+                                                ),
+                                              ),
+                                              const SizedBox(width: 5),
+                                              Container(
+                                                padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1),
+                                                decoration: BoxDecoration(
+                                                  color: on ? c.accent : c.surface,
+                                                  borderRadius: BorderRadius.circular(999),
+                                                ),
+                                                child: Text(
+                                                  '${it.count}',
+                                                  style: IdjFonts.monoStyle(
+                                                    color: on ? c.onAccent : c.secondary,
+                                                    fontSize: 10.5,
+                                                    fontWeight: FontWeight.w800,
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        )
+                                      : YMDoodleTab(
+                                          label: it.label,
+                                          active: on,
+                                          onTap: () => ctrl.selectHomeSource(it.id),
+                                        ),
                                 ),
                               );
                             }).toList(),
@@ -974,6 +1041,216 @@ class _DesktopShellState extends State<DesktopShell> {
     );
   }
 
+  static IconData _folderIconData(String icon) => switch (icon) {
+        'bolt' => Icons.bolt_rounded,
+        'film' => Icons.movie_rounded,
+        'server' => Icons.dns_rounded,
+        'sparkles' => Icons.auto_awesome_rounded,
+        _ => Icons.folder_rounded,
+      };
+
+  Future<void> _showTopBarContextMenu(
+    BuildContext context,
+    IdjColors c,
+    AppController ctrl,
+    Offset pos,
+    ({String kind, String id, String label, int count, String icon, List<(String, String, String)> members}) item,
+  ) async {
+    final isFolder = item.kind == 'folder';
+    final folders = ctrl.settings.homeFolders;
+    final res = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromLTRB(pos.dx, pos.dy + 6, pos.dx + 1, pos.dy + 7),
+      color: c.elevated,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: c.hairline, width: 1),
+      ),
+      items: isFolder
+          ? <PopupMenuEntry<String>>[
+              PopupMenuItem(
+                value: 'edit_folder',
+                height: 36,
+                child: Row(children: [
+                  Icon(Icons.edit_note_rounded, size: 17, color: c.secondary),
+                  const SizedBox(width: 9),
+                  Text('编辑文件夹', style: TextStyle(color: c.text, fontSize: 13)),
+                ]),
+              ),
+              PopupMenuItem(
+                value: 'edit_folder',
+                height: 36,
+                child: Row(children: [
+                  Icon(Icons.add_circle_outline_rounded, size: 16, color: c.secondary),
+                  const SizedBox(width: 9),
+                  Text('添加 / 移出片源', style: TextStyle(color: c.text, fontSize: 13)),
+                ]),
+              ),
+              PopupMenuItem(
+                value: 'search_folder',
+                height: 36,
+                child: Row(children: [
+                  Icon(Icons.search_rounded, size: 16, color: c.accent),
+                  const SizedBox(width: 9),
+                  Text('仅在此文件夹搜剧', style: TextStyle(color: c.text, fontSize: 13)),
+                ]),
+              ),
+              PopupMenuItem(
+                value: 'disable_folder',
+                height: 36,
+                child: Row(children: [
+                  Icon(Icons.pause_circle_outline_rounded, size: 16, color: c.secondary),
+                  const SizedBox(width: 9),
+                  Text('整组停用片源', style: TextStyle(color: c.text, fontSize: 13)),
+                ]),
+              ),
+              PopupMenuItem(
+                value: 'pin_top',
+                height: 36,
+                child: Row(children: [
+                  Icon(Icons.push_pin_outlined, size: 16, color: c.secondary),
+                  const SizedBox(width: 9),
+                  Text('置顶此文件夹', style: TextStyle(color: c.text, fontSize: 13)),
+                ]),
+              ),
+              const PopupMenuDivider(height: 8),
+              PopupMenuItem(
+                value: 'dissolve_folder',
+                height: 36,
+                child: Row(children: [
+                  const Icon(Icons.delete_outline_rounded, size: 16, color: Color(0xFFFF453A)),
+                  const SizedBox(width: 9),
+                  const Text('解散文件夹', style: TextStyle(color: Color(0xFFFF453A), fontSize: 13, fontWeight: FontWeight.w600)),
+                ]),
+              ),
+            ]
+          : <PopupMenuEntry<String>>[
+              PopupMenuItem(
+                value: 'pin_top',
+                height: 36,
+                child: Row(children: [
+                  Icon(Icons.push_pin_outlined, size: 16, color: c.secondary),
+                  const SizedBox(width: 9),
+                  Text('置顶到最前', style: TextStyle(color: c.text, fontSize: 13)),
+                ]),
+              ),
+              ...folders.map((f) => PopupMenuItem(
+                    value: 'move_to:${f.id}',
+                    height: 34,
+                    child: Row(children: [
+                      Icon(Icons.folder_outlined, size: 16, color: c.accent),
+                      const SizedBox(width: 9),
+                      Expanded(child: Text('加入「${f.name}」(${f.sourceKeys.length})', style: TextStyle(color: c.text, fontSize: 12.8))),
+                    ]),
+                  )),
+              PopupMenuItem(
+                value: 'new_folder_with_src',
+                height: 36,
+                child: Row(children: [
+                  Icon(Icons.create_new_folder_outlined, size: 16, color: c.accent),
+                  const SizedBox(width: 9),
+                  Text('新建文件夹并移入…', style: TextStyle(color: c.accent, fontSize: 13, fontWeight: FontWeight.w600)),
+                ]),
+              ),
+              PopupMenuItem(
+                value: 'rename_alias',
+                height: 36,
+                child: Row(children: [
+                  Icon(Icons.edit_outlined, size: 16, color: c.secondary),
+                  const SizedBox(width: 9),
+                  Text('修改顶栏短别名', style: TextStyle(color: c.text, fontSize: 13)),
+                ]),
+              ),
+              PopupMenuItem(
+                value: 'fold_src',
+                height: 36,
+                child: Row(children: [
+                  Icon(Icons.visibility_off_outlined, size: 16, color: c.secondary),
+                  const SizedBox(width: 9),
+                  Text('仅从顶栏收起 (保留搜剧)', style: TextStyle(color: c.text, fontSize: 13)),
+                ]),
+              ),
+              const PopupMenuDivider(height: 8),
+              PopupMenuItem(
+                value: 'disable_src',
+                height: 36,
+                child: Row(children: [
+                  const Icon(Icons.pause_circle_outline_rounded, size: 16, color: Color(0xFFFF453A)),
+                  const SizedBox(width: 9),
+                  const Text('停用该片源', style: TextStyle(color: Color(0xFFFF453A), fontSize: 13, fontWeight: FontWeight.w600)),
+                ]),
+              ),
+            ],
+    );
+
+    if (res == null || !context.mounted) return;
+    if (res == 'edit_folder') {
+      ctrl.editingHomeFolderId = item.id;
+      ctrl.setSourceManageOpen(true);
+    } else if (res == 'search_folder') {
+      ctrl.setSearchPluginFilter('folder:${item.id}');
+      ctrl.setCommandPalette(true);
+    } else if (res == 'disable_folder') {
+      await ctrl.disableFolderSourcesBatch(item.id);
+    } else if (res == 'pin_top') {
+      await ctrl.pinTopBarToken(isFolder ? 'folder:${item.id}' : item.id);
+    } else if (res == 'dissolve_folder') {
+      await ctrl.dissolveHomeFolder(item.id);
+      ctrl.showToast('已解散「${item.label}」，片源已放回顶栏');
+    } else if (res.startsWith('move_to:')) {
+      final fid = res.substring('move_to:'.length);
+      await ctrl.moveSourceToHomeFolder(item.id, fid);
+      ctrl.showToast('已移入文件夹');
+    } else if (res == 'new_folder_with_src') {
+      final created = await ctrl.createHomeFolder(name: '精选分组', sourceIds: [item.id]);
+      ctrl.editingHomeFolderId = created.id;
+      ctrl.setSourceManageOpen(true);
+    } else if (res == 'rename_alias') {
+      _promptRenameAlias(context, c, ctrl, item.id, item.label);
+    } else if (res == 'fold_src') {
+      await ctrl.setHomeSourceHidden(item.id, true);
+      ctrl.showToast('已从顶栏收起「${item.label}」（全局搜索仍可用）');
+    } else if (res == 'disable_src') {
+      await ctrl.disableSourceById(item.id);
+    }
+  }
+
+  Future<void> _promptRenameAlias(BuildContext context, IdjColors c, AppController ctrl, String sourceId, String currentLabel) async {
+    final textCtrl = TextEditingController(text: ctrl.settings.homeAliases[sourceId] ?? currentLabel);
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: c.elevated,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18), side: BorderSide(color: c.hairline)),
+        title: Text('修改顶栏短别名', style: TextStyle(color: c.text, fontSize: 16, fontWeight: FontWeight.w800)),
+        content: SizedBox(
+          width: 340,
+          child: YMTextField(
+            controller: textCtrl,
+            placeholder: '输入短别名（留空恢复原名）…',
+            leadingIcon: Icons.edit_outlined,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              ctrl.setHomeSourceAlias(sourceId, null);
+              Navigator.of(ctx).pop();
+            },
+            child: Text('恢复原名', style: TextStyle(color: c.secondary)),
+          ),
+          TextButton(
+            onPressed: () {
+              ctrl.setHomeSourceAlias(sourceId, textCtrl.text);
+              Navigator.of(ctx).pop();
+            },
+            child: Text('保存', style: TextStyle(color: c.accent, fontWeight: FontWeight.w700)),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildCommandPalette(IdjColors c, AppController ctrl) {
     if (ctrl.searchQuery != _lastSyncedSearchQuery) {
       _lastSyncedSearchQuery = ctrl.searchQuery;
@@ -982,18 +1259,44 @@ class _DesktopShellState extends State<DesktopShell> {
         _cmdSearchCtrl.selection = TextSelection.collapsed(offset: _cmdSearchCtrl.text.length);
       }
     }
-    final searchablePlugins = ctrl.videoOnlyPlugins.where((p) => p.hasCap('search')).toList();
+    final allSearchable = ctrl.allVideoSources;
+    final folders = ctrl.settings.homeFolders;
+    final pinnedIds = ctrl.settings.pinnedSearchSources;
+    final quickSources = <(String, String, String)>[];
+    for (final pid in pinnedIds) {
+      final hit = allSearchable.where((s) => s.$1 == pid).firstOrNull;
+      if (hit != null) quickSources.add(hit);
+    }
+    if (ctrl.searchPluginId.isNotEmpty && !ctrl.searchPluginId.startsWith('folder:')) {
+      final cur = allSearchable.where((s) => s.$1 == ctrl.searchPluginId).firstOrNull;
+      if (cur != null && !quickSources.any((s) => s.$1 == cur.$1)) quickSources.insert(0, cur);
+    }
+    for (final s in allSearchable) {
+      if (quickSources.length >= 4) break;
+      if (!quickSources.any((x) => x.$1 == s.$1)) quickSources.add(s);
+    }
+    final rawQ = _cmdSearchCtrl.text.trimLeft();
+    final atCandidates = (rawQ.startsWith('@') && !rawQ.contains(' '))
+        ? allSearchable.where((s) {
+            final kw = rawQ.substring(1).toLowerCase();
+            final disp = ctrl.displaySourceName(s.$1, s.$2).toLowerCase();
+            return kw.isEmpty || disp.contains(kw) || s.$1.toLowerCase().contains(kw);
+          }).take(6).toList()
+        : const <(String, String, String)>[];
 
     return GestureDetector(
       key: const ValueKey('cmd_palette'),
-      onTap: () => ctrl.setCommandPalette(false),
+      onTap: () {
+        _cmdPickerOpen = false;
+        ctrl.setCommandPalette(false);
+      },
         child: Container(
           color: Colors.black.withValues(alpha: 0.52),
           alignment: const Alignment(0, -0.28),
           child: GestureDetector(
             onTap: () {},
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 620, maxHeight: 540),
+              constraints: const BoxConstraints(maxWidth: 640, maxHeight: 560),
               child: YMDockSurface(
                 radius: 20,
                 padding: const EdgeInsets.all(16),
@@ -1003,14 +1306,18 @@ class _DesktopShellState extends State<DesktopShell> {
                   children: [
                     YMTextField(
                       controller: _cmdSearchCtrl,
-                      placeholder: '聚合搜索短剧、影视、音乐，支持游标翻页与实时联想…',
+                      placeholder: '搜索短剧、影视、音乐（输入 @片源名 可直接锁定片源）…',
                       leadingIcon: Icons.search_rounded,
                       onChanged: (q) {
-                        _lastSyncedSearchQuery = q;
-                        _suggestTimer?.cancel();
-                        _suggestTimer = Timer(const Duration(milliseconds: 280), () {
-                          ctrl.fetchSuggestions(q);
+                        setState(() {
+                          _lastSyncedSearchQuery = q;
                         });
+                        if (!q.trimLeft().startsWith('@')) {
+                          _suggestTimer?.cancel();
+                          _suggestTimer = Timer(const Duration(milliseconds: 280), () {
+                            ctrl.fetchSuggestions(q);
+                          });
+                        }
                       },
                       onSubmitted: (q) {
                         _lastSyncedSearchQuery = q.trim();
@@ -1018,47 +1325,203 @@ class _DesktopShellState extends State<DesktopShell> {
                         ctrl.searchMusic(q);
                       },
                     ),
-                    if (searchablePlugins.isNotEmpty) ...[
+                    if (atCandidates.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.only(top: 4),
+                            child: Text('@锁定片源:', style: TextStyle(color: c.secondary, fontSize: 11.5)),
+                          ),
+                          ...atCandidates.map((s) => YMControlSurface(
+                                radius: 999,
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                onTap: () {
+                                  setState(() {
+                                    _cmdSearchCtrl.clear();
+                                    _lastSyncedSearchQuery = '';
+                                  });
+                                  ctrl.setSearchPluginFilter(s.$1);
+                                },
+                                child: Text(ctrl.displaySourceName(s.$1, s.$2), style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700)),
+                              )),
+                        ],
+                      ),
+                    ],
+                    if (allSearchable.isNotEmpty) ...[
                       const SizedBox(height: 10),
-                      SizedBox(
-                        height: 30,
-                        child: ListView(
-                          scrollDirection: Axis.horizontal,
-                          children: [
-                            YMControlSurface(
-                              radius: 999,
-                              focused: ctrl.searchPluginId.isEmpty,
-                              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4),
-                              onTap: () => ctrl.setSearchPluginFilter(''),
-                              child: Text(
-                                '全部片源',
-                                style: TextStyle(
-                                  color: ctrl.searchPluginId.isEmpty ? c.accent : c.secondary,
-                                  fontSize: 11.5,
-                                  fontWeight: ctrl.searchPluginId.isEmpty ? FontWeight.w700 : FontWeight.w500,
-                                ),
-                              ),
-                            ),
-                            ...searchablePlugins.map((p) {
-                              final on = ctrl.searchPluginId == p.id;
-                              return Padding(
-                                padding: const EdgeInsets.only(left: 6),
-                                child: YMControlSurface(
-                                  radius: 999,
-                                  focused: on,
-                                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4),
-                                  onTap: () => ctrl.setSearchPluginFilter(p.id),
-                                  child: Text(
-                                    p.name,
-                                    style: TextStyle(
-                                      color: on ? c.accent : c.secondary,
-                                      fontSize: 11.5,
-                                      fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                      Row(
+                        children: [
+                          Expanded(
+                            child: HorizontalWheelScrollView(
+                              height: 30,
+                              showArrows: false,
+                              child: Row(
+                                children: [
+                                  YMControlSurface(
+                                    radius: 999,
+                                    focused: ctrl.searchPluginId.isEmpty,
+                                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4),
+                                    onTap: () => ctrl.setSearchPluginFilter(''),
+                                    child: Text(
+                                      '全站并发',
+                                      style: TextStyle(
+                                        color: ctrl.searchPluginId.isEmpty ? c.accent : c.secondary,
+                                        fontSize: 11.5,
+                                        fontWeight: ctrl.searchPluginId.isEmpty ? FontWeight.w700 : FontWeight.w500,
+                                      ),
                                     ),
                                   ),
-                                ),
-                              );
+                                  ...folders.map((f) {
+                                    final tok = 'folder:${f.id}';
+                                    final on = ctrl.searchPluginId == tok;
+                                    return Padding(
+                                      padding: const EdgeInsets.only(left: 6),
+                                      child: YMControlSurface(
+                                        radius: 999,
+                                        focused: on,
+                                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                        onTap: () => ctrl.setSearchPluginFilter(tok),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(Icons.folder_rounded, size: 12, color: on ? c.accent : c.secondary),
+                                            const SizedBox(width: 4),
+                                            Text(
+                                              '${f.name} ${f.sourceKeys.length}',
+                                              style: TextStyle(
+                                                color: on ? c.accent : c.secondary,
+                                                fontSize: 11.5,
+                                                fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    );
+                                  }),
+                                  ...quickSources.map((s) {
+                                    final on = ctrl.searchPluginId == s.$1;
+                                    final starred = ctrl.isPinnedSearchSource(s.$1);
+                                    return Padding(
+                                      padding: const EdgeInsets.only(left: 6),
+                                      child: YMControlSurface(
+                                        radius: 999,
+                                        focused: on,
+                                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4),
+                                        onTap: () => ctrl.setSearchPluginFilter(s.$1),
+                                        child: Text(
+                                          '${starred ? "★ " : ""}${ctrl.displaySourceName(s.$1, s.$2)}',
+                                          style: TextStyle(
+                                            color: on ? c.accent : c.secondary,
+                                            fontSize: 11.5,
+                                            fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  }),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          YMControlSurface(
+                            radius: 999,
+                            focused: _cmdPickerOpen,
+                            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4),
+                            onTap: () => setState(() {
+                              _cmdPickerOpen = !_cmdPickerOpen;
+                              if (_cmdPickerOpen) _cmdPickerFilterCtrl.clear();
                             }),
+                            child: Text(
+                              '指定片源 (${allSearchable.length}) ${_cmdPickerOpen ? "▴" : "▾"}',
+                              style: TextStyle(color: c.text, fontSize: 11.5, fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                    if (_cmdPickerOpen) ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: c.surface.withValues(alpha: 0.86),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: c.hairline),
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            YMTextField(
+                              controller: _cmdPickerFilterCtrl,
+                              placeholder: '输入片源名称或 ID 秒筛 · 点右侧 ★ 钉在搜索栏前排…',
+                              leadingIcon: Icons.filter_alt_outlined,
+                              onChanged: (_) => setState(() {}),
+                            ),
+                            const SizedBox(height: 8),
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(maxHeight: 168),
+                              child: Builder(builder: (_) {
+                                final fq = _cmdPickerFilterCtrl.text.trim().toLowerCase();
+                                final filtered = fq.isEmpty
+                                    ? allSearchable
+                                    : allSearchable.where((s) {
+                                        final disp = ctrl.displaySourceName(s.$1, s.$2).toLowerCase();
+                                        return disp.contains(fq) || s.$2.toLowerCase().contains(fq) || s.$1.toLowerCase().contains(fq);
+                                      }).toList();
+                                return GridView.builder(
+                                  shrinkWrap: true,
+                                  itemCount: filtered.length,
+                                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                                    crossAxisCount: 3,
+                                    mainAxisSpacing: 6,
+                                    crossAxisSpacing: 6,
+                                    childAspectRatio: 4.3,
+                                  ),
+                                  itemBuilder: (_, idx) {
+                                    final s = filtered[idx];
+                                    final sel = ctrl.searchPluginId == s.$1;
+                                    final starred = ctrl.isPinnedSearchSource(s.$1);
+                                    return YMControlSurface(
+                                      radius: 10,
+                                      focused: sel,
+                                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                                      onTap: () {
+                                        setState(() => _cmdPickerOpen = false);
+                                        ctrl.setSearchPluginFilter(s.$1);
+                                      },
+                                      child: Row(
+                                        children: [
+                                          Expanded(
+                                            child: Text(
+                                              ctrl.displaySourceName(s.$1, s.$2),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                color: sel ? c.accent : c.text,
+                                                fontSize: 12,
+                                                fontWeight: sel ? FontWeight.w700 : FontWeight.w500,
+                                              ),
+                                            ),
+                                          ),
+                                          GestureDetector(
+                                            onTap: () => ctrl.togglePinnedSearchSource(s.$1),
+                                            child: Padding(
+                                              padding: const EdgeInsets.only(left: 4),
+                                              child: Text('★', style: TextStyle(color: starred ? c.accent : c.tertiary, fontSize: 13)),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                  },
+                                );
+                              }),
+                            ),
                           ],
                         ),
                       ),

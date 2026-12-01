@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import '../core/app_controller.dart';
+import '../core/models.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
 
@@ -25,15 +26,42 @@ class _SourceManageModalState extends State<SourceManageModal> {
   static const List<String> _bucketOrder = ['shortdrama', 'video', 'cms', 'comic', 'other'];
 
   final _searchCtrl = TextEditingController();
-  int _mode = 0; // 0: 频道工作台, 1: 顶栏排序
+  final _folderNameCtrl = TextEditingController();
+  int _mode = 0; // 0: 频道工作台, 1: 顶栏排序, 2: 编辑/新建文件夹
   String _query = '';
   String _filter = 'all'; // all | visible | hidden
   final Set<String> _collapsedBuckets = {};
   final Set<String> _autoCollapsedBuckets = {};
+  String? _editingFolderId;
+  String _folderIcon = 'folder';
+  final List<String> _folderSelectedIds = [];
+
+  @override
+  void initState() {
+    super.initState();
+    final initFid = widget.ctrl.editingHomeFolderId;
+    if (initFid != null) {
+      widget.ctrl.editingHomeFolderId = null;
+      _openFolderEditor(widget.ctrl.settings.homeFolders.where((f) => f.id == initFid).firstOrNull);
+    }
+  }
+
+  void _openFolderEditor(HomeFolderConfig? folder) {
+    setState(() {
+      _mode = 2;
+      _editingFolderId = folder?.id;
+      _folderNameCtrl.text = folder?.name ?? '';
+      _folderIcon = folder?.icon ?? 'folder';
+      _folderSelectedIds
+        ..clear()
+        ..addAll(folder?.sourceKeys ?? const []);
+    });
+  }
 
   @override
   void dispose() {
     _searchCtrl.dispose();
+    _folderNameCtrl.dispose();
     super.dispose();
   }
 
@@ -205,15 +233,21 @@ class _SourceManageModalState extends State<SourceManageModal> {
                   ),
                   const SizedBox(height: 12),
 
-                  // 2. Mode switcher + search
+                  // 2. Mode switcher + search + speed test
                   Row(
                     children: [
                       YMSegmentedTabs(
-                        labels: ['频道工作台 (${all.length})', '顶栏排序 (${visible.length})'],
+                        labels: ['频道工作台 (${all.length})', '顶栏排序 (${ctrl.homeTopBarItems.length})', '文件夹 (${ctrl.settings.homeFolders.length})'],
                         selectedIndex: _mode,
-                        onChanged: (i) => setState(() => _mode = i),
+                        onChanged: (i) {
+                          if (i == 2 && _mode != 2) {
+                            _openFolderEditor(ctrl.settings.homeFolders.firstOrNull);
+                          } else {
+                            setState(() => _mode = i);
+                          }
+                        },
                       ),
-                      const SizedBox(width: 12),
+                      const SizedBox(width: 10),
                       Expanded(
                         child: YMTextField(
                           controller: _searchCtrl,
@@ -224,16 +258,81 @@ class _SourceManageModalState extends State<SourceManageModal> {
                       ),
                     ],
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 10),
+                  // Quick Folder & Speed-Test Governance Bar
+                  Row(
+                    children: [
+                      YMControlSurface(
+                        radius: 999,
+                        height: 29,
+                        padding: const EdgeInsets.symmetric(horizontal: 11),
+                        onTap: ctrl.testingSourceSpeed ? null : ctrl.runSourcesSpeedTest,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.bolt_rounded, size: 14, color: c.accent),
+                            const SizedBox(width: 4),
+                            Text(
+                              ctrl.testingSourceSpeed ? '并发测速中…' : '一键连通测速',
+                              style: TextStyle(color: c.text, fontSize: 12, fontWeight: FontWeight.w600),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (ctrl.deadTestedSourceCount > 0) ...[
+                        const SizedBox(width: 7),
+                        YMControlSurface(
+                          radius: 999,
+                          height: 29,
+                          padding: const EdgeInsets.symmetric(horizontal: 11),
+                          onTap: ctrl.disableDeadTestedSources,
+                          child: Text(
+                            '停用 ${ctrl.deadTestedSourceCount} 个失效源',
+                            style: const TextStyle(color: Color(0xFFFF453A), fontSize: 12, fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                      ],
+                      if (ctrl.sourceLatencyMs.isNotEmpty) ...[
+                        const SizedBox(width: 7),
+                        YMControlSurface(
+                          radius: 999,
+                          height: 29,
+                          padding: const EdgeInsets.symmetric(horizontal: 11),
+                          onTap: ctrl.sortHomeSourcesByLatency,
+                          child: Text('按速度排序', style: TextStyle(color: c.secondary, fontSize: 12, fontWeight: FontWeight.w600)),
+                        ),
+                      ],
+                      const Spacer(),
+                      YMControlSurface(
+                        radius: 999,
+                        height: 29,
+                        padding: const EdgeInsets.symmetric(horizontal: 11),
+                        onTap: ctrl.autoGroupHomeFolders,
+                        child: Text('按类型一键建组', style: TextStyle(color: c.secondary, fontSize: 12, fontWeight: FontWeight.w600)),
+                      ),
+                      const SizedBox(width: 7),
+                      YMControlSurface(
+                        radius: 999,
+                        height: 29,
+                        focused: true,
+                        padding: const EdgeInsets.symmetric(horizontal: 11),
+                        onTap: () => _openFolderEditor(null),
+                        child: Text('+ 新建文件夹', style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700)),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
                   Divider(color: c.hairline, height: 1),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 10),
 
                   // 3. Body
                   Flexible(
                     fit: FlexFit.loose,
                     child: _mode == 0
                         ? _buildChannelWorkbench(c, ctrl, all, visible, hidden, filteredAll, hiddenSet, cmsKeys)
-                        : _buildOrderMode(c, ctrl, visible, filteredVisible, hidden, cmsKeys, q.isEmpty),
+                        : (_mode == 1
+                            ? _buildOrderMode(c, ctrl, visible, filteredVisible, hidden, cmsKeys, q.isEmpty)
+                            : _buildFolderEditorMode(c, ctrl, all)),
                   ),
                 ],
               ),
@@ -299,6 +398,166 @@ class _SourceManageModalState extends State<SourceManageModal> {
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildFolderEditorMode(IdjColors c, AppController ctrl, List<(String, String, String)> all) {
+    final folders = ctrl.settings.homeFolders;
+    final q = _query.trim().toLowerCase();
+    final candidates = q.isEmpty
+        ? all
+        : all.where((s) => s.$2.toLowerCase().contains(q) || s.$1.toLowerCase().contains(q)).toList();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (folders.isNotEmpty) ...[
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                ...folders.map((f) {
+                  final sel = _editingFolderId == f.id;
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 7),
+                    child: YMControlSurface(
+                      radius: 999,
+                      focused: sel,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      onTap: () => _openFolderEditor(f),
+                      child: Text('${f.name} (${f.sourceKeys.length})', style: TextStyle(color: sel ? c.accent : c.secondary, fontSize: 12.5, fontWeight: FontWeight.w700)),
+                    ),
+                  );
+                }),
+                YMControlSurface(
+                  radius: 999,
+                  focused: _editingFolderId == null,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  onTap: () => _openFolderEditor(null),
+                  child: Text('+ 新建', style: TextStyle(color: _editingFolderId == null ? c.accent : c.secondary, fontSize: 12.5, fontWeight: FontWeight.w700)),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
+        Row(
+          children: [
+            Expanded(
+              child: YMTextField(
+                controller: _folderNameCtrl,
+                placeholder: '文件夹名称（如：短剧、影视、采集站）…',
+                leadingIcon: Icons.folder_rounded,
+              ),
+            ),
+            const SizedBox(width: 10),
+            for (final entry in [('folder', '默认'), ('bolt', '短剧'), ('film', '影视'), ('server', '采集')])
+              Padding(
+                padding: const EdgeInsets.only(left: 5),
+                child: YMControlSurface(
+                  radius: 999,
+                  focused: _folderIcon == entry.$1,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  onTap: () => setState(() => _folderIcon = entry.$1),
+                  child: Text(entry.$2, style: TextStyle(color: _folderIcon == entry.$1 ? c.accent : c.secondary, fontSize: 12, fontWeight: FontWeight.w600)),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Expanded(
+          child: GridView.builder(
+            itemCount: candidates.length,
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 3,
+              mainAxisSpacing: 7,
+              crossAxisSpacing: 8,
+              childAspectRatio: 4.1,
+            ),
+            itemBuilder: (_, i) {
+              final s = candidates[i];
+              final checked = _folderSelectedIds.contains(s.$1);
+              final lat = ctrl.sourceLatencyMs[s.$1];
+              return YMControlSurface(
+                radius: 11,
+                focused: checked,
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                onTap: () => setState(() {
+                  if (checked) {
+                    _folderSelectedIds.remove(s.$1);
+                  } else {
+                    _folderSelectedIds.add(s.$1);
+                  }
+                }),
+                child: Row(
+                  children: [
+                    Icon(checked ? Icons.check_circle_rounded : Icons.radio_button_unchecked_rounded, size: 15, color: checked ? c.accent : c.tertiary),
+                    const SizedBox(width: 7),
+                    Expanded(
+                      child: Text(
+                        ctrl.displaySourceName(s.$1, s.$2),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: c.text, fontSize: 12.5, fontWeight: checked ? FontWeight.w700 : FontWeight.w500),
+                      ),
+                    ),
+                    if (lat != null)
+                      Text(
+                        lat > 0 ? '${lat}ms' : '失效',
+                        style: IdjFonts.monoStyle(color: lat > 0 ? c.ok : const Color(0xFFFF453A), fontSize: 10.5),
+                      ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+        const SizedBox(height: 10),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.end,
+          children: [
+            if (_editingFolderId != null)
+              YMControlSurface(
+                radius: 999,
+                height: 34,
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                onTap: () async {
+                  final fid = _editingFolderId!;
+                  await ctrl.dissolveHomeFolder(fid);
+                  setState(() => _mode = 0);
+                },
+                child: const Text('解散此文件夹', style: TextStyle(color: Color(0xFFFF453A), fontSize: 12.5, fontWeight: FontWeight.w700)),
+              ),
+            const Spacer(),
+            YMControlSurface(
+              radius: 999,
+              height: 34,
+              focused: _folderSelectedIds.isNotEmpty,
+              padding: const EdgeInsets.symmetric(horizontal: 18),
+              onTap: _folderSelectedIds.isEmpty
+                  ? null
+                  : () async {
+                      final name = _folderNameCtrl.text.trim().isEmpty ? '精选分组' : _folderNameCtrl.text.trim();
+                      if (_editingFolderId == null) {
+                        await ctrl.createHomeFolder(name: name, icon: _folderIcon, sourceIds: List<String>.from(_folderSelectedIds));
+                      } else {
+                        await ctrl.updateHomeFolder(HomeFolderConfig(
+                          id: _editingFolderId!,
+                          name: name,
+                          icon: _folderIcon,
+                          sourceKeys: List<String>.from(_folderSelectedIds),
+                        ));
+                      }
+                      setState(() => _mode = 0);
+                    },
+              child: Text(
+                _folderSelectedIds.isEmpty ? '请勾选至少 1 个片源' : '保存文件夹 (${_folderSelectedIds.length})',
+                style: TextStyle(color: _folderSelectedIds.isNotEmpty ? c.accent : c.tertiary, fontSize: 13, fontWeight: FontWeight.w800),
+              ),
+            ),
+          ],
+        ),
+      ],
     );
   }
 

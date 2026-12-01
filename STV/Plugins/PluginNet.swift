@@ -243,7 +243,7 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     static let maxBody = 20 * 1024 * 1024
     /// Unit tests: URLProtocol stubs (exercise the real redirect / cookie path).
     nonisolated(unsafe) static var testProtocolClasses: [AnyClass]?
-    static let perMinute = 120
+    static let perMinute = 360
 
     init(
         pluginID: String,
@@ -395,11 +395,30 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     }
 
     private func rateLimit() throws {
-        lock.lock(); defer { lock.unlock() }
-        let now = Date()
-        window.removeAll { now.timeIntervalSince($0) > 60 }
-        guard window.count < Self.perMinute else { throw PluginError.runtime(code: "E_RATE_LIMIT", message: "每分钟最多 \(Self.perMinute) 次请求") }
-        window.append(now)
+        let deadline = Date().addingTimeInterval(PluginFixtures.responder == nil ? 15.0 : 0.0)
+        while true {
+            var waitSec: TimeInterval = 0
+            lock.lock()
+            if cancelled {
+                lock.unlock()
+                throw PluginError.runtime(code: "E_NETWORK", message: "请求已取消")
+            }
+            let now = Date()
+            window.removeAll { now.timeIntervalSince($0) > 60 }
+            if window.count < Self.perMinute {
+                window.append(now)
+                lock.unlock()
+                return
+            }
+            let oldest = window[0]
+            waitSec = max(0.05, 60.0 - now.timeIntervalSince(oldest))
+            lock.unlock()
+
+            if Date().addingTimeInterval(min(waitSec, 0.25)) > deadline {
+                throw PluginError.runtime(code: "E_RATE_LIMIT", message: "每分钟最多 \(Self.perMinute) 次请求")
+            }
+            Thread.sleep(forTimeInterval: min(waitSec, 0.25))
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,

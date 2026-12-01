@@ -1800,6 +1800,24 @@ class _PluginsScreenState extends State<PluginsScreen> {
             ],
             const Spacer(),
             YMAsyncButton(
+              label: ctrl.testingSourceSpeed ? '测速中…' : '一键测速',
+              icon: Icons.bolt_rounded,
+              height: 32,
+              padding: const EdgeInsets.symmetric(horizontal: 11),
+              onPressed: ctrl.testingSourceSpeed ? null : ctrl.runSourcesSpeedTest,
+            ),
+            if (ctrl.deadTestedSourceCount > 0) ...[
+              const SizedBox(width: 6),
+              YMAsyncButton(
+                label: '停用失效 (${ctrl.deadTestedSourceCount})',
+                icon: Icons.cleaning_services_rounded,
+                height: 32,
+                padding: const EdgeInsets.symmetric(horizontal: 11),
+                onPressed: ctrl.disableDeadTestedSources,
+              ),
+            ],
+            const SizedBox(width: 8),
+            YMAsyncButton(
               label: '添加采集站',
               icon: Icons.add_rounded,
               filled: true,
@@ -1871,6 +1889,14 @@ class _PluginsScreenState extends State<PluginsScreen> {
                                         if (site.adult) ...[
                                           const SizedBox(width: 6),
                                           _buildMiniTag(c, '18+', color: c.danger),
+                                        ],
+                                        if (ctrl.sourceLatencyMs.containsKey(site.key)) ...[
+                                          const SizedBox(width: 6),
+                                          _buildMiniTag(
+                                            c,
+                                            ctrl.sourceLatencyMs[site.key]! > 0 ? '${ctrl.sourceLatencyMs[site.key]}ms' : '失效',
+                                            color: ctrl.sourceLatencyMs[site.key]! > 0 ? c.ok : c.danger,
+                                          ),
                                         ],
                                       ],
                                     ),

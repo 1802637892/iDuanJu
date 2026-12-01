@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub const APP_VERSION: &str = "1.0.7";
+pub const APP_VERSION: &str = "1.0.8";
 pub const PLUGIN_COMPAT_VERSION: &str = "1.6.50";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -962,6 +962,25 @@ fn default_remote_path() -> String {
     "iDuanJu/sync.idjbackup".to_string()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeFolderConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_folder_icon")]
+    pub icon: String,
+    #[serde(default)]
+    pub source_keys: Vec<String>,
+    #[serde(default)]
+    pub last_active_key: Option<String>,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+fn default_folder_icon() -> String {
+    "folder".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -1007,6 +1026,12 @@ pub struct AppSettings {
     pub home_source_order: Vec<String>,
     #[serde(default)]
     pub hidden_home_sources: Vec<String>,
+    #[serde(default)]
+    pub home_folders: Vec<HomeFolderConfig>,
+    #[serde(default)]
+    pub home_aliases: HashMap<String, String>,
+    #[serde(default)]
+    pub pinned_search_sources: Vec<String>,
     #[serde(default = "default_audio_resume")]
     pub music_resume_policy: String, // "smart" | "always" | "manual"
     #[serde(default)]
@@ -1071,6 +1096,9 @@ impl Default for AppSettings {
             onboarding_completed: false,
             home_source_order: Vec::new(),
             hidden_home_sources: Vec::new(),
+            home_folders: Vec::new(),
+            home_aliases: HashMap::new(),
+            pinned_search_sources: Vec::new(),
             music_resume_policy: default_audio_resume(),
             webdav: None,
         }

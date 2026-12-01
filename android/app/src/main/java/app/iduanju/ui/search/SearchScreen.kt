@@ -71,9 +71,36 @@ import coil.compose.AsyncImage
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private object AndroidPinyinMatcher {
+    private val cache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
+    private val transliterator by lazy {
+        runCatching { android.icu.text.Transliterator.getInstance("Han-Latin; Latin-ASCII") }.getOrNull()
+    }
+
+    private fun tokens(text: String): Pair<String, String> {
+        cache[text]?.let { return it }
+        val latin = runCatching { transliterator?.transliterate(text)?.lowercase() }.getOrNull() ?: text.lowercase()
+        val parts = latin.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
+        val res = parts.joinToString("") to parts.mapNotNull { it.firstOrNull() }.joinToString("")
+        if (cache.size > 512) cache.clear()
+        cache[text] = res
+        return res
+    }
+
+    fun matches(name: String, rawId: String, query: String): Boolean {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) return true
+        if (name.lowercase().contains(q) || rawId.lowercase().contains(q)) return true
+        val (full, initials) = tokens(name)
+        return initials.contains(q) || full.contains(q)
+    }
+}
 
 private object HotCache { var hot: List<HGSeries> = emptyList() }
 internal fun clearSearchHotCache() { HotCache.hot = emptyList() }
@@ -137,13 +164,39 @@ fun SearchScreen(
     // Reactive multi-source list: enabled video/shortdrama plugins + enabled CMS sites (zero built-in third-party sources)
     val sources by remember { derivedStateOf {
         val adult = ia.cms.adultUnlocked
-        ia.plugins.visible(adult).filter { it.type == "video" || it.type == "shortdrama" }.map { "plugin:" + it.id to it.name } +
-            if (ia.settings.enableCMS) ia.cms.visibleSites.map { "cms:" + it.key to it.name } else emptyList()
+        val st = ia.settings
+        ia.plugins.visible(adult).filter { it.type == "video" || it.type == "shortdrama" }
+            .map { "plugin:" + it.id to st.displayLabel("plugin:" + it.id, it.name) } +
+            if (st.enableCMS) ia.cms.visibleSites.map { "cms:" + it.key to st.displayLabel("cms:" + it.key, it.name) } else emptyList()
     } }
 
-    var source by vm.source
+    var source by vm.source // "__all__" | "folder:<id>" | "plugin:<id>" | "cms:<key>"
+    var showSourcePicker by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        val jumpFid = app.iduanju.ui.home.SearchFolderJump.folderId
+        if (jumpFid != null) {
+            app.iduanju.ui.home.SearchFolderJump.folderId = null
+            source = "folder:$jumpFid"
+        } else if (source.isEmpty() && initialSource.isEmpty() && sources.size > 1) {
+            source = "__all__"
+        }
+    }
     var pageNo by vm.pageNo
-    val currentSourceLabel = sources.firstOrNull { it.first == source }?.second ?: sources.firstOrNull()?.second ?: "片源"
+    val currentSourceLabel = when {
+        source == "__all__" -> "全站并发"
+        source.startsWith("folder:") -> {
+            val fid = source.removePrefix("folder:")
+            ia.settings.homeFolders.firstOrNull { it.id == fid }?.let { "「${it.name}」组内" } ?: "分组片源"
+        }
+        else -> sources.firstOrNull { it.first == source }?.second ?: sources.firstOrNull()?.second ?: "片源"
+    }
+    val atMentionCandidates = remember(query, sources) {
+        val trimmed = query.trimStart()
+        if (trimmed.startsWith("@") && !trimmed.contains(" ")) {
+            val kw = trimmed.drop(1)
+            sources.filter { (id, name) -> AndroidPinyinMatcher.matches(name, id, kw) }.take(6)
+        } else emptyList()
+    }
     var liveSuggestions by remember { mutableStateOf<List<HGSeries>>(emptyList()) }
 
     LaunchedEffect(query, source, submitted) {
@@ -226,9 +279,13 @@ fun SearchScreen(
             try {
                 if (reset) pageNo = 1
                 val reqPage = pageNo
-                val resolvedSrc = source.takeIf { s -> sources.any { it.first == s } }
-                    ?: initialSource.takeIf { s -> s.isNotEmpty() && sources.any { it.first == s } }
-                    ?: sources.firstOrNull()?.first.orEmpty()
+                val resolvedSrc = when {
+                    source == "__all__" || source.startsWith("folder:") -> source
+                    sources.any { it.first == source } -> source
+                    initialSource.isNotEmpty() && sources.any { it.first == initialSource } -> initialSource
+                    sources.size > 1 -> "__all__"
+                    else -> sources.firstOrNull()?.first.orEmpty()
+                }
                 if (resolvedSrc.isEmpty()) {
                     if (myGen == searchGen) { loading = false; hasMore = false }
                     return@launch
@@ -236,17 +293,41 @@ fun SearchScreen(
                 if (source != resolvedSrc) source = resolvedSrc
                 val src = resolvedSrc
                 val p = withContext(Dispatchers.IO) {
-                    when {
-                        src == "hongguo" -> ia.hongguo.search(q, cursor = if (reset) null else cursor)
-                        src == "huangguo" -> app.iduanju.core.hongguo.HGPage(ia.huangguo.search(q), false)
-                        src.startsWith("cms:") -> ia.cms.site(src.removePrefix("cms:"))?.let {
+                    suspend fun searchSingle(targetId: String): app.iduanju.core.hongguo.HGPage = when {
+                        targetId == "hongguo" -> ia.hongguo.search(q, cursor = if (reset) null else cursor)
+                        targetId == "huangguo" -> app.iduanju.core.hongguo.HGPage(ia.huangguo.search(q), false)
+                        targetId.startsWith("cms:") -> ia.cms.site(targetId.removePrefix("cms:"))?.let {
                             app.iduanju.core.cms.MacCMS.search(it, q, reqPage)
                         } ?: app.iduanju.core.hongguo.HGPage(emptyList(), false)
                         else -> try {
-                            ia.plugins.video(src.removePrefix("plugin:")).search(q, reqPage, if (reset) null else cursor)
+                            ia.plugins.video(targetId.removePrefix("plugin:")).search(q, reqPage, if (reset && src != "__all__" && !src.startsWith("folder:")) null else cursor)
                         } catch (e: app.iduanju.core.plugin.PluginException) {
                             throw Exception(e.friendly)
                         }
+                    }
+
+                    if (src == "__all__" || src.startsWith("folder:")) {
+                        val targets: List<String> = if (src.startsWith("folder:")) {
+                            val fid = src.removePrefix("folder:")
+                            val fKeys = ia.settings.homeFolders.firstOrNull { it.id == fid }?.sourceKeys?.toSet().orEmpty()
+                            sources.map { it.first }.filter { it in fKeys }.ifEmpty { sources.take(6).map { it.first } }
+                        } else {
+                            val pinned = ia.settings.pinnedSearchSources.toSet()
+                            sources.map { it.first }.sortedByDescending { it in pinned }.take(8)
+                        }
+                        val pagesList = kotlinx.coroutines.coroutineScope {
+                            targets.map { tid -> async { runCatching { searchSingle(tid) }.getOrNull() } }.awaitAll()
+                        }.filterNotNull()
+                        val merged = ArrayList<HGSeries>()
+                        val seenIds = HashSet<String>()
+                        var anyMore = false
+                        for (pg in pagesList) {
+                            if (pg.hasMore && pg.items.isNotEmpty()) anyMore = true
+                            for (it in pg.items) if (seenIds.add(it.seriesId)) merged += it
+                        }
+                        app.iduanju.core.hongguo.HGPage(merged, anyMore && merged.isNotEmpty())
+                    } else {
+                        searchSingle(src)
                     }
                 }
                 if (myGen != searchGen) return@launch
@@ -269,9 +350,10 @@ fun SearchScreen(
     }
 
     LaunchedEffect(sources, initialSource) {
-        if (sources.isNotEmpty() && sources.none { it.first == source }) {
+        val validSpecial = source == "__all__" || (source.startsWith("folder:") && ia.settings.homeFolders.any { "folder:${it.id}" == source })
+        if (sources.isNotEmpty() && !validSpecial && sources.none { it.first == source }) {
             source = initialSource.takeIf { s -> s.isNotEmpty() && sources.any { it.first == s } }
-                ?: sources.first().first
+                ?: if (sources.size > 1) "__all__" else sources.first().first
             cursor = null
             items.clear()
             if (submitted.isNotEmpty()) loadMore(true)
@@ -280,11 +362,24 @@ fun SearchScreen(
     }
 
     fun submit(q0: String = query) {
-        val q = q0.trim()
+        var q = q0.trim()
         if (q.isEmpty()) return
-        if (source.isEmpty() || sources.none { it.first == source }) {
+        if (q.startsWith("@") && q.contains(" ")) {
+            val sp = q.indexOf(' ')
+            val tok = q.substring(1, sp).trim()
+            val rest = q.substring(sp + 1).trim()
+            if (tok.isNotEmpty() && rest.isNotEmpty()) {
+                val matched = sources.firstOrNull { (id, name) -> AndroidPinyinMatcher.matches(name, id, tok) }
+                if (matched != null) {
+                    source = matched.first
+                    q = rest
+                }
+            }
+        }
+        val validSpecial = source == "__all__" || source.startsWith("folder:")
+        if (source.isEmpty() || (!validSpecial && sources.none { it.first == source })) {
             source = initialSource.takeIf { s -> s.isNotEmpty() && sources.any { it.first == s } }
-                ?: sources.firstOrNull()?.first.orEmpty()
+                ?: if (sources.size > 1) "__all__" else sources.firstOrNull()?.first.orEmpty()
         }
         focusManager.clearFocus()
         keyboard?.hide()
@@ -522,22 +617,125 @@ fun SearchScreen(
                 else GlassButton("搜索", Modifier.heightIn(min = 40.dp), size = ButtonSize.Small, enabled = query.trim().isNotEmpty()) { submit() }
             }
 
+            if (atMentionCandidates.isNotEmpty()) {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    item(key = "at_hint") {
+                        Text("@锁定片源:", color = c.secondary, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+                    }
+                    items(atMentionCandidates, key = { it.first }) { (id, name) ->
+                        OptionChip(name, false, minHeight = 30.dp) {
+                            source = id
+                            query = ""
+                        }
+                    }
+                }
+            }
+
             if (sources.size > 1) {
-                val strip = rememberLazyListState()
-                val active = sources.indexOfFirst { it.first == source }
-                LaunchedEffect(active) { if (active >= 0) strip.animateScrollToItem((active - 1).coerceAtLeast(0)) }
-                LazyRow(state = strip, contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(sources, key = { it.first }, contentType = { "chip" }) { (id, name) ->
-                        OptionChip(name, id == source, minHeight = 34.dp) {
-                            if (id != source) {
-                                source = id
-                                cursor = null
-                                items.clear()
-                                if (submitted.isNotEmpty()) loadMore(true)
-                                else if (query.isNotBlank()) submit(query)
+                val st = ia.settings
+                val pinnedIds = st.pinnedSearchSources
+                val quickSources = remember(sources, pinnedIds, source) {
+                    val out = ArrayList<Pair<String, String>>()
+                    pinnedIds.forEach { pid -> sources.firstOrNull { it.first == pid }?.let(out::add) }
+                    sources.firstOrNull { it.first == source }?.let { cur -> if (out.none { it.first == cur.first }) out.add(0, cur) }
+                    for (s in sources) {
+                        if (out.size >= 4) break
+                        if (out.none { it.first == s.first }) out.add(s)
+                    }
+                    out
+                }
+                val validFolders = remember(st.homeFolders, sources, st.unlockedFolderIds) {
+                    val srcKeys = sources.map { it.first }.toSet()
+                    st.homeFolders.filter { (!it.locked || it.id in st.unlockedFolderIds) && it.sourceKeys.any { k -> k in srcKeys } }
+                }
+
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    LazyRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        item(key = "__all__") {
+                            OptionChip("全站并发", source == "__all__", minHeight = 33.dp) {
+                                if (source != "__all__") {
+                                    source = "__all__"; cursor = null; items.clear()
+                                    if (submitted.isNotEmpty()) loadMore(true) else if (query.isNotBlank()) submit(query)
+                                }
+                            }
+                        }
+                        items(validFolders, key = { "folder:${it.id}" }) { f ->
+                            val tok = "folder:${f.id}"
+                            val cnt = sources.count { it.first in f.sourceKeys }
+                            OptionChip("${f.name} $cnt", source == tok, minHeight = 33.dp) {
+                                if (source != tok) {
+                                    source = tok; cursor = null; items.clear()
+                                    if (submitted.isNotEmpty()) loadMore(true) else if (query.isNotBlank()) submit(query)
+                                }
+                            }
+                        }
+                        items(quickSources, key = { it.first }) { (id, name) ->
+                            val prefix = if (st.isPinnedSearch(id)) "★ " else ""
+                            OptionChip(prefix + name, id == source, minHeight = 33.dp) {
+                                if (id != source) {
+                                    source = id; cursor = null; items.clear()
+                                    if (submitted.isNotEmpty()) loadMore(true) else if (query.isNotBlank()) submit(query)
+                                }
                             }
                         }
                     }
+
+                    OptionChip("指定(${sources.size}) ▾", false, minHeight = 33.dp) {
+                        showSourcePicker = true
+                    }
+                }
+            }
+            if (showSourcePicker) {
+                var pickerFilter by remember { mutableStateOf("") }
+                val filteredPicker = remember(sources, pickerFilter) {
+                    sources.filter { (id, name) -> AndroidPinyinMatcher.matches(name, id, pickerFilter) }
+                }
+                GlassDialog({ showSourcePicker = false }, title = "指定片源搜索") {
+                    Text("指定片源搜索", color = c.text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(4.dp))
+                    Text("支持中文或拼音首字母秒筛（如 dd / lz）· 点 ★ 钉在搜索栏前排", color = c.secondary, fontSize = 12.sp)
+                    Spacer(Modifier.height(10.dp))
+                    GlassTextField(pickerFilter, { pickerFilter = it }, placeholder = "输入片源名或拼音首字母…")
+                    Spacer(Modifier.height(10.dp))
+                    LazyColumn(Modifier.heightIn(max = 280.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (pickerFilter.isBlank()) {
+                            item(key = "pick_all") {
+                                SelectRow("全站智能并发搜（前 8 源）", selected = source == "__all__") {
+                                    source = "__all__"; showSourcePicker = false; cursor = null; items.clear()
+                                    if (submitted.isNotEmpty()) loadMore(true) else if (query.isNotBlank()) submit(query)
+                                }
+                            }
+                        }
+                        items(filteredPicker, key = { it.first }) { (id, name) ->
+                            val starred = ia.settings.isPinnedSearch(id)
+                            val sel = source == id
+                            Row(
+                                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                                    .background(if (sel) c.accentSoft else c.card)
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(Modifier.weight(1f).pressClick(label = name) {
+                                    source = id; showSourcePicker = false; cursor = null; items.clear()
+                                    if (submitted.isNotEmpty()) loadMore(true) else if (query.isNotBlank()) submit(query)
+                                }) {
+                                    Text(name, color = if (sel) c.accent else c.text, fontSize = 14.5.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium)
+                                }
+                                Box(Modifier.pressClick(label = "置顶常用") { ia.settings.togglePinnedSearch(id) }.padding(horizontal = 6.dp)) {
+                                    Text("★", color = if (starred) c.accent else c.tertiary, fontSize = 16.sp)
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    GlassButton("关闭", Modifier.fillMaxWidth(), ButtonTone.Glass) { showSourcePicker = false }
                 }
             }
         }

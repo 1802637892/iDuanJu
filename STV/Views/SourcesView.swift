@@ -9,6 +9,7 @@ struct SourcesView: View {
     @ObservedObject private var danmaku = DanmakuSettings.shared
     @State private var message: String?
     @State private var showHomeOrder = false
+    @State private var showAdultManage = false
     @State private var bufferMB = BufferSettings.megabytes
     @State private var cacheBytes: Int64 = 0
     @State private var adStrip = HLSAdFilter.enabled
@@ -43,7 +44,7 @@ struct SourcesView: View {
                         .accessibilityIdentifier("sources.homeOrder")
                         DSToggleRow("显示「频道」标签", isOn: Binding(get: { gate.showChannelsTab }, set: { gate.setShowChannelsTab($0) }), icon: "paperplane")
                         DSToggleRow("显示「漫画」标签", isOn: Binding(get: { gate.showMangaTab }, set: { gate.setShowMangaTab($0) }), icon: "book")
-                        DSToggleRow("显示「小说」标签", isOn: Binding(get: { gate.showNovelTab }, set: { gate.setShowNovelTab($0) }), icon: "text.book.closed")
+                        DSToggleRow("底部导航显示「小说」", isOn: Binding(get: { gate.showNovelTab }, set: { gate.setShowNovelTab($0) }), icon: "text.book.closed", subtitle: "在底部导航栏（平板侧栏）显示独立小说入口，与音乐平级")
                         DSToggleRow("底部导航显示「音乐」", isOn: Binding(get: { gate.showMusicTab }, set: { gate.setShowMusicTab($0) }), icon: "music.note", subtitle: "在底部导航栏（平板侧栏）显示独立音乐入口")
                         DSToggleRow("底部导航显示「TVBox」", isOn: Binding(get: { gate.showTVBoxTab }, set: { gate.setShowTVBoxTab($0) }), icon: "tv", subtitle: "默认关闭；开启后在底部导航栏（平板侧栏）显示 TVBox 入口")
                         DSToggleRow("启用苹果 CMS 采集站", isOn: Binding(get: { gate.enableCMS }, set: { gate.setEnableCMS($0) }), icon: "server.rack", subtitle: "默认关闭；开启后可在「插件」中管理采集站并在首页与搜索中显示")
@@ -54,15 +55,25 @@ struct SourcesView: View {
                     }
                     let adultPlugins = pluginStore.plugins.filter { $0.manifest.adult && [.video, .shortdrama].contains($0.manifest.type) }
                     let adultCMS = gate.enableCMS ? cmsStore.sites.filter { $0.adult && $0.origin != "TVBox" && !$0.origin.hasPrefix("TVBox") } : []
-                    if !adultPlugins.isEmpty || !adultCMS.isEmpty {
+                    let adultTotal = adultPlugins.count + adultCMS.count
+                    let adultEnabledCount = adultPlugins.filter(\.enabled).count + adultCMS.filter(\.enabled).count
+                    if adultTotal > 0 {
                         DSSection("18+ 片源（默认隐藏）", separatorInset: 58) {
-                            ForEach(adultPlugins) { p in
-                                DSToggleRow(p.manifest.name, isOn: Binding(get: { p.enabled }, set: { pluginStore.setEnabled(p.id, $0) }),
-                                            icon: "puzzlepiece.extension", subtitle: "JS 插件 · " + (p.manifest.httpDomains.first ?? p.manifest.id))
+                            DSRow(
+                                "管理 18+ 片源",
+                                icon: "lock.shield",
+                                subtitle: "支持搜索过滤与一键全开 / 全停，避免长列表占屏",
+                                value: "已启用 \(adultEnabledCount)/\(adultTotal)",
+                                chevron: true
+                            ) {
+                                showAdultManage = true
                             }
-                            ForEach(adultCMS) { c in
-                                DSToggleRow(c.name, isOn: Binding(get: { c.enabled }, set: { cmsStore.setEnabled(c.key, $0) }),
-                                            icon: "server.rack", subtitle: "苹果 CMS 采集站 · " + (URL(string: c.api)?.host ?? c.api))
+                            if adultEnabledCount > 0 {
+                                DSRow("一键停用全部 18+ 片源", icon: "pause.circle", subtitle: "保留已装插件，仅暂停首页与搜剧展示") {
+                                    pluginStore.setEnabledBatch(Set(adultPlugins.map(\.id)), false)
+                                    for c in adultCMS where c.enabled { cmsStore.setEnabled(c.key, false) }
+                                    message = "已停用全部 \(adultEnabledCount) 个 18+ 片源"
+                                }
                             }
                         }
                     }
@@ -86,6 +97,7 @@ struct SourcesView: View {
         .dsNavigation("片源管理")
         .dsToast($message, icon: "checkmark.circle.fill")
         .sheet(isPresented: $showHomeOrder) { HomeSourceOrderSheet() }
+        .sheet(isPresented: $showAdultManage) { AdultSourcesManageSheet() }
         .task { if gate.lockEnabled { await gate.unlock() } }
         .task { cacheBytes = await Task.detached { PrefetchStore.shared.totalBytes() }.value }
     }
@@ -242,6 +254,82 @@ struct SourcesView: View {
                 .scrollDisabled(draggingRow)
             }
             .compatOnChange(of: "\(gate.revision)-\(pluginStore.revision)-\(cmsStore.revision)") { _ in list = HomeSource.all }
+            .dsSheetChrome([.medium, .large])
+        }
+    }
+
+    fileprivate struct AdultSourcesManageSheet: View {
+        @Environment(\.dismiss) private var dismiss
+        @ObservedObject private var gate = SourceGate.shared
+        @ObservedObject private var pluginStore = PluginStore.shared
+        @ObservedObject private var cmsStore = CMSStore.shared
+        @State private var query = ""
+
+        private var adultPlugins: [InstalledPlugin] {
+            let all = pluginStore.plugins.filter { $0.manifest.adult && [.video, .shortdrama].contains($0.manifest.type) }
+            let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !q.isEmpty else { return all }
+            return all.filter { $0.manifest.name.localizedCaseInsensitiveContains(q) || $0.id.localizedCaseInsensitiveContains(q) }
+        }
+
+        private var adultCMS: [CMSSite] {
+            guard gate.enableCMS else { return [] }
+            let all = cmsStore.sites.filter { $0.adult && $0.origin != "TVBox" && !$0.origin.hasPrefix("TVBox") }
+            let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !q.isEmpty else { return all }
+            return all.filter { $0.name.localizedCaseInsensitiveContains(q) || $0.api.localizedCaseInsensitiveContains(q) }
+        }
+
+        var body: some View {
+            DSSheet("18+ 片源管理", subtitle: "共 \(adultPlugins.count + adultCMS.count) 个匹配片源", onClose: { dismiss() }) {
+                List {
+                    Group {
+                        DSTextField("搜索 18+ 插件或采集站…", text: $query, icon: "magnifyingglass")
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        HStack(spacing: 8) {
+                            Button {
+                                DS.tick()
+                                pluginStore.setEnabledBatch(Set(adultPlugins.map(\.id)), true)
+                                for c in adultCMS { cmsStore.setEnabled(c.key, true) }
+                            } label: { PillButtonPlain(title: "当前全开", expand: true) }
+                            .buttonStyle(PressScale())
+                            Button {
+                                DS.tick()
+                                pluginStore.setEnabledBatch(Set(adultPlugins.map(\.id)), false)
+                                for c in adultCMS { cmsStore.setEnabled(c.key, false) }
+                            } label: { PillButtonPlain(title: "当前全停", expand: true) }
+                            .buttonStyle(PressScale())
+                        }
+                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 18, bottom: 6, trailing: 18))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+
+                    ForEach(adultPlugins) { p in
+                        DSToggleRow(
+                            p.manifest.name,
+                            isOn: Binding(get: { p.enabled }, set: { pluginStore.setEnabled(p.id, $0) }),
+                            icon: "puzzlepiece.extension",
+                            subtitle: "JS 插件 · " + (p.manifest.httpDomains.first ?? p.manifest.id)
+                        )
+                        .listRowInsets(EdgeInsets(top: 0, leading: 18, bottom: 0, trailing: 18))
+                        .listRowBackground(STVTheme.card)
+                    }
+                    ForEach(adultCMS) { c in
+                        DSToggleRow(
+                            c.name,
+                            isOn: Binding(get: { c.enabled }, set: { cmsStore.setEnabled(c.key, $0) }),
+                            icon: "server.rack",
+                            subtitle: "苹果 CMS · " + (URL(string: c.api)?.host ?? c.api)
+                        )
+                        .listRowInsets(EdgeInsets(top: 0, leading: 18, bottom: 0, trailing: 18))
+                        .listRowBackground(STVTheme.card)
+                    }
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+            }
             .dsSheetChrome([.medium, .large])
         }
     }

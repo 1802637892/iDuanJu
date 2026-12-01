@@ -143,6 +143,7 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
     var localBook by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var downloadError by remember { mutableStateOf<String?>(null) }
     var downloadBusy by remember { mutableStateOf(false) }
     var downloadDone by remember { mutableIntStateOf(0) }
     var downloadTotal by remember { mutableIntStateOf(0) }
@@ -468,7 +469,8 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
         if(downloadBusy)return
         val start=if(count==null)0 else chapterIndex.coerceAtLeast(0)
         val end=if(count==null)toc.size else minOf(toc.size,start+count)
-        downloadBusy=true;downloadDone=0;downloadTotal=end-start
+        downloadBusy=true;downloadDone=0;downloadTotal=end-start;downloadError=null
+        if (error?.contains("频繁") == true || error?.contains("最多") == true) error = null
         downloadJob=scope.launch {
             try {
                 withContext(Dispatchers.IO) { cache.saveBook(s.id,book,toc,metadata) }
@@ -493,14 +495,22 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
                     } else {
                         withContext(Dispatchers.IO) {
                             val active = currentCoroutineContext()
-                            cache.load(s.id, book.url, toc[i].url, checkActive = { active.ensureActive() }) { NovelSources.content(s, toc[i], toc.getOrNull(i + 1)?.url, book.url, book.name) }
+                            try {
+                                cache.load(s.id, book.url, toc[i].url, checkActive = { active.ensureActive() }) { NovelSources.content(s, toc[i], toc.getOrNull(i + 1)?.url, book.url, book.name) }
+                            } catch (rateErr: Exception) {
+                                val msg = rateErr.message.orEmpty()
+                                if (msg.contains("频繁") || msg.contains("最多") || msg.contains("E_RATE_LIMIT")) {
+                                    kotlinx.coroutines.delay(1800)
+                                    cache.load(s.id, book.url, toc[i].url, checkActive = { active.ensureActive() }) { NovelSources.content(s, toc[i], toc.getOrNull(i + 1)?.url, book.url, book.name) }
+                                } else throw rateErr
+                            }
                         }
                         downloadDone++
                         if (currentBook?.url == book.url && bookSource == s.id) cachedCount = withContext(Dispatchers.IO) { cache.count(s.id, book.url, toc) }
                         i++
                     }
                 }
-            } catch(e:CancellationException){error="下载已暂停，可继续";throw e} catch(e:Exception){error="下载中断：${e.message}，已完成章节保留"}
+            } catch(e:CancellationException){downloadError="下载已暂停，可继续";throw e} catch(e:Exception){downloadError="下载中断：${e.message}，已完成章节保留"}
             finally { downloadBusy=false }
         }
     }
@@ -1057,7 +1067,7 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
     )
     if (showReplaceRules) NovelReplaceRulesSheet { showReplaceRules = false }
 
-    if(showDownload) NovelPage("缓存与下载",{showDownload=false}) {
+    if(showDownload) NovelPage("缓存与下载",{if(!downloadBusy)downloadError=null;showDownload=false}) {
         NovelPanel {
             Text(currentBook?.name.orEmpty(),color=c.text,fontSize=17.sp,fontWeight=FontWeight.SemiBold)
             Text("已缓存 $cachedCount / ${chapters.size} 章",fontSize=13.sp,color=c.secondary)
@@ -1066,7 +1076,7 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
                 Text("本次 $downloadDone / $downloadTotal",color=c.text,fontSize=13.sp)
                 GlassButton("暂停下载",tone=ButtonTone.Glass){downloadJob?.cancel()}
             }
-            error?.let {Text(it,fontSize=13.sp,color=c.danger)}
+            downloadError?.let {Text(it,fontSize=13.sp,color=c.danger)}
         }
         NovelPanel {
             Text("离线下载",color=c.text,fontSize=17.sp,fontWeight=FontWeight.SemiBold)

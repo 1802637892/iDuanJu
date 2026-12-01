@@ -583,6 +583,27 @@ object AppBackup {
         out.put("homePrefs", JSONObject().apply {
             if (st.homeOrder.isNotEmpty()) put("homeOrder", JSONArray(st.homeOrder))
             if (st.homeHidden.isNotEmpty()) put("homeHidden", JSONArray(st.homeHidden.sorted()))
+            if (st.homeFolders.isNotEmpty()) {
+                val fArr = JSONArray()
+                for (f in st.homeFolders) {
+                    fArr.put(JSONObject()
+                        .put("id", f.id)
+                        .put("name", f.name)
+                        .put("icon", f.icon)
+                        .put("sourceKeys", JSONArray(f.sourceKeys))
+                        .put("lastActiveKey", f.lastActiveKey ?: "")
+                        .put("locked", f.locked))
+                }
+                put("homeFolders", fArr)
+            }
+            if (st.homeAliases.isNotEmpty()) {
+                val aObj = JSONObject()
+                st.homeAliases.forEach { (k, v) -> aObj.put(k, v) }
+                put("homeAliases", aObj)
+            }
+            if (st.pinnedSearchSources.isNotEmpty()) {
+                put("pinnedSearchSources", JSONArray(st.pinnedSearchSources))
+            }
             put("showChannelsTab", st.showChannelsTab)
             put("showMangaTab", st.showMangaTab)
             put("showNovelTab", st.showNovelTab)
@@ -1211,8 +1232,45 @@ object AppBackup {
                 }
             }
             hp.optJSONArray("homeHidden")?.let { arr ->
-                val incHidden = (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
+                val incHidden = (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank)?.let(SettingsStore::normalizeHomeKey) }
                 st.setHomeHiddenBatch(incHidden, true)
+            }
+            hp.optJSONArray("homeFolders")?.let { arr ->
+                val incFolders = buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val id = o.optString("id").trim()
+                        val name = o.optString("name").trim()
+                        val keys = o.optJSONArray("sourceKeys")?.let { ka ->
+                            (0 until ka.length()).mapNotNull { ka.optString(it).takeIf(String::isNotBlank)?.let(SettingsStore::normalizeHomeKey) }
+                        }.orEmpty()
+                        if (id.isNotEmpty() && name.isNotEmpty() && keys.isNotEmpty()) {
+                            add(HomeFolder(
+                                id = id,
+                                name = name,
+                                icon = o.optString("icon", "folder").ifBlank { "folder" },
+                                sourceKeys = keys,
+                                lastActiveKey = o.optString("lastActiveKey").takeIf(String::isNotBlank)?.let(SettingsStore::normalizeHomeKey),
+                                locked = o.optBoolean("locked", false),
+                            ))
+                        }
+                    }
+                }
+                st.replaceFoldersFromSync(incFolders)
+            }
+            hp.optJSONObject("homeAliases")?.let { obj ->
+                val map = LinkedHashMap<String, String>()
+                val iter = obj.keys()
+                while (iter.hasNext()) {
+                    val k = iter.next()
+                    val v = obj.optString(k).trim()
+                    if (k.isNotBlank() && v.isNotBlank()) map[k] = v
+                }
+                st.setHomeAliasesBulk(map)
+            }
+            hp.optJSONArray("pinnedSearchSources")?.let { arr ->
+                val list = (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
+                st.setPinnedSearchSourcesBulk(list)
             }
             if (hp.has("showChannelsTab")) st.updateShowChannelsTab(hp.optBoolean("showChannelsTab", true))
             if (hp.has("showMangaTab")) st.updateShowMangaTab(hp.optBoolean("showMangaTab", true))

@@ -13,6 +13,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
@@ -69,7 +70,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /** The root tab pages: they cross-fade, everything else is pushed. */
-private val RootRoutes = setOf("home", "tvbox", "category", "music", "profile")
+private val RootRoutes = setOf("home", "tvbox", "category", "music", "novel", "profile")
 
 /** Lets deep rows (继续观看 · 全部) open a route without threading callbacks through every page. */
 val LocalNavigate = androidx.compose.runtime.staticCompositionLocalOf<(String) -> Unit> { {} }
@@ -109,13 +110,15 @@ fun RootScreen(initialRoute: String? = null) {
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { app.iduanju.ui.player.PlayerWarmup.run() }
     }
     val showMusicTab = app.iduanju.IdjApp.instance.settings.showMusicTab
+    val showNovelTab = app.iduanju.IdjApp.instance.settings.showNovelTab
     val showTVBoxTab = app.iduanju.IdjApp.instance.settings.showTVBoxTab
-    val tabRoutes = remember(showTVBoxTab, showMusicTab) {
+    val tabRoutes = remember(showTVBoxTab, showMusicTab, showNovelTab) {
         buildList {
             add("home")
             if (showTVBoxTab) add("tvbox")
             add("category")
             if (showMusicTab) add("music")
+            if (showNovelTab) add("novel")
             add("profile")
         }
     }
@@ -125,8 +128,8 @@ fun RootScreen(initialRoute: String? = null) {
     val route = back?.destination?.route ?: "home"
     val activeTab = tabRoutes.indexOf(route).takeIf { it >= 0 } ?: tab.coerceIn(0, (tabRoutes.size - 1).coerceAtLeast(0))
     LaunchedEffect(activeTab) { tab = activeTab }
-    LaunchedEffect(showTVBoxTab, showMusicTab, route) {
-        if ((!showMusicTab && route == "music") || (!showTVBoxTab && route == "tvbox")) {
+    LaunchedEffect(showTVBoxTab, showMusicTab, showNovelTab, route) {
+        if ((!showMusicTab && route == "music") || (!showNovelTab && route == "novel") || (!showTVBoxTab && route == "tvbox")) {
             nav.navigate("home") {
                 popUpTo(nav.graph.id) { inclusive = true }
                 launchSingleTop = true
@@ -145,7 +148,7 @@ fun RootScreen(initialRoute: String? = null) {
             )
         }
         val musicPlayer = app.iduanju.IdjApp.instance.musicPlayer
-        val showChromeNav = atRoot && !(route == "home" && novelImmersive)
+        val showChromeNav = atRoot && !((route == "home" || route == "novel") && novelImmersive)
         val navItems = buildList<Pair<String, @Composable (Boolean) -> Unit>> {
             add("首页" to { on -> YMTabIcon(YMTabGlyph.HOME, size = 21.dp, active = on) })
             if (showTVBoxTab) {
@@ -154,6 +157,16 @@ fun RootScreen(initialRoute: String? = null) {
             add("找剧" to { on -> YMTabIcon(YMTabGlyph.DISCOVER, size = 21.dp, active = on) })
             if (showMusicTab) {
                 add("音乐" to { on -> YMTabIcon(YMTabGlyph.MUSIC, size = 21.dp, active = on) })
+            }
+            if (showNovelTab) {
+                add("小说" to { on ->
+                    Icon(
+                        Icons.Filled.MenuBook,
+                        contentDescription = null,
+                        tint = if (on) IdjThemeColors.accent else IdjThemeColors.secondary,
+                        modifier = Modifier.size(21.dp),
+                    )
+                })
             }
             add("我的" to { on -> YMTabIcon(YMTabGlyph.PROFILE, size = 21.dp, active = on) })
         }
@@ -277,7 +290,7 @@ fun RootScreen(initialRoute: String? = null) {
                         composable("sources") { app.iduanju.ui.profile.SourcesScreen(onBack = { nav.popBackStack() }) }
                         composable("plugins") { app.iduanju.ui.profile.PluginsScreen(onBack = { nav.popBackStack() }) }
                         composable("content-filter") { app.iduanju.ui.profile.ContentFilterScreen(onBack = { nav.popBackStack() }) }
-                        composable("novel") { app.iduanju.novel.NovelScreen(onBack = { nav.popBackStack() }) }
+                        composable("novel") { app.iduanju.novel.NovelScreen(onBack = { nav.popBackStack() }, embedded = true, onFullScreenChange = { novelImmersive = it }) }
                         composable("music") { app.iduanju.music.MusicHomePage(isRootTab = true, onBack = { nav.popBackStack() }) }
                         composable("music/daily") { app.iduanju.music.MusicDailyRecScreen(onBack = { nav.popBackStack() }) }
                         composable("music/settings") { app.iduanju.music.MusicSettingsScreen(onBack = { nav.popBackStack() }) }
