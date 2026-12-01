@@ -653,4 +653,32 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(tmp);
     }
+
+    #[test]
+    fn test_desktop_first_export_carries_ios_required_sections() {
+        use flate2::read::DeflateDecoder;
+        use std::io::Read;
+
+        let tmp = std::env::temp_dir().join(format!("idj_bk_first_{}", uuid::Uuid::new_v4().simple()));
+        let eng = CoreEngine::init(tmp.clone()).unwrap();
+        let path = tmp.join("desktop_first.idjbackup");
+        assert!(eng.invoke("backup.export_file", json!({ "path": path.to_string_lossy() })).ok);
+
+        let exported = std::fs::read(&path).unwrap();
+        assert!(exported.starts_with(b"IDJB\x01"));
+        let mut buf = Vec::new();
+        DeflateDecoder::new(&exported[5..]).read_to_end(&mut buf).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+
+        // A desktop-first backup has no peer carryover to inherit these from, and iOS
+        // `AppBackup.Archive` declares them non-optional, so they must be emitted as empty objects.
+        for key in ["pluginFiles", "tvboxFiles", "novelFiles"] {
+            assert!(
+                v.get(key).map(|x| x.is_object()).unwrap_or(false),
+                "{key} must be an empty object so iOS can decode a desktop-first archive"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(tmp);
+    }
 }

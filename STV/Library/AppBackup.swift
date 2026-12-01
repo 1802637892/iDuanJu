@@ -703,6 +703,24 @@ enum AppBackup {
             jsonData = raw
         }
         guard let archive = try? JSONDecoder().decode(Archive.self, from: jsonData) else {
+            return try decodeWithEmptyPeerSections(jsonData)
+        }
+        return archive
+    }
+
+    /// Desktop-first exports omit the peer-native snapshot sections (`pluginFiles` / `tvboxFiles` /
+    /// `novelFiles`). Swift's synthesized Codable rejects those missing keys even though the
+    /// properties carry defaults, so re-inject empty dictionaries instead of surfacing
+    /// `corruptData` for an otherwise valid archive.
+    private nonisolated static func decodeWithEmptyPeerSections(_ jsonData: Data) throws -> Archive {
+        guard var obj = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any] else {
+            throw BackupError.corruptData
+        }
+        for key in ["pluginFiles", "tvboxFiles", "novelFiles"] where obj[key] == nil {
+            obj[key] = [String: Any]()
+        }
+        guard let patched = try? JSONSerialization.data(withJSONObject: obj),
+              let archive = try? JSONDecoder().decode(Archive.self, from: patched) else {
             throw BackupError.corruptData
         }
         return archive

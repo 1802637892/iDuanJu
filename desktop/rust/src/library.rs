@@ -332,6 +332,15 @@ impl LibraryStore {
             json!({})
         };
         if let Some(obj) = archive.as_object_mut() {
+            // iOS `AppBackup.Archive` declares these sections as non-optional dictionaries. Swift's
+            // synthesized Codable ignores property defaults, so a missing key throws `keyNotFound`
+            // and the phone reports 「备份文件已损坏或版本不受支持」. A desktop-first backup has no
+            // peer carryover to inherit them from, so seed empty maps instead of omitting them.
+            for key in ["pluginFiles", "tvboxFiles", "novelFiles"] {
+                if !obj.contains_key(key) {
+                    obj.insert(key.into(), json!({}));
+                }
+            }
             obj.insert("magic".into(), json!("idjbackup-v1"));
             obj.insert("version".into(), json!(1));
             // Match iOS Swift JSONDecoder Date & Android AppBackup.kt (seconds since 2001-01-01 Apple reference date)
