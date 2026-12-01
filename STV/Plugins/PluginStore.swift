@@ -220,6 +220,40 @@ final class PluginStore: ObservableObject {
         ActorRankStore.shared.invalidate()
     }
 
+    func setEnabledBatch(_ ids: Set<String>, _ on: Bool) {
+        guard !ids.isEmpty else { return }
+        var changed = false
+        for i in plugins.indices where ids.contains(plugins[i].id) {
+            if plugins[i].enabled != on || (on && (plugins[i].failures != 0 || plugins[i].disabledReason != nil)) {
+                plugins[i].enabled = on
+                if on { plugins[i].failures = 0; plugins[i].disabledReason = nil }
+                PluginRuntime.unload(plugins[i].id)
+                BoardCache.shared.invalidate(pluginID: plugins[i].id)
+                changed = true
+            }
+        }
+        guard changed else { return }
+        save()
+        ActorRankStore.shared.invalidate()
+    }
+
+    func uninstallBatch(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        let targets = plugins.filter { ids.contains($0.id) }
+        guard !targets.isEmpty else { return }
+        for rec in targets {
+            PluginRuntime.unload(rec.id)
+            PluginSecrets.removeAll(rec.id, keys: (rec.manifest.settings ?? []).map(\.key))
+            try? FileManager.default.removeItem(at: PluginPaths.dir(rec.id))
+            Task { await PluginCF.removeStore(rec.id) }
+            BoardCache.shared.invalidate(pluginID: rec.id)
+            PluginAccountManager.shared.onPluginRemoved(rec.id)
+        }
+        plugins.removeAll { ids.contains($0.id) }
+        save()
+        ActorRankStore.shared.invalidate()
+    }
+
     func setSetting(_ id: String, _ key: String, _ value: String) {
         guard let s = plugin(id)?.manifest.settings?.first(where: { $0.key == key }) else { return }
         if s.type == "secret" { PluginSecrets.set(id, key, value) } else { mutate(id) { $0.settings[key] = value } }
@@ -313,12 +347,52 @@ final class PluginStore: ObservableObject {
     }
 
     func refreshSubscriptions() async {
+        let current = subscriptions
+        guard !current.isEmpty else { return }
+        var results: [String: PluginSubscription] = [:]
+        await withTaskGroup(of: PluginSubscription.self) { tg in
+            var iter = current.makeIterator()
+            func enqueueNext() -> Bool {
+                guard var s = iter.next() else { return false }
+                tg.addTask {
+                    do {
+                        let data = try await PluginInstaller.download(s.url, limit: 1 << 20)
+                        try PluginInstaller.applySubscription(data, to: &s)
+                    } catch {
+                        s.error = error.localizedDescription
+                    }
+                    return s
+                }
+                return true
+            }
+            for _ in 0..<6 { if !enqueueNext() { break } }
+            for await updated in tg {
+                results[updated.url] = updated
+                _ = enqueueNext()
+            }
+        }
         for i in subscriptions.indices {
-            var s = subscriptions[i]
-            do { try await refresh(&s) } catch { s.error = error.localizedDescription }
-            subscriptions[i] = s
+            if let u = results[subscriptions[i].url] { subscriptions[i] = u }
         }
         saveSubs()
+    }
+
+    func refreshSubscription(_ url: String) async {
+        guard let idx = subscriptions.firstIndex(where: { $0.url == url }) else { return }
+        var s = subscriptions[idx]
+        do { try await refresh(&s) } catch { s.error = error.localizedDescription }
+        if let currentIdx = subscriptions.firstIndex(where: { $0.url == url }) {
+            subscriptions[currentIdx] = s
+            saveSubs()
+        }
+    }
+
+    func removeFailedSubscriptions() -> Int {
+        let before = subscriptions.count
+        subscriptions.removeAll { $0.error != nil }
+        let removed = before - subscriptions.count
+        if removed > 0 { saveSubs() }
+        return removed
     }
 
     func removeSubscription(_ url: String) { subscriptions.removeAll { $0.url == url }; saveSubs() }

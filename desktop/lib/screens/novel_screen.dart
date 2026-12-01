@@ -926,7 +926,7 @@ class _NovelScreenState extends State<NovelScreen> {
               Text('还没有小说插件', style: TextStyle(color: c.text, fontSize: 20, fontWeight: FontWeight.w800)),
               const SizedBox(height: 8),
               Text(
-                '在「插件」页安装一个 type 为 novel 的插件（可先用 examples/plugins/novel-wikisource 打包出的 .idjplugin），\n这里会出现它自己的分类、目录与正文。',
+                '在「插件」页安装一个 type 为 novel 的 .idjplugin 插件后，\n这里会出现它自己的分类、目录与正文。',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: c.secondary, fontSize: 13, height: 1.6),
               ),

@@ -66,7 +66,6 @@ struct NovelHomeView: View {
     @State private var managing = false
     @State private var exploring = false
     @State private var importSheet = false
-    @State private var pluginBrowse = false
     @ObservedObject private var pluginStore = PluginStore.shared
 
     @Environment(\.layoutMetrics) private var layout
@@ -96,7 +95,7 @@ struct NovelHomeView: View {
                 shelfHeader.padding(.top, 18)
                 if store.shelfGroups.count > 1 && !editingShelf { shelfGroupBar.padding(.top, 10) }
                 if shelf.isEmpty {
-                    DSEmptyState("书架是空的", systemImage: "books.vertical", message: "「导入」本地 TXT / EPUB，或导入「阅读」书源后「搜书」。", actionTitle: "导入") { importSheet = true }
+                    DSEmptyState("书架是空的", systemImage: "books.vertical", message: "「导入」本地 TXT / EPUB，或通过插件/书源在「搜书」「排行榜」找书。", actionTitle: "导入") { importSheet = true }
                 } else if books.isEmpty {
                     DSEmptyState(filter == .local ? "暂无本地书籍" : "暂无阅读记录", systemImage: "books.vertical",
                                  message: filter == .local ? "点击上方「导入」选择本地 TXT / EPUB 文件。" : "打开书架里的任意书籍开始阅读，进度会自动同步到这里。")
@@ -163,7 +162,6 @@ struct NovelHomeView: View {
         .fullScreenCover(isPresented: $searching) { NovelSearchView() }
         .fullScreenCover(isPresented: $managing) { NovelSourcesView() }
         .fullScreenCover(isPresented: $exploring) { NovelExploreView() }
-        .fullScreenCover(isPresented: $pluginBrowse) { PluginNovelBrowseView() }
         .sheet(isPresented: $importSheet) {
             NovelImportSheet()
         }
@@ -287,10 +285,6 @@ struct NovelHomeView: View {
             quickOpen("搜书", "magnifyingglass", id: "novel.search") { searching = true }
             quickOpen("排行榜", "chart.bar.fill", id: "novel.rank") { exploring = true }
             quickOpen("书源", "books.vertical", id: "novel.sources") { managing = true }
-            // idj1 novel plugins get their own discovery shelf (SPEC_ZH §6.6); hidden when none is installed.
-            if !PluginStore.novelPlugins().isEmpty {
-                quickOpen("插件书源", "book.closed", id: "novel.plugin.browse") { pluginBrowse = true }
-            }
             quickOpen("导入", "square.and.arrow.down", id: "novel.import") { importSheet = true }
         }
         .padding(.horizontal, 16)

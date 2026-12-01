@@ -758,6 +758,26 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  Future<void> setHomeSourcesHiddenBatch(Iterable<String> ids, bool hidden) async {
+    final target = ids.toSet();
+    if (target.isEmpty) return;
+    final next = List<String>.from(settings.hiddenHomeSources);
+    if (hidden) {
+      for (final id in target) {
+        if (!next.contains(id)) next.add(id);
+      }
+    } else {
+      next.removeWhere(target.contains);
+    }
+    await updateSettings(settings.copyWith(hiddenHomeSources: next));
+    if (hidden && activeSourceId != null && target.contains(activeSourceId)) {
+      final first = videoSources.firstOrNull;
+      if (first != null) {
+        await selectHomeSource(first.$1);
+      }
+    }
+  }
+
   Future<void> showAllHomeSources() async {
     await updateSettings(settings.copyWith(hiddenHomeSources: const []));
     if (activeSourceId == null && videoSources.isNotEmpty) {
@@ -3551,6 +3571,33 @@ class AppController extends ChangeNotifier {
     return ok;
   }
 
+  Future<void> refreshSubscription(String url) async {
+    if (core == null || url.trim().isEmpty) return;
+    await _runImportTask('正在刷新订阅源…', () async {
+      try {
+        final res = await core!.invoke('plugin.install_url', {'url': url.trim()}) as Map<String, dynamic>;
+        await refreshSnapshot();
+        await refreshLogs();
+        musicHubLoaded = false;
+        final cnt = (res['installed'] as List?)?.length ?? 0;
+        showToast('订阅已刷新，已同步 $cnt 个插件');
+      } catch (e) {
+        showToast('刷新订阅失败：$e');
+      }
+    });
+  }
+
+  Future<void> removeSubscription(String url) async {
+    if (core == null) return;
+    try {
+      await core!.invoke('plugin.remove_subscription', {'url': url});
+      await refreshSnapshot();
+      showToast('已移除订阅记录');
+    } catch (e) {
+      showToast('移除订阅失败：$e');
+    }
+  }
+
   Future<void> refreshAllSubscriptions() async {
     if (core == null) return;
     await _runImportTask('正在刷新订阅并检查插件更新…', () async {
@@ -3822,6 +3869,22 @@ class AppController extends ChangeNotifier {
     await refreshSnapshot();
   }
 
+  Future<void> togglePluginsBatch(Iterable<String> ids, bool enabled) async {
+    if (core == null) return;
+    final list = ids.toSet().toList();
+    if (list.isEmpty) return;
+    int changed = 0;
+    for (final id in list) {
+      try {
+        await core!.invoke('plugin.toggle', {'id': id, 'enabled': enabled});
+        changed++;
+      } catch (_) {}
+    }
+    invalidateDiscoverCaches();
+    await refreshSnapshot();
+    showToast(enabled ? '已批量启用 $changed 个插件' : '已批量停用 $changed 个插件');
+  }
+
   Future<void> removePlugin(String id) async {
     if (core == null) return;
     await core!.invoke('plugin.remove', {'id': id});
@@ -3833,6 +3896,27 @@ class AppController extends ChangeNotifier {
     invalidateDiscoverCaches();
     await refreshSnapshot();
     showToast('已移除插件');
+  }
+
+  Future<void> removePluginsBatch(Iterable<String> ids) async {
+    if (core == null) return;
+    final list = ids.toSet().toList();
+    if (list.isEmpty) return;
+    int removed = 0;
+    for (final id in list) {
+      try {
+        await core!.invoke('plugin.remove', {'id': id});
+        if (activeSourceId == id) {
+          activeSourceId = null;
+          homeItems = [];
+          homeCategories = [];
+        }
+        removed++;
+      } catch (_) {}
+    }
+    invalidateDiscoverCaches();
+    await refreshSnapshot();
+    showToast('已批量卸载 $removed 个插件');
   }
 
   Future<void> clearPluginData(String id) async {

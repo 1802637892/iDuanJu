@@ -102,7 +102,7 @@ class PluginHostTest {
         if (foundNovels.isNotEmpty()) {
             assertTrue(
                 "unexpected novel packs: $foundNovels",
-                foundNovels.all { it == "com.iduanju.novel.wikisource" || it == "com.iduanju.novel.fanqie" },
+                foundNovels.all { it == "com.iduanju.novel.fanqie" },
             )
         }
     }

@@ -15,6 +15,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
@@ -43,7 +44,15 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Extension
+import androidx.compose.material.icons.outlined.FilterAltOff
+import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.Widgets
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DragHandle
@@ -71,6 +80,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -79,6 +89,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
@@ -602,7 +613,41 @@ object HomeSubSel { val map = androidx.compose.runtime.mutableStateMapOf<String,
 /** One-shot request from another tab (我的 → Telegram 频道 / 漫画) to show a home source page. */
 object HomeJump { var label by androidx.compose.runtime.mutableStateOf<String?>(null) }
 
-/** Unified Home Channel & Source Manager sheet: search, category filter, fold-from-home, batch cleanup, pin & reorder. */
+private enum class HomeChannelBucket(val label: String) {
+    SHORTDRAMA("短剧插件"),
+    VIDEO("长视频插件"),
+    CMS("采集站"),
+    BUILTIN("内置与功能"),
+    OTHER("其他片源"),
+}
+
+private fun homeBucketOf(item: HomePageRef): HomeChannelBucket = when (item.kind) {
+    HomePageKind.CMS -> HomeChannelBucket.CMS
+    HomePageKind.PLUGIN -> when ((item.target as? PluginStore.Installed)?.type) {
+        "shortdrama" -> HomeChannelBucket.SHORTDRAMA
+        "video" -> HomeChannelBucket.VIDEO
+        else -> HomeChannelBucket.OTHER
+    }
+    HomePageKind.BUILTIN, HomePageKind.FEATURE -> HomeChannelBucket.BUILTIN
+}
+
+private fun homeBucketIcon(b: HomeChannelBucket): ImageVector = when (b) {
+    HomeChannelBucket.SHORTDRAMA -> Icons.Outlined.Bolt
+    HomeChannelBucket.VIDEO -> Icons.Outlined.Movie
+    HomeChannelBucket.CMS -> Icons.Outlined.Dns
+    HomeChannelBucket.BUILTIN -> Icons.Outlined.Widgets
+    HomeChannelBucket.OTHER -> Icons.Outlined.Extension
+}
+
+private fun homeBucketTint(c: app.iduanju.ui.theme.IdjColors, b: HomeChannelBucket): Color = when (b) {
+    HomeChannelBucket.SHORTDRAMA -> c.accent
+    HomeChannelBucket.VIDEO -> if (c.dark) Color(0xFF60A5FA) else Color(0xFF2563EB)
+    HomeChannelBucket.CMS -> c.accentWarm
+    HomeChannelBucket.BUILTIN -> c.ok
+    HomeChannelBucket.OTHER -> if (c.dark) Color(0xFFA78BFA) else Color(0xFF7C3AED)
+}
+
+/** Scheme B Channel-Folded Workbench for Home Tab Management: 3-card overview + collapsible type buckets + focused top-bar reorder. */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 private fun ChannelSheet(
@@ -616,379 +661,613 @@ private fun ChannelSheet(
     val settings = IdjApp.instance.settings
     var manageMode by remember { mutableStateOf(false) }
     var search by remember { mutableStateOf("") }
-    var filter by remember { mutableStateOf("全部") }
+    var filter by remember { mutableStateOf("全部") } // 全部 | 首页显示 | 已收起
+    val collapsedBuckets = remember { mutableStateListOf<HomeChannelBucket>() }
+    val autoCollapsedBuckets = remember { mutableStateListOf<HomeChannelBucket>() }
+    var featuresExpanded by remember { mutableStateOf(false) }
 
     val hiddenItems = remember(allItems, settings.homeHidden) { allItems.filter { settings.isHiddenOnHome(it.key) } }
     val importedItems = remember(allItems) { allItems.filter { it.kind.isImported } }
-    val cmsCount = remember(allItems) { allItems.count { it.kind == HomePageKind.CMS } }
-    val pluginCount = remember(allItems) { allItems.count { it.kind == HomePageKind.PLUGIN } }
-    val filterTabs = remember(allItems, visibleItems.size, hiddenItems.size, cmsCount, pluginCount) {
-        buildList {
-            add("全部" to allItems.size)
-            add("首页显示" to visibleItems.size)
-            if (hiddenItems.isNotEmpty()) add("已收起" to hiddenItems.size)
-            if (cmsCount > 0 || pluginCount > 0) {
-                add("内置" to allItems.count { !it.kind.isImported })
-                if (cmsCount > 0) add("采集站" to cmsCount)
-                if (pluginCount > 0) add("插件" to pluginCount)
-            }
-        }
-    }
+    val importedVisibleCount = remember(importedItems, settings.homeHidden) { importedItems.count { !settings.isHiddenOnHome(it.key) } }
+
     val q = search.trim()
     fun matches(item: HomePageRef): Boolean {
-        if (q.isNotEmpty() && !item.label.contains(q, true) && !item.kind.label.contains(q, true)) return false
+        val bk = homeBucketOf(item)
+        if (q.isNotEmpty() && !item.label.contains(q, true) && !item.kind.label.contains(q, true) && !bk.label.contains(q, true)) {
+            return false
+        }
         return when (filter) {
             "首页显示" -> !settings.isHiddenOnHome(item.key)
             "已收起" -> settings.isHiddenOnHome(item.key)
-            "内置" -> !item.kind.isImported
-            "采集站" -> item.kind == HomePageKind.CMS
-            "插件" -> item.kind == HomePageKind.PLUGIN
             else -> true
         }
     }
-    val filteredVisible = remember(visibleItems, q, filter, settings.homeHidden) { visibleItems.filter(::matches) }
-    val filteredHidden = remember(hiddenItems, q, filter, settings.homeHidden) { hiddenItems.filter(::matches) }
+
+    val filteredAll = remember(allItems, q, filter, settings.homeHidden) { allItems.filter(::matches) }
+    val filteredVisible = remember(visibleItems, q, settings.homeHidden) {
+        visibleItems.filter { item ->
+            val bk = homeBucketOf(item)
+            q.isEmpty() || item.label.contains(q, true) || item.kind.label.contains(q, true) || bk.label.contains(q, true)
+        }
+    }
+    val grouped = remember(filteredAll) { filteredAll.groupBy(::homeBucketOf) }
+    val activeBuckets = remember(grouped) { HomeChannelBucket.entries.filter { !grouped[it].isNullOrEmpty() } }
+
+    LaunchedEffect(activeBuckets, allItems.size) {
+        for (bk in activeBuckets) {
+            if ((grouped[bk]?.size ?: 0) > 8 && bk !in autoCollapsedBuckets) {
+                autoCollapsedBuckets.add(bk)
+                if (bk !in collapsedBuckets) collapsedBuckets.add(bk)
+            }
+        }
+    }
 
     GlassBottomSheet(onDismiss, title = "频道管理", doneText = "完成", scroll = true) {
-        Column(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text(
-                "首页显示 ${visibleItems.size} 个 · 已收起 ${hiddenItems.size} 个（收起后搜索仍可用）",
-                color = c.secondary,
-                fontSize = 12.5.sp,
+        Column(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            ChannelOverviewStrip(
+                visibleCount = visibleItems.size,
+                totalCount = allItems.size,
+                hiddenCount = hiddenItems.size,
+                importedVisibleCount = importedVisibleCount,
+                importedTotalCount = importedItems.size,
+                manageMode = manageMode,
+                filter = filter,
+                onTapVisible = {
+                    manageMode = false
+                    filter = if (filter == "首页显示") "全部" else "首页显示"
+                },
+                onTapHidden = {
+                    manageMode = false
+                    filter = if (filter == "已收起") "全部" else "已收起"
+                },
+                onTapImported = { manageMode = !manageMode },
             )
 
             SegmentedTabs(
                 items = listOf(false, true),
                 selected = manageMode,
-                label = { if (it) "管理与排序" else "快速直达" },
+                label = { if (it) "顶栏排序 (${visibleItems.size})" else "频道工作台 (${allItems.size})" },
                 onSelect = { manageMode = it },
             )
 
-            GlassSearchField(search, { search = it }, Modifier.fillMaxWidth(), placeholder = "搜索频道或片源名称…")
+            GlassSearchField(search, { search = it }, Modifier.fillMaxWidth(), placeholder = "搜索频道、片源或分组…")
 
-            if (filterTabs.size > 2) {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(filterTabs, key = { it.first }) { (tab, count) ->
-                        ToneChip(tab, filter == tab, neutral = tab == "全部", small = true, count = count) { filter = tab }
+            if (!manageMode) {
+                ChannelWorkbenchBody(
+                    allItems = allItems,
+                    visibleItems = visibleItems,
+                    hiddenItems = hiddenItems,
+                    grouped = grouped,
+                    activeBuckets = activeBuckets,
+                    currentKey = currentKey,
+                    q = q,
+                    filter = filter,
+                    onFilterChange = { filter = it },
+                    onResetFilter = { search = ""; filter = "全部" },
+                    collapsedBuckets = collapsedBuckets,
+                    featuresExpanded = featuresExpanded,
+                    onToggleFeaturesExpanded = { featuresExpanded = !featuresExpanded },
+                    onPickKey = { key, sub ->
+                        if (settings.isHiddenOnHome(key)) settings.setHomeHidden(key, false)
+                        onPickKey(key, sub)
+                    },
+                    onPinToTop = { key ->
+                        val next = visibleItems.map { it.key }.toMutableList()
+                        next.remove(key)
+                        next.add(0, key)
+                        settings.updateHomeOrder(next)
+                    },
+                )
+            } else {
+                ChannelOrderBody(
+                    visibleItems = visibleItems,
+                    filteredVisible = filteredVisible,
+                    hiddenItems = hiddenItems,
+                    importedItems = importedItems,
+                    onJumpToHiddenWorkbench = {
+                        manageMode = false
+                        filter = "已收起"
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChannelOverviewStrip(
+    visibleCount: Int,
+    totalCount: Int,
+    hiddenCount: Int,
+    importedVisibleCount: Int,
+    importedTotalCount: Int,
+    manageMode: Boolean,
+    filter: String,
+    onTapVisible: () -> Unit,
+    onTapHidden: () -> Unit,
+    onTapImported: () -> Unit,
+) {
+    val c = IdjThemeColors
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        ChannelStatTile(
+            modifier = Modifier.weight(1f),
+            label = "首页显示",
+            value = "$visibleCount",
+            suffix = "/$totalCount",
+            dotColor = if (visibleCount > 0) c.ok else c.tertiary,
+            active = !manageMode && filter == "首页显示",
+            onClick = onTapVisible,
+        )
+        ChannelStatTile(
+            modifier = Modifier.weight(1f),
+            label = "已收起",
+            value = "$hiddenCount",
+            suffix = "",
+            dotColor = if (hiddenCount > 0) c.accentWarm else c.tertiary,
+            valueColor = if (hiddenCount > 0) c.accentWarm else c.text,
+            active = !manageMode && filter == "已收起",
+            onClick = onTapHidden,
+        )
+        ChannelStatTile(
+            modifier = Modifier.weight(1f),
+            label = "导入片源",
+            value = "$importedVisibleCount",
+            suffix = "/$importedTotalCount",
+            dotColor = if (importedTotalCount > 0) c.accent else c.tertiary,
+            active = manageMode,
+            onClick = onTapImported,
+        )
+    }
+}
+
+@Composable
+private fun ChannelStatTile(
+    modifier: Modifier,
+    label: String,
+    value: String,
+    suffix: String,
+    dotColor: Color,
+    valueColor: Color = IdjThemeColors.text,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    val c = IdjThemeColors
+    val shape = RoundedCornerShape(14.dp)
+    Column(
+        modifier
+            .clip(shape)
+            .background(if (active) c.accentSoft else c.card)
+            .border(0.8.dp, if (active) c.accentLine else c.cardBorder, shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Box(Modifier.size(6.dp).clip(CircleShape).background(dotColor))
+            Text(label, color = c.secondary, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(value, color = valueColor, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold, fontFamily = FontFamily.Monospace)
+            if (suffix.isNotEmpty()) {
+                Text(suffix, color = c.secondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, modifier = Modifier.padding(bottom = 1.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChannelWorkbenchBody(
+    allItems: List<HomePageRef>,
+    visibleItems: List<HomePageRef>,
+    hiddenItems: List<HomePageRef>,
+    grouped: Map<HomeChannelBucket, List<HomePageRef>>,
+    activeBuckets: List<HomeChannelBucket>,
+    currentKey: String,
+    q: String,
+    filter: String,
+    onFilterChange: (String) -> Unit,
+    onResetFilter: () -> Unit,
+    collapsedBuckets: MutableList<HomeChannelBucket>,
+    featuresExpanded: Boolean,
+    onToggleFeaturesExpanded: () -> Unit,
+    onPickKey: (String, Int?) -> Unit,
+    onPinToTop: (String) -> Unit,
+) {
+    val c = IdjThemeColors
+    val settings = IdjApp.instance.settings
+    val autoExpand = q.isNotEmpty() || filter != "全部"
+    val anyCollapsed = activeBuckets.any { it in collapsedBuckets }
+    val firstVisibleKey = visibleItems.firstOrNull()?.key
+
+    // Status filter chips + expand/collapse all
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            ToneChip("全部", filter == "全部", neutral = true, small = true, count = allItems.size) { onFilterChange("全部") }
+            ToneChip("首页显示", filter == "首页显示", small = true, count = visibleItems.size) { onFilterChange("首页显示") }
+            if (hiddenItems.isNotEmpty() || filter == "已收起") {
+                ToneChip("已收起", filter == "已收起", small = true, count = hiddenItems.size) { onFilterChange("已收起") }
+            }
+        }
+        if (activeBuckets.isNotEmpty() && !autoExpand) {
+            Box(
+                Modifier.clip(CircleShape).background(c.card).border(0.8.dp, c.cardBorder, CircleShape)
+                    .clickable {
+                        if (anyCollapsed) collapsedBuckets.clear()
+                        else { collapsedBuckets.clear(); collapsedBuckets.addAll(activeBuckets) }
+                    }
+                    .padding(horizontal = 9.dp, vertical = 5.dp),
+            ) {
+                Text(if (anyCollapsed) "全展开" else "全收起", color = c.secondary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+
+    if (activeBuckets.isEmpty()) {
+        Column(
+            Modifier.fillMaxWidth().dsCard(16.dp).padding(vertical = 26.dp, horizontal = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(Icons.Outlined.FilterAltOff, null, tint = c.tertiary, modifier = Modifier.size(24.dp))
+            Text("没有匹配的频道或片源", color = c.secondary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            PillButton("重置筛选", small = true, height = 32.dp, onClick = onResetFilter)
+        }
+    } else {
+        activeBuckets.forEach { bk ->
+            val items = grouped[bk].orEmpty()
+            val isCollapsed = !autoExpand && bk in collapsedBuckets
+            val shownCount = items.count { !settings.isHiddenOnHome(it.key) }
+            val hideableKeys = items.filter { it.canHideFromHome }.map { it.key }
+            val tint = homeBucketTint(c, bk)
+
+            Column(Modifier.fillMaxWidth().dsCard(16.dp)) {
+                // Bucket Header
+                Row(
+                    Modifier.fillMaxWidth()
+                        .clickable {
+                            if (!autoExpand) {
+                                if (isCollapsed) collapsedBuckets.remove(bk) else collapsedBuckets.add(bk)
+                            }
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        if (isCollapsed) Icons.AutoMirrored.Filled.KeyboardArrowRight else Icons.Outlined.ExpandMore,
+                        null,
+                        tint = c.secondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Box(Modifier.size(26.dp).clip(RoundedCornerShape(8.dp)).background(tint.copy(alpha = 0.16f)), contentAlignment = Alignment.Center) {
+                        Icon(homeBucketIcon(bk), null, tint = tint, modifier = Modifier.size(15.dp))
+                    }
+                    Spacer(Modifier.width(9.dp))
+                    Text(bk.label, color = c.text, fontSize = 14.5.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.width(7.dp))
+                    Text(
+                        "$shownCount/${items.size}",
+                        color = c.secondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.clip(CircleShape).background(c.glass).padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                    Spacer(Modifier.weight(1f))
+                    if (hideableKeys.isNotEmpty()) {
+                        val targetHide = shownCount > 0
+                        Text(
+                            if (targetHide) "全收起" else "全放回",
+                            color = if (targetHide) c.secondary else tint,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clip(CircleShape)
+                                .background(if (targetHide) c.glass else tint.copy(alpha = 0.15f))
+                                .clickable { settings.setHomeHiddenBatch(hideableKeys, targetHide) }
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+
+                if (!isCollapsed) {
+                    items.forEach { item ->
+                        Hairline(Modifier.padding(start = 38.dp))
+                        val isHidden = settings.isHiddenOnHome(item.key)
+                        val isCurrent = item.key == currentKey
+                        val dotColor = when {
+                            isCurrent -> c.accent
+                            isHidden -> c.tertiary
+                            else -> c.ok
+                        }
+                        Row(
+                            Modifier.fillMaxWidth().padding(start = 12.dp, end = 10.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                Modifier.weight(1f).heightIn(min = 40.dp).clickable { onPickKey(item.key, null) },
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Box(Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+                                Text(
+                                    item.label,
+                                    color = if (isCurrent) c.accent else if (isHidden) c.secondary else c.text,
+                                    fontSize = 14.5.sp,
+                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (isCurrent) {
+                                    Text(
+                                        "当前",
+                                        color = c.accent,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.clip(CircleShape).background(c.accentSoft).padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                } else if (isHidden) {
+                                    DSTag("已收起")
+                                }
+                            }
+                            if (!isHidden && item.key != firstVisibleKey && visibleItems.size > 1) {
+                                Box(
+                                    Modifier.size(30.dp).clip(CircleShape).background(c.glass)
+                                        .clickable { onPinToTop(item.key) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(Icons.Rounded.VerticalAlignTop, "置顶 ${item.label}", tint = c.secondary, modifier = Modifier.size(15.dp))
+                                }
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            if (item.canHideFromHome) {
+                                GlassSwitch(!isHidden, { show -> settings.setHomeHidden(item.key, !show) }, label = "首页显示 ${item.label}")
+                            }
+                        }
                     }
                 }
             }
+        }
+    }
 
-            if (manageMode) {
-                if (importedItems.isNotEmpty() || settings.homeOrder.isNotEmpty() || hiddenItems.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("一键整理首页顶栏", color = c.secondary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (importedItems.isNotEmpty()) {
-                                val allImportedHidden = importedItems.all { settings.isHiddenOnHome(it.key) }
-                                SheetTile(
-                                    if (allImportedHidden) "展开导入源" else "仅保留内置",
-                                    !allImportedHidden,
-                                    Modifier.weight(1f).fillMaxHeight(),
-                                ) {
-                                    settings.setHomeHiddenBatch(importedItems.map { it.key }, !allImportedHidden)
+    // Built-in multi-sub quick jump sections
+    if (q.isEmpty() && (filter == "全部" || filter == "首页显示")) {
+        visibleItems.forEach { page ->
+            val p = page.target as? HomeSource ?: return@forEach
+            val subs: List<String> = when (p) {
+                HomeSource.huangguo -> listOf("视频站", "App 源")
+                HomeSource.ai -> p.subs().map { it.subLabel } + if (IdjApp.instance.cms.adultUnlocked) listOf("黄果 AI 站") else emptyList()
+                HomeSource.hongguo -> p.subs().map { it.subLabel }
+                else -> emptyList()
+            }
+            if (subs.size <= 1) return@forEach
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("${page.label} · 板块", color = c.secondary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
+                subs.chunked(3).forEach { row ->
+                    Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        row.forEach { t ->
+                            val si = subs.indexOf(t)
+                            val on = page.key == currentKey && (HomeSubSel.map[page.label] ?: 0) == si
+                            SheetTile(t, on, Modifier.weight(1f).fillMaxHeight()) { onPickKey(page.key, if (p != HomeSource.huangguo) si else null) }
+                        }
+                        repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                }
+            }
+        }
+    }
+
+    // Collapsible feature & navigation switches
+    val enabledFeatureCount = listOf(
+        settings.showChannelsTab, settings.showMangaTab, settings.showNovelTab,
+        settings.showMusicTab, settings.showTVBoxTab, settings.enableCMS,
+    ).count { it }
+    Column(Modifier.fillMaxWidth().dsCard(16.dp)) {
+        Row(
+            Modifier.fillMaxWidth().clickable(onClick = onToggleFeaturesExpanded).padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                if (featuresExpanded) Icons.Outlined.ExpandMore else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                null,
+                tint = c.secondary,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Box(Modifier.size(26.dp).clip(RoundedCornerShape(8.dp)).background(c.glass), contentAlignment = Alignment.Center) {
+                Icon(Icons.Outlined.Tune, null, tint = c.secondary, modifier = Modifier.size(15.dp))
+            }
+            Spacer(Modifier.width(9.dp))
+            Text("功能频道与导航开关", color = c.text, fontSize = 14.5.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.width(7.dp))
+            Text(
+                "$enabledFeatureCount/6",
+                color = c.secondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.clip(CircleShape).background(c.glass).padding(horizontal = 7.dp, vertical = 2.dp),
+            )
+        }
+        if (featuresExpanded) {
+            Hairline(Modifier.padding(start = 12.dp))
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SheetTile("频道", settings.showChannelsTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowChannelsTab(!settings.showChannelsTab) }
+                    SheetTile("漫画", settings.showMangaTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowMangaTab(!settings.showMangaTab) }
+                    SheetTile("小说", settings.showNovelTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowNovelTab(!settings.showNovelTab) }
+                }
+                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SheetTile("底部音乐", settings.showMusicTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowMusicTab(!settings.showMusicTab) }
+                    SheetTile("底部 TVBox", settings.showTVBoxTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowTVBoxTab(!settings.showTVBoxTab) }
+                    SheetTile("苹果 CMS", settings.enableCMS, Modifier.weight(1f).fillMaxHeight()) { settings.updateEnableCMS(!settings.enableCMS) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChannelOrderBody(
+    visibleItems: List<HomePageRef>,
+    filteredVisible: List<HomePageRef>,
+    hiddenItems: List<HomePageRef>,
+    importedItems: List<HomePageRef>,
+    onJumpToHiddenWorkbench: () -> Unit,
+) {
+    val c = IdjThemeColors
+    val settings = IdjApp.instance.settings
+
+    if (importedItems.isNotEmpty() || settings.homeOrder.isNotEmpty() || hiddenItems.isNotEmpty()) {
+        Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (importedItems.isNotEmpty()) {
+                val allImportedHidden = importedItems.all { settings.isHiddenOnHome(it.key) }
+                SheetTile(if (allImportedHidden) "展开导入源" else "仅保留内置", !allImportedHidden, Modifier.weight(1f).fillMaxHeight()) {
+                    settings.setHomeHiddenBatch(importedItems.map { it.key }, !allImportedHidden)
+                }
+            }
+            if (hiddenItems.isNotEmpty()) {
+                SheetTile("全部放回", false, Modifier.weight(1f).fillMaxHeight()) { settings.clearHomeHidden() }
+            }
+            if (settings.homeOrder.isNotEmpty()) {
+                SheetTile("默认顺序", false, Modifier.weight(1f).fillMaxHeight()) { settings.resetHomeOrder() }
+            }
+        }
+    }
+
+    if (filteredVisible.isNotEmpty()) {
+        var draggingKey by remember { mutableStateOf<String?>(null) }
+        var dragOffsetY by remember { mutableFloatStateOf(0f) }
+        val latestVisible by rememberUpdatedState(visibleItems)
+        val latestFiltered by rememberUpdatedState(filteredVisible)
+        val rowHeightPx = with(LocalDensity.current) { 52.dp.toPx() }
+        val haptic = LocalHapticFeedback.current
+
+        fun onDragDelta(itemKey: String, dy: Float) {
+            dragOffsetY += dy
+            val filt = latestFiltered
+            val curFiltIdx = filt.indexOfFirst { it.key == itemKey }
+            if (curFiltIdx < 0) return
+            val targetFiltIdx = when {
+                dragOffsetY > rowHeightPx * 0.52f && curFiltIdx + 1 < filt.size -> curFiltIdx + 1
+                dragOffsetY < -rowHeightPx * 0.52f && curFiltIdx - 1 >= 0 -> curFiltIdx - 1
+                else -> -1
+            }
+            if (targetFiltIdx >= 0) {
+                val full = latestVisible
+                val fromFull = full.indexOfFirst { it.key == itemKey }
+                val toFull = full.indexOfFirst { it.key == filt[targetFiltIdx].key }
+                if (fromFull >= 0 && toFull >= 0) {
+                    val next = full.toMutableList()
+                    val tmp = next[fromFull]; next[fromFull] = next[toFull]; next[toFull] = tmp
+                    settings.updateHomeOrder(next.map { it.key })
+                    dragOffsetY += if (targetFiltIdx > curFiltIdx) -rowHeightPx else rowHeightPx
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                }
+            }
+        }
+
+        DisposableEffect(Unit) { onDispose { draggingKey = null; dragOffsetY = 0f } }
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("首页顶栏顺序（${filteredVisible.size}）", color = c.secondary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text("拖动右侧 ≡ 或长按整行排序", color = c.tertiary, fontSize = 11.5.sp)
+            }
+            Column(Modifier.fillMaxWidth().dsCard(16.dp)) {
+                filteredVisible.forEachIndexed { idx, item ->
+                    key(item.key) {
+                        val isDragging = draggingKey == item.key
+                        Box(
+                            Modifier.fillMaxWidth().height(52.dp)
+                                .zIndex(if (isDragging) 10f else 0f)
+                                .graphicsLayer {
+                                    translationY = if (isDragging) dragOffsetY else 0f
+                                    scaleX = if (isDragging) 1.02f else 1f
+                                    scaleY = if (isDragging) 1.02f else 1f
                                 }
-                            }
-                            if (hiddenItems.isNotEmpty()) {
-                                SheetTile("全部显示", false, Modifier.weight(1f).fillMaxHeight()) { settings.clearHomeHidden() }
-                            }
-                            if (settings.homeOrder.isNotEmpty()) {
-                                SheetTile("默认顺序", false, Modifier.weight(1f).fillMaxHeight()) { settings.resetHomeOrder() }
-                            }
-                        }
-                    }
-                }
-
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("功能频道开关", color = c.secondary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SheetTile("频道", settings.showChannelsTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowChannelsTab(!settings.showChannelsTab) }
-                        SheetTile("漫画", settings.showMangaTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowMangaTab(!settings.showMangaTab) }
-                        SheetTile("小说", settings.showNovelTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowNovelTab(!settings.showNovelTab) }
-                        SheetTile("底部音乐", settings.showMusicTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowMusicTab(!settings.showMusicTab) }
-                    }
-                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SheetTile("底部 TVBox", settings.showTVBoxTab, Modifier.weight(1f).fillMaxHeight()) { settings.updateShowTVBoxTab(!settings.showTVBoxTab) }
-                        SheetTile("苹果 CMS", settings.enableCMS, Modifier.weight(1f).fillMaxHeight()) { settings.updateEnableCMS(!settings.enableCMS) }
-                    }
-                }
-
-                if (filteredVisible.isNotEmpty()) {
-                    var draggingKey by remember { mutableStateOf<String?>(null) }
-                    var dragOffsetY by remember { mutableFloatStateOf(0f) }
-                    val latestVisible by rememberUpdatedState(visibleItems)
-                    val latestFiltered by rememberUpdatedState(filteredVisible)
-                    val rowHeightPx = with(LocalDensity.current) { 52.dp.toPx() }
-                    val haptic = LocalHapticFeedback.current
-
-                    fun onDragDelta(itemKey: String, dy: Float) {
-                        dragOffsetY += dy
-                        val filt = latestFiltered
-                        val curFiltIdx = filt.indexOfFirst { it.key == itemKey }
-                        if (curFiltIdx < 0) return
-                        val targetFiltIdx = when {
-                            dragOffsetY > rowHeightPx * 0.52f && curFiltIdx + 1 < filt.size -> curFiltIdx + 1
-                            dragOffsetY < -rowHeightPx * 0.52f && curFiltIdx - 1 >= 0 -> curFiltIdx - 1
-                            else -> -1
-                        }
-                        if (targetFiltIdx >= 0) {
-                            val full = latestVisible
-                            val fromFull = full.indexOfFirst { it.key == itemKey }
-                            val toFull = full.indexOfFirst { it.key == filt[targetFiltIdx].key }
-                            if (fromFull >= 0 && toFull >= 0) {
-                                val next = full.toMutableList()
-                                val tmp = next[fromFull]; next[fromFull] = next[toFull]; next[toFull] = tmp
-                                settings.updateHomeOrder(next.map { it.key })
-                                dragOffsetY += if (targetFiltIdx > curFiltIdx) -rowHeightPx else rowHeightPx
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            }
-                        }
-                    }
-
-                    DisposableEffect(Unit) { onDispose { draggingKey = null; dragOffsetY = 0f } }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("首页已显示（${filteredVisible.size}）", color = c.secondary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                            Text("拖动右侧 ≡ 或长按整行直接排序", color = c.tertiary, fontSize = 11.5.sp)
-                        }
-                        Column(Modifier.fillMaxWidth().dsCard(16.dp)) {
-                            filteredVisible.forEachIndexed { idx, item ->
-                                key(item.key) {
-                                    val isDragging = draggingKey == item.key
-                                    Box(
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .height(52.dp)
-                                            .zIndex(if (isDragging) 10f else 0f)
-                                            .graphicsLayer {
-                                                translationY = if (isDragging) dragOffsetY else 0f
-                                                scaleX = if (isDragging) 1.02f else 1f
-                                                scaleY = if (isDragging) 1.02f else 1f
-                                            }
-                                            .then(
-                                                if (isDragging) Modifier
-                                                    .shadow(12.dp, RoundedCornerShape(14.dp))
-                                                    .clip(RoundedCornerShape(14.dp))
-                                                    .background(c.card)
-                                                    .border(1.5.dp, c.accent, RoundedCornerShape(14.dp))
-                                                else Modifier
-                                            )
-                                            .pointerInput(item.key) {
-                                                detectDragGesturesAfterLongPress(
-                                                    onDragStart = {
-                                                        draggingKey = item.key
-                                                        dragOffsetY = 0f
-                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    },
-                                                    onDrag = { change, dragAmount ->
-                                                        change.consume()
-                                                        onDragDelta(item.key, dragAmount.y)
-                                                    },
-                                                    onDragEnd = { draggingKey = null; dragOffsetY = 0f },
-                                                    onDragCancel = { draggingKey = null; dragOffsetY = 0f },
-                                                )
-                                            },
-                                    ) {
-                                        Row(
-                                            Modifier.fillMaxSize().padding(start = 12.dp, end = 6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            Text(
-                                                "${idx + 1}",
-                                                color = if (isDragging || idx == 0) c.accent else c.tertiary,
-                                                fontSize = 12.5.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                modifier = Modifier.width(24.dp),
-                                                textAlign = TextAlign.Center,
-                                            )
-                                            Text(
-                                                item.label,
-                                                color = if (isDragging) c.accent else c.text,
-                                                fontSize = 15.sp,
-                                                fontWeight = if (isDragging) FontWeight.Bold else FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                            if (item.kind.isImported) DSTag(item.kind.label)
-                                            if (item.canHideFromHome) {
-                                                Box(
-                                                    Modifier
-                                                        .size(34.dp)
-                                                        .clip(CircleShape)
-                                                        .pressClick(0.92f, label = "从首页收起 ${item.label}") {
-                                                            settings.setHomeHidden(item.key, true)
-                                                        },
-                                                    contentAlignment = Alignment.Center,
-                                                ) {
-                                                    Icon(
-                                                        Icons.Rounded.VisibilityOff,
-                                                        "从首页收起 ${item.label}",
-                                                        tint = c.secondary,
-                                                        modifier = Modifier.size(17.dp),
-                                                    )
-                                                }
-                                            }
-                                            // Dedicated trailing drag grip (immediate drag without waiting for long-press)
-                                            Box(
-                                                Modifier
-                                                    .size(40.dp, 52.dp)
-                                                    .pointerInput(item.key) {
-                                                        detectVerticalDragGestures(
-                                                            onDragStart = {
-                                                                draggingKey = item.key
-                                                                dragOffsetY = 0f
-                                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                            },
-                                                            onVerticalDrag = { change, dragAmount ->
-                                                                change.consume()
-                                                                onDragDelta(item.key, dragAmount)
-                                                            },
-                                                            onDragEnd = { draggingKey = null; dragOffsetY = 0f },
-                                                            onDragCancel = { draggingKey = null; dragOffsetY = 0f },
-                                                        )
-                                                    },
-                                                contentAlignment = Alignment.Center,
-                                            ) {
-                                                Icon(
-                                                    Icons.Rounded.DragHandle,
-                                                    "拖动排序 ${item.label}",
-                                                    tint = if (isDragging) c.accent else c.tertiary,
-                                                    modifier = Modifier.size(20.dp),
-                                                )
-                                            }
-                                        }
-                                        if (!isDragging && idx < filteredVisible.lastIndex) {
-                                            Hairline(Modifier.align(Alignment.BottomCenter).padding(start = 40.dp))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (filteredHidden.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("已从首页收起（${filteredHidden.size} · 搜索仍可用）", color = c.secondary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                        Column(Modifier.fillMaxWidth().dsCard(16.dp)) {
-                            filteredHidden.forEachIndexed { idx, item ->
-                                Row(
-                                    Modifier.fillMaxWidth().heightIn(min = 46.dp).padding(horizontal = 14.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Text(
-                                        item.label,
-                                        color = c.secondary,
-                                        fontSize = 14.5.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
+                                .then(
+                                    if (isDragging) Modifier.shadow(12.dp, RoundedCornerShape(14.dp)).clip(RoundedCornerShape(14.dp))
+                                        .background(c.card).border(1.5.dp, c.accent, RoundedCornerShape(14.dp))
+                                    else Modifier,
+                                )
+                                .pointerInput(item.key) {
+                                    detectDragGesturesAfterLongPress(
+                                        onDragStart = { draggingKey = item.key; dragOffsetY = 0f; haptic.performHapticFeedback(HapticFeedbackType.LongPress) },
+                                        onDrag = { change, dragAmount -> change.consume(); onDragDelta(item.key, dragAmount.y) },
+                                        onDragEnd = { draggingKey = null; dragOffsetY = 0f },
+                                        onDragCancel = { draggingKey = null; dragOffsetY = 0f },
                                     )
-                                    DSTag(item.kind.label)
-                                    Row(
-                                        Modifier.clip(CircleShape).background(c.accentSoft)
-                                            .pressClick(0.96f) { settings.setHomeHidden(item.key, false) }
-                                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                    ) {
-                                        Icon(Icons.Rounded.Add, null, tint = c.accent, modifier = Modifier.size(14.dp))
-                                        Text("放回首页", color = c.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                    }
-                                }
-                                if (idx < filteredHidden.lastIndex) Hairline(Modifier.padding(start = 14.dp))
-                            }
-                        }
-                    }
-                }
-            } else {
-                // Mode 1: 快速直达
-                if (filteredVisible.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("首页频道（${filteredVisible.size}）", color = c.secondary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
-                            if (importedItems.isNotEmpty()) {
-                                GlassTextButton("管理 / 收起 ›", color = c.accent, fontSize = 13.sp) { manageMode = true }
-                            }
-                        }
-                        filteredVisible.chunked(3).forEach { row ->
-                            Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                row.forEach { item ->
-                                    SheetTile(item.label, item.key == currentKey, Modifier.weight(1f).fillMaxHeight()) { onPickKey(item.key, null) }
-                                }
-                                repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
-                            }
-                        }
-                    }
-                }
-
-                // Built-in multi-sub sections only (eliminates 50 duplicate single-chip CMS sections)
-                if (q.isEmpty() && (filter == "全部" || filter == "内置" || filter == "首页显示")) {
-                    visibleItems.filter(::matches).forEach { page ->
-                        val p = page.target as? HomeSource ?: return@forEach
-                        val subs: List<String> = when (p) {
-                            HomeSource.huangguo -> listOf("视频站", "App 源")
-                            HomeSource.ai -> p.subs().map { it.subLabel } + if (IdjApp.instance.cms.adultUnlocked) listOf("黄果 AI 站") else emptyList()
-                            HomeSource.hongguo -> p.subs().map { it.subLabel }
-                            else -> emptyList()
-                        }
-                        if (subs.size <= 1) return@forEach
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("${page.label} · 板块", color = c.secondary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
-                            subs.chunked(3).forEach { row ->
-                                Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    row.forEach { t ->
-                                        val si = subs.indexOf(t)
-                                        val on = page.key == currentKey && (HomeSubSel.map[page.label] ?: 0) == si
-                                        SheetTile(t, on, Modifier.weight(1f).fillMaxHeight()) { onPickKey(page.key, if (p != HomeSource.huangguo) si else null) }
-                                    }
-                                    repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (filteredHidden.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("已收起的片源（${filteredHidden.size} · 点按放回并打开）", color = c.secondary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                        filteredHidden.chunked(3).forEach { row ->
-                            Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                row.forEach { item ->
+                                },
+                        ) {
+                            Row(
+                                Modifier.fillMaxSize().padding(start = 12.dp, end = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    "${idx + 1}",
+                                    color = if (isDragging || idx == 0) c.accent else c.tertiary,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.width(24.dp),
+                                    textAlign = TextAlign.Center,
+                                )
+                                Text(
+                                    item.label,
+                                    color = if (isDragging) c.accent else c.text,
+                                    fontSize = 15.sp,
+                                    fontWeight = if (isDragging) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (item.kind.isImported) DSTag(item.kind.label)
+                                if (item.canHideFromHome) {
                                     Box(
-                                        Modifier.weight(1f).fillMaxHeight()
-                                            .pressClick(0.97f) { onPickKey(item.key, null) }
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(c.glass.copy(alpha = 0.65f))
-                                            .dashedCapsuleBorder(c.hairline, width = 1.dp, dash = 4.dp, gap = 3.dp)
-                                            .heightIn(min = 42.dp)
-                                            .padding(horizontal = 6.dp, vertical = 8.dp),
+                                        Modifier.size(34.dp).clip(CircleShape)
+                                            .pressClick(0.92f, label = "从首页收起 ${item.label}") { settings.setHomeHidden(item.key, true) },
                                         contentAlignment = Alignment.Center,
                                     ) {
-                                        Text(item.label, color = c.secondary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        Icon(Icons.Rounded.VisibilityOff, "从首页收起 ${item.label}", tint = c.secondary, modifier = Modifier.size(17.dp))
                                     }
                                 }
-                                repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                                Box(
+                                    Modifier.size(40.dp, 52.dp).pointerInput(item.key) {
+                                        detectVerticalDragGestures(
+                                            onDragStart = { draggingKey = item.key; dragOffsetY = 0f; haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) },
+                                            onVerticalDrag = { change, dragAmount -> change.consume(); onDragDelta(item.key, dragAmount) },
+                                            onDragEnd = { draggingKey = null; dragOffsetY = 0f },
+                                            onDragCancel = { draggingKey = null; dragOffsetY = 0f },
+                                        )
+                                    },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(Icons.Rounded.DragHandle, "拖动排序 ${item.label}", tint = if (isDragging) c.accent else c.tertiary, modifier = Modifier.size(20.dp))
+                                }
+                            }
+                            if (!isDragging && idx < filteredVisible.lastIndex) {
+                                Hairline(Modifier.align(Alignment.BottomCenter).padding(start = 40.dp))
                             }
                         }
                     }
                 }
-
-                if (filteredVisible.isEmpty() && filteredHidden.isEmpty()) {
-                    Text(
-                        "没有匹配的频道或片源",
-                        color = c.tertiary,
-                        fontSize = 14.sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
-                    )
-                }
             }
+        }
+    } else {
+        Text("当前筛选下没有首页显示的频道", color = c.tertiary, fontSize = 13.5.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(vertical = 22.dp))
+    }
+
+    if (hiddenItems.isNotEmpty()) {
+        Row(
+            Modifier.fillMaxWidth().dsCard(14.dp).clickable(onClick = onJumpToHiddenWorkbench).padding(horizontal = 13.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(Icons.Rounded.VisibilityOff, null, tint = c.secondary, modifier = Modifier.size(15.dp))
+            Text("另有 ${hiddenItems.size} 个已收起（搜索仍可用），去工作台按分类管理", color = c.secondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = c.tertiary, modifier = Modifier.size(18.dp))
         }
     }
 }

@@ -8,8 +8,10 @@ struct NovelExploreView: View {
     @State private var categories: [LegadoClient.ExploreCategory] = []
     @State private var group = ""
     @State private var categoryID = ""
-    @State private var items: [LegadoSearchItem] = []
+    @State private var items: [ExploreItem] = []
     @State private var page = 1
+    @State private var pluginNextOffset: String? = nil
+    @State private var pluginSessionID: String? = nil
     @State private var hasMore = true
     @State private var busy = false
     @State private var error: String?
@@ -17,12 +19,112 @@ struct NovelExploreView: View {
     @State private var choosingSource = false
     @State private var generation = UUID()
     @State private var controlHeight: CGFloat = 0
+    @State private var adoptingID: String?
     private let accent = STVTheme.accent
     @ObservedObject private var sourceStore = LegadoSourceStore.shared
-    private var sources: [LegadoSource] { sourceStore.sources.filter { $0.isOn && $0.supported && ($0.isRSS || !($0.exploreUrl ?? "").isEmpty) } }
+    @ObservedObject private var pluginStore = PluginStore.shared
+    @ObservedObject private var novelStore = NovelStore.shared
+    @ObservedObject private var accounts = PluginAccountManager.shared
+
+    private enum ExploreSource: Identifiable {
+        case plugin(InstalledPlugin)
+        case legado(LegadoSource)
+
+        var id: String {
+            switch self {
+            case .plugin(let p): return PluginNovelSource.key(p.id)
+            case .legado(let s): return s.id
+            }
+        }
+        var name: String {
+            switch self {
+            case .plugin(let p): return p.manifest.name
+            case .legado(let s): return s.bookSourceName
+            }
+        }
+        var note: String? {
+            switch self {
+            case .plugin: return "插件书源"
+            case .legado(let s): return s.bookSourceGroup
+            }
+        }
+        var pluginID: String? {
+            if case .plugin(let p) = self { return p.id }
+            return nil
+        }
+    }
+
+    private struct ExploreItem: Hashable, Identifiable {
+        enum Kind: Hashable {
+            case legado(LegadoSearchItem)
+            case plugin(pluginID: String, item: PluginNovelItem)
+        }
+        let kind: Kind
+
+        var id: String {
+            switch kind {
+            case .legado(let it): return "legado|" + it.id
+            case .plugin(let pid, let it): return "plugin|\(pid)|\(it.id)"
+            }
+        }
+        var name: String {
+            switch kind {
+            case .legado(let it): return it.name
+            case .plugin(_, let it): return it.title
+            }
+        }
+        var author: String {
+            switch kind {
+            case .legado(let it): return it.author
+            case .plugin(_, let it): return it.author
+            }
+        }
+        var cover: String {
+            switch kind {
+            case .legado(let it): return it.cover
+            case .plugin(_, let it): return it.cover
+            }
+        }
+        var tagsText: String {
+            switch kind {
+            case .legado(let it): return it.kind
+            case .plugin(_, let it): return it.tags.joined(separator: "·")
+            }
+        }
+        var intro: String {
+            switch kind {
+            case .legado(let it): return it.intro
+            case .plugin(_, let it): return it.desc
+            }
+        }
+        var latest: String {
+            switch kind {
+            case .legado(let it): return it.latest
+            case .plugin(_, let it):
+                return [it.status, it.latestChapter].filter { !$0.isEmpty }.joined(separator: " · ")
+            }
+        }
+    }
+
+    private var legadoSources: [LegadoSource] {
+        sourceStore.sources.filter { $0.isOn && $0.supported && ($0.isRSS || !($0.exploreUrl ?? "").isEmpty) }
+    }
+    private var sources: [ExploreSource] {
+        PluginStore.novelPlugins().map(ExploreSource.plugin) + legadoSources.map(ExploreSource.legado)
+    }
+    private var activeSource: ExploreSource? { sources.first(where: { $0.id == sourceID }) }
+    private var activePluginID: String? { activeSource?.pluginID }
+    private var cloudRows: [PluginNovelShelfItem] {
+        guard let pid = activePluginID else { return [] }
+        return novelStore.cloudShelfRows(pluginID: pid)
+    }
+    private var syncNote: String? {
+        guard let pid = activePluginID, let n = accounts.lastSyncNote[pid], !n.isEmpty else { return nil }
+        return n
+    }
     private var groups: [String] { categories.reduce(into: [String]()) { if !$0.contains($1.group) { $0.append($1.group) } } }
     private var groupCategories: [LegadoClient.ExploreCategory] { categories.filter { $0.group == group && !$0.isControl } }
-    private var currentSourceName: String { sources.first(where: { $0.id == sourceID })?.bookSourceName ?? "选择书源" }
+    private var currentSourceName: String { activeSource?.name ?? "选择书源" }
 
     @State private var searching = false
     @Namespace private var catUnderlineNS
@@ -34,7 +136,7 @@ struct NovelExploreView: View {
             Group {
                 if sources.isEmpty {
                     ScrollView {
-                        DSEmptyState("先添加书源", systemImage: "books.vertical", message: "发现页显示书源实际提供的分类与榜单。", actionTitle: "导入 / 管理书源") { managing = true }
+                        DSEmptyState("先添加书源或插件", systemImage: "books.vertical", message: "排行榜支持小说插件与「阅读」书源提供的分类与榜单。", actionTitle: "管理书源") { managing = true }
                             .padding(.top, 80)
                     }
                 } else {
@@ -44,18 +146,28 @@ struct NovelExploreView: View {
             .liquidTopBar { header(sources) }
             .dsAmbient(cool: true)
             .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(for: LegadoSearchItem.self) { NovelWebDetailView(items: [$0]) }
+            .navigationDestination(for: ExploreItem.self) { item in
+                switch item.kind {
+                case .legado(let legado): NovelWebDetailView(items: [legado])
+                case .plugin(let pid, let novel): PluginNovelDetailView(pluginID: pid, item: novel)
+                }
+            }
             .fullScreenCover(isPresented: $managing) { NovelSourcesView() }
             .fullScreenCover(isPresented: $searching) { NovelSearchView() }
             .sheet(isPresented: $choosingSource) { sourceSheet }
             .task(id: sources.map(\.id)) { if !sources.contains(where: { $0.id == sourceID }) { sourceID = sources.first?.id ?? "" } }
-            .task(id: sourceID) { await refreshCategories() }
+            .task(id: sourceID) {
+                await refreshCategories()
+                if let pid = activePluginID {
+                    await PluginAccountManager.shared.syncNovelShelf(pid)
+                }
+            }
             .tint(accent)
         }
     }
 
     /// Floating header: glass actions, board / category tabs, the source's own filters.
-    private func header(_ sources: [LegadoSource]) -> some View {
+    private func header(_ sources: [ExploreSource]) -> some View {
         VStack(spacing: 0) {
             LiquidGlassGroup(spacing: 8) {
                 HStack(spacing: 8) {
@@ -155,6 +267,19 @@ struct NovelExploreView: View {
     private var results: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
+                if let syncNote {
+                    HStack(spacing: 6) {
+                        Image(systemName: syncNote.contains("未生效") || syncNote.contains("未同步") ? "exclamationmark.icloud" : "checkmark.icloud")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(syncNote.contains("未生效") || syncNote.contains("未同步") ? STVTheme.accentWarm : STVTheme.accent)
+                        Text(syncNote).font(.system(size: 11.5)).foregroundStyle(STVTheme.secondary).lineLimit(2)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 6)
+                }
+                if let pid = activePluginID, !cloudRows.isEmpty {
+                    cloudShelfSection(pluginID: pid)
+                }
                 if items.count >= 3 {
                     podiumView(Array(items.prefix(3)))
                     Hairline().padding(.horizontal, 16)
@@ -205,10 +330,10 @@ struct NovelExploreView: View {
         .transition(.opacity)
     }
 
-    private func podiumView(_ topThree: [LegadoSearchItem]) -> some View {
+    private func podiumView(_ topThree: [ExploreItem]) -> some View {
         LazyVGrid(columns: podiumCols, spacing: 12) {
             ForEach(Array(topThree.enumerated()), id: \.element.id) { index, item in
-                let firstTag = item.kind.components(separatedBy: CharacterSet(charactersIn: "·/,，|"))
+                let firstTag = item.tagsText.components(separatedBy: CharacterSet(charactersIn: "·/,，|"))
                     .map { $0.trimmingCharacters(in: .whitespaces) }
                     .first { !$0.isEmpty } ?? ""
                 let sub = [item.author, firstTag].filter { !$0.isEmpty }.joined(separator: " · ")
@@ -242,9 +367,9 @@ struct NovelExploreView: View {
         .padding(.bottom, 14)
     }
 
-    private func bookRow(_ item: LegadoSearchItem, rank: Int) -> some View {
+    private func bookRow(_ item: ExploreItem, rank: Int) -> some View {
         let tags = Array(
-            item.kind.components(separatedBy: CharacterSet(charactersIn: "·/,，|"))
+            item.tagsText.components(separatedBy: CharacterSet(charactersIn: "·/,，|"))
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
                 .prefix(2)
@@ -296,13 +421,72 @@ struct NovelExploreView: View {
     private var sourceSheet: some View {
         let list = sources
         return DSSheet("切换榜单来源", subtitle: "共 \(list.count) 个书源") {
-            DSOptionList(options: list.map(\.id), selected: sourceID, label: { id in list.first { $0.id == id }?.bookSourceName ?? id },
-                         note: { id in list.first { $0.id == id }?.bookSourceGroup }) { id in
+            DSOptionList(options: list.map(\.id), selected: sourceID, label: { id in list.first { $0.id == id }?.name ?? id },
+                         note: { id in list.first { $0.id == id }?.note }) { id in
                 sourceID = id
                 choosingSource = false
             }
         }
         .dsSheetChrome()
+    }
+
+    private func cloudShelfSection(pluginID: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "icloud.and.arrow.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(STVTheme.accent)
+                Text("云端书架").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(STVTheme.secondary)
+                Text("\(cloudRows.count) 本待加入").font(.system(size: 11)).foregroundStyle(STVTheme.tertiary)
+            }
+            .padding(.horizontal, 16)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(cloudRows, id: \.id) { row in
+                        Button { Task { await adoptCloudRow(row, pluginID: pluginID) } } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                WebCover(url: row.cover, title: row.title, author: row.author, corner: 8)
+                                    .frame(width: 74, height: 104)
+                                Text(row.title).font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(STVTheme.text).lineLimit(1).frame(width: 74, alignment: .leading)
+                                Text(row.chapterIndex != nil ? "第 \((row.chapterIndex ?? 0) + 1) 章" : "未开始")
+                                    .font(.system(size: 10.5)).foregroundStyle(STVTheme.tertiary).frame(width: 74, alignment: .leading)
+                            }
+                            .opacity(adoptingID == row.id ? 0.5 : 1)
+                        }
+                        .buttonStyle(PressScale(scale: 0.97))
+                        .disabled(adoptingID != nil)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+        .padding(.top, 8).padding(.bottom, 12)
+    }
+
+    private func adoptCloudRow(_ row: PluginNovelShelfItem, pluginID: String) async {
+        guard adoptingID == nil else { return }
+        adoptingID = row.id
+        error = nil
+        defer { adoptingID = nil }
+        do {
+            let chapters = try await JSNovelProvider(pluginID: pluginID).allChapters(bookID: row.id)
+            guard !chapters.isEmpty else { throw PluginError.runtime(code: "E_PARSE", message: "云端书籍没有返回目录") }
+            let item = PluginNovelItem(id: row.id, title: row.title, author: row.author, cover: row.cover)
+            let book = novelStore.addPluginBook(
+                pluginID: pluginID, item: item, chapters: chapters,
+                group: row.groupName, pinned: row.pinned, sortOrder: row.sortOrder
+            )
+            let targetIdx: Int? = {
+                if let idx = row.chapterIndex, chapters.indices.contains(idx) { return idx }
+                if let cid = row.chapterID { return chapters.firstIndex { $0.id == cid } }
+                return nil
+            }()
+            if let idx = targetIdx, idx > 0 {
+                novelStore.record(book, chapter: idx, offset: 0)
+            }
+            PluginAccountManager.shared.syncNovelShelfItemAsync(pluginID: pluginID, bookID: row.id, inShelf: true, groupID: row.groupID)
+        } catch {
+            self.error = error.localizedDescription
+        }
     }
 
     private var sourceControls: some View {
@@ -343,10 +527,10 @@ struct NovelExploreView: View {
         else { categoryID = category.id; Task { await resetAndLoad() } }
     }
     private func performControl(_ category: LegadoClient.ExploreCategory, value: String? = nil) {
-        guard !busy, let source = sources.first(where: { $0.id == sourceID }) else { return }
+        guard !busy, case .legado(let source) = activeSource else { return }
         let previous = categories.first { $0.id == categoryID }
         generation = UUID(); let token = generation
-        items = []; page = 1; hasMore = false; error = nil; busy = true
+        items = []; page = 1; pluginNextOffset = nil; pluginSessionID = nil; hasMore = false; error = nil; busy = true
         Task {
             do {
                 try await LegadoClient.run { try LegadoClient.exploreAction(source, category: category, value: value) }
@@ -356,35 +540,73 @@ struct NovelExploreView: View {
         }
     }
     private func refreshCategories(previous: LegadoClient.ExploreCategory? = nil) async {
-        generation = UUID(); categories = []; categoryID = ""; items = []; error = nil
-        guard let source = sources.first(where: { $0.id == sourceID }) else { return }
+        generation = UUID(); categories = []; categoryID = ""; items = []; pluginNextOffset = nil; pluginSessionID = nil; error = nil
+        guard let source = activeSource else { return }
         let token = generation; busy = true
         do {
-            let result = try await LegadoClient.run { try LegadoClient.exploreCategories(source) }
-            guard token == generation, !Task.isCancelled else { return }
-            categories = result
-            if !result.contains(where: { $0.group == group }) { group = result.first?.group ?? "" }
-            busy = false
-            let chosen = LegadoClient.refreshedCategory(previous, in: result, group: group)
-            categoryID = chosen?.id ?? ""
-            if let chosen { group = chosen.group }
-            if result.isEmpty { error = "书源没有可用的发现配置" }
-            await resetAndLoad()
+            switch source {
+            case .plugin(let plugin):
+                let home = try await JSNovelProvider(pluginID: plugin.id).home()
+                guard token == generation, !Task.isCancelled else { return }
+                let result = home.categories.map { cat in
+                    LegadoClient.ExploreCategory(title: cat.name, url: cat.id, group: cat.group ?? "榜单")
+                }
+                categories = result
+                if !result.contains(where: { $0.group == group }) { group = result.first?.group ?? "" }
+                busy = false
+                let chosen = LegadoClient.refreshedCategory(previous, in: result, group: group)
+                categoryID = chosen?.id ?? ""
+                if let chosen { group = chosen.group }
+                if !home.items.isEmpty {
+                    items = home.items.map { ExploreItem(kind: .plugin(pluginID: plugin.id, item: $0)) }
+                    hasMore = false
+                    return
+                }
+                if result.isEmpty { error = "插件书源没有提供分类或榜单" }
+                await resetAndLoad()
+            case .legado(let legado):
+                let result = try await LegadoClient.run { try LegadoClient.exploreCategories(legado) }
+                guard token == generation, !Task.isCancelled else { return }
+                categories = result
+                if !result.contains(where: { $0.group == group }) { group = result.first?.group ?? "" }
+                busy = false
+                let chosen = LegadoClient.refreshedCategory(previous, in: result, group: group)
+                categoryID = chosen?.id ?? ""
+                if let chosen { group = chosen.group }
+                if result.isEmpty { error = "书源没有可用的发现配置" }
+                await resetAndLoad()
+            }
         } catch { if token == generation { self.error = error.localizedDescription; busy = false } }
     }
     private func resetAndLoad() async {
         guard !categoryID.isEmpty else { items = []; hasMore = false; busy = false; return }
-        generation = UUID(); items = []; page = 1; hasMore = true; busy = false; error = nil
+        generation = UUID(); items = []; page = 1; pluginNextOffset = nil; pluginSessionID = nil; hasMore = true; busy = false; error = nil
         await load(generation)
     }
     private func load(_ token: UUID) async {
-        guard token == generation, !busy, hasMore, let source = sources.first(where: { $0.id == sourceID }), let category = categories.first(where: { $0.id == categoryID }), !category.url.isEmpty else { return }
+        guard token == generation, !busy, hasMore, let source = activeSource, let category = categories.first(where: { $0.id == categoryID }), !category.url.isEmpty else { return }
         let requestedPage = page; busy = true; error = nil
         do {
-            let result = try await LegadoClient.run { try LegadoClient.explore(source, category: category, page: requestedPage) }
-            guard token == generation, !Task.isCancelled else { return }
-            var seen = Set(items.map(\.id)); let fresh = result.filter { seen.insert($0.id).inserted }
-            items += fresh; hasMore = !fresh.isEmpty; page += 1
+            switch source {
+            case .plugin(let plugin):
+                let res = try await JSNovelProvider(pluginID: plugin.id).category(
+                    id: category.url, page: requestedPage, offset: pluginNextOffset, sessionID: pluginSessionID
+                )
+                guard token == generation, !Task.isCancelled else { return }
+                var seen = Set(items.map(\.id))
+                let fresh = res.items.map { ExploreItem(kind: .plugin(pluginID: plugin.id, item: $0)) }.filter { seen.insert($0.id).inserted }
+                items += fresh
+                pluginNextOffset = res.nextOffset
+                if let sid = res.sessionID { pluginSessionID = sid }
+                hasMore = res.hasMore && !fresh.isEmpty
+                page += 1
+            case .legado(let legado):
+                let result = try await LegadoClient.run { try LegadoClient.explore(legado, category: category, page: requestedPage) }
+                guard token == generation, !Task.isCancelled else { return }
+                var seen = Set(items.map(\.id))
+                let fresh = result.map { ExploreItem(kind: .legado($0)) }.filter { seen.insert($0.id).inserted }
+                items += fresh; hasMore = !fresh.isEmpty; page += 1
+            }
         } catch { if token == generation { self.error = error.localizedDescription } }
         if token == generation { busy = false }
     }

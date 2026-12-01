@@ -51,7 +51,7 @@ struct PluginNovelBrowseView: View {
                 if plugins.isEmpty {
                     ScrollView {
                         DSEmptyState("没有小说插件", systemImage: "book.closed",
-                                     message: "在「插件」页安装一个 type 为 novel 的插件（例如 examples/plugins/novel-wikisource）后，这里会出现它自己的分类与目录。")
+                                     message: "在「插件」页安装一个 type 为 novel 的 .idjplugin 插件后，这里会出现它自己的分类与目录。")
                             .padding(.top, 80)
                     }
                 } else {

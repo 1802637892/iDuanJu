@@ -232,7 +232,7 @@ ChapterItem= { id, title, index?, volume?, isVip?, wordCount?, updatedAtMs? }
 - 本地移出书架时写入 LWW 墓碑并异步调用 `accountSetBookshelf({ inShelf: false })`，避免云端删书回弹。
 - 云端拉取失败必须在 UI 显示「同步未生效：原因」，不静默吞错。
 
-可运行的参考实现：`examples/plugins/novel-wikisource/`（维基文库，公有领域；只读、无登录）。三端宿主对 `type: "novel"` 的桥接分别见 iOS `STV/Plugins/PluginNovel.swift`、Android `core/.../plugin/PluginNovel.kt`、PC `desktop/rust/src/novel.rs`。
+可运行的参考实现：`examples/plugins/novel-fanqie/`（番茄小说，只读、无登录）。三端宿主对 `type: "novel"` 的桥接分别见 iOS `STV/Plugins/PluginNovel.swift`、Android `core/.../plugin/PluginNovel.kt`、PC `desktop/rust/src/novel.rs`。
 
 ## 7. 只支持 idj1 格式
 

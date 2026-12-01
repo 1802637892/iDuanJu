@@ -207,6 +207,57 @@ class PluginStore(private val ctx: Context,
         }
     }
 
+    fun setEnabledBatch(ids: Set<String>, on: Boolean): Int {
+        if (ids.isEmpty()) return 0
+        var changed = 0
+        onMainSync {
+            for (i in plugins.indices) {
+                val p = plugins[i]
+                if (p.id in ids && p.enabled != on) {
+                    plugins[i] = p.copy(enabled = on)
+                    changed++
+                }
+            }
+            if (changed > 0) {
+                save()
+                app.iduanju.ui.profile.invalidateActorRanking()
+            }
+        }
+        return changed
+    }
+
+    fun removeBatch(ids: Set<String>): Int {
+        if (ids.isEmpty()) return 0
+        var removed = 0
+        synchronized(live) {
+            for (id in ids) live.remove(id)?.inst?.close()
+        }
+        for (id in ids) {
+            danmakuCaps.remove(id)
+            manifestCache.remove(id)
+            capsCache.remove(id)
+            File(root, id).deleteRecursively()
+        }
+        onMainSync {
+            val before = plugins.size
+            plugins.removeAll { it.id in ids }
+            removed = before - plugins.size
+            if (removed > 0) {
+                save()
+                for (id in ids) {
+                    app.iduanju.ui.home.PluginEditorialCache.invalidate(id)
+                    app.iduanju.ui.home.BoardCache.invalidate(id)
+                }
+                app.iduanju.ui.search.clearSearchHotCache()
+                app.iduanju.ui.profile.invalidateActorRanking()
+            }
+        }
+        for (id in ids) {
+            runCatching { app.iduanju.IdjApp.instance.pluginAccounts.onPluginRemoved(id) }
+        }
+        return removed
+    }
+
     fun visible(adultUnlocked: Boolean) = plugins
         .filter { it.enabled && (!it.adult || adultUnlocked) }
         .sortedBy { it.adult }
@@ -260,11 +311,39 @@ class PluginStore(private val ctx: Context,
         onMainSync { subscriptions.removeAll { it.url == u }; subscriptions.add(sub); saveSubs() }
         return sub
     }
+    fun refreshSubscription(url: String): PluginSubscription? {
+        val u = url.trim()
+        var existing: PluginSubscription? = null
+        onMainSync { existing = subscriptions.firstOrNull { it.url == u } }
+        val base = existing ?: return null
+        val updated = runCatching { PluginSubscription.apply(subscriptionLoader(u), u) }
+            .getOrElse { base.copy(error = (it as? PluginException)?.friendly ?: it.message) }
+        onMainSync {
+            val idx = subscriptions.indexOfFirst { it.url == u }
+            if (idx >= 0) subscriptions[idx] = updated else subscriptions.add(updated)
+            saveSubs()
+        }
+        return updated
+    }
+
     fun refreshSubscriptions() {
         val snap = ArrayList<PluginSubscription>()
         onMainSync { snap.addAll(subscriptions) }
-        val updated = snap.map { s ->
-            runCatching { PluginSubscription.apply(subscriptionLoader(s.url), s.url) }.getOrElse { s.copy(error = (it as? PluginException)?.friendly ?: it.message) }
+        if (snap.isEmpty()) return
+        val workers = minOf(6, maxOf(1, snap.size))
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(workers)
+        val updated = try {
+            val futures = snap.map { s ->
+                pool.submit<PluginSubscription> {
+                    runCatching { PluginSubscription.apply(subscriptionLoader(s.url), s.url) }
+                        .getOrElse { s.copy(error = (it as? PluginException)?.friendly ?: it.message) }
+                }
+            }
+            futures.mapIndexed { idx, f ->
+                runCatching { f.get() }.getOrElse { snap[idx].copy(error = it.message ?: "刷新失败") }
+            }
+        } finally {
+            pool.shutdownNow()
         }
         onMainSync {
             subscriptions.clear()
@@ -272,6 +351,18 @@ class PluginStore(private val ctx: Context,
             saveSubs()
         }
     }
+
+    fun removeFailedSubscriptions(): Int {
+        var removed = 0
+        onMainSync {
+            val before = subscriptions.size
+            subscriptions.removeAll { !it.error.isNullOrBlank() }
+            removed = before - subscriptions.size
+            if (removed > 0) saveSubs()
+        }
+        return removed
+    }
+
     fun removeSubscription(url: String) { onMainSync { subscriptions.removeAll { it.url == url }; saveSubs() } }
 
     sealed class Pasted {

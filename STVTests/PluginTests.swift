@@ -352,7 +352,7 @@ final class PluginTests: XCTestCase {
         // local-plugins/ is gitignored; a novel pack is validated when present (SPEC_ZH §6.6).
         if !foundNovels.isEmpty {
             XCTAssertTrue(
-                foundNovels.isSubset(of: ["com.iduanju.novel.wikisource", "com.iduanju.novel.fanqie"]),
+                foundNovels.isSubset(of: ["com.iduanju.novel.fanqie"]),
                 "unexpected novel packs: \(foundNovels)"
             )
             XCTAssertFalse(foundNovels.isEmpty, "novel packs should be present")
