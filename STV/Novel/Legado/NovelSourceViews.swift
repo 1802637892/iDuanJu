@@ -507,6 +507,16 @@ struct NovelSearchView: View {
         var id: String { name + "|" + author }
     }
 
+    /// idj1 `type: "novel"` 插件的搜索结果（每个插件一组，直接进 PluginNovelDetailView）。
+    struct PluginGroup: Identifiable, Hashable {
+        var pluginID: String
+        var pluginName: String
+        var items: [PluginNovelItem]
+        var id: String { pluginID }
+    }
+
+    @State private var pluginGroups: [PluginGroup] = []
+
     @State private var submitted = ""
     /// Results waiting for the next flush.
     @State private var pendingItems: [LegadoSearchItem] = []
@@ -517,8 +527,8 @@ struct NovelSearchView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    if sources.enabled.isEmpty {
-                        empty("还没有可用的书源", "先在「书源」里导入「阅读」(Legado) 书源", action: ("管理书源", { manage = true }))
+                    if sources.enabled.isEmpty && pluginGroups.isEmpty && PluginStore.novelPlugins().isEmpty {
+                        empty("还没有可用的书源", "先在「书源」里导入「阅读」(Legado) 书源，或安装一个小说插件", action: ("管理书源", { manage = true }))
                     } else if total > 0 {
                         progress.padding(.horizontal, 18).padding(.top, 10)
                         LazyVStack(spacing: 0) {
@@ -533,7 +543,10 @@ struct NovelSearchView: View {
                             }
                         }
                         .padding(.horizontal, 18).padding(.top, 4)
-                        if done >= total && groups.isEmpty {
+                        if !pluginGroups.isEmpty {
+                            pluginSection.padding(.top, 14)
+                        }
+                        if done >= total && groups.isEmpty && pluginGroups.isEmpty {
                             empty("没有找到书籍", "换个关键词，或在书源配置中启用其他来源。")
                         }
                     } else {
@@ -596,6 +609,48 @@ struct NovelSearchView: View {
             .buttonStyle(GlassPress()).accessibilityIdentifier("search.sources")
         } }
         .padding(.horizontal, 16).padding(.top, 2).padding(.bottom, 8)
+    }
+
+    /// 插件书源的搜索结果分区：点开直接进插件详情（加入书架、听书、段评都在那边）。
+    private var pluginSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "book.closed").font(.system(size: 12, weight: .semibold)).foregroundStyle(STVTheme.accent)
+                Text("插件书源").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(STVTheme.secondary)
+                Text("\(pluginGroups.reduce(0) { $0 + $1.items.count }) 本").font(.system(size: 11)).foregroundStyle(STVTheme.tertiary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 18).padding(.bottom, 4)
+            ForEach(pluginGroups) { group in
+                ForEach(group.items, id: \.id) { item in
+                    NavigationLink {
+                        PluginNovelDetailView(pluginID: group.pluginID, item: item)
+                    } label: {
+                        HStack(spacing: 12) {
+                            WebCover(url: item.cover, title: item.title, author: item.author, corner: 7)
+                                .frame(width: 54, height: 76)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.title).font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(STVTheme.text).lineLimit(1)
+                                if !item.author.isEmpty {
+                                    Text(item.author).font(.system(size: 12)).foregroundStyle(STVTheme.secondary).lineLimit(1)
+                                }
+                                if !item.desc.isEmpty {
+                                    Text(item.desc).font(.system(size: 11.5)).foregroundStyle(STVTheme.tertiary).lineLimit(1)
+                                }
+                                Text(group.pluginName).font(.system(size: 11)).foregroundStyle(STVTheme.secondary)
+                            }
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(STVTheme.tertiary)
+                        }
+                        .padding(.horizontal, 18).padding(.vertical, 10)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressScale(scale: 0.985))
+                    .accessibilityIdentifier("search.plugin.\(group.pluginID).\(item.id)")
+                }
+            }
+        }
     }
 
     private var progress: some View {
@@ -675,39 +730,75 @@ struct NovelSearchView: View {
         .contentShape(Rectangle())
     }
 
+    private enum SourceAnswer {
+        case legado(ok: Bool, items: [LegadoSearchItem])
+        case plugin(ok: Bool, id: String, name: String, items: [PluginNovelItem])
+    }
+
     private func run() {
         let q = query.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return }
         focused = false
         submitted = q
         task?.cancel()
-        groups = []; done = 0; failures = 0; pendingItems = []
+        groups = []; pluginGroups = []; done = 0; failures = 0; pendingItems = []
         let list = sources.enabled
-        total = list.count
+        let novelPlugins = PluginStore.novelPlugins()
+        total = list.count + novelPlugins.count
         task = Task {
             // Sources answer in bursts: merge at most a few times per second instead of re-sorting and re-diffing the whole
             // list for every single answer.
             let flusher = Task { while !Task.isCancelled { try? await Task.sleep(nanoseconds: 180_000_000); flush(q) } }
             defer { flusher.cancel(); flush(q) }
-            await withTaskGroup(of: (Bool, [LegadoSearchItem]).self) { tg in
+            await withTaskGroup(of: SourceAnswer.self) { tg in
                 var it = list.makeIterator()
                 func add() -> Bool {
                     guard let s = it.next() else { return false }
                     tg.addTask {
-                        do { return (true, try await LegadoClient.run { try LegadoClient.search(s, key: q) }) } catch { return (false, []) }
+                        do { return .legado(ok: true, items: try await LegadoClient.run { try LegadoClient.search(s, key: q) }) }
+                        catch { return .legado(ok: false, items: []) }
                     }
                     return true
                 }
                 for _ in 0..<8 { if !add() { break } }
-                for await (ok, items) in tg {
+                // 小说插件与书源并行搜索：结果按插件分组，不与书源结果合并。
+                for p in novelPlugins {
+                    tg.addTask {
+                        do {
+                            let r = try await JSNovelProvider(pluginID: p.id).search(q, page: 1)
+                            return .plugin(ok: true, id: p.id, name: p.manifest.name, items: r.items)
+                        } catch {
+                            return .plugin(ok: false, id: p.id, name: p.manifest.name, items: [])
+                        }
+                    }
+                }
+                for await answer in tg {
                     if Task.isCancelled { tg.cancelAll(); return }
                     done += 1
-                    if !ok { failures += 1 }
-                    pendingItems += items
+                    switch answer {
+                    case let .legado(ok, items):
+                        if !ok { failures += 1 }
+                        pendingItems += items
+                    case let .plugin(ok, id, name, items):
+                        if !ok { failures += 1 }
+                        if !items.isEmpty { mergePlugin(id: id, name: name, items: items) }
+                    }
                     _ = add()
                 }
             }
         }
+    }
+
+    /// 插件结果落在独立分区里（同名书不与书源合并：来源与阅读链路都不同）。
+    private func mergePlugin(id: String, name: String, items: [PluginNovelItem]) {
+        var next = pluginGroups
+        if let i = next.firstIndex(where: { $0.pluginID == id }) {
+            let known = Set(next[i].items.map(\.id))
+            next[i].items += items.filter { !known.contains($0.id) }
+        } else {
+            next.append(PluginGroup(pluginID: id, pluginName: name, items: items))
+        }
+        withAnimation(DS.panel) { pluginGroups = next }
     }
 
     private func flush(_ q: String) {

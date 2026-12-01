@@ -201,6 +201,12 @@ pub fn validate_manifest(m: &PluginManifest, files: &HashMap<String, String>) ->
             m.min_app_version, PLUGIN_COMPAT_VERSION
         ));
     }
+    // Every type must declare the exports its UI entry point needs (SPEC_ZH §3 / §6.6).
+    for cap in m.kind.required_capabilities() {
+        if !m.capabilities.iter().any(|c| c == cap) {
+            errs.push(format!("type={} 必须实现 {}", m.kind.label(), cap));
+        }
+    }
     // Verify sha256 integrity if declared
     if let Some(ref integ) = m.integrity {
         match integ {

@@ -9,7 +9,17 @@ import java.nio.file.StandardCopyOption
 
 /** Source + book + chapter URL keys survive TOC reordering without mixing books or sources. */
 class NovelCache(private val root: File) {
-    data class Saved(val source: String, val book: NovelHit, val chapters: List<NovelChapter>, val details: NovelBookDetails? = null, val addedAt: Long = 0)
+    data class Saved(
+        val source: String,
+        val book: NovelHit,
+        val chapters: List<NovelChapter>,
+        val details: NovelBookDetails? = null,
+        val addedAt: Long = 0,
+        /** 插件书架元数据（云端 `accountBookshelf` 的 groupName / pinned / sortOrder）。 */
+        val groupName: String? = null,
+        val pinned: Boolean = false,
+        val sortOrder: Int? = null,
+    )
     // Fixed stripes bound memory while sharing foreground/download/speculative fetches.
     private val chapterLocks = Array(64) { java.util.concurrent.locks.ReentrantLock() }
     fun load(source: String, book: String, url: String, checkActive: () -> Unit = {}, fetch: () -> String): String {
@@ -54,6 +64,11 @@ class NovelCache(private val root: File) {
         val info=details?.let{JSONObject().put("name",it.name).put("author",it.author).put("intro",it.intro).put("cover",it.cover).put("kind",it.kind).put("latest",it.latest)}
             ?: previous?.optJSONObject("info")
         if(info!=null)json.put("info",info)
+        if (previous != null) {
+            previous.optString("group").takeIf { it.isNotBlank() }?.let { json.put("group", it) }
+            if (previous.has("pinned")) json.put("pinned", previous.optBoolean("pinned", false))
+            if (previous.has("sortOrder")) json.put("sortOrder", previous.optInt("sortOrder"))
+        }
         atomic(file,json.toString())
     }
 
@@ -105,9 +120,28 @@ class NovelCache(private val root: File) {
         runCatching { val j=JSONObject(File(directory,"book.json").readText());val a=j.getJSONArray("chapters")
             val toc=(0 until a.length()).map { a.getJSONObject(it).let { c -> NovelChapter(c.getString("title"),c.getString("url"),it) } }
             val info=j.optJSONObject("info")?.let{NovelBookDetails(it.optString("name"),it.optString("author"),it.optString("intro"),it.optString("cover"),it.optString("kind"),it.optString("latest"),toc)}
-            Saved(j.getString("source"),NovelHit(j.getString("name"),j.optString("author"),j.getString("url"),j.optString("cover")),toc,info,j.optLong("addedAt",0))
+            Saved(
+                j.getString("source"),
+                NovelHit(j.getString("name"),j.optString("author"),j.getString("url"),j.optString("cover")),
+                toc,
+                info,
+                j.optLong("addedAt",0),
+                j.optString("group").takeIf { it.isNotBlank() },
+                j.optBoolean("pinned", false),
+                if (j.has("sortOrder")) j.optInt("sortOrder") else null,
+            )
         }.getOrNull()
     }
+    /** 写入插件书架的 pinned / sortOrder / 分组（云端 `accountBookshelf` 的元数据）。 */
+    @Synchronized fun updateShelfMeta(source: String, book: String, group: String? = null, pinned: Boolean? = null, sortOrder: Int? = null) {
+        val file = File(dir(source, book), "book.json")
+        val cur = runCatching { JSONObject(file.readText()) }.getOrNull() ?: return
+        if (group != null) cur.put("group", group)
+        if (pinned != null) cur.put("pinned", pinned)
+        if (sortOrder != null) cur.put("sortOrder", sortOrder)
+        atomic(file, cur.toString())
+    }
+
     @Synchronized fun removeBook(source: String, book: String) {
         dir(source, book).deleteRecursively()
     }

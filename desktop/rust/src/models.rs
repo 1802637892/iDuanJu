@@ -12,6 +12,30 @@ pub enum PluginType {
     Comic,
     Live,
     Music,
+    Novel,
+}
+
+impl PluginType {
+    /// idj1 `capabilities` every plugin of this type must declare (SPEC_ZH §6.6 for novel).
+    pub fn required_capabilities(&self) -> &'static [&'static str] {
+        match self {
+            PluginType::Video | PluginType::Shortdrama => &["detail", "play"],
+            PluginType::Comic => &["detail", "pages"],
+            PluginType::Live | PluginType::Music => &["play"],
+            PluginType::Novel => &["detail", "chapters", "content"],
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            PluginType::Video => "长视频",
+            PluginType::Shortdrama => "短剧",
+            PluginType::Comic => "漫画",
+            PluginType::Live => "直播",
+            PluginType::Music => "音乐",
+            PluginType::Novel => "小说",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -475,6 +499,244 @@ pub struct ComicImageItem {
 #[serde(rename_all = "camelCase")]
 pub struct ComicPagesResult {
     pub images: Vec<ComicImageItem>,
+}
+
+// ==================== idj1 novel plugins (type: "novel", SPEC_ZH §6.6) ====================
+
+/// A book as returned by `home` / `category` / `search`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelItem {
+    pub id: String,
+    pub plugin_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub cover: String,
+    #[serde(default)]
+    pub desc: String,
+    #[serde(default)]
+    pub remarks: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub chapter_count: Option<i32>,
+    #[serde(default)]
+    pub score: Option<String>,
+    #[serde(default)]
+    pub latest_chapter: Option<String>,
+}
+
+/// One TOC row (`chapters`), old → new.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelChapterItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub index: i32,
+    #[serde(default)]
+    pub volume: Option<String>,
+    #[serde(default)]
+    pub is_vip: bool,
+    #[serde(default)]
+    pub word_count: Option<i64>,
+    #[serde(default)]
+    pub updated_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelDetail {
+    pub id: String,
+    pub plugin_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub cover: String,
+    #[serde(default)]
+    pub desc: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub word_count: String,
+    #[serde(default)]
+    pub score: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub chapter_count: Option<i32>,
+    #[serde(default)]
+    pub latest_chapter: Option<String>,
+    #[serde(default)]
+    pub supports_audio: bool,
+    #[serde(default)]
+    pub chapters: Vec<NovelChapterItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelChapterPage {
+    pub chapters: Vec<NovelChapterItem>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelParagraph {
+    pub index: i32,
+    pub text: String,
+    #[serde(default)]
+    pub comment_count: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelContent {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub paragraphs: Vec<NovelParagraph>,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub images: Vec<ComicImageItem>,
+    #[serde(default)]
+    pub author_note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelReview {
+    pub id: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub avatar: String,
+    #[serde(default)]
+    pub rating: Option<f64>,
+    pub content: String,
+    #[serde(default)]
+    pub likes: i64,
+    #[serde(default)]
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelReviewPage {
+    pub items: Vec<NovelReview>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelAudioTone {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelAudio {
+    pub url: String,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub tones: Vec<NovelAudioTone>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelBookshelfGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub count: Option<i32>,
+}
+
+/// Cloud shelf row (`accountBookshelf`); read progress is merged LWW against the local shelf.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelBookshelfItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub cover: String,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub group_name: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub sort_order: Option<i32>,
+    #[serde(default)]
+    pub latest_chapter: Option<String>,
+    #[serde(default)]
+    pub chapter_id: Option<String>,
+    #[serde(default)]
+    pub chapter_index: Option<i32>,
+    #[serde(default)]
+    pub progress_ratio: Option<f64>,
+    #[serde(default)]
+    pub added_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub read_at_ms: i64,
+}
+
+/// PC-local novel shelf row (a book opened through a `type: "novel"` plugin). Mirrors the mobile shelf:
+/// identity is `pluginId + bookId`, the read position is the last opened chapter.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelShelfEntry {
+    pub plugin_id: String,
+    pub book_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub cover: String,
+    #[serde(default)]
+    pub chapter_id: String,
+    #[serde(default)]
+    pub chapter_index: i32,
+    #[serde(default)]
+    pub chapter_title: String,
+    #[serde(default)]
+    pub chapter_count: i32,
+    #[serde(default)]
+    pub progress_ratio: f64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NovelBookshelf {
+    #[serde(default)]
+    pub groups: Vec<NovelBookshelfGroup>,
+    pub items: Vec<NovelBookshelfItem>,
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

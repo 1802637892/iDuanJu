@@ -10,7 +10,7 @@ use crate::models::{
     FilterOption, FilterPanelResult, FilterRow, HomeResult, InstalledPlugin, LivePlaylistSource,
     LyricsResult, MacCmsSite, MediaDetail, MediaItem, MusicChart, MusicPlaylist, MusicPluginConfig,
     MusicResolveResult, MusicTrack, NasMusicConfig, PageResult, PlayLine, PlayResult,
-    PluginAccountProfile, PluginArchive, PluginManifest, PluginSubscription, PluginType,
+    NovelShelfEntry, PluginAccountProfile, PluginArchive, PluginManifest, PluginSubscription, PluginType,
     RankedActorItem, RpcResponse, StreamItem, SubtitleItem, WatchProgress, WebDavConfig,
     APP_VERSION, PLUGIN_COMPAT_VERSION,
 };
@@ -80,7 +80,7 @@ impl CoreEngine {
         });
     }
 
-    fn log_sink(&self) -> LogSink {
+    pub(crate) fn log_sink(&self) -> LogSink {
         let logs = self.logs.clone();
         Arc::new(move |scope: &str, level: &str, msg: &str| {
             let mut q = logs.write();
@@ -310,15 +310,18 @@ impl CoreEngine {
             }
             "plugin.remove" => {
                 let id = str_p("id");
+                let _ = self.novel_clear_cache(Some(&id));
                 let mut s = self.store.write();
                 s.state.plugins.retain(|x| x.id != id);
                 s.state.account_profiles.remove(&id);
+                s.state.novel_shelf.retain(|x| x.plugin_id != id);
                 s.remove_plugin_dir(&id);
                 s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
                 Ok(json!(true))
             }
             "plugin.clear_data" => {
                 let id = str_p("id");
+                let _ = self.novel_clear_cache(Some(&id));
                 let dir = self.store.read().plugin_dir(&id);
                 let _ = std::fs::remove_file(dir.join("storage.json"));
                 clear_plugin_cookies(&dir);
@@ -449,22 +452,172 @@ impl CoreEngine {
                 let chapter_id = str_p("chapterId");
                 self.run_comic_pages(&pid, &manga_id, &chapter_id).await
             }
+
+            // -------- idj1 novel plugins (type: "novel", SPEC_ZH §6.6) --------
+            "novel.home" => {
+                let pid = str_p("pluginId");
+                self.run_novel_home(&pid).await
+            }
+            "novel.category" => {
+                let pid = str_p("pluginId");
+                let cat_id = str_p("categoryId");
+                let page = p.get("page").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                let offset = p.get("offset").cloned();
+                let session_id = p.get("sessionId").and_then(|v| v.as_str()).map(|s| s.to_string());
+                self.run_novel_category(&pid, &cat_id, page, offset, session_id)
+                    .await
+            }
+            "novel.search" => {
+                let pid = str_p("pluginId");
+                let keyword = str_p("keyword");
+                let page = p.get("page").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                self.run_novel_search(&pid, &keyword, page).await
+            }
+            "novel.detail" => {
+                let pid = str_p("pluginId");
+                let id = p
+                    .get("bookId")
+                    .or_else(|| p.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.run_novel_detail(&pid, &id).await
+            }
+            "novel.chapters" => {
+                let pid = str_p("pluginId");
+                let id = p
+                    .get("bookId")
+                    .or_else(|| p.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let page = p.get("page").and_then(|v| v.as_i64()).map(|n| n as i32);
+                let cursor = p.get("cursor").and_then(|v| v.as_str()).map(|s| s.to_string());
+                self.run_novel_chapters(&pid, &id, page, cursor).await
+            }
+            "novel.content" => {
+                let pid = str_p("pluginId");
+                let book_id = str_p("bookId");
+                let chapter_id = str_p("chapterId");
+                self.run_novel_content(&pid, &book_id, &chapter_id).await
+            }
+            "novel.reviews" => {
+                let pid = str_p("pluginId");
+                let book_id = str_p("bookId");
+                let page = p.get("page").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                let cursor = p.get("cursor").and_then(|v| v.as_str()).map(|s| s.to_string());
+                self.run_novel_reviews(&pid, &book_id, page, cursor).await
+            }
+            "novel.paragraph_comments" => {
+                let pid = str_p("pluginId");
+                let book_id = str_p("bookId");
+                let chapter_id = str_p("chapterId");
+                let para_index = p.get("paraIndex").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let cursor = p.get("cursor").and_then(|v| v.as_str()).map(|s| s.to_string());
+                self.run_novel_paragraph_comments(&pid, &book_id, &chapter_id, para_index, cursor)
+                    .await
+            }
+            "novel.audio" => {
+                let pid = str_p("pluginId");
+                let book_id = str_p("bookId");
+                let chapter_id = str_p("chapterId");
+                let tone_id = p.get("toneId").and_then(|v| v.as_str()).map(|s| s.to_string());
+                self.run_novel_audio(&pid, &book_id, &chapter_id, tone_id)
+                    .await
+            }
+            "novel.bookshelf" => {
+                let pid = str_p("pluginId");
+                let page = p.get("page").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                let group = p.get("group").and_then(|v| v.as_str()).map(|s| s.to_string());
+                self.run_novel_bookshelf(&pid, page, group).await
+            }
+            "novel.set_bookshelf" => {
+                let pid = str_p("pluginId");
+                let book_id = str_p("bookId");
+                let in_shelf = p.get("inShelf").and_then(|v| v.as_bool()).unwrap_or(false);
+                let group_id = p.get("groupId").and_then(|v| v.as_str()).map(|s| s.to_string());
+                self.run_novel_set_bookshelf(&pid, &book_id, in_shelf, group_id)
+                    .await
+            }
+            "novel.clear_cache" => {
+                let pid = p.get("pluginId").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                self.novel_clear_cache(if pid.is_empty() { None } else { Some(pid.as_str()) })
+            }
+            "novel.shelf" => Ok(self.novel_shelf_list()),
+            "novel.shelf_upsert" => {
+                let row = NovelShelfEntry {
+                    plugin_id: str_p("pluginId"),
+                    book_id: str_p("bookId"),
+                    title: str_p("title"),
+                    author: str_p("author"),
+                    cover: str_p("cover"),
+                    chapter_id: str_p("chapterId"),
+                    chapter_index: p.get("chapterIndex").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    chapter_title: str_p("chapterTitle"),
+                    chapter_count: p.get("chapterCount").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    progress_ratio: p.get("progressRatio").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    updated_at_ms: p
+                        .get("updatedAtMs")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
+                };
+                self.novel_shelf_upsert(row)
+            }
+            "novel.shelf_remove" => {
+                let pid = str_p("pluginId");
+                let book_id = str_p("bookId");
+                self.novel_shelf_remove(&pid, &book_id)
+            }
+            "novel.report_progress" => {
+                let pid = str_p("pluginId");
+                let book_id = str_p("bookId");
+                let chapter_id = str_p("chapterId");
+                let chapter_index = p.get("chapterIndex").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let progress_ratio = p
+                    .get("progressRatio")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let read_at_ms = p
+                    .get("readAtMs")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+                self.run_novel_report_progress(
+                    &pid,
+                    &book_id,
+                    &chapter_id,
+                    chapter_index,
+                    progress_ratio,
+                    read_at_ms,
+                )
+                .await
+            }
             "plugin.test" => {
                 let pid = str_p("pluginId");
-                let is_music = self
+                let (kind, has_home) = self
                     .store
                     .read()
                     .state
                     .plugins
                     .iter()
                     .find(|x| x.id == pid)
-                    .map(|x| x.manifest.kind == PluginType::Music)
-                    .unwrap_or(false);
+                    .map(|x| {
+                        (
+                            x.manifest.kind.clone(),
+                            x.manifest.capabilities.iter().any(|c| c == "home"),
+                        )
+                    })
+                    .unwrap_or((PluginType::Video, true));
                 let t0 = std::time::Instant::now();
-                let res = if is_music {
-                    self.music_charts(Some(&pid)).await
-                } else {
-                    self.run_plugin_home(&pid).await
+                let res = match kind {
+                    PluginType::Music => self.music_charts(Some(&pid)).await,
+                    PluginType::Novel => {
+                        if has_home {
+                            self.run_novel_home(&pid).await
+                        } else {
+                            Ok(json!({ "items": [] }))
+                        }
+                    }
+                    _ => self.run_plugin_home(&pid).await,
                 };
                 let elapsed = t0.elapsed().as_millis() as u64;
                 let mut s = self.store.write();
@@ -940,7 +1093,7 @@ impl CoreEngine {
 
     // ==================== Image Proxy Helper ====================
 
-    fn proxy_image_if_needed(
+    pub(crate) fn proxy_image_if_needed(
         &self,
         plugin: &InstalledPlugin,
         raw_url: &str,
@@ -3855,7 +4008,7 @@ impl CoreEngine {
             .map_err(|e| ("E_NOT_FOUND".into(), e))
     }
 
-    fn load_plugin_bundle(
+    pub(crate) fn load_plugin_bundle(
         &self,
         pid: &str,
     ) -> Result<(InstalledPlugin, String, PathBuf), (String, String)> {

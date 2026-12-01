@@ -55,6 +55,20 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
+/**
+ * idj1 `type: "novel"` plugins become synthetic [NovelSource]s (`bookSourceUrl = plugin:<id>`) so 搜索 / 目录 / 正文
+ * all go through the shared plugin runtime. Persisted copies of those synthetic rows are dropped first.
+ */
+private fun withPluginNovelSources(parsed: List<NovelSource>): List<NovelSource> {
+    val base = parsed.filter { !it.isPlugin }
+    val injected = runCatching {
+        app.iduanju.IdjApp.instance.plugins
+            .novelPlugins(app.iduanju.IdjApp.instance.cms.adultUnlocked)
+            .map { NovelSource(app.iduanju.core.plugin.PluginNovelBridge.sourceJson(it.id, it.name)) }
+    }.getOrDefault(emptyList())
+    return base + injected
+}
+
 /** Imported sources and reading progress are private to this installation. */
 @Composable
 fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChange: (Boolean) -> Unit = {}) {
@@ -63,19 +77,24 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
     // Small collections are parsed in place; a big one (megabytes of JSON) off the main thread, see [awaitSources].
     val rawSources = remember { prefs.getString("sources", "[]")!! }
     val knownSources = remember { SourceMemo.peek(rawSources) ?: if (rawSources.length < 64_000) SourceMemo.parse(rawSources) else null }
-    val sources = remember { mutableStateListOf<NovelSource>().apply { knownSources?.let(::addAll) } }
+    val sources = remember { mutableStateListOf<NovelSource>().apply { knownSources?.let { addAll(withPluginNovelSources(it)) } } }
     var sourcesReady by remember { mutableStateOf(knownSources != null) }
     val savedRank = remember { prefs.getString("rankSource", null) }
     fun pickSource() = savedRank?.takeIf { id -> sources.any { it.id == id } } ?: sources.firstOrNull()?.id ?: ""
     var selected by remember { mutableStateOf(pickSource()) }
     var shelfRevision by remember { mutableIntStateOf(0) }
+    val pluginStore = app.iduanju.IdjApp.instance.plugins
+    val adultUnlocked = app.iduanju.IdjApp.instance.cms.adultUnlocked
+    val pluginNovelSig = pluginStore.plugins
+        .filter { it.type == "novel" }
+        .map { "${it.id}:${it.name}:${it.enabled}:${it.adult}" }
     val syncRev = NovelSyncBus.revision
     LaunchedEffect(syncRev) {
         if (syncRev > 0) {
             val latestRaw = prefs.getString("sources", "[]")!!
             val parsed = withContext(Dispatchers.Default) { SourceMemo.parse(latestRaw) }
             sources.clear()
-            sources.addAll(parsed)
+            sources.addAll(withPluginNovelSources(parsed))
             if (sources.none { it.id == selected }) selected = pickSource()
             sourcesReady = true
             shelfRevision++
@@ -84,7 +103,18 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
     LaunchedEffect(Unit) {
         if (!sourcesReady) {
             val parsed = withContext(Dispatchers.Default) { SourceMemo.parse(rawSources) }
-            sources.addAll(parsed); selected = pickSource(); sourcesReady = true
+            sources.addAll(withPluginNovelSources(parsed)); selected = pickSource(); sourcesReady = true
+        }
+    }
+    LaunchedEffect(pluginNovelSig, adultUnlocked, sourcesReady) {
+        if (!sourcesReady) return@LaunchedEffect
+        val nonPlugin = sources.filterNot { it.isPlugin }
+        val updated = withPluginNovelSources(nonPlugin)
+        if (updated.map { "${it.id}:${it.name}" } != sources.map { "${it.id}:${it.name}" }) {
+            sources.clear()
+            sources.addAll(updated)
+            if (sources.none { it.id == selected }) selected = pickSource()
+            shelfRevision++
         }
     }
     suspend fun awaitSources() { if (!sourcesReady) snapshotFlow { sourcesReady }.first { it } }
@@ -187,13 +217,41 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
                 )
             } ?: saved.book
             val sortTs = maxOf(rec?.updatedAt ?: 0L, saved.addedAt)
-            out += sortTs to ShelfEntry(saved.source, mergedBook, saved.chapters.size, ch, saved.chapters.getOrNull(ch)?.title.orEmpty(), isLocal = false, addedAt = saved.addedAt)
+            out += sortTs to ShelfEntry(
+                saved.source, mergedBook, saved.chapters.size, ch, saved.chapters.getOrNull(ch)?.title.orEmpty(),
+                isLocal = false, addedAt = saved.addedAt,
+                groupName = saved.groupName, pinned = saved.pinned, sortOrder = saved.sortOrder,
+            )
         }
-        return out.sortedWith(compareByDescending<Pair<Long, ShelfEntry>> { it.second.currentChapter >= 0 }.thenByDescending { it.first }).map { it.second }
+        // 云端置顶 → sortOrder（有值在前）→ 原本的"在读优先 + 最近"顺序。
+        return out.sortedWith(
+            compareByDescending<Pair<Long, ShelfEntry>> { it.second.pinned }
+                .thenBy { it.second.sortOrder ?: Int.MAX_VALUE }
+                .thenByDescending { it.second.currentChapter >= 0 }
+                .thenByDescending { it.first }
+        ).map { it.second }
     }
     // Disk and JSON: the first frame only for a small shelf, every later refresh on IO while the old shelf stays up.
     val shelfHeavy = remember { ShelfMemo.heavy(cacheRoot) }
     var shelfEntries by remember { mutableStateOf(if (shelfHeavy) emptyList() else loadShelf(localRanges)) }
+    // 云端书架里、本机还没加入的插件书（`PluginAccountManager.cloudShelf`），点一下补目录并入架。
+    var cloudShelfRows by remember { mutableStateOf<List<Pair<String, app.iduanju.core.plugin.PluginNovelShelfItem>>>(emptyList()) }
+    LaunchedEffect(shelfRevision, shelf, sourcesReady) {
+        if (!shelf || !sourcesReady) return@LaunchedEffect
+        val accounts = app.iduanju.IdjApp.instance.pluginAccounts
+        val pids = sources.mapNotNull { it.pluginId }
+        for (pid in pids) {
+            if (accounts.isLoggedIn(pid)) {
+                runCatching { accounts.syncNovelShelf(pid) }
+            }
+        }
+        cloudShelfRows = withContext(Dispatchers.IO) {
+            pids.flatMap { pid ->
+                runCatching { accounts.cloudShelf(pid).map { pid to it } }
+                    .getOrDefault(emptyList())
+            }
+        }
+    }
     var shelfLoading by remember { mutableStateOf(shelfHeavy) }
     val shelfVisible = shelf && !searching && !sourcePage && currentBook == null && text.isEmpty()
     LaunchedEffect(shelfVisible, shelfRevision, localRanges) {
@@ -248,7 +306,7 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
             searchResults.clear()
         }
     }
-    fun saveSources(): Job? = if (sourcesReady) SourceMemo.save(prefs, sources.toList()) else null
+    fun saveSources(): Job? = if (sourcesReady) SourceMemo.save(prefs, sources.filterNot { it.isPlugin }) else null
     suspend fun addSources(raw: String) {
         awaitSources()
         val report = withContext(Dispatchers.Default) { NovelSources.importReport(raw) }
@@ -307,6 +365,9 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
         bookToSave?.let { book ->
             prefs.edit().putString("last", JSONObject().put("source", s.id).put("name", book.name).put("author", book.author).put("url", book.url).put("chapter", index).toString()).apply()
             val savedOffset = prefs.getInt("reader.offset.${s.id}|${book.url}.$index", 0)
+            s.pluginId?.let { pid ->
+                app.iduanju.IdjApp.instance.pluginAccounts.notePluginChapter(pid, book.url, index, chapter.url)
+            }
             NovelProgressStore.record(prefs, "${s.id}|${book.url}", "web|${s.id}|${book.url}", index, savedOffset, chapter.title)
         }
         // Chapter replacement and scroll reset must share the NEXT layout pass.
@@ -447,7 +508,7 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
         val target=currentBook ?: return
         val selectedSource = bookSource
         val known = searchResults.groups.firstOrNull { g -> g.editions.any { it.source.id == selectedSource && it.book.url == target.url } }?.editions.orEmpty().filter { it.source.id != selectedSource }
-        val candidates = sources.filter { it.enabled && it.id != selectedSource && (it.isJsSource || it.json.optString("searchUrl").isNotBlank()) }.toList()
+        val candidates = sources.filter { it.enabled && it.id != selectedSource && (it.isPlugin || it.isJsSource || it.json.optString("searchUrl").isNotBlank()) }.toList()
         showSwitch=true
         if(switchBusy)return
         switchBusy=true;alternatives=known.map { it.source to it.book }
@@ -521,6 +582,16 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
         prefetchJob?.cancel()
         when {
             readerOpen || text.isNotEmpty() -> {
+                if (!localBook) {
+                    val sc = source
+                    val bk = currentBook
+                    val pid = sc?.pluginId
+                    if (pid != null && bk != null && chapterIndex in chapters.indices) {
+                        app.iduanju.IdjApp.instance.pluginAccounts.reportNovelProgressAsync(
+                            pid, bk.url, chapterIndex, chapters.size, chapters[chapterIndex].url, force = true,
+                        )
+                    }
+                }
                 readerOpen = false
                 text = ""
                 if (continuingFromShelf) { continuingFromShelf = false; currentBook = null }
@@ -566,6 +637,11 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
                 }
                 else if(book!=null&&source!=null){
                     prefs.edit().putString("last",JSONObject().put("source",source.id).put("name",book.name).put("author",book.author).put("url",book.url).put("chapter",i).toString()).apply()
+                    source.pluginId?.let { pid ->
+                        chapters.getOrNull(i)?.url?.let { cid ->
+                            app.iduanju.IdjApp.instance.pluginAccounts.notePluginChapter(pid, book.url, i, cid)
+                        }
+                    }
                     NovelProgressStore.record(prefs, "${source.id}|${book.url}", "web|${source.id}|${book.url}", i, offset, chTitle)
                 }},
             onSearch={q->if(localBook){val query=q.trim();val ranges=localRanges;val whole=localText;if(query.isEmpty())emptyList() else withContext(Dispatchers.Default){ranges.mapIndexedNotNull{index,range->val content=whole.substring(range.start,range.end);val at=content.indexOf(query,ignoreCase=true);if(at<0)null else NovelCache.SearchHit(index,at,content.substring((at-16).coerceAtLeast(0)).take(60).replace('\n',' '))}}}else{val sc=source?:error("书源不存在");val b=book?:error("书籍不存在");val toc=chapters.toList();withContext(Dispatchers.IO){cache.search(sc.id,b.url,toc,q)}}},
@@ -626,14 +702,32 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
             sourceCount = knownSourceCount,
             onBack = { back() },
             onSwitch = { findSources() },
-            onAdd = { scope.launch { withContext(Dispatchers.IO) { cache.saveBook(bookSource, book, chapters, bookDetails); NovelProgressStore.clearDeletedBook(prefs, "web|$bookSource|${book.url}") }; shelfRevision++ } },
+            onAdd = {
+                scope.launch {
+                    withContext(Dispatchers.IO) { cache.saveBook(bookSource, book, chapters, bookDetails); NovelProgressStore.clearDeletedBook(prefs, "web|$bookSource|${book.url}") }
+                    app.iduanju.core.plugin.PluginNovelSource.pluginIdOf(bookSource)?.let { pid ->
+                        app.iduanju.IdjApp.instance.pluginAccounts.syncNovelShelfItemAsync(pid, book.url, true)
+                    }
+                    shelfRevision++
+                }
+            },
             onDownload = {
                 if (source?.isMedia == true) error = "媒体离线下载尚未实现，请使用原生播放"
-                else scope.launch { withContext(Dispatchers.IO) { cache.saveBook(bookSource, book, chapters, bookDetails); NovelProgressStore.clearDeletedBook(prefs, "web|$bookSource|${book.url}") }; shelfRevision++; showDownload = true }
+                else scope.launch {
+                    withContext(Dispatchers.IO) { cache.saveBook(bookSource, book, chapters, bookDetails); NovelProgressStore.clearDeletedBook(prefs, "web|$bookSource|${book.url}") }
+                    app.iduanju.core.plugin.PluginNovelSource.pluginIdOf(bookSource)?.let { pid ->
+                        app.iduanju.IdjApp.instance.pluginAccounts.syncNovelShelfItemAsync(pid, book.url, true)
+                    }
+                    shelfRevision++; showDownload = true
+                }
             },
             onRead = { requestedChapter ->
                 launchRead {
-                    withContext(Dispatchers.IO) { cache.saveBook(bookSource, book, chapters, bookDetails); NovelProgressStore.clearDeletedBook(prefs, "web|$bookSource|${book.url}") }; shelfRevision++
+                    withContext(Dispatchers.IO) { cache.saveBook(bookSource, book, chapters, bookDetails); NovelProgressStore.clearDeletedBook(prefs, "web|$bookSource|${book.url}") }
+                    app.iduanju.core.plugin.PluginNovelSource.pluginIdOf(bookSource)?.let { pid ->
+                        app.iduanju.IdjApp.instance.pluginAccounts.syncNovelShelfItemAsync(pid, book.url, true)
+                    }
+                    shelfRevision++
                     val savedRec = NovelProgressStore.readAll(prefs)["$bookSource|${book.url}"]
                     val last = runCatching { JSONObject(prefs.getString("last", "{}")!!) }.getOrDefault(JSONObject())
                     val index = when {
@@ -658,9 +752,67 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
         val pinned by remember(list) { derivedStateOf { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 0 } }
         if (shelf && !searching) {
             error?.let { Text(it, color = c.danger, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) }
+            val pluginSyncNotes = sources.mapNotNull { sc ->
+                val pid = sc.pluginId ?: return@mapNotNull null
+                val note = app.iduanju.IdjApp.instance.pluginAccounts.lastSyncNote[pid]?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                "${sc.name}：$note"
+            }
+            if (pluginSyncNotes.isNotEmpty()) {
+                val noteText = pluginSyncNotes.joinToString(" · ")
+                val warn = noteText.contains("未生效") || noteText.contains("未同步")
+                Text(
+                    noteText,
+                    color = if (warn) c.danger else c.secondary,
+                    fontSize = 12.sp,
+                    maxLines = 2,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
             fun openLocalFile() = work {
                 val bytes = withContext(Dispatchers.IO) { File(context.filesDir, "novel-local.txt").readBytes() }
                 openLocal(bytes, (prefs.getString("localName", "本地小说") ?: "本地小说") + ".txt")
+            }
+            if (cloudShelfRows.isNotEmpty()) {
+                SectionHeader2("云端书架", "点一下补全目录并加入本机书架")
+                androidx.compose.foundation.lazy.LazyRow(
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(cloudShelfRows, key = { "${it.first}|${it.second.id}" }) { entry ->
+                        val (pid, row) = entry
+                        Column(
+                            Modifier
+                                .width(158.dp)
+                                .clip(androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
+                                .background(c.card)
+                                .clickable {
+                                    scope.launch {
+                                        val ok = withContext(Dispatchers.IO) {
+                                            app.iduanju.IdjApp.instance.pluginAccounts.adoptCloudShelfItem(pid, row)
+                                        }
+                                        if (ok) {
+                                            shelfEntries = withContext(Dispatchers.IO) { loadShelf(localRanges) }
+                                            cloudShelfRows = cloudShelfRows.filterNot { it.second.id == row.id && it.first == pid }
+                                            shelfRevision++
+                                        } else {
+                                            error = "加入失败：云端目录没有返回"
+                                        }
+                                    }
+                                }
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(row.title, color = c.text, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                            Text(
+                                row.chapterIndex?.let { "第 ${it + 1} 章" } ?: "未开始",
+                                color = c.secondary, fontSize = 11.5.sp,
+                            )
+                            Text("加入书架", color = c.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
             }
             NovelShelf(
                 entries = shelfEntries,
@@ -707,6 +859,9 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
                                 } else {
                                     cache.removeBook(entry.sourceId, entry.book.url)
                                     NovelProgressStore.markDeleted(prefs, "${entry.sourceId}|${entry.book.url}", "web|${entry.sourceId}|${entry.book.url}", entry.addedAt)
+                                    app.iduanju.core.plugin.PluginNovelSource.pluginIdOf(entry.sourceId)?.let { pid ->
+                                        app.iduanju.IdjApp.instance.pluginAccounts.syncNovelShelfItemAsync(pid, entry.book.url, false)
+                                    }
                                     if (lastSrc == entry.sourceId && lastUrl == entry.book.url) clearLast = true
                                 }
                             }
@@ -1300,6 +1455,15 @@ object NovelProgressStore {
         all[progressKey] = Record(chapter = chapter.coerceAtLeast(0), offset = offset.coerceAtLeast(0), updatedAt = now, chapterTitle = chapterTitle)
         writeAll(prefs, all)
         if (prevDel > 0L) writeDeletedBooks(prefs, del)
+        // Plugin-served books also push the chapter position to the site's official bookshelf (throttled).
+        val split = progressKey.indexOf('|')
+        if (split > 0) {
+            runCatching {
+                app.iduanju.core.novel.NovelSources.onProgress?.invoke(
+                    progressKey.substring(0, split), progressKey.substring(split + 1), chapter, chapterTitle,
+                )
+            }
+        }
     }
 
     fun markDeleted(

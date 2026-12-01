@@ -882,12 +882,22 @@ final class PluginAccountManager: ObservableObject {
             syncedPlaylists = count
         }
 
-        if syncedHist > 0 || syncedFav > 0 || syncedPlaylists > 0 {
+        // 小说：官方书架 + 阅读进度（SPEC_ZH §6.6）。它自己的 note 更具体，先留底再合并。
+        var syncedNovel = 0
+        if PluginRuntime.supportsCapability(pluginID, "accountBookshelf") {
+            syncedNovel = await syncNovelShelf(pluginID, force: force)
+        }
+        let novelNote = syncedNovel > 0 ? nil : lastSyncNote[pluginID]
+
+        if syncedHist > 0 || syncedFav > 0 || syncedPlaylists > 0 || syncedNovel > 0 {
             var parts: [String] = []
             if syncedHist > 0 { parts.append("历史 \(syncedHist) 条") }
             if syncedFav > 0 { parts.append("收藏 \(syncedFav) 条") }
             if syncedPlaylists > 0 { parts.append("歌单 \(syncedPlaylists) 个") }
+            if syncedNovel > 0 { parts.append("小说进度 \(syncedNovel) 本") }
             lastSyncNote[pluginID] = "已同步 " + parts.joined(separator: " · ")
+        } else if let novelNote, !novelNote.isEmpty {
+            lastSyncNote[pluginID] = novelNote
         } else if let err = firstErr, force {
             lastSyncNote[pluginID] = "同步未生效：\(err)"
         } else if force {
@@ -947,6 +957,87 @@ final class PluginAccountManager: ObservableObject {
                 ], timeout: 15, countWatchdog: false)
             } catch {
                 PluginLog.add(pluginID, "同步收藏失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    // MARK: Novel shelf & reading progress (idj1 `type: "novel"`, SPEC_ZH §6.6)
+
+    func supportsNovelShelf(_ pluginID: String) -> Bool {
+        guard let rec = PluginStore.snapshot(pluginID), rec.enabled, rec.manifest.allowsLogin else { return false }
+        return PluginRuntime.supportsCapability(pluginID, "accountBookshelf")
+    }
+
+    /// Pulls the site's official bookshelf and merges it into the local shelf (LWW tombs stay authoritative).
+    /// Returns how many local books adopted a newer cloud read position.
+    @discardableResult
+    func syncNovelShelf(_ pluginID: String, force: Bool = false) async -> Int {
+        guard isLoggedIn(pluginID), supportsNovelShelf(pluginID) else { return 0 }
+        let key = "novel:\(pluginID)"
+        let now = Date()
+        if !force, let prev = lastPullAt[key], now.timeIntervalSince(prev) < Self.pullThrottle { return 0 }
+        lastPullAt[key] = now
+        syncing.insert(pluginID)
+        defer { syncing.remove(pluginID) }
+        do {
+            let shelf = try await JSNovelProvider(pluginID: pluginID).bookshelf()
+            let applied = NovelStore.shared.mergeCloudShelf(pluginID: pluginID, items: shelf.items)
+            let cloudOnly = NovelStore.shared.cloudShelfRows(pluginID: pluginID).count
+            if applied > 0 || cloudOnly > 0 {
+                var parts: [String] = []
+                if applied > 0 { parts.append("进度 \(applied) 本") }
+                if cloudOnly > 0 { parts.append("云端待加入 \(cloudOnly) 本") }
+                lastSyncNote[pluginID] = "已同步 " + parts.joined(separator: " · ")
+            } else {
+                lastSyncNote[pluginID] = "云端书架已是最新"
+            }
+            return applied
+        } catch {
+            // Never swallow: the shelf UI shows this note so a weak Web session is visible.
+            lastSyncNote[pluginID] = "同步未生效：\(error.localizedDescription)"
+            PluginLog.add(pluginID, "拉取云端书架失败：\(error.localizedDescription)")
+            return 0
+        }
+    }
+
+    /// Mirrors a local add/remove to the site bookshelf. Local state wins; failures only leave a sync note.
+    func syncNovelShelfItemAsync(pluginID: String, bookID: String, inShelf: Bool, groupID: String? = nil) {
+        guard isLoggedIn(pluginID), !bookID.isEmpty else { return }
+        guard PluginRuntime.supportsCapability(pluginID, "accountSetBookshelf") else { return }
+        Task { [weak self] in
+            do {
+                let msg = try await JSNovelProvider(pluginID: pluginID).setBookshelf(bookID: bookID, inShelf: inShelf, groupID: groupID)
+                await MainActor.run {
+                    if !msg.isEmpty { self?.lastSyncNote[pluginID] = msg }
+                }
+            } catch {
+                await MainActor.run { self?.lastSyncNote[pluginID] = "云端书架未同步：\(error.localizedDescription)" }
+                PluginLog.add(pluginID, "同步书架失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Throttled read-position upload (翻章 / 退出阅读器). `chapterIndex` is the 0-based TOC row.
+    func reportNovelProgressAsync(pluginID: String, bookID: String, chapterID: String, chapterIndex: Int,
+                                  ratio: Double, readAtMs: Int64, force: Bool = false) {
+        guard isLoggedIn(pluginID), !bookID.isEmpty, !chapterID.isEmpty, chapterIndex >= 0 else { return }
+        guard PluginRuntime.supportsCapability(pluginID, "accountReportNovelProgress") else { return }
+        let key = "novel:\(pluginID):\(bookID):\(chapterID)"
+        let now = Date()
+        if !force, let prev = lastReportedAt[key], now.timeIntervalSince(prev) < Self.reportThrottle { return }
+        lastReportedAt[key] = now
+        Task { [weak self] in
+            do {
+                let msg = try await JSNovelProvider(pluginID: pluginID).reportProgress(
+                    bookID: bookID, chapterID: chapterID, chapterIndex: chapterIndex,
+                    ratio: ratio, readAtMs: readAtMs
+                )
+                await MainActor.run {
+                    self?.lastSyncNote[pluginID] = msg.isEmpty ? "已同步第 \(chapterIndex + 1) 章" : msg
+                }
+            } catch {
+                await MainActor.run { self?.lastSyncNote[pluginID] = "同步未生效（\(error.localizedDescription)）" }
+                PluginLog.add(pluginID, "上报阅读进度失败：\(error.localizedDescription)")
             }
         }
     }

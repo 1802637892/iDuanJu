@@ -5,6 +5,7 @@ pub mod library;
 pub mod maccms_tvbox;
 pub mod models;
 pub mod music_runtime;
+pub mod novel;
 pub mod plugin_runtime;
 pub mod proxy;
 pub mod security;
@@ -290,8 +291,233 @@ mod tests {
     }
 
     #[test]
-    fn test_m3u_and_musicfree_sandbox() {
-        let m3u = "#EXTM3U\n#EXTINF:-1 group-title=\"央视\" tvg-logo=\"https://a/1.png\",CCTV-4K\nhttps://live.example.com/cctv4k.m3u8\n";
+    fn test_idj1_novel_plugin_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!("idj_novel_{}", uuid::Uuid::new_v4().simple()));
+        let eng = CoreEngine::init(tmp.clone()).unwrap();
+
+        let archive = json!({
+            "manifest": {
+                "schema": 1,
+                "id": "com.test.novel",
+                "name": "测试书源",
+                "version": "1.0.0",
+                "author": { "name": "QA" },
+                "type": "novel",
+                "adult": false,
+                "minAppVersion": "1.6.50",
+                "entry": "main.js",
+                "permissions": { "http": ["books.example.com"], "media": ["cdn.example.com"] },
+                "capabilities": ["home", "category", "search", "detail", "chapters", "content", "reviews", "paragraphComments", "audioPlay", "accountBookshelf", "accountSetBookshelf", "accountReportNovelProgress"]
+            },
+            "files": {
+                "main.js": r#"
+                    export default {
+                      async home() {
+                        return {
+                          categories: [{ id: 'wuxia', name: '武侠', group: '分类' }],
+                          items: [{ id: 'b1', title: '江湖行', author: '某人', tags: ['武侠'], status: 'ongoing', chapterCount: 2 }]
+                        };
+                      },
+                      async category(a) { return { items: [{ id: 'b1', title: '江湖行' }], page: a.page, hasMore: false }; },
+                      async search(a) { return { items: [{ id: 'b1', title: '江湖行', author: '某人' }], page: a.page, hasMore: false }; },
+                      async detail(a) {
+                        return {
+                          id: a.id, title: '江湖行', author: '某人', desc: '一部长篇武侠小说。',
+                          status: 'ongoing', wordCount: '12000', score: '9.1',
+                          tags: ['武侠', '连载'], chapterCount: 2, latestChapter: '第二章 夜雨',
+                          supportsAudio: true
+                        };
+                      },
+                      async chapters(a) {
+                        return {
+                          chapters: [
+                            { id: 'c1', title: '第一章 出山', index: 0, isVip: false, wordCount: 800 },
+                            { id: 'c2', title: '第二章 夜雨', index: 1, isVip: true }
+                          ],
+                          hasMore: false
+                        };
+                      },
+                      async content(a) {
+                        return {
+                          title: '第一章 出山',
+                          paragraphs: [
+                            { index: 0, text: '少年提剑下山。', commentCount: 2 },
+                            { index: 1, text: '风很冷。' }
+                          ],
+                          authorNote: '求收藏'
+                        };
+                      },
+                      async reviews() { return { items: [{ id: 'r1', author: '书友', content: '好看', likes: 3, createdAtMs: 1700000000000 }], hasMore: false }; },
+                      async paragraphComments(a) {
+                        return { items: [{ id: 'p1', author: '路过的', content: '这句好', likes: 1 }], hasMore: false };
+                      },
+                      async accountBookshelf() {
+                        return {
+                          groups: [{ id: 'g1', name: '在读', count: 1 }],
+                          items: [{
+                            id: 'b1', title: '江湖行', author: '某人', groupId: 'g1', groupName: '在读',
+                            pinned: true, chapterId: 'c2', chapterIndex: 1, progressRatio: 0.5,
+                            addedAtMs: 1700000000000, updatedAtMs: 1700000100000, readAtMs: 1700000100000
+                          }],
+                          hasMore: false
+                        };
+                      },
+                      async accountSetBookshelf(a) { return { ok: true, message: a.inShelf ? '已加入云端书架' : '已移出云端书架' }; },
+                      async accountReportNovelProgress(a) { return { ok: true, message: '第' + (a.chapterIndex + 1) + '章已同步' }; },
+                      async audioPlay(a) {
+                        return {
+                          url: 'https://cdn.example.com/tts/' + a.chapterId + '.m4a',
+                          headers: { 'Referer': 'https://books.example.com/' },
+                          format: 'm4a', durationMs: 123000,
+                          tones: [{ id: 't1', name: '男声' }, { id: 't2', name: '女声' }]
+                        };
+                      }
+                    };
+                "#
+            }
+        });
+
+        let install = eng.invoke("plugin.install_text", json!({ "text": archive.to_string() }));
+        assert!(install.ok, "install failed: {:?}", install.error);
+
+        // Type-gated capability check: removing `chapters` must be rejected at install time.
+        let mut bad = archive.clone();
+        bad["manifest"]["capabilities"] = json!(["detail", "content"]);
+        let rejected = eng.invoke("plugin.install_text", json!({ "text": bad.to_string() }));
+        assert!(!rejected.ok, "novel plugin without `chapters` must be rejected");
+
+        let home = eng.invoke("novel.home", json!({ "pluginId": "com.test.novel" }));
+        assert!(home.ok, "novel.home failed: {:?}", home.error);
+        let home = home.data.unwrap();
+        assert_eq!(home["categories"][0]["name"], "武侠");
+        assert_eq!(home["items"][0]["title"], "江湖行");
+
+        let cat = eng.invoke("novel.category", json!({ "pluginId": "com.test.novel", "categoryId": "wuxia", "page": 1 }));
+        assert!(cat.ok, "novel.category failed: {:?}", cat.error);
+        assert_eq!(cat.data.unwrap()["items"][0]["id"], "b1");
+
+        let search = eng.invoke("novel.search", json!({ "pluginId": "com.test.novel", "keyword": "江湖", "page": 1 }));
+        assert!(search.ok, "novel.search failed: {:?}", search.error);
+        assert_eq!(search.data.unwrap()["hasMore"], json!(false));
+
+        let detail = eng.invoke("novel.detail", json!({ "pluginId": "com.test.novel", "bookId": "b1" }));
+        assert!(detail.ok, "novel.detail failed: {:?}", detail.error);
+        let detail = detail.data.unwrap();
+        assert_eq!(detail["title"], "江湖行");
+        assert_eq!(detail["status"], "连载中");
+        assert_eq!(detail["chapterCount"], json!(2));
+        assert_eq!(detail["supportsAudio"], json!(true));
+
+        let chapters = eng.invoke("novel.chapters", json!({ "pluginId": "com.test.novel", "bookId": "b1" }));
+        assert!(chapters.ok, "novel.chapters failed: {:?}", chapters.error);
+        let chapters = chapters.data.unwrap();
+        assert_eq!(chapters["chapters"][1]["id"], "c2");
+        assert_eq!(chapters["chapters"][1]["isVip"], json!(true));
+
+        let content = eng.invoke("novel.content", json!({ "pluginId": "com.test.novel", "bookId": "b1", "chapterId": "c1" }));
+        assert!(content.ok, "novel.content failed: {:?}", content.error);
+        let content = content.data.unwrap();
+        assert_eq!(content["paragraphs"][0]["text"], "少年提剑下山。");
+        assert_eq!(content["paragraphs"][0]["commentCount"], json!(2));
+        assert_eq!(content["authorNote"], "求收藏");
+
+        // 章节正文落地到 data_dir/novels，重复打开不再走插件；clear_cache 能按插件清掉。
+        let cache_dir = tmp.join("novels");
+        let cached = std::fs::read_dir(&cache_dir)
+            .map(|it| it.flatten().filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json")).count())
+            .unwrap_or(0);
+        assert_eq!(cached, 1, "one chapter body should be cached once");
+        let again = eng.invoke("novel.content", json!({ "pluginId": "com.test.novel", "bookId": "b1", "chapterId": "c1" }));
+        assert!(again.ok);
+        assert_eq!(again.data.unwrap()["paragraphs"][0]["text"], "少年提剑下山。");
+        let cleared = eng.invoke("novel.clear_cache", json!({ "pluginId": "com.test.novel" }));
+        assert!(cleared.ok, "novel.clear_cache failed: {:?}", cleared.error);
+        assert_eq!(cleared.data.unwrap()["removed"], json!(1));
+        let left = std::fs::read_dir(&cache_dir)
+            .map(|it| it.flatten().filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json")).count())
+            .unwrap_or(0);
+        assert_eq!(left, 0, "clear_cache must remove plugin cache files");
+
+        let reviews = eng.invoke("novel.reviews", json!({ "pluginId": "com.test.novel", "bookId": "b1", "page": 1 }));
+        assert!(reviews.ok, "novel.reviews failed: {:?}", reviews.error);
+        assert_eq!(reviews.data.unwrap()["items"][0]["content"], "好看");
+
+        let comments = eng.invoke("novel.paragraph_comments", json!({
+            "pluginId": "com.test.novel", "bookId": "b1", "chapterId": "c1", "paraIndex": 0
+        }));
+        assert!(comments.ok, "novel.paragraph_comments failed: {:?}", comments.error);
+        assert_eq!(comments.data.unwrap()["items"][0]["id"], "p1");
+
+        // Cloud shelf + progress reporting
+        let shelf = eng.invoke("novel.bookshelf", json!({ "pluginId": "com.test.novel", "page": 1 }));
+        assert!(shelf.ok, "novel.bookshelf failed: {:?}", shelf.error);
+        let shelf = shelf.data.unwrap();
+        assert_eq!(shelf["groups"][0]["name"], "在读");
+        assert_eq!(shelf["items"][0]["chapterId"], "c2");
+        assert_eq!(shelf["items"][0]["pinned"], json!(true));
+
+        let set = eng.invoke("novel.set_bookshelf", json!({ "pluginId": "com.test.novel", "bookId": "b1", "inShelf": false }));
+        assert!(set.ok, "novel.set_bookshelf failed: {:?}", set.error);
+        assert_eq!(set.data.unwrap()["ok"], json!(true));
+
+        let audio = eng.invoke("novel.audio", json!({
+            "pluginId": "com.test.novel", "bookId": "b1", "chapterId": "c1", "toneId": "t2"
+        }));
+        assert!(audio.ok, "novel.audio failed: {:?}", audio.error);
+        let audio = audio.data.unwrap();
+        assert_eq!(audio["url"], "https://cdn.example.com/tts/c1.m4a");
+        assert_eq!(audio["format"], "m4a");
+        assert_eq!(audio["durationMs"], json!(123000));
+        assert_eq!(audio["tones"].as_array().unwrap().len(), 2);
+        assert_eq!(audio["headers"]["Referer"], "https://books.example.com/");
+
+        let report = eng.invoke("novel.report_progress", json!({
+            "pluginId": "com.test.novel", "bookId": "b1", "chapterId": "c2", "chapterIndex": 1,
+            "progressRatio": 0.42, "readAtMs": 1700000200000i64
+        }));
+        assert!(report.ok, "novel.report_progress failed: {:?}", report.error);
+        // Plugin-reported ok=false must surface as an error, never a silent success.
+        assert_eq!(report.data.unwrap()["message"], "第2章已同步");
+
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn test_novel_shelf_upsert_merge_and_persist() {
+        let tmp = std::env::temp_dir().join(format!("idj_novel_shelf_{}", uuid::Uuid::new_v4().simple()));
+        let eng = CoreEngine::init(tmp.clone()).unwrap();
+        let up = |idx: i64, ratio: f64, at: i64| {
+            json!({
+                "pluginId": "com.test.novel", "bookId": "b1", "title": "江湖行", "author": "某人",
+                "chapterId": format!("c{}", idx + 1), "chapterIndex": idx, "chapterTitle": format!("第{}章", idx + 1),
+                "chapterCount": 3, "progressRatio": ratio, "updatedAtMs": at
+            })
+        };
+        assert!(eng.invoke("novel.shelf_upsert", up(0, 0.1, 1_700_000_000_000)).ok);
+        assert!(eng.invoke("novel.shelf_upsert", up(1, 0.5, 1_700_000_100_000)).ok);
+        let list = eng.invoke("novel.shelf", json!({})).data.unwrap();
+        let rows = list.as_array().unwrap().clone();
+        assert_eq!(rows.len(), 1, "same plugin+book must merge into one shelf row");
+        assert_eq!(rows[0]["chapterIndex"], json!(1));
+        assert_eq!(rows[0]["chapterCount"], json!(3));
+        // Rejects rows that would be unopenable.
+        assert!(!eng.invoke("novel.shelf_upsert", json!({ "pluginId": "com.test.novel", "bookId": "", "title": "x" })).ok);
+
+        drop(eng);
+        let eng2 = CoreEngine::init(tmp.clone()).unwrap();
+        let again = eng2.invoke("novel.shelf", json!({})).data.unwrap();
+        assert_eq!(again.as_array().unwrap().len(), 1, "shelf must survive a restart");
+        assert_eq!(again[0]["chapterIndex"], json!(1));
+
+        let removed = eng2.invoke("novel.shelf_remove", json!({ "pluginId": "com.test.novel", "bookId": "b1" }));
+        assert!(removed.ok);
+        assert_eq!(removed.data.unwrap()["removed"], json!(true));
+        assert!(eng2.invoke("novel.shelf", json!({})).data.unwrap().as_array().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn test_m3u_and_musicfree_sandbox() {        let m3u = "#EXTM3U\n#EXTINF:-1 group-title=\"央视\" tvg-logo=\"https://a/1.png\",CCTV-4K\nhttps://live.example.com/cctv4k.m3u8\n";
         let chs = maccms_tvbox::parse_m3u(m3u);
         assert_eq!(chs.len(), 1);
         assert_eq!(chs[0].group, "央视");

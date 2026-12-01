@@ -42,6 +42,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import app.iduanju.core.novel.*
 import app.iduanju.ui.components.*
+import coil.compose.AsyncImage
 import app.iduanju.ui.theme.IdjThemeColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -676,6 +677,16 @@ internal fun NovelInlineImage(
     modifier: Modifier = Modifier,
 ) {
     val c = IdjThemeColors
+    // 插件插图是 `idjimg://` 引用：交给 Coil 的 PluginImageFetcher（每跳都按该插件的 media 白名单校验）。
+    if (source?.isPlugin == true && url.startsWith(app.iduanju.core.plugin.PluginMedia.scheme)) {
+        AsyncImage(
+            model = url,
+            contentDescription = null,
+            contentScale = ContentScale.FillWidth,
+            modifier = modifier.fillMaxWidth().padding(vertical = 6.dp).clip(RoundedCornerShape(8.dp)),
+        )
+        return
+    }
     var bitmap by remember(url, source?.id) { mutableStateOf<Bitmap?>(null) }
     var failed by remember(url, source?.id) { mutableStateOf(false) }
 

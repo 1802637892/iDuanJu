@@ -105,6 +105,14 @@ final class PluginStore: ObservableObject {
     nonisolated static func comicSources() -> [MangaSourceID] {
         allSnapshot().filter { $0.enabled && $0.manifest.type == .comic }.map { MangaSourceID.plugin($0.id) }
     }
+    /// Enabled `type: "novel"` plugins (`capability` filters e.g. `accountBookshelf`).
+    nonisolated static func novelPlugins(capability: String? = nil) -> [InstalledPlugin] {
+        allSnapshot().filter { rec in
+            guard rec.enabled, rec.manifest.type == .novel else { return false }
+            guard let cap = capability else { return true }
+            return PluginRuntime.supportsCapability(rec.id, cap)
+        }
+    }
     nonisolated static func musicPlugins(capability: String? = nil) -> [InstalledPlugin] {
         allSnapshot().filter { rec in
             guard rec.enabled, rec.manifest.type == .music else { return false }

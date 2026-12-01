@@ -124,7 +124,14 @@ class PluginStore(private val ctx: Context,
         val b = PluginBundle.parse(text)
         val dir = File(root, b.manifest.id)
         val probe = PluginInstance(b, PluginHost(b.manifest, dir, log = { log(b.manifest.id, it) }), ::QuickJSEngine)
-        probe.close()
+        try {
+            val missing = b.manifest.type?.required.orEmpty().filterNot { probe.has(it) }
+            if (missing.isNotEmpty()) {
+                throw PluginException("E_INSTALL", "脚本缺少必需导出函数：${missing.joinToString("、")}")
+            }
+        } finally {
+            probe.close()
+        }
         dir.mkdirs(); File(dir, "bundle.idjplugin").writeText(text)
         synchronized(live) { live.remove(b.manifest.id)?.inst?.close() }
         refreshDanmakuCap(b.manifest.id, b)
@@ -221,6 +228,15 @@ class PluginStore(private val ctx: Context,
         val v = PluginVideo(PluginInstance(b, host, ::QuickJSEngine))
         live[id] = v; v
     }
+
+    /** Novel plugin runtime (shares the QuickJS instance with [video]) — idj1 `type: "novel"`. */
+    fun novel(id: String): PluginNovel = PluginNovel(video(id).inst)
+
+    /** Enabled `type: "novel"` plugins, optionally filtered by a declared capability (e.g. `accountBookshelf`). */
+    fun novelPlugins(adultUnlocked: Boolean = false, capability: String? = null): List<Installed> =
+        visible(adultUnlocked).filter {
+            it.type == "novel" && (capability == null || hasCapability(it.id, capability))
+        }
 
     /** Comic plugin as a manga provider (shares the QuickJS instance with [video]). */
     fun comic(id: String): app.iduanju.core.plugin.PluginComic {
@@ -320,6 +336,9 @@ class PluginStore(private val ctx: Context,
             "authQrStart", "authQrPoll",
             "accountProfile", "accountLogout", "accountHistory", "accountReportProgress",
             "accountFavorites", "accountSetFavorite",
+            // type: "novel" (SPEC_ZH §6.6)
+            "chapters", "content", "contentBatch", "reviews", "paragraphComments", "audioPlay",
+            "accountBookshelf", "accountSetBookshelf", "accountReportNovelProgress",
         )
         private val http = okhttp3.OkHttpClient.Builder().callTimeout(20, java.util.concurrent.TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false).build()
 

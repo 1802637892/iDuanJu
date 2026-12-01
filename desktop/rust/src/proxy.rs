@@ -243,6 +243,11 @@ impl ProxyServer {
         format!("http://127.0.0.1:{}/image/{}", self.port, token)
     }
 
+    pub fn original_url_for_proxied(&self, proxied: &str) -> Option<String> {
+        let token = extract_image_token(proxied)?;
+        self.tickets.read().get(&token).map(|t| t.url.clone())
+    }
+
     pub fn clear_prefetch_caches(&self) {
         self.cenc_cache.write().clear();
         self.hls_cache.write().clear();
@@ -330,6 +335,11 @@ impl ProxyServer {
                 Ok(r) => return Err(format!("upstream HTTP {}", r.status())),
                 Err(e) => return Err(e.to_string()),
             };
+            if let Some(len) = resp.content_length() {
+                if len > 25 * 1024 * 1024 {
+                    return Err("image exceeds 25MB limit".to_string());
+                }
+            }
             let mut ct = resp
                 .headers()
                 .get(header::CONTENT_TYPE)
@@ -337,6 +347,9 @@ impl ProxyServer {
                 .unwrap_or("image/jpeg")
                 .to_string();
             let mut data = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+            if data.len() > 25 * 1024 * 1024 {
+                return Err("image exceeds 25MB limit".to_string());
+            }
             if let Some(ref tf) = ticket.image_transform {
                 let kind = tf.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 if kind == "stripes" {

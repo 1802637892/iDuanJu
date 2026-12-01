@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:iduanju_desktop/core/ffi_bridge.dart';
 import 'package:iduanju_desktop/core/models.dart';
+import 'package:iduanju_desktop/core/novel_models.dart';
 import 'package:iduanju_desktop/theme/doodle_kit.dart';
 import 'package:iduanju_desktop/theme/idj_theme.dart';
 import 'package:iduanju_desktop/theme/skeleton_kit.dart';
@@ -145,4 +146,50 @@ void main() {
       tmp.deleteSync(recursive: true);
     }
   });
+
+  test('小说插件载荷解析：章节索引、正文行与书架行', () {
+    final detail = NovelDetail.fromJson({
+      'id': 'b1', 'pluginId': 'com.test.novel', 'title': '江湖行', 'author': '某人',
+      'status': '连载中', 'wordCount': '12000', 'chapterCount': 2, 'supportsAudio': true,
+    });
+    expect(detail.meta, contains('连载中'));
+    expect(detail.supportsAudio, isTrue);
+
+    final content = NovelContent.fromJson({
+      'title': '第一章',
+      'paragraphs': [
+        {'index': 0, 'text': '少年提剑下山。', 'commentCount': 2},
+        {'index': 1, 'text': '风很冷。'},
+      ],
+    });
+    expect(content.isEmpty, isFalse);
+    expect(content.lines, ['少年提剑下山。', '风很冷。']);
+
+    final textOnly = NovelContent.fromJson({'text': '第一段\n第二段'});
+    expect(textOnly.lines, ['第一段', '第二段']);
+    expect(NovelContent.fromJson(const {}).isEmpty, isTrue);
+
+    final reviews = NovelReviewPage.fromJson({
+      'items': [
+        {'id': 'r1', 'author': '书友', 'content': '好看', 'likes': 3, 'rating': 9.5, 'createdAtMs': 1700000000000},
+        {'id': 'r2', 'author': '', 'content': '  '},
+      ],
+      'hasMore': true,
+      'nextCursor': 'c2',
+    });
+    expect(reviews.items.length, 1); // 空内容被丢弃
+    expect(reviews.items.first.rating, 9.5);
+    expect(reviews.items.first.dateLabel, isNotEmpty);
+    expect(reviews.hasMore, isTrue);
+    expect(reviews.nextCursor, 'c2');
+    expect(NovelReviewPage.fromJson(const {}).items, isEmpty);
+
+    final row = NovelShelfEntry.fromJson({
+      'pluginId': 'com.test.novel', 'bookId': 'b1', 'title': '江湖行',
+      'chapterIndex': 1, 'chapterCount': 3,
+    });
+    expect(row.progressLabel, '第 2 / 3 章');
+    expect(NovelShelfEntry.fromJson({'pluginId': 'p', 'bookId': 'b', 'title': 't'}).progressLabel, '未开始');
+  });
+
 }

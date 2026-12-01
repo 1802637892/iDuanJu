@@ -54,6 +54,9 @@ internal data class ShelfEntry(
     val currentChapterTitle: String = "",
     val isLocal: Boolean = false,
     val addedAt: Long = 0,
+    val groupName: String? = null,
+    val pinned: Boolean = false,
+    val sortOrder: Int? = null,
 ) {
     val key: String get() = "$sourceId|${book.url}"
     val fraction: Float?
@@ -81,18 +84,24 @@ internal fun NovelShelf(
 ) {
     val c = IdjThemeColors
     var filter by remember { mutableStateOf(ShelfFilter.All) }
+    var group by remember { mutableStateOf<String?>(null) }
     var managing by remember { mutableStateOf(false) }
     var selectedKeys by remember { mutableStateOf(setOf<String>()) }
     var confirmTargets by remember { mutableStateOf<List<ShelfEntry>>(emptyList()) }
     fun entryKey(e: ShelfEntry) = e.key
     val cols = LocalLayoutMetrics.current.posterCols
     val hero = remember(entries) { entries.firstOrNull { it.currentChapter >= 0 } ?: entries.firstOrNull() }
-    val filtered = remember(entries, filter) {
-        when (filter) {
+    val groups = remember(entries) { entries.mapNotNull { it.groupName?.takeIf { g -> g.isNotBlank() } }.distinct() }
+    LaunchedEffect(groups) {
+        if (group != null && group !in groups) group = null
+    }
+    val filtered = remember(entries, filter, group) {
+        val base = when (filter) {
             ShelfFilter.All -> entries
             ShelfFilter.Reading -> entries.filter { it.currentChapter >= 0 }
             ShelfFilter.Local -> entries.filter { it.isLocal }
         }
+        group?.let { g -> base.filter { it.groupName == g } } ?: base
     }
     val rows = remember(filtered, cols) { filtered.chunked(cols) }
     LaunchedEffect(entries.size) {
@@ -160,6 +169,10 @@ internal fun NovelShelf(
                     ) {
                         if (!managing) {
                             ShelfFilter.entries.forEach { f -> ShelfFilterChip(f.label, f == filter) { filter = f } }
+                            if (groups.isNotEmpty()) {
+                                ShelfFilterChip("全部组", group == null) { group = null }
+                                groups.forEach { g -> ShelfFilterChip(g, group == g) { group = if (group == g) null else g } }
+                            }
                         }
                         Box(
                             Modifier

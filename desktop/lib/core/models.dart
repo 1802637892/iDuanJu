@@ -110,6 +110,7 @@ class InstalledPlugin {
         'comic' => '漫画',
         'live' => '直播',
         'music' => '音乐',
+        'novel' => '小说',
         _ => '影视',
       };
 }

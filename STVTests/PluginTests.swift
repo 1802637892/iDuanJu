@@ -310,6 +310,7 @@ final class PluginTests: XCTestCase {
         ]
         var foundComics: Set<String> = []
         var foundMusic: Set<String> = []
+        var foundNovels: Set<String> = []
         for f in files {
             let data = try Data(contentsOf: f)
             let p = try PluginInstaller.prepare(bundle: data, origin: "test")
@@ -334,6 +335,11 @@ final class PluginTests: XCTestCase {
                 if p.manifest.id == "com.iduanju.music.netease" {
                     XCTAssertTrue(Set(p.exported).isSuperset(of: ["authQrStart", "authQrPoll", "accountProfile", "accountPlaylists", "daily", "fm", "artist", "album"]))
                 }
+            } else if p.manifest.type == .novel {
+                foundNovels.insert(p.manifest.id)
+                // SPEC_ZH §6.6: a novel plugin must export the reading chain; discovery is optional.
+                XCTAssertTrue(Set(p.exported).isSuperset(of: ["detail", "chapters", "content"]), "\(f.lastPathComponent): \(p.exported)")
+                XCTAssertFalse(p.manifest.adult)
             } else {
                 if expectedComics.contains(p.manifest.id) { foundComics.insert(p.manifest.id) }
                 let last = p.manifest.type == .comic ? "pages" : "play"
@@ -343,6 +349,14 @@ final class PluginTests: XCTestCase {
         XCTAssertTrue(foundHongguo, "local-plugins/hongguo.idjplugin must be present and valid")
         XCTAssertEqual(foundComics, expectedComics)
         XCTAssertEqual(foundMusic, expectedMusic)
+        // local-plugins/ is gitignored; a novel pack is validated when present (SPEC_ZH §6.6).
+        if !foundNovels.isEmpty {
+            XCTAssertTrue(
+                foundNovels.isSubset(of: ["com.iduanju.novel.wikisource", "com.iduanju.novel.fanqie"]),
+                "unexpected novel packs: \(foundNovels)"
+            )
+            XCTAssertFalse(foundNovels.isEmpty, "novel packs should be present")
+        }
     }
 
     func testLoginUrlAndCookieShareManifestValidation() throws {

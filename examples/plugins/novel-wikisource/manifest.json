@@ -1,0 +1,28 @@
+{
+ "schema": 1,
+ "id": "com.iduanju.novel.wikisource",
+ "name": "维基文库",
+ "version": "1.0.0",
+ "author": {
+  "name": "iDuanJu",
+  "contact": "https://zh.wikisource.org/"
+ },
+ "description": "维基文库（公有领域古籍）小说源：分类选书、目录按子页面分章、正文按章单独拉取",
+ "type": "novel",
+ "adult": false,
+ "minAppVersion": "1.6.50",
+ "entry": "main.js",
+ "permissions": {
+  "http": ["zh.wikisource.org"],
+  "media": ["upload.wikimedia.org"]
+ },
+ "capabilities": [
+  "home",
+  "category",
+  "search",
+  "suggestions",
+  "detail",
+  "chapters",
+  "content"
+ ]
+}

@@ -56,7 +56,7 @@ internal class NovelSearchResults {
         if (term.isEmpty()) return
         clear()
         val searchable = sources.filter {
-            it.enabled && (it.isRSS || it.isJsSource || it.json.optString("searchUrl").isNotBlank())
+            it.enabled && (it.isPlugin || it.isRSS || it.isJsSource || it.json.optString("searchUrl").isNotBlank())
         }
         total = searchable.size
         if (searchable.isEmpty()) return

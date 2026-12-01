@@ -1,6 +1,6 @@
 use crate::models::{
     AppSettings, FavoriteMedia, InstalledPlugin, LivePlaylistSource, MacCmsSite, MusicPluginConfig,
-    MusicTrack, NasMusicConfig, PluginAccountProfile, PluginSubscription, WatchProgress,
+    MusicTrack, NasMusicConfig, NovelShelfEntry, PluginAccountProfile, PluginSubscription, WatchProgress,
     WebDavConfig, APP_VERSION,
 };
 use crate::plugin_runtime::{load_plugin_cookies, save_plugin_cookies, StoredCookie};
@@ -39,6 +39,9 @@ pub struct PersistedState {
     pub music_favorites: Vec<MusicTrack>,
     #[serde(default)]
     pub account_profiles: HashMap<String, PluginAccountProfile>,
+    /// PC novel shelf (`type: "novel"` plugin books opened on this device).
+    #[serde(default)]
+    pub novel_shelf: Vec<NovelShelfEntry>,
     #[serde(default)]
     pub settings: AppSettings,
     /// Untouched peer-platform fields carried over during two-way `.idjbackup` WebDAV sync
@@ -300,6 +303,27 @@ impl LibraryStore {
             .iter()
             .map(|s| json!({ "url": s.url, "name": s.name }))
             .collect();
+        // PC novel shelf (idj1 `type: "novel"`); phones ignore the key, PC merges it on import.
+        let portable_novels: Vec<Value> = self
+            .state
+            .novel_shelf
+            .iter()
+            .map(|r| {
+                json!({
+                    "pluginId": r.plugin_id,
+                    "bookId": r.book_id,
+                    "title": r.title,
+                    "author": r.author,
+                    "cover": r.cover,
+                    "chapterId": r.chapter_id,
+                    "chapterIndex": r.chapter_index,
+                    "chapterTitle": r.chapter_title,
+                    "chapterCount": r.chapter_count,
+                    "progressRatio": r.progress_ratio,
+                    "updatedAtMs": r.updated_at_ms
+                })
+            })
+            .collect();
 
         // Preserve any peer-platform carryover fields (iOS plist, Android prefs, novelFiles, etc.)
         let mut archive = if self.state.remote_carryover.is_object() {
@@ -325,6 +349,7 @@ impl LibraryStore {
                 pobj.insert("cmsSites".into(), json!(portable_cms));
                 pobj.insert("pluginSubscriptions".into(), json!(portable_subs));
                 pobj.insert("pluginSubs".into(), json!(portable_subs));
+                pobj.insert("novelShelf".into(), json!(portable_novels));
                 pobj.insert("pluginBundles".into(), json!(plugin_bundles));
                 if !portable_accounts.is_empty() {
                     pobj.insert("pluginAccounts".into(), json!(portable_accounts));
@@ -430,6 +455,7 @@ impl LibraryStore {
         let mut merged_favs = 0usize;
         let mut merged_cms = 0usize;
         let mut merged_music = 0usize;
+        let mut merged_novels = 0usize;
 
         if let Some(portable) = archive.get("portable") {
             if let Some(arr) = portable.get("pluginBundles").and_then(|v| v.as_array()) {
@@ -899,6 +925,51 @@ impl LibraryStore {
                 }
             }
         }
+        // Novel shelf merge: identity (pluginId, bookId), newest read position wins.
+        if let Some(arr) = archive
+            .get("portable")
+            .and_then(|p| p.get("novelShelf"))
+            .and_then(|v| v.as_array())
+        {
+            for item in arr {
+                let plugin_id = item.get("pluginId").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let book_id = item.get("bookId").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                if plugin_id.is_empty() || book_id.is_empty() || title.is_empty() {
+                    continue;
+                }
+                let incoming = NovelShelfEntry {
+                    plugin_id: plugin_id.clone(),
+                    book_id: book_id.clone(),
+                    title,
+                    author: item.get("author").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    cover: item.get("cover").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    chapter_id: item.get("chapterId").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    chapter_index: item.get("chapterIndex").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    chapter_title: item.get("chapterTitle").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    chapter_count: item.get("chapterCount").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    progress_ratio: item.get("progressRatio").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    updated_at_ms: item.get("updatedAtMs").and_then(|v| v.as_i64()).unwrap_or(0),
+                };
+                match self
+                    .state
+                    .novel_shelf
+                    .iter_mut()
+                    .find(|r| r.plugin_id == plugin_id && r.book_id == book_id)
+                {
+                    Some(cur) => {
+                        if incoming.updated_at_ms >= cur.updated_at_ms {
+                            *cur = incoming;
+                            merged_novels += 1;
+                        }
+                    }
+                    None => {
+                        self.state.novel_shelf.push(incoming);
+                        merged_novels += 1;
+                    }
+                }
+            }
+        }
         self.save()?;
         Ok(json!({
             "plugins": merged_plugins,
@@ -906,7 +977,8 @@ impl LibraryStore {
             "history": merged_history,
             "favorites": merged_favs,
             "cmsSites": merged_cms,
-            "musicPlugins": merged_music
+            "musicPlugins": merged_music,
+            "novelShelf": merged_novels
         }))
     }
 }

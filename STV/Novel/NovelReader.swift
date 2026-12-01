@@ -200,7 +200,19 @@ struct NovelReaderView: View {
     @Namespace private var glassNS
     @Namespace private var toolNS
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    enum Tab: Equatable { case toc, info, progress, light, font, fonts, turn, listen }
+    enum Tab: Equatable { case toc, info, progress, light, font, fonts, turn, listen, comments }
+
+    // 插件书源的只读段评/书评（SPEC_ZH §6.6）
+    @State private var commentMode = 0
+    @State private var commentParagraphs: [PluginNovelParagraph] = []
+    @State private var commentParagraphsKey = ""
+    @State private var commentPara = 0
+    @State private var commentItems: [PluginNovelReview] = []
+    @State private var commentBusy = false
+    @State private var commentError: String?
+    @State private var commentLoadedKey = ""
+    @State private var commentGen = UUID()
+    @State private var showPluginAudio = false
 
     init(book: NovelBook) {
         _book = State(initialValue: book)
@@ -291,6 +303,15 @@ struct NovelReaderView: View {
         }
         .statusBarHidden(!menu)
         .sheet(isPresented: $showDownloads) { NovelDownloadView(book: book, chapter: ref.chapter) }
+        .sheet(isPresented: $showPluginAudio) {
+            if let pid = PluginNovelSource.pluginID(from: book.sourceURL), let urls = book.chapterURLs {
+                let item = PluginNovelItem(id: book.bookURL ?? book.id, title: book.title, author: book.author ?? "", cover: book.coverURL ?? "")
+                let chs = zip(book.chapters, urls).enumerated().map { idx, pair in
+                    PluginNovelChapter(id: pair.1, title: pair.0.title, index: idx)
+                }
+                PluginNovelAudioView(pluginID: pid, book: item, chapters: chs, startIndex: ref.chapter)
+            }
+        }
         .sheet(isPresented: $showReviews) {
             if let src = currentSource, book.chapters.indices.contains(ref.chapter) {
                 let chURL = (book.chapterURLs?.indices.contains(ref.chapter) == true ? book.chapterURLs![ref.chapter] : "")
@@ -453,7 +474,25 @@ struct NovelReaderView: View {
                     }
                     ForEach(visibleRange, id: \.self) { i in
                         VStack(alignment: .leading, spacing: 12) {
-                            if let src = currentSource, paginator.hasCachedImages(i) {
+                            if let _ = PluginNovelSource.pluginID(from: book.sourceURL), paginator.hasCachedImages(i) {
+                                ForEach(splitChapterSegments(paginator.scrollChapter(i).string)) { seg in
+                                    switch seg {
+                                    case .text(_, let chunk):
+                                        Text(chunk)
+                                            .font(.system(size: prefs.fontSize))
+                                            .foregroundStyle(pal.ink)
+                                            .lineSpacing(prefs.fontSize * (0.25 + 0.75 * prefs.lineSpacing))
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    case .image(_, let imgURL):
+                                        if imgURL.hasPrefix(PluginMedia.scheme) {
+                                            PluginNovelImageView(ref: imgURL)
+                                        } else {
+                                            Text("[插图]").font(.system(size: 12)).foregroundStyle(pal.secondary)
+                                        }
+                                    }
+                                }
+                                .accessibilityIdentifier("novel.plugin.chapter.\(i)")
+                            } else if let src = currentSource, paginator.hasCachedImages(i) {
                                 ForEach(splitChapterSegments(paginator.scrollChapter(i).string)) { seg in
                                     switch seg {
                                     case .text(_, let chunk):
@@ -643,6 +682,7 @@ struct NovelReaderView: View {
             toolIcon(.info, tab == .info ? "safari.fill" : "safari", "书籍")
             toolIcon(.progress, "circle.and.line.horizontal", "进度")
             toolIcon(.light, tab == .light ? "sun.max.fill" : "sun.max", "亮度")
+            if pluginCommentsAvailable { toolIcon(.comments, "text.bubble", "段评") }
             toolIcon(.font, "textformat.size", "设置")
         }
         .padding(6).frame(height: 66)
@@ -679,6 +719,7 @@ struct NovelReaderView: View {
         case .fonts: fontsPanel(height: height)
         case .turn: turnPanel
         case .listen: listenPanel
+        case .comments: pluginCommentsPanel(height: height)
         }
     }
 
@@ -1056,6 +1097,138 @@ struct NovelReaderView: View {
         .accessibilityIdentifier("novel.miniplayer")
     }
 
+    // MARK: 插件段评 / 书评（只读）
+
+    private var pluginProvider: JSNovelProvider? {
+        PluginNovelSource.pluginID(from: book.sourceURL).map { JSNovelProvider(pluginID: $0) }
+    }
+
+    private var pluginCommentsAvailable: Bool {
+        guard let p = pluginProvider else { return false }
+        return p.supports("paragraphComments") || p.supports("reviews")
+    }
+
+    private var pluginCommentsKey: String { "\(book.id)|\(ref.chapter)|\(commentMode)" }
+
+    private func commentRow(_ r: PluginNovelReview) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(r.author.isEmpty ? "匿名" : r.author).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(pal.ink)
+                if let rating = r.rating { Text(String(format: "%.1f", rating)).font(.system(size: 11)).foregroundStyle(pal.secondary) }
+                Spacer()
+                if r.likes > 0 { Text("\(r.likes) 赞").font(.system(size: 10.5)).foregroundStyle(pal.secondary) }
+            }
+            Text(r.content).font(.system(size: 12.5)).foregroundStyle(pal.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func loadPluginComments(force: Bool) async {
+        guard let provider = pluginProvider, book.chapters.indices.contains(ref.chapter) else { return }
+        if commentMode == 0 && !provider.supports("paragraphComments") && provider.supports("reviews") {
+            commentMode = 1
+        } else if commentMode == 1 && !provider.supports("reviews") && provider.supports("paragraphComments") {
+            commentMode = 0
+        }
+        let chapterIndex = ref.chapter
+        let mode = commentMode
+        let key = "\(book.id)|\(chapterIndex)|\(mode)"
+        if !force && key == commentLoadedKey { return }
+        let token = UUID()
+        commentGen = token
+        commentBusy = true
+        commentError = nil
+        do {
+            let bookID = book.bookURL ?? ""
+            let chapterID = (book.chapterURLs?.indices.contains(chapterIndex) == true) ? book.chapterURLs![chapterIndex] : ""
+            if mode == 0 {
+                let paraKey = "\(book.id)|\(chapterIndex)"
+                if commentParagraphs.isEmpty || commentParagraphsKey != paraKey {
+                    let content = try await provider.content(bookID: bookID, chapterID: chapterID)
+                    guard commentGen == token else { return }
+                    commentParagraphs = content.paragraphs
+                    commentParagraphsKey = paraKey
+                    commentPara = commentParagraphs.first(where: { $0.commentCount > 0 })?.index
+                        ?? commentParagraphs.first?.index ?? 0
+                }
+                let page = try await provider.paragraphComments(bookID: bookID, chapterID: chapterID, paraIndex: commentPara)
+                guard commentGen == token else { return }
+                commentItems = page.items
+            } else {
+                let page = try await provider.reviews(bookID: bookID)
+                guard commentGen == token else { return }
+                commentItems = page.items
+            }
+            commentLoadedKey = key
+        } catch {
+            if commentGen == token { commentError = error.localizedDescription }
+        }
+        if commentGen == token { commentBusy = false }
+    }
+
+    private func pluginCommentsPanel(height: CGFloat) -> some View {
+        Group {
+            if let provider = pluginProvider {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        if provider.supports("paragraphComments") {
+                            chip("段评", on: commentMode == 0) { commentMode = 0; Task { await loadPluginComments(force: true) } }
+                        }
+                        if provider.supports("reviews") {
+                            chip("书评", on: commentMode == 1) { commentMode = 1; Task { await loadPluginComments(force: true) } }
+                        }
+                        Spacer()
+                        Text("只读").font(.system(size: 11)).foregroundStyle(pal.secondary)
+                        Text(title(ref.chapter)).font(.system(size: 11)).foregroundStyle(pal.secondary).lineLimit(1)
+                    }
+                    if commentBusy { ProgressView().tint(NovelLayout.accent).frame(maxWidth: .infinity) }
+                    if let err = commentError {
+                        Text(err).font(.system(size: 12)).foregroundStyle(NovelLayout.accent)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if commentMode == 0, !commentParagraphs.isEmpty {
+                        let withComments = commentParagraphs.filter { $0.commentCount > 0 }
+                        let chips = withComments.isEmpty ? Array(commentParagraphs.prefix(12)) : withComments
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(chips, id: \.index) { p in
+                                    chip(p.commentCount > 0 ? "第\(p.index + 1)段 (\(p.commentCount))" : "第\(p.index + 1)段",
+                                         on: commentPara == p.index) {
+                                        commentPara = p.index
+                                        Task { await loadPluginComments(force: true) }
+                                    }
+                                }
+                            }
+                        }
+                        if let p = commentParagraphs.first(where: { $0.index == commentPara }) {
+                            Text(p.text).font(.system(size: 12)).foregroundStyle(pal.secondary).lineLimit(3)
+                                .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(fill))
+                        }
+                    }
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(commentItems, id: \.id) { r in commentRow(r) }
+                            if commentItems.isEmpty && !commentBusy && commentError == nil {
+                                Text(commentMode == 0 ? "这一段还没有段评" : "还没有书评")
+                                    .font(.system(size: 12)).foregroundStyle(pal.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            } else {
+                Text("这本书不是插件书源").font(.system(size: 13)).foregroundStyle(pal.secondary)
+            }
+        }
+        .frame(height: height, alignment: .top)
+        .onAppear {
+            if commentLoadedKey != pluginCommentsKey { Task { await loadPluginComments(force: true) } }
+        }
+    }
+
     private var listenPanel: some View {
         let current = voices.first { $0.identifier == speaker.voiceID } ?? voices.first { $0.language == "zh-CN" }
         return VStack(alignment: .leading, spacing: 16) {
@@ -1104,6 +1277,25 @@ struct NovelReaderView: View {
                         .padding(.horizontal, 14).frame(minHeight: 40).background(Capsule().fill(fill)).contentShape(Capsule())
                 }
                 .buttonStyle(PressScale(scale: 0.98)).accessibilityIdentifier("novel.listen.voice")
+            }
+            if pluginProvider?.supports("audioPlay") == true {
+                Button {
+                    speaker.stop()
+                    open(nil)
+                    showPluginAudio = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "waveform.circle.fill").font(.system(size: 16))
+                        Text("使用插件有声书 / AI 音色（从当前章）").font(.system(size: 13.5, weight: .semibold))
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(NovelLayout.accent)
+                    .padding(.horizontal, 14).frame(minHeight: 40)
+                    .background(Capsule().fill(NovelLayout.accent.opacity(0.14)))
+                }
+                .buttonStyle(PressScale(scale: 0.98))
+                .accessibilityIdentifier("novel.listen.pluginAudio")
             }
             Text("想要更自然的声音：iOS 设置 → 辅助功能 → 朗读内容 → 声音 → 中文，下载「增强 / 高级」音色。锁屏或切到后台会继续朗读。")
                 .font(.system(size: 11)).foregroundStyle(pal.secondary).lineSpacing(2)
@@ -1245,7 +1437,7 @@ struct NovelReaderView: View {
         if !force, lastSavedChapter == ref.chapter, abs(lastSavedOffset - off) < 200 { return }
         lastSavedChapter = ref.chapter
         lastSavedOffset = off
-        store.record(book, chapter: ref.chapter, offset: off)
+        store.record(book, chapter: ref.chapter, offset: off, forceSync: force)
     }
 }
 

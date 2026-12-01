@@ -29,6 +29,9 @@ data class NovelSource(val json: JSONObject) {
     val hasLogin: Boolean get() = LegadoLogin.hasLogin(this)
     val supportsContentBatch: Boolean get() = isJsSource || (rules("ruleContent").optString("contentBatch").isNotBlank() && maxBatchSize > 1)
     val maxBatchSize: Int get() = rules("ruleContent").optInt("maxBatchSize", if (isJsSource) 10 else 0).coerceIn(0, 50)
+    /** `type: "novel"` plugin id when this synthetic source routes to the idj1 plugin runtime. */
+    val pluginId: String? get() = json.optString("_idjPlugin").takeIf { it.isNotBlank() }
+    val isPlugin: Boolean get() = pluginId != null
     val name: String get() = json.optString("bookSourceName", json.optString("sourceName", id))
     val enabled: Boolean get() = json.optBoolean("enabled", true)
     fun rules(name: String): JSONObject = json.optJSONObject(name)
@@ -473,7 +476,15 @@ object NovelSources {
         return try { decoder.decode(java.nio.ByteBuffer.wrap(bytes)).toString() } catch (_: java.nio.charset.CharacterCodingException) { String(bytes, java.nio.charset.Charset.forName("GB18030")) }
     }
 
-    fun categories(source: NovelSource): List<NovelCategory> = if (source.isRSS) LegadoRss.categories(source) else categories(source, 0)
+    fun categories(source: NovelSource): List<NovelCategory> =
+        if (source.isPlugin) pluginCategories(source) else if (source.isRSS) LegadoRss.categories(source) else categories(source, 0)
+
+    /** 发现页分类：直接用插件 `home()` 声明的分类（保持插件返回的分组与顺序）。 */
+    private fun pluginCategories(source: NovelSource): List<NovelCategory> {
+        val novel = plugin(source) ?: return emptyList()
+        val (cats, _) = novel.home()
+        return cats.map { c -> NovelCategory(title = c.name, url = c.id, group = c.group ?: "分类") }
+    }
     private fun categories(source: NovelSource, repairPass: Int): List<NovelCategory> {
         var raw = source.json.optString("exploreUrl").trim()
         if (raw.isEmpty()) return emptyList()
@@ -1008,11 +1019,36 @@ object NovelSources {
     }
     internal fun firstLine(text: String) = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
 
+    // ---- idj1 novel plugins (`type: "novel"`, SPEC_ZH §6.6) ----
+
+    /** App hook: fired on every reader progress write so plugin books also push to the site's cloud bookshelf. */
+    @Volatile var onProgress: ((sourceId: String, bookId: String, chapterIndex: Int, chapterTitle: String) -> Unit)? = null
+
+    /** App hook: fired when a plugin chapter body is fetched — maps a TOC row back to the site's chapter id. */
+    @Volatile var onChapterLoaded: ((sourceId: String, bookId: String, chapterIndex: Int, chapterId: String) -> Unit)? = null
+
+    private fun plugin(source: NovelSource): app.iduanju.core.plugin.PluginNovel? =
+        source.pluginId?.let { app.iduanju.core.plugin.PluginNovelBridge.of(it) }
+
+    /** `search` / 分类列表 for a plugin source: empty keyword + category = 分类翻页, empty both = 首页推荐。 */
+    private fun pluginSearch(source: NovelSource, key: String, page: Int, category: NovelCategory?): List<NovelHit> {
+        val novel = plugin(source) ?: throw IllegalStateException("插件未启用：${source.pluginId}")
+        val keyword = key.trim()
+        if (keyword.isNotEmpty()) return novel.search(keyword, page)
+        val catId = category?.url?.takeIf { it.isNotBlank() }
+        if (catId != null) return novel.category(catId, page).first
+        val (cats, items) = novel.home()
+        if (items.isNotEmpty()) return items
+        val first = cats.firstOrNull()?.id ?: return emptyList()
+        return novel.category(first, page).first
+    }
+
     fun search(source: NovelSource, key: String, page: Int = 1, category: NovelCategory? = null, batchMode: Boolean = false): List<NovelHit> {
         val prevBatch = inBatchSearch.get()
         if (batchMode) inBatchSearch.set(true)
         try {
             if (Thread.currentThread().isInterrupted) throw InterruptedException("搜索已取消")
+            if (source.isPlugin) return pluginSearch(source, key, page, category)
             if (source.isRSS) return LegadoRss.list(source, key, page, category)
             if (source.isJsSource) return LegadoJsSource.search(source, key, page, category)
             val raw = category?.url ?: source.json.optString("searchUrl")
@@ -1084,7 +1120,16 @@ object NovelSources {
         )
     }
 
-    fun details(source: NovelSource, bookURL: String): NovelBookDetails = NovelScript.withBook(bookURL) {
+    fun details(source: NovelSource, bookURL: String): NovelBookDetails {
+        if (source.isPlugin) {
+            val novel = plugin(source) ?: throw IllegalStateException("插件未启用：${source.pluginId}")
+            val hit = NovelHit(name = "", author = "", url = bookURL)
+            return novel.detail(hit)
+        }
+        return detailsInternal(source, bookURL)
+    }
+
+    private fun detailsInternal(source: NovelSource, bookURL: String): NovelBookDetails = NovelScript.withBook(bookURL) {
         if (source.isRSS) return@withBook LegadoRss.details(source, bookURL)
         if (source.isJsSource) return@withBook LegadoJsSource.details(source, bookURL)
         var detail: Any = document(page(bookURL, source).text)
@@ -1164,7 +1209,17 @@ object NovelSources {
 
     fun chapters(source: NovelSource, bookURL: String): List<NovelChapter> = details(source, bookURL).chapters
 
-    fun content(source: NovelSource, chapter: NovelChapter, nextChapter: String? = null, bookURL: String? = null, bookName: String = ""): String =
+    fun content(source: NovelSource, chapter: NovelChapter, nextChapter: String? = null, bookURL: String? = null, bookName: String = ""): String {
+        if (source.isPlugin) {
+            val novel = plugin(source) ?: throw IllegalStateException("插件未启用：${source.pluginId}")
+            val bookId = bookURL ?: throw IllegalArgumentException("插件章节缺少书籍 id")
+            onChapterLoaded?.invoke(source.id, bookId, chapter.index, chapter.url)
+            return novel.content(bookId, chapter.url).toText()
+        }
+        return contentInternal(source, chapter, nextChapter, bookURL, bookName)
+    }
+
+    private fun contentInternal(source: NovelSource, chapter: NovelChapter, nextChapter: String? = null, bookURL: String? = null, bookName: String = ""): String =
         NovelScript.withBook(bookURL) {
             NovelScript.withChapter(chapter, nextChapter) {
                 require(!source.isMedia) { "媒体源应进入原生播放，不得当作文本缓存" }
@@ -1226,6 +1281,8 @@ object NovelSources {
     /** Batch chapter fetch supporting both JS sources (`getContentBatch`) and JSON `ruleContent.contentBatch`. */
     fun contentBatch(source: NovelSource, chapters: List<NovelChapter>, bookURL: String? = null, bookName: String = ""): Map<String, String> {
         if (chapters.isEmpty() || source.isMedia || source.isRSS) return emptyMap()
+        // idj1 novel plugins have no batch export in this contract version: the caller prefetches one by one.
+        if (source.isPlugin) return emptyMap()
         if (source.isJsSource) return LegadoJsSource.contentBatch(source, chapters, bookURL, bookName)
         val batchRule = source.rules("ruleContent").optString("contentBatch").trim()
         if (batchRule.isEmpty() || batchRule == "null") return emptyMap()

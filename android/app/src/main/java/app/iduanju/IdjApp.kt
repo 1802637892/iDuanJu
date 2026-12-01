@@ -83,6 +83,21 @@ class IdjApp : Application(), coil.ImageLoaderFactory {
         lxMusicStore = app.iduanju.music.LXMusicSourceStore(this)
         musicFreeStore = app.iduanju.music.MusicFreePluginStore(this)
         musicPlayer = app.iduanju.music.MusicPlayerController(this, musicStore)
+        // idj1 novel plugins: core engine asks the app for a plugin instance; the reader's progress writes push
+        // to the site's official bookshelf through the shared PluginAccountManager (SPEC_ZH §6.6).
+        app.iduanju.core.plugin.PluginNovelBridge.resolver = { id ->
+            runCatching { plugins.novel(id) }.getOrNull()
+        }
+        app.iduanju.core.novel.NovelSources.onChapterLoaded = { sourceId, bookId, chapterIndex, chapterId ->
+            app.iduanju.core.plugin.PluginNovelSource.pluginIdOf(sourceId)?.let { pid ->
+                pluginAccounts.notePluginChapter(pid, bookId, chapterIndex, chapterId)
+            }
+        }
+        app.iduanju.core.novel.NovelSources.onProgress = { sourceId, bookId, chapterIndex, _ ->
+            app.iduanju.core.plugin.PluginNovelSource.pluginIdOf(sourceId)?.let { pid ->
+                pluginAccounts.reportNovelProgressAsync(pid, bookId, chapterIndex)
+            }
+        }
         app.iduanju.core.novel.LegadoWebView.backstage = app.iduanju.novel.AndroidBackstageWebView(this)
         app.iduanju.core.novel.LegadoCookies.bridge = object : app.iduanju.core.novel.LegadoCookies.PlatformBridge {
             override fun getCookies(url: String): String? = runCatching { android.webkit.CookieManager.getInstance().getCookie(url) }.getOrNull()

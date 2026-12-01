@@ -72,6 +72,9 @@ final class NovelWebLoader: ObservableObject {
             }
         }
         if let task = running[k] { return try await wait(task) }
+        if let pluginID = PluginNovelSource.pluginID(from: b.sourceURL) {
+            return try await loadPluginChapter(b, i, pluginID: pluginID, key: k, wait)
+        }
         guard let source = LegadoSourceStore.shared.source(b.sourceURL ?? ""), let urls = b.chapterURLs, urls.indices.contains(i) else {
             failed[k] = "书源已删除，无法加载"
             bumpRevision(bookID: b.id, chapter: i)
@@ -222,8 +225,43 @@ final class NovelWebLoader: ObservableObject {
 
     func stopDownload(_ book: NovelBook) { downloads[book.id]?.cancel() }
 
+    /// One chapter of a `type: "novel"` plugin book (SPEC_ZH §6.6), cached exactly like 书源 chapters.
+    private func loadPluginChapter(_ b: NovelBook, _ i: Int, pluginID: String, key k: String,
+                                   _ wait: (Task<Void, Error>) async throws -> Void) async throws {
+        guard let urls = b.chapterURLs, urls.indices.contains(i) else {
+            failed[k] = "目录缺失，请刷新目录"
+            bumpRevision(bookID: b.id, chapter: i)
+            throw LegadoError.empty("目录缺失，请刷新目录")
+        }
+        let title = b.chapters[i].title
+        let bookID = b.bookURL ?? ""
+        let chapterID = urls[i]
+        let task = Task<Void, Error> {
+            do {
+                let content = try await JSNovelProvider(pluginID: pluginID).content(bookID: bookID, chapterID: chapterID)
+                let full = PluginNovelText.body(content, fallbackTitle: title)
+                try Task.checkCancellation()
+                guard store.book(b.id) != nil else { throw CancellationError() }
+                try store.cache(b, i, full)
+                failed[k] = nil
+            } catch {
+                if error is CancellationError || Task.isCancelled { failed[k] = nil }
+                else { failed[k] = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription }
+                throw error
+            }
+        }
+        running[k] = task
+        defer { running[k] = nil; bumpRevision(bookID: b.id, chapter: i) }
+        try await wait(task)
+    }
+
     /// Re-reads the 目录 (new chapters of an ongoing book). Returns the new chapter count.
     func refreshToc(_ b: NovelBook) async throws -> Int {
+        if let pluginID = PluginNovelSource.pluginID(from: b.sourceURL) {
+            let list = try await JSNovelProvider(pluginID: pluginID).allChapters(bookID: b.bookURL ?? "")
+            if list.count >= b.chapters.count && !list.isEmpty { store.updatePluginToc(b, list) }
+            return list.count
+        }
         guard let source = LegadoSourceStore.shared.source(b.sourceURL ?? ""), let toc = b.tocURL else { return b.chapters.count }
         let book = ["name": b.title, "author": b.author ?? "", "bookUrl": b.bookURL ?? "", "tocUrl": toc]
         let list = try await LegadoClient.run { try LegadoClient.toc(source, tocURL: toc, book: book) }

@@ -77,6 +77,21 @@ internal fun NovelReaderScreen(
     val pal=ReaderPalette.of(settings.theme);val bg=Color(pal.bg);val panel=Color(pal.panel);val ink=Color(pal.ink);val secondary=Color(pal.secondary)
     var menu by remember(bookKey){mutableStateOf(false)};var tab by remember(bookKey){mutableStateOf("")}
     var showReviews by remember(bookKey){mutableStateOf(false)}
+    // idj1 小说插件的只读评论 / 听书（SPEC_ZH §6.6）：能力只读 manifest 缓存，绝不在主线程组合期启动 QuickJS。
+    val pluginId = source?.pluginId
+    val pluginCaps = remember(pluginId) {
+        pluginId?.let { pid -> app.iduanju.IdjApp.instance.plugins.manifest(pid)?.capabilities.orEmpty().toSet() } ?: emptySet()
+    }
+    val pluginHasComments = pluginId != null && ("paragraphComments" in pluginCaps || "reviews" in pluginCaps)
+    val pluginHasAudio = pluginId != null && "audioPlay" in pluginCaps
+    val pluginAudioState = remember(bookKey, pluginHasAudio) {
+        if (pluginHasAudio) PluginNovelAudioState(context.applicationContext) else null
+    }
+    DisposableEffect(pluginAudioState) {
+        onDispose { pluginAudioState?.release() }
+    }
+    var showPluginComments by remember(bookKey){mutableStateOf(false)}
+    var pluginToneId by remember(bookKey){mutableStateOf<String?>(null)}
     val hasReviews = remember(source?.id) { source != null && LegadoReview.isEnabled(source) }
     val hasImages = remember(body, source?.id) { source?.isImage == true || body.contains("<img", ignoreCase = true) }
     var endChapter by remember(bookKey){mutableIntStateOf(-1)};var page by remember{mutableIntStateOf(1)};var pages by remember{mutableIntStateOf(1)}
@@ -250,6 +265,7 @@ internal fun NovelReaderScreen(
                 Spacer(Modifier.weight(1f))
                 if(chapters.isNotEmpty())Row(Modifier.paperGlass(RoundedCornerShape(50),glass,colors).padding(horizontal=4.dp),verticalAlignment=Alignment.CenterVertically){
                     if(hasReviews) GlassTextButton("段评",color=ink){showReviews=true;closeMenu()}
+                    if(pluginHasComments) GlassTextButton("段评/书评",color=ink){showPluginComments=true;closeMenu()}
                     GlassTextButton("换源",color=ink){onSwitch(current)}
                     PlainIconButton(Icons.Outlined.DownloadForOffline,"下载",tint=ink){onDownload(current)}
                 }
@@ -329,7 +345,14 @@ internal fun NovelReaderScreen(
                                     }
                                 }
                             }
-                            "listen"->{header("听书");listenError?.let{Text(it,color=colors.danger,fontSize=12.sp)};ReaderPillSlider((rate-.5f)/1.5f,{rate=.5f+it*1.5f;speech?.setSpeechRate(rate)},settings,"语速","慢","快");Row(horizontalArrangement=Arrangement.spacedBy(12.dp)){pill(if(speaking)"暂停朗读" else "开始朗读"){val t=speech;if(speaking){t?.stop();speaking=false;app.iduanju.music.AppAudioArbiter.release(app.iduanju.music.AppAudioArbiter.Owner.NOVEL_TTS)}else if(t!=null){val result=t.setLanguage(Locale.SIMPLIFIED_CHINESE);if(result<0)listenError="当前设备未安装中文语音，可在系统文字转语音设置中安装" else{app.iduanju.music.AppAudioArbiter.claim(app.iduanju.music.AppAudioArbiter.Owner.NOVEL_TTS);t.setSpeechRate(rate);val value=texts[current]?:body;val chunks=value.chunked(TextToSpeech.getMaxSpeechInputLength());chunks.forEachIndexed{i,part->t.speak(part,if(i==0)TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD,null,"$bookKey:$current:$i")};speaking=true}}};pill("停止"){val was=speaking;speech?.stop();speaking=false;if(was)app.iduanju.music.AppAudioArbiter.release(app.iduanju.music.AppAudioArbiter.Owner.NOVEL_TTS)}}}
+                            "listen"->{header("听书")
+                                if(pluginHasAudio&&pluginId!=null&&pluginAudioState!=null&&current in chapters.indices){
+                                    val ch=chapters[current]
+                                    PluginNovelListenPanel(pluginAudioState,pluginId,bookUrl,ch.url,ch.title,pluginToneId,{pluginToneId=it},Modifier.fillMaxWidth().testTag("novel.plugin.audio"))
+                                    Spacer(Modifier.height(6.dp))
+                                    Text("设备朗读（离线 TTS）",color=secondary,fontSize=11.sp)
+                                }
+                                listenError?.let{Text(it,color=colors.danger,fontSize=12.sp)};ReaderPillSlider((rate-.5f)/1.5f,{rate=.5f+it*1.5f;speech?.setSpeechRate(rate)},settings,"语速","慢","快");Row(horizontalArrangement=Arrangement.spacedBy(12.dp)){pill(if(speaking)"暂停朗读" else "开始朗读"){val t=speech;if(speaking){t?.stop();speaking=false;app.iduanju.music.AppAudioArbiter.release(app.iduanju.music.AppAudioArbiter.Owner.NOVEL_TTS)}else if(t!=null){val result=t.setLanguage(Locale.SIMPLIFIED_CHINESE);if(result<0)listenError="当前设备未安装中文语音，可在系统文字转语音设置中安装" else{app.iduanju.music.AppAudioArbiter.claim(app.iduanju.music.AppAudioArbiter.Owner.NOVEL_TTS);t.setSpeechRate(rate);val value=texts[current]?:body;val chunks=value.chunked(TextToSpeech.getMaxSpeechInputLength());chunks.forEachIndexed{i,part->t.speak(part,if(i==0)TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD,null,"$bookKey:$current:$i")};speaking=true}}};pill("停止"){val was=speaking;speech?.stop();speaking=false;if(was)app.iduanju.music.AppAudioArbiter.release(app.iduanju.music.AppAudioArbiter.Owner.NOVEL_TTS)}}}
                         }
                     }
                     }
@@ -349,6 +372,16 @@ internal fun NovelReaderScreen(
         }
         if (showReviews && source != null && current in chapters.indices) {
             NovelReviewSheet(source, chapters[current], bookUrl, bookTitle) { showReviews = false }
+        }
+        if (showPluginComments && pluginId != null && current in chapters.indices) {
+            PluginNovelCommentsSheet(
+                pluginId = pluginId,
+                capabilities = pluginCaps,
+                bookId = bookUrl,
+                chapterId = chapters[current].url,
+                bookTitle = bookTitle,
+                chapterTitle = chapters[current].title,
+            ) { showPluginComments = false }
         }
     }
 }

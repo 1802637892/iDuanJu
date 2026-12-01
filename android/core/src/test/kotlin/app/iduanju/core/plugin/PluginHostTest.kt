@@ -55,6 +55,7 @@ class PluginHostTest {
         var foundHongguo = false
         val foundMusic = HashSet<String>()
         val foundPureComics = HashSet<String>()
+        val foundNovels = HashSet<String>()
         localFiles.forEach { f ->
             val pb = PluginBundle.parse(f.readText())
             assertEquals("manifest problems in ${f.name}", emptyList<String>(), pb.manifest.problems())
@@ -77,6 +78,14 @@ class PluginHostTest {
                 foundMusic += pb.manifest.id
                 assertFalse(pb.manifest.adult)
                 assertTrue(pb.manifest.capabilities.containsAll(setOf("play", "search", "charts", "lyrics")))
+            } else if (pb.manifest.type == PluginType.novel) {
+                foundNovels += pb.manifest.id
+                assertFalse(pb.manifest.adult)
+                // SPEC_ZH §6.6: 小说插件必须实现详情 → 目录 → 正文这条链路。
+                assertTrue(
+                    "novel plugin ${pb.manifest.id} missing exports",
+                    pb.manifest.capabilities.containsAll(setOf("detail", "chapters", "content")),
+                )
             } else if (pb.manifest.id in setOf("com.iduanju.comic.baozimh", "com.iduanju.comic.mangadex")) {
                 foundPureComics += pb.manifest.id
                 assertFalse(pb.manifest.adult)
@@ -89,6 +98,13 @@ class PluginHostTest {
             foundMusic,
         )
         assertEquals(setOf("com.iduanju.comic.baozimh", "com.iduanju.comic.mangadex"), foundPureComics)
+        // local-plugins/ 是 .gitignore 的本地目录：有小说插件就按 §6.6 校验，没有也不算失败。
+        if (foundNovels.isNotEmpty()) {
+            assertTrue(
+                "unexpected novel packs: $foundNovels",
+                foundNovels.all { it == "com.iduanju.novel.wikisource" || it == "com.iduanju.novel.fanqie" },
+            )
+        }
     }
 
     @Test fun loginUrlCookieShareAndSessionPersistence() {
