@@ -896,4 +896,134 @@ final class PluginTests: XCTestCase {
         // 3. Non-PNG bytes pass through untouched
         XCTAssertEqual(LocalHLSProxy.unwrapRoUdPNG(m3u8), m3u8)
     }
+
+    func testMangaProgressLWWDeleteAndResurrect() {
+        let m1 = MangaItem(source: .plugin("com.test.c"), mangaId: "m1", title: "漫画A", cover: "")
+        let m2 = MangaItem(source: .plugin("com.test.c"), mangaId: "m2", title: "漫画B", cover: "")
+        let p1 = MangaProgress(item: m1, chapterId: "c1", chapterTitle: "第1话", chapterIndex: 0, page: 3, pageCount: 10, updatedAt: Date(timeIntervalSince1970: 1.0))
+        let p2 = MangaProgress(item: m2, chapterId: "c2", chapterTitle: "第2话", chapterIndex: 1, page: 5, pageCount: 12, updatedAt: Date(timeIntervalSince1970: 1.5))
+
+        // Device A deleted m1 at t=2000ms; Device B syncs stale p1 (t=1000ms) -> must stay deleted
+        let (merged, meta) = MangaStore.mergeProgress(
+            local: [m1.id: p1, m2.id: p2],
+            localMeta: MangaProgressMeta(),
+            incoming: [m2.id: p2],
+            incomingMeta: MangaProgressMeta(deleted: [m1.id: 2000])
+        )
+        XCTAssertNil(merged[m1.id])
+        XCTAssertNotNil(merged[m2.id])
+        XCTAssertEqual(meta.deleted[m1.id], 2000)
+
+        // Reading m1 again at t=3000ms revives it cleanly and clears the older tombstone
+        let p1New = MangaProgress(item: m1, chapterId: "c3", chapterTitle: "第3话", chapterIndex: 2, page: 1, pageCount: 8, updatedAt: Date(timeIntervalSince1970: 3.0))
+        let (revived, metaRevived) = MangaStore.mergeProgress(
+            local: [m1.id: p1New, m2.id: p2],
+            localMeta: meta,
+            incoming: [m2.id: p2],
+            incomingMeta: MangaProgressMeta(deleted: [m1.id: 2000])
+        )
+        XCTAssertEqual(revived[m1.id]?.chapterId, "c3")
+        XCTAssertNil(metaRevived.deleted[m1.id])
+    }
+
+    func testSearchResultGrouperNormalizesAndPreservesSeasons() {
+        XCTAssertEqual(SearchResultGrouper.normalizeTitle("庆余年（HD国语）"), SearchResultGrouper.normalizeTitle("庆余年 4K"))
+        XCTAssertEqual(SearchResultGrouper.normalizeTitle("庆余年 第二季 [1080P]"), SearchResultGrouper.normalizeTitle("庆余年第2季"))
+        XCTAssertNotEqual(SearchResultGrouper.normalizeTitle("庆余年第一季"), SearchResultGrouper.normalizeTitle("庆余年第二季"))
+
+        let sA = HGSeries(source: .plugin("com.a"), seriesId: "1", title: "庆余年（HD）", cover: "", episodeCount: 30)
+        let sB = HGSeries(source: .plugin("com.b"), seriesId: "2", title: "庆余年 4K", cover: "https://img.example.com/1.jpg", episodeCount: 46)
+        let sC = HGSeries(source: .plugin("com.c"), seriesId: "3", title: "庆余年第二季", cover: "https://img.example.com/2.jpg", episodeCount: 36)
+
+        let groups = SearchResultGrouper.group([sA, sB, sC], pinnedSourceRawValues: ["p.com.b"])
+        XCTAssertEqual(groups.count, 2)
+        XCTAssertEqual(groups[0].sourceCount, 2)
+        XCTAssertEqual(groups[0].primary.seriesId, "2", "pinned + cover + higher episodeCount wins primary")
+        XCTAssertEqual(groups[1].sourceCount, 1)
+        XCTAssertEqual(groups[1].primary.seriesId, "3")
+    }
+
+    @MainActor func testDetailBlocksAndIsHomeCategory() async throws {
+        PluginFixtures.responder = { _ in PluginFixtures.Reply(status: 200, body: Data()) }
+        NetGuard.resolverOverride = { _ in ["93.184.216.34"] }
+        let srcCode = """
+        export default {
+          async home() {
+            return {
+              categories: [
+                { id: 'home', name: '首页', isHome: true },
+                { id: 'hot', name: '热门' }
+              ],
+              items: [{ id: 'p1', title: '测试图文帖', cover: 'https://cdn.example.com/c.jpg' }]
+            };
+          },
+          async detail({ id }) {
+            if (id === 'col1') {
+              return {
+                title: '专题合集',
+                mode: 'list',
+                items: [
+                  { id: 'p1', title: '子条目一', cover: 'https://cdn.example.com/c.jpg' },
+                  { id: 'p1', title: '子条目一重复' },
+                  { id: 'p2', title: '子条目二' }
+                ]
+              };
+            }
+            return {
+              title: '测试图文帖',
+              cover: 'https://cdn.example.com/c.jpg',
+              blocks: [
+                { type: 'text', text: '小标题', style: 'heading' },
+                { type: 'text', text: '第一段正文\\n保留换行' },
+                { type: 'image', url: 'https://cdn.example.com/1.jpg', caption: '配图1' },
+                { type: 'image', url: 'https://evil.invalid/hack.jpg' },
+                { type: 'video', url: 'https://cdn.example.com/v1.m3u8', format: 'hls', poster: 'https://cdn.example.com/p1.jpg', caption: '视频1' },
+                { type: 'video', url: 'http://127.0.0.1/local.mp4' }
+              ]
+            };
+          },
+          async play() { return { streams: [] }; }
+        };
+        """
+        let manifestObj: [String: Any] = [
+            "schema": 1, "id": "com.test.blocks", "name": "BlocksTest", "version": "1.0.0",
+            "author": ["name": "t"], "type": "video", "adult": false, "minAppVersion": "1.5",
+            "entry": "main.js",
+            "permissions": ["http": ["example.com", "*.example.com"], "media": ["cdn.example.com"]],
+            "capabilities": ["home", "detail", "play"],
+        ]
+        let bundleData = try JSONSerialization.data(withJSONObject: ["manifest": manifestObj, "files": ["main.js": srcCode]])
+        let pending = try PluginInstaller.prepare(bundle: bundleData, origin: "test")
+        PluginRuntime.unload(pending.manifest.id)
+        try PluginStore.shared.commit(pending)
+        PluginStore.shared.setEnabled(pending.manifest.id, true)
+        defer { PluginStore.shared.uninstall(pending.manifest.id) }
+
+        let prov = JSVideoProvider(source: .plugin("com.test.blocks"))
+        _ = try await prov.list(SiteCategory(id: JSVideoProvider.homeID, title: "推荐", path: JSVideoProvider.homeID), page: 1)
+        XCTAssertEqual(prov.categories.map(\.title), ["首页", "热门"], "isHome category suppresses synthetic 推荐")
+
+        let detail = try await prov.detail(HGSeries(source: .plugin("com.test.blocks"), seriesId: "p1", title: "测试图文帖", cover: ""))
+        XCTAssertEqual(detail.blocks.count, 4, "unauthorized image and local video must be dropped")
+        if case .text(let t, let heading) = detail.blocks[0].kind {
+            XCTAssertEqual(t, "小标题")
+            XCTAssertTrue(heading)
+        } else { XCTFail("expected heading block") }
+        if case .text(let t, let heading) = detail.blocks[1].kind {
+            XCTAssertTrue(t.contains("\n"))
+            XCTAssertFalse(heading)
+        } else { XCTFail("expected body block") }
+        if case .image(_, let caption) = detail.blocks[2].kind {
+            XCTAssertEqual(caption, "配图1")
+        } else { XCTFail("expected image block") }
+        if case .video(let u, let fmt, let poster, _, let caption) = detail.blocks[3].kind {
+            XCTAssertEqual(u, "https://cdn.example.com/v1.m3u8")
+            XCTAssertEqual(fmt, "hls")
+            XCTAssertNotNil(poster)
+            XCTAssertEqual(caption, "视频1")
+        } else { XCTFail("expected video block") }
+
+        let listDet = try await prov.detail(HGSeries(source: .plugin("com.test.blocks"), seriesId: "col1", title: "专题合集", cover: ""))
+        XCTAssertEqual(listDet.nestedItems.map(\.seriesId), ["p1", "p2"])
+    }
 }

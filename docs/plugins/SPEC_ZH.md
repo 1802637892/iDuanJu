@@ -50,7 +50,7 @@ manga18fx/
 | `home` | `{}` | `{ categories, items? }` | 打开插件首页 |
 | `category` | `{ id, page, filters }` | `{ items, page, hasMore }` | 分类翻页，`page` 从 1 开始 |
 | `search` | `{ keyword, page }` | `{ items, page, hasMore }` | 全局搜索会并发调用所有开着的插件 |
-| `detail` | `{ id }` | 视频：`{ title, cover, desc, lines:[{name, episodes:[{id,name}]}] }`；漫画：`{ title, cover, desc, chapters:[{id,name}] }` | 进详情页 |
+| `detail` | `{ id }` | 视频：`{ title, cover, desc, lines:[{name, episodes:[{id,name}]}], blocks?, mode?, items? }`；漫画：`{ title, cover, desc, chapters:[{id,name}] }` | 进详情页或二级列表 |
 | `play` | `{ line, episodeId, id }` | `{ streams:[{ url, format, headers, proxy? }], subtitles?, danmaku?, skip? }` | 点播放；`expiresAt` 到期前会再调 |
 | `pages` | `{ chapterId }` | `{ images:[{ url, transform? }], headers? }` | 漫画进章节 |
 | `danmaku` | `{ episodeKey, episodeId, seriesId, id, line, title, episodeName, ep, url, from, to }` | `{ items:[{ time, text, color?, mode?, likes? }], truncated? }` 等 | 可选；支持独立 `danmaku()` 导出或由 `play()` 直接返回 |
@@ -69,6 +69,46 @@ manga18fx/
 - 列表里 `title` 和 `id` 不能空；没有封面就不写，别写占位图。
 - 漫画 `chapters`、视频 `episodes` 一律**旧→新**。
 - 出错用 `throw host.error('E_PARSE', '人能看懂的原因')`，不要吞掉错误返回空列表（空列表 App 会当成「真的没有」）。
+
+分类对象支持可选的 `isHome: true`。当插件需要在最上方明确提供「首页」标签时，在对应分类上声明该字段；宿主不会再额外插入默认的「推荐」标签。未声明时行为与旧版完全一致。
+
+### 图文视频混合详情（可选）
+
+视频插件的 `detail()` 可以额外返回 `blocks` 数组（纯只读声明式结构，不提供 DOM 或 WebView 能力）。App 严格按照数组顺序展示其中的文本、图片和视频卡片；旧插件不返回 `blocks` 时，100% 继续使用原来的 `desc / lines` 布局。使用 `blocks` 时，详情顶部不再显示独立的「立即播放」主按钮；视频块只显示封面与播放标识，绝不在详情页自动播放，用户点击后进入 App 现有的全屏播放器。
+
+```js
+blocks: [
+  { type: 'text', text: '第一段正文' },
+  { type: 'image', url: 'https://img.example.com/1.jpg', caption: '图片说明' },
+  { type: 'text', text: '小标题', style: 'heading' },
+  { type: 'video', url: 'https://cdn.example.com/1.m3u8', format: 'hls', poster: 'https://img.example.com/1.jpg', caption: '视频说明' },
+  { type: 'image', url: 'https://img.example.com/2.jpg' },
+  { type: 'text', text: '第二段正文' }
+]
+```
+
+| 字段 | 说明 |
+|---|---|
+| `text.text` | 纯文本；保留换行。`style: "heading"` 使用标题样式，默认正文样式。 |
+| `image.url` | 图片 HTTPS 地址；`caption` 可选。`headers` 与 `transform` 沿用封面图片规则（支持 `aes` / `xor` / `stripes`）。 |
+| `video.url` | 视频公网 HTTPS 443 地址；`format` 可为 `hls` 或 `mp4`。可选提供 `poster`、`posterHeaders`、`posterTransform`、`headers`、`caption`。 |
+
+约束：最多读取 80 个块；文本单块最多 12,000 字；图片和视频域名均须在 `permissions.media`（或 `http`）白名单内且受内容过滤与公网 DNS 防 SSRF 校验。单个块无效时 App 跳过该块，其余块正常渲染。
+
+### 二级列表详情（可选）
+
+App 点击任意卡片时都会先调用 `detail({ id })`，不会根据标题或封面猜测跳转类型。当 `detail()` 返回 `mode: "list"` 和有序 `items`（最多 120 条，沿用 `category()` 的条目结构与内容过滤规则）时，App 显示单列子列表卡片，隐藏顶部「立即播放」按钮；点击子卡片继续走同一个 `detail()` 流程，可递归打开下一级列表、图文混排详情或普通视频详情。未返回 `mode: "list"` 或无有效条目时按普通详情页处理，旧插件完全不受影响。
+
+```js
+return {
+  title: '年度专题合集',
+  mode: 'list',
+  items: [
+    { id: '/item/101', title: '第一篇', cover: 'https://img.example.com/101.jpg', remarks: '图文' },
+    { id: '/item/102', title: '第二篇' }
+  ]
+};
+```
 
 ## 4. 播放怎么描述（插件不碰播放器）
 

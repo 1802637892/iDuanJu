@@ -288,6 +288,7 @@ enum AppBackup {
         var mangaFavorites: [MangaItem]? = nil
         var mangaProgress: [MangaProgressItem]? = nil
         var mangaFavMeta: MangaFavMeta? = nil
+        var mangaProgressMeta: MangaProgressMeta? = nil
         var novelBooks: [NovelBookItem]? = nil
         var novelProgress: [NovelProgressItem]? = nil
         var novelMeta: NovelShelfMeta? = nil
@@ -752,6 +753,7 @@ enum AppBackup {
                  "stv.favorites", "stv.favoritesMeta",
                  "stv.searchHistory", "stv.searchHistoryMeta",
                  "stv.manga.favorites", "stv.manga.favMeta",
+                 "stv.manga.progress", "stv.manga.progressMeta",
                  "stv.novel.books", "stv.novel.progress", "stv.novel.readTime", "stv.novel.meta",
                  "stv.music.favorites", "stv.music.recents", "stv.music.playlists", "stv.music.nas", "stv.music.sources", "stv.music.syncMeta",
                  "stv.contentFilter.cjk", "stv.contentFilter.latin", "stv.contentFilter.nonConsent", "stv.contentFilter.updatedAt":
@@ -768,13 +770,6 @@ enum AppBackup {
                    let incList = try? JSONDecoder().decode([CMSSite].self, from: incData) {
                     let curList = d.data(forKey: key).flatMap { try? JSONDecoder().decode([CMSSite].self, from: $0) } ?? []
                     if let out = try? JSONEncoder().encode(unionByID(incList, curList, id: \.key)) { d.set(out, forKey: key) }
-                }
-            case "stv.manga.progress":
-                if let incData = value as? Data,
-                   let incMap = try? JSONDecoder().decode([String: MangaProgress].self, from: incData) {
-                    let curMap = d.data(forKey: key).flatMap { try? JSONDecoder().decode([String: MangaProgress].self, from: $0) } ?? [:]
-                    let merged = curMap.merging(incMap) { cur, inc in inc.updatedAt >= cur.updatedAt ? inc : cur }
-                    if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: key) }
                 }
             case "stv.legado.state":
                 if let incMap = value as? [String: [String: String]] {
@@ -889,6 +884,17 @@ enum AppBackup {
             )
             if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.manga.favorites") }
             if let outMeta = try? JSONEncoder().encode(mergedMeta) { d.set(outMeta, forKey: "stv.manga.favMeta") }
+        }
+
+        // Atomic tombstone-aware merge: manga reading progress
+        if incoming["stv.manga.progress"] != nil || incoming["stv.manga.progressMeta"] != nil {
+            let curMap = d.data(forKey: "stv.manga.progress").flatMap { try? JSONDecoder().decode([String: MangaProgress].self, from: $0) } ?? [:]
+            let curMeta = d.data(forKey: "stv.manga.progressMeta").flatMap { try? JSONDecoder().decode(MangaProgressMeta.self, from: $0) } ?? MangaProgressMeta()
+            let incMap = (incoming["stv.manga.progress"] as? Data).flatMap { try? JSONDecoder().decode([String: MangaProgress].self, from: $0) } ?? [:]
+            let incMeta = (incoming["stv.manga.progressMeta"] as? Data).flatMap { try? JSONDecoder().decode(MangaProgressMeta.self, from: $0) } ?? MangaProgressMeta()
+            let (merged, mergedMeta) = MangaStore.mergeProgress(local: curMap, localMeta: curMeta, incoming: incMap, incomingMeta: incMeta)
+            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.manga.progress") }
+            if let outMeta = try? JSONEncoder().encode(mergedMeta) { d.set(outMeta, forKey: "stv.manga.progressMeta") }
         }
 
         // Atomic canonical-key & tombstone merge: novel shelf + progress + readTime
@@ -1302,6 +1308,7 @@ enum AppBackup {
             mangaFavorites: mangaStore.favorites,
             mangaProgress: mangaProg,
             mangaFavMeta: mangaStore.favMeta,
+            mangaProgressMeta: mangaStore.progressMeta,
             novelBooks: novelBooks,
             novelProgress: novelProg,
             novelMeta: novelStore.shelfMeta,
@@ -1414,10 +1421,14 @@ enum AppBackup {
             if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.manga.favorites") }
             if let outM = try? JSONEncoder().encode(mergedMeta) { d.set(outM, forKey: "stv.manga.favMeta") }
         }
-        if let incMangaProg = portable.mangaProgress, !incMangaProg.isEmpty {
-            var map = d.data(forKey: "stv.manga.progress").flatMap { try? JSONDecoder().decode([String: MangaProgress].self, from: $0) } ?? [:]
+        let incMangaProg = portable.mangaProgress ?? []
+        let incMangaProgMeta = portable.mangaProgressMeta ?? MangaProgressMeta()
+        if !incMangaProg.isEmpty || !incMangaProgMeta.deleted.isEmpty {
+            let curMap = d.data(forKey: "stv.manga.progress").flatMap { try? JSONDecoder().decode([String: MangaProgress].self, from: $0) } ?? [:]
+            let curMeta = d.data(forKey: "stv.manga.progressMeta").flatMap { try? JSONDecoder().decode(MangaProgressMeta.self, from: $0) } ?? MangaProgressMeta()
+            var incMap: [String: MangaProgress] = [:]
             for p in incMangaProg {
-                let mp = MangaProgress(
+                incMap[p.item.id] = MangaProgress(
                     item: p.item,
                     chapterId: p.chapterId,
                     chapterTitle: p.chapterTitle,
@@ -1426,13 +1437,10 @@ enum AppBackup {
                     pageCount: p.pages,
                     updatedAt: Date(timeIntervalSince1970: Double(p.updatedAtMs) / 1000.0)
                 )
-                if let cur = map[p.item.id] {
-                    if mp.updatedAt >= cur.updatedAt { map[p.item.id] = mp }
-                } else {
-                    map[p.item.id] = mp
-                }
             }
-            if let out = try? JSONEncoder().encode(map) { d.set(out, forKey: "stv.manga.progress") }
+            let (merged, mergedMeta) = MangaStore.mergeProgress(local: curMap, localMeta: curMeta, incoming: incMap, incomingMeta: incMangaProgMeta)
+            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.manga.progress") }
+            if let outM = try? JSONEncoder().encode(mergedMeta) { d.set(outM, forKey: "stv.manga.progressMeta") }
         }
 
         // 7. Novels: shelf books + per-book reading progress + readTime + deletion tombstones

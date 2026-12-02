@@ -374,6 +374,7 @@ impl CoreEngine {
                     name,
                     is_rank: c.get("isRank").and_then(|v| v.as_bool()).unwrap_or(false),
                     group: opt_s(c.get("group")).map(|g| g.chars().take(30).collect()),
+                    is_home: c.get("isHome").and_then(|v| v.as_bool()).unwrap_or(false),
                 });
             }
         }

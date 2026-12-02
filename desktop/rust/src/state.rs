@@ -6,13 +6,13 @@ use crate::maccms_tvbox::{
 };
 use crate::models::{
     ActorProfileResult, ActorRankPage, AppSettings, CategoryDef, CelebrityItem, ComicChapter,
-    ComicImageItem, ComicPagesResult, CoreLogEntry, DanmakuItem, EpisodeItem, FavoriteMedia,
-    FilterOption, FilterPanelResult, FilterRow, HomeResult, InstalledPlugin, LivePlaylistSource,
-    LyricsResult, MacCmsSite, MediaDetail, MediaItem, MusicChart, MusicPlaylist, MusicPluginConfig,
-    MusicResolveResult, MusicTrack, NasMusicConfig, PageResult, PlayLine, PlayResult,
-    NovelShelfEntry, PluginAccountProfile, PluginArchive, PluginManifest, PluginSubscription, PluginType,
-    RankedActorItem, RpcResponse, StreamItem, SubtitleItem, WatchProgress, WebDavConfig,
-    APP_VERSION, PLUGIN_COMPAT_VERSION,
+    ComicImageItem, ComicPagesResult, CoreLogEntry, DanmakuItem, DetailBlock, EpisodeItem,
+    FavoriteMedia, FilterOption, FilterPanelResult, FilterRow, HomeResult, InstalledPlugin,
+    LivePlaylistSource, LyricsResult, MacCmsSite, MediaDetail, MediaItem, MusicChart,
+    MusicPlaylist, MusicPluginConfig, MusicResolveResult, MusicTrack, NasMusicConfig, PageResult,
+    PlayLine, PlayResult, NovelShelfEntry, PluginAccountProfile, PluginArchive, PluginManifest,
+    PluginSubscription, PluginType, RankedActorItem, RpcResponse, StreamItem, SubtitleItem,
+    WatchProgress, WebDavConfig, APP_VERSION, PLUGIN_COMPAT_VERSION,
 };
 use crate::music_runtime::{
     fetch_lrclib_lyrics, invoke_lx_source, invoke_musicfree, nas_fetch_tracks, nas_resolve_stream,
@@ -23,7 +23,7 @@ use crate::plugin_runtime::{
     load_plugin_cookies, LogSink,
 };
 use crate::proxy::{ProxyServer, ProxyTicket};
-use crate::security::{is_blocked_private_host, is_safe_playback_url, validate_manifest};
+use crate::security::{is_blocked_private_host, is_safe_playback_url, validate_manifest, DomainPolicy};
 use futures_util::future::join_all;
 use parking_lot::RwLock;
 use regex::Regex;
@@ -1455,6 +1455,7 @@ impl CoreEngine {
                             is_rank: c.get("isRank").and_then(|v| v.as_bool()).unwrap_or(false),
                             group: opt_str_field(c.get("group"))
                                 .map(|g| g.chars().take(30).collect()),
+                            is_home: c.get("isHome").and_then(|v| v.as_bool()).unwrap_or(false),
                         })
                     })
                     .collect()
@@ -1917,7 +1918,7 @@ impl CoreEngine {
         let raw = invoke_idj1(
             plugin.clone(),
             script,
-            dir,
+            dir.clone(),
             "detail".into(),
             json!({ "id": id }),
             self.log_sink(),
@@ -2040,6 +2041,17 @@ impl CoreEngine {
             raw.get("coverHeaders"),
             raw.get("coverTransform"),
         );
+        let blocks = self.parse_detail_blocks(&plugin, &dir, raw.get("blocks"));
+        let nested_items = if str_field(raw.get("mode")).eq_ignore_ascii_case("list") {
+            let mut seen_nested = HashSet::new();
+            self.normalize_media_items(raw.get("items"), &plugin)
+                .into_iter()
+                .filter(|x| seen_nested.insert(x.id.clone()))
+                .take(120)
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         Ok(json!(MediaDetail {
             id: id.to_string(),
@@ -2060,7 +2072,183 @@ impl CoreEngine {
             seasons,
             lines,
             chapters,
+            blocks,
+            nested_items,
         }))
+    }
+
+    fn parse_detail_blocks(
+        &self,
+        plugin: &InstalledPlugin,
+        dir: &PathBuf,
+        raw: Option<&Value>,
+    ) -> Vec<DetailBlock> {
+        const ALLOWED_HEADERS: &[&str] = &["referer", "user-agent", "origin", "accept", "accept-language"];
+        let Some(arr) = raw.and_then(|v| v.as_array()) else {
+            return Vec::new();
+        };
+        let mut domains = plugin.manifest.permissions.http.clone();
+        if let Some(m) = &plugin.manifest.permissions.media {
+            domains.extend(m.iter().cloned());
+        }
+        domains.extend(plugin.extra_domains.iter().cloned());
+        let policy = DomainPolicy::new(&domains);
+
+        let clean_headers = |val: Option<&Value>| -> HashMap<String, String> {
+            let mut out = HashMap::new();
+            if let Some(obj) = val.and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    let lk = k.to_ascii_lowercase();
+                    if !ALLOWED_HEADERS.contains(&lk.as_str()) {
+                        continue;
+                    }
+                    if let Some(vs) = v.as_str() {
+                        let trimmed: String = vs.trim().chars().take(500).collect();
+                        if !trimmed.is_empty() && !trimmed.chars().any(|ch| (ch as u32) < 32 || (ch as u32) == 127) {
+                            out.insert(k.clone(), trimmed);
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        let mut blocks = Vec::new();
+        for item in arr.iter().take(80) {
+            let kind = str_field(item.get("type")).to_ascii_lowercase();
+            match kind.as_str() {
+                "text" => {
+                    let text: String = item
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(12_000)
+                        .collect();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let style = opt_str_field(item.get("style"))
+                        .map(|s| s.to_ascii_lowercase())
+                        .filter(|s| s == "heading");
+                    blocks.push(DetailBlock {
+                        kind: "text".into(),
+                        text: Some(text),
+                        style,
+                        ..Default::default()
+                    });
+                }
+                "image" => {
+                    let raw_u = str_field(item.get("url"));
+                    let Ok(parsed) = Url::parse(&raw_u) else {
+                        continue;
+                    };
+                    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+                        continue;
+                    }
+                    let Some(host) = parsed.host_str() else {
+                        continue;
+                    };
+                    if !policy.allows_host(host) || !is_safe_playback_url(&raw_u, true) {
+                        continue;
+                    }
+                    let hdrs = clean_headers(item.get("headers"));
+                    let hdr_val = if hdrs.is_empty() { None } else { Some(json!(hdrs)) };
+                    let img_url = self.proxy_image_if_needed(
+                        plugin,
+                        &raw_u,
+                        hdr_val.as_ref(),
+                        item.get("transform"),
+                    );
+                    let caption = opt_str_field(item.get("caption")).map(|s| s.chars().take(300).collect());
+                    blocks.push(DetailBlock {
+                        kind: "image".into(),
+                        url: Some(img_url),
+                        caption,
+                        ..Default::default()
+                    });
+                }
+                "video" => {
+                    let raw_u = str_field(item.get("url"));
+                    let Ok(parsed) = Url::parse(&raw_u) else {
+                        continue;
+                    };
+                    if parsed.scheme() != "https"
+                        || !parsed.username().is_empty()
+                        || parsed.password().is_some()
+                        || !matches!(parsed.port(), None | Some(443))
+                    {
+                        continue;
+                    }
+                    let Some(host) = parsed.host_str() else {
+                        continue;
+                    };
+                    if !policy.allows_host(host) || !is_safe_playback_url(&raw_u, true) {
+                        continue;
+                    }
+                    let lower_u = raw_u.to_ascii_lowercase();
+                    let fmt = opt_str_field(item.get("format"))
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_else(|| if lower_u.contains(".m3u8") { "hls".into() } else { "mp4".into() });
+                    let mut headers = clean_headers(item.get("headers"));
+                    let cookies = load_plugin_cookies(dir);
+                    if !cookies.is_empty() {
+                        let share = plugin.manifest.permissions.cookie_share.as_deref().unwrap_or(&[]);
+                        if let Some(ck) = cookie_header_for_url(&cookies, &parsed, share) {
+                            headers.entry("Cookie".into()).or_insert(ck);
+                        }
+                    }
+                    let is_hls = fmt == "hls" || lower_u.contains(".m3u8");
+                    let proxied_url = Some(self.proxy.register_stream(ProxyTicket {
+                        url: raw_u.clone(),
+                        headers: headers.clone(),
+                        format: if is_hls { "hls".into() } else { fmt.clone() },
+                        cenc_key: None,
+                        strip_fake_header: false,
+                        hls_key_override: None,
+                        hls_key_bytes: None,
+                        inline_manifest: None,
+                        image_transform: None,
+                    }));
+                    let poster = {
+                        let p_raw = str_field(item.get("poster"));
+                        if let Ok(pu) = Url::parse(&p_raw) {
+                            if (pu.scheme() == "https" || pu.scheme() == "http")
+                                && pu.host_str().map(|h| policy.allows_host(h)).unwrap_or(false)
+                                && is_safe_playback_url(&p_raw, true)
+                            {
+                                let ph = clean_headers(item.get("posterHeaders").or_else(|| item.get("headers")));
+                                let ph_val = if ph.is_empty() { None } else { Some(json!(ph)) };
+                                Some(self.proxy_image_if_needed(
+                                    plugin,
+                                    &p_raw,
+                                    ph_val.as_ref(),
+                                    item.get("posterTransform").or_else(|| item.get("transform")),
+                                ))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    let caption = opt_str_field(item.get("caption")).map(|s| s.chars().take(300).collect());
+                    blocks.push(DetailBlock {
+                        kind: "video".into(),
+                        url: Some(raw_u),
+                        proxied_url,
+                        format: Some(if is_hls { "hls".into() } else { fmt }),
+                        poster,
+                        headers,
+                        caption,
+                        ..Default::default()
+                    });
+                }
+                _ => {}
+            }
+        }
+        blocks
     }
 
     async fn run_play(

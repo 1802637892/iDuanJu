@@ -30,6 +30,21 @@ data class HGCelebrity(val id: String = "", val name: String = "", val avatar: S
 data class HGActorProfile(val actor: HGCelebrity, val related: List<HGCelebrity>)
 data class HGActorWorks(val items: List<HGSeries>, val total: Int)
 
+/** Ordered read-only content block returned by idj1 plugins (`detail().blocks`). */
+sealed interface HGDetailBlock {
+    val id: String
+    data class Text(override val id: String, val text: String, val heading: Boolean = false) : HGDetailBlock
+    data class Image(override val id: String, val url: String, val caption: String? = null) : HGDetailBlock
+    data class Video(
+        override val id: String,
+        val url: String,
+        val format: String = "mp4",
+        val poster: String? = null,
+        val headers: Map<String, String> = emptyMap(),
+        val caption: String? = null,
+    ) : HGDetailBlock
+}
+
 data class HGSeriesDetail(
     var seriesId: String = "",
     var title: String = "",
@@ -53,6 +68,10 @@ data class HGSeriesDetail(
     var lines: List<HGPlayLine> = emptyList(),
     /** Live channel list: [episodes] are channels (`page` = group name) and there is no timeline to seek. */
     var isLive: Boolean = false,
+    /** Optional ordered rich-content blocks (text / image / video) for idj1 plugins. */
+    var blocks: List<HGDetailBlock> = emptyList(),
+    /** Optional secondary list items returned by `detail({ mode: "list", items })`. */
+    var nestedItems: List<HGSeries> = emptyList(),
 )
 
 data class HGPage(

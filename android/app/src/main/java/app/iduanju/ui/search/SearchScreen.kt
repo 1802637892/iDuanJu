@@ -3,6 +3,7 @@ package app.iduanju.ui.search
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.NorthWest
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -63,6 +65,7 @@ import app.iduanju.IdjApp
 import app.iduanju.core.hongguo.HGRankGenre
 import app.iduanju.core.hongguo.HGRankSub
 import app.iduanju.core.hongguo.HGSeries
+import app.iduanju.core.util.SearchResultGrouper
 import app.iduanju.ui.components.*
 import app.iduanju.ui.home.HomeFmt
 import app.iduanju.ui.home.HomePosterCard
@@ -111,6 +114,8 @@ class SearchState : ViewModel() {
     val submitted = mutableStateOf("")
     val source = mutableStateOf("")
     val items = mutableStateListOf<HGSeries>()
+    val itemSources = mutableStateMapOf<String, String>()
+    val groupSameTitle = mutableStateOf(true)
     val cursor = mutableStateOf<String?>(null)
     val hasMore = mutableStateOf(false)
     val loading = mutableStateOf(false)
@@ -171,7 +176,10 @@ fun SearchScreen(
     } }
 
     var source by vm.source // "__all__" | "folder:<id>" | "plugin:<id>" | "cms:<key>"
+    var groupSameTitle by vm.groupSameTitle
     var showSourcePicker by remember { mutableStateOf(false) }
+    var pickedGroup by remember { mutableStateOf<SearchResultGrouper.Group?>(null) }
+    val sourceLabelById = remember(sources) { sources.toMap() }
     LaunchedEffect(Unit) {
         val jumpFid = app.iduanju.ui.home.SearchFolderJump.folderId
         if (jumpFid != null) {
@@ -316,27 +324,38 @@ fun SearchScreen(
                             sources.map { it.first }.sortedByDescending { it in pinned }.take(8)
                         }
                         val pagesList = kotlinx.coroutines.coroutineScope {
-                            targets.map { tid -> async { runCatching { searchSingle(tid) }.getOrNull() } }.awaitAll()
-                        }.filterNotNull()
+                            targets.map { tid -> async { tid to runCatching { searchSingle(tid) }.getOrNull() } }.awaitAll()
+                        }.filter { it.second != null }
                         val merged = ArrayList<HGSeries>()
                         val seenIds = HashSet<String>()
+                        val srcPairs = ArrayList<Pair<String, String>>()
                         var anyMore = false
-                        for (pg in pagesList) {
+                        for ((tid, pg) in pagesList) {
+                            if (pg == null) continue
                             if (pg.hasMore && pg.items.isNotEmpty()) anyMore = true
-                            for (it in pg.items) if (seenIds.add(it.seriesId)) merged += it
+                            for (it in pg.items) if (seenIds.add(it.seriesId)) {
+                                merged += it
+                                srcPairs += it.seriesId to tid
+                            }
                         }
-                        app.iduanju.core.hongguo.HGPage(merged, anyMore && merged.isNotEmpty())
+                        Triple(app.iduanju.core.hongguo.HGPage(merged, anyMore && merged.isNotEmpty()), srcPairs, src)
                     } else {
-                        searchSingle(src)
+                        val single = searchSingle(src)
+                        Triple(single, single.items.map { it.seriesId to src }, src)
                     }
                 }
                 if (myGen != searchGen) return@launch
+                val (pageData, srcPairs, _) = p
                 pageNo = reqPage + 1
-                if (reset) items.clear()
+                if (reset) {
+                    items.clear()
+                    vm.itemSources.clear()
+                }
+                for ((sid, tid) in srcPairs) vm.itemSources[sid] = tid
                 val seen = items.mapTo(HashSet()) { it.seriesId }
-                items.addAll(p.items.filter { seen.add(it.seriesId) })
-                cursor = p.nextCursor
-                hasMore = p.hasMore && p.items.isNotEmpty()
+                items.addAll(pageData.items.filter { seen.add(it.seriesId) })
+                cursor = pageData.nextCursor
+                hasMore = pageData.hasMore && pageData.items.isNotEmpty()
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: app.iduanju.core.util.VerificationRequiredException) {
@@ -452,9 +471,21 @@ fun SearchScreen(
                 }
                 submitted.isNotEmpty() -> {
                     val grid = vm.grid
-                    LaunchedEffect(grid, items.size) {
+                    val isMultiSource = source == "__all__" || source.startsWith("folder:")
+                    val pinnedSet = ia.settings.pinnedSearchSources.toSet()
+                    val groups = remember(items.toList(), isMultiSource, groupSameTitle, pinnedSet) {
+                        if (isMultiSource && groupSameTitle) {
+                            SearchResultGrouper.group(
+                                items = items.toList(),
+                                sourceOf = { vm.itemSources[it.seriesId] ?: SearchResultGrouper.inferSourceId(it.seriesId) },
+                                pinnedSourceIds = pinnedSet,
+                            )
+                        } else emptyList()
+                    }
+                    val renderedCount = if (isMultiSource && groupSameTitle) groups.size else items.size
+                    LaunchedEffect(grid, renderedCount) {
                         snapshotFlow { grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }.collect { last ->
-                            if (hasMore && !loading && last >= items.size - 4) loadMore(false)
+                            if (hasMore && !loading && renderedCount > 0 && last >= renderedCount - 4) loadMore(false)
                         }
                     }
                     LazyVerticalGrid(
@@ -465,7 +496,48 @@ fun SearchScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
-                        items(items, key = { it.seriesId + "|" + it.title }, contentType = { "poster" }) { s -> HomePosterCard(s, openFromList) }
+                        if (isMultiSource && items.isNotEmpty()) {
+                            item("group_header", full, "group_header") {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        if (groupSameTitle) "已聚合 ${groups.size} 部（共 ${items.size} 条）" else "平铺显示 · 共 ${items.size} 条",
+                                        color = c.secondary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    OptionChip(
+                                        if (groupSameTitle) "同名聚合" else "平铺显示",
+                                        selected = groupSameTitle,
+                                        minHeight = 30.dp,
+                                    ) { groupSameTitle = !groupSameTitle }
+                                }
+                            }
+                        }
+                        if (isMultiSource && groupSameTitle) {
+                            items(groups, key = { "grp|" + it.key }, contentType = { "poster" }) { g ->
+                                val primarySrcId = vm.itemSources[g.primary.seriesId] ?: SearchResultGrouper.inferSourceId(g.primary.seriesId)
+                                val badgeLabel = if (g.sourceCount > 1) "${g.sourceCount} 源" else (sourceLabelById[primarySrcId] ?: "")
+                                GroupedSearchPosterCard(
+                                    series = g.primary,
+                                    badgeLabel = badgeLabel,
+                                    isMulti = g.sourceCount > 1,
+                                    onClick = {
+                                        if (g.sourceCount > 1) {
+                                            pickedGroup = g
+                                        } else {
+                                            app.iduanju.data.Catalog.rememberPreview(g.primary.seriesId, g.primary.title, g.primary.cover)
+                                            openFromList(g.primary.seriesId)
+                                        }
+                                    },
+                                )
+                            }
+                        } else {
+                            items(items, key = { it.seriesId + "|" + it.title }, contentType = { "poster" }) { s -> HomePosterCard(s, openFromList) }
+                        }
                         val v = verify
                         if (items.isEmpty()) when {
                             loading -> items(cols * 3, key = { "skeleton$it" }, contentType = { "skeleton" }) { PosterSkeleton() }
@@ -738,6 +810,126 @@ fun SearchScreen(
                     GlassButton("关闭", Modifier.fillMaxWidth(), ButtonTone.Glass) { showSourcePicker = false }
                 }
             }
+            val activeGroup = pickedGroup
+            if (activeGroup != null) {
+                GlassDialog({ pickedGroup = null }, title = "${activeGroup.primary.title}（${activeGroup.sourceCount} 源）") {
+                    Text(activeGroup.primary.title, color = c.text, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(4.dp))
+                    Text("已聚合 ${activeGroup.sourceCount} 个片源，点击任意来源直达详情页", color = c.secondary, fontSize = 12.sp)
+                    Spacer(Modifier.height(10.dp))
+                    LazyColumn(Modifier.heightIn(max = 320.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(activeGroup.items, key = { it.seriesId }) { item ->
+                            val sid = vm.itemSources[item.seriesId] ?: SearchResultGrouper.inferSourceId(item.seriesId)
+                            val srcName = sourceLabelById[sid] ?: sid.substringAfter(':').ifEmpty { "片源" }
+                            val meta = listOfNotNull(
+                                item.subtitle?.takeIf { it.isNotBlank() },
+                                if (item.episodeCount > 0) "全 ${item.episodeCount} 集" else null,
+                                HomeFmt.meta(item).takeIf { it.isNotBlank() },
+                            ).distinct().joinToString(" · ")
+                            Row(
+                                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                                    .background(c.card)
+                                    .pressClick(0.98f, label = srcName) {
+                                        pickedGroup = null
+                                        app.iduanju.data.Catalog.rememberPreview(item.seriesId, item.title, item.cover)
+                                        openFromList(item.seriesId)
+                                    }
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Box(Modifier.size(44.dp, 60.dp).clip(RoundedCornerShape(8.dp)).background(c.glass)) {
+                                    AsyncImage(item.cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                                }
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            srcName,
+                                            color = c.accent,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            modifier = Modifier.clip(CircleShape).background(c.accentSoft).padding(horizontal = 7.dp, vertical = 2.dp),
+                                        )
+                                        if (meta.isNotEmpty()) {
+                                            Text(meta, color = c.secondary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                    Text(item.title, color = c.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    GlassButton("关闭", Modifier.fillMaxWidth(), ButtonTone.Glass) { pickedGroup = null }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GroupedSearchPosterCard(
+    series: HGSeries,
+    badgeLabel: String,
+    isMulti: Boolean,
+    onClick: () -> Unit,
+) {
+    val c = IdjThemeColors
+    Column(Modifier.pressClick(0.97f, onClick = onClick)) {
+        Box(
+            Modifier.fillMaxWidth().aspectRatio(3f / 4f)
+                .clip(RoundedCornerShape(10.dp))
+                .background(c.glass)
+                .border(0.6.dp, c.text.copy(0.12f), RoundedCornerShape(10.dp)),
+        ) {
+            AsyncImage(series.cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            if (badgeLabel.isNotEmpty()) {
+                Row(
+                    Modifier.align(Alignment.TopStart).padding(6.dp)
+                        .clip(CircleShape)
+                        .background(if (isMulti) c.accent else Color.Black.copy(0.60f))
+                        .padding(horizontal = 6.dp, vertical = 2.5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    if (isMulti) {
+                        Icon(Icons.Rounded.Layers, null, tint = c.onAccent, modifier = Modifier.size(10.dp))
+                    }
+                    Text(
+                        badgeLabel,
+                        color = if (isMulti) c.onAccent else Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = if (isMulti) FontWeight.Bold else FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
+            HomeFmt.progress(series)?.let {
+                Text(
+                    it,
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(5.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color.Black.copy(0.58f))
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                )
+            }
+        }
+        Text(
+            series.title,
+            color = c.text,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 6.dp),
+        )
+        val meta = HomeFmt.meta(series)
+        if (meta.isNotEmpty()) {
+            Text(meta, color = c.secondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
         }
     }
 }

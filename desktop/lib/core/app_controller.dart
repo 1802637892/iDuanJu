@@ -3008,6 +3008,72 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> playDirectBlockVideo(MediaDetail detail, DetailBlock block) async {
+    final playUrl = block.playableUrl;
+    if (playUrl.isEmpty) {
+      showToast('视频地址无效');
+      return;
+    }
+    if (floatingVideoActive) {
+      await closeFloatingVideo();
+    }
+    if (activeTab != NavTab.player) _returnTab = activeTab;
+    musicNowPlayingOpen = false;
+    await _resetVideoStageForNewPlayback(clearPlayCache: true);
+    final gen = _playGen;
+    final clipTitle = (block.caption != null && block.caption!.isNotEmpty) ? block.caption! : detail.title;
+    verticalDramaMode = false;
+    activeLiveChannelTitle = null;
+    activeDetail = MediaDetail(
+      id: '${detail.id}#block',
+      pluginId: detail.pluginId,
+      title: clipTitle,
+      cover: (block.poster != null && block.poster!.isNotEmpty) ? block.poster! : detail.cover,
+      desc: detail.desc,
+      tags: detail.tags,
+      actors: const [],
+      lines: [PlayLine(name: '正文视频', episodes: [EpisodeItem(id: playUrl, name: clipTitle)])],
+      chapters: const [],
+    );
+    activeLineIndex = 0;
+    activeEpisodeIndex = 0;
+    activePlayResult = PlayResult(
+      streams: [
+        StreamItem(
+          name: (block.format ?? 'mp4').toUpperCase(),
+          url: block.url ?? playUrl,
+          proxiedUrl: block.proxiedUrl,
+          format: block.format ?? 'mp4',
+          headers: block.headers,
+        ),
+      ],
+      danmaku: const [],
+    );
+    activeStreamIndex = 0;
+    inspectingDetail = null;
+    inspectingActor = null;
+    activeTab = NavTab.player;
+    _activeStreamUrl = playUrl;
+    _activeStreamHeaders = block.headers;
+    _interruptMusicForVideo();
+    notifyListeners();
+    try {
+      await _configureMpvProperties(useHardware: settings.hardwareDecode);
+      await videoPlayer.open(_buildVideoMedia(playUrl, block.headers));
+      if (_disposed || gen != _playGen) return;
+      await videoPlayer.setRate(playbackSpeed);
+      _openingVideo = false;
+      _checkMarkFirstFrameReady();
+      _armBlackScreenWatchdog(gen);
+    } catch (e) {
+      if (gen == _playGen) {
+        playerError = e.toString();
+        _openingVideo = false;
+      }
+    }
+    notifyListeners();
+  }
+
   Future<void> playLiveChannel(TvChannel ch) async {
     if (floatingVideoActive) {
       await closeFloatingVideo();

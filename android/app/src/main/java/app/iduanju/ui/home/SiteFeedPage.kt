@@ -1,5 +1,10 @@
 package app.iduanju.ui.home
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
@@ -14,12 +19,14 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.VerticalAlignTop
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.iduanju.IdjApp
@@ -84,7 +91,7 @@ fun PluginFeedPage(p: app.iduanju.plugin.PluginStore.Installed, onOpen: (String)
         try {
             val r = v.list(cat, page)
             if (cat.isEmpty()) v.categories.takeIf { it.isNotEmpty() }?.let { cs ->
-                val list = listOf("" to "推荐") + cs.map { it.id to it.name }
+                val list = if (cs.any { it.isHome }) cs.map { it.id to it.name } else listOf("" to "推荐") + cs.map { it.id to it.name }
                 FeedGridCache.categories[cacheKey] = list
                 // Never mutate Compose snapshot state from Dispatchers.IO.
                 mainHandler.post { if (cats != list) cats = list }
@@ -210,10 +217,30 @@ fun FeedGrid(key: String, cats: List<Pair<String, String>>, load: (String, Int) 
                 }
             }
         }
-        RefreshDisc(refreshing, !loading, Modifier.align(Alignment.BottomEnd).padding(end = 18.dp, bottom = rootBottomInset() + 12.dp)) {
-            scope.launch {
-                grid.animateScrollToItem(0)
-                more(reset = true)
+        val showBackToTop by remember(grid, cols) {
+            derivedStateOf {
+                grid.firstVisibleItemIndex >= cols * 2 || (grid.firstVisibleItemIndex > 0 && grid.firstVisibleItemScrollOffset > 280)
+            }
+        }
+        Column(
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 18.dp, bottom = rootBottomInset() + 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            AnimatedVisibility(
+                visible = showBackToTop,
+                enter = fadeIn() + scaleIn(initialScale = 0.85f),
+                exit = fadeOut() + scaleOut(targetScale = 0.85f),
+            ) {
+                BackToTopDisc(Modifier.testTag("home.dynamic.backToTop")) {
+                    scope.launch { grid.animateScrollToItem(0) }
+                }
+            }
+            RefreshDisc(refreshing, !loading, Modifier) {
+                scope.launch {
+                    grid.animateScrollToItem(0)
+                    more(reset = true)
+                }
             }
         }
     }
@@ -228,6 +255,18 @@ private fun CategoryChips(cats: List<Pair<String, String>>, selected: Int, state
     }
     LazyRow(state = state, horizontalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(vertical = 4.dp)) {
         itemsIndexed(cats, contentType = { _, _ -> "chip" }) { i, (_, name) -> OptionChip(name, i == selected, minHeight = 34.dp) { onSelect(i) } }
+    }
+}
+
+/** Floating 返回顶部 disc (iOS `home.dynamic.backToTop`). */
+@Composable
+internal fun BackToTopDisc(modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Box(
+        modifier.size(46.dp).ymControlSurface(CircleShape, floating = true)
+            .pressClick(0.92f, true, "返回顶部", onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(Icons.Rounded.VerticalAlignTop, null, Modifier.size(20.dp), tint = IdjThemeColors.text)
     }
 }
 

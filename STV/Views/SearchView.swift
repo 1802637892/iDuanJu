@@ -6,6 +6,135 @@ enum SearchScopeMode: Hashable {
     case single(DramaSource)
 }
 
+struct SearchResultGroup: Identifiable, Hashable {
+    let key: String
+    let items: [HGSeries]
+    var id: String { key }
+    var primary: HGSeries { items[0] }
+    var sourceCount: Int { items.count }
+}
+
+enum SearchResultGrouper {
+    private static let noiseBracketRegex = try! NSRegularExpression(
+        pattern: #"[\(\[\{【（]([^)\]}】）]{1,18})[\)\]\}】）]"#,
+        options: [.caseInsensitive]
+    )
+    private static let noiseInnerRegex = try! NSRegularExpression(
+        pattern: #"^(?:hd|bd|4k|8k|1080p|720p|480p|tc|ts|cam|web[- ]?dl|bluray|dvd|uhd|hdr|dolby|国语|粤语|英语|日语|韩语|原声|双语|中字|中英双字|中英字幕|繁中|简中|高清|超清|蓝光|标清|全集|完结|已完结|全\d+集|更新至?\d+集|第\d+集|未删减|删减版|完整版|抢先版|修复版|导演剪辑版|剧场版|纯享版|解说|[\s·/／\-_|,，]+)+$"#,
+        options: [.caseInsensitive]
+    )
+    private static let trailingNoiseRegex = try! NSRegularExpression(
+        pattern: #"(?:[\s\-_/·]+(?:hd|bd|4k|1080p|720p|tc|ts|国语|粤语|双语|中字|高清|超清|蓝光|全集|完结|未删减|抢先版|完整版|更新至?\d+集|全\d+集))+$"#,
+        options: [.caseInsensitive]
+    )
+    private static let seasonZhRegex = try! NSRegularExpression(
+        pattern: #"第([一二三四五六七八九十百\d]+)([季部])"#,
+        options: []
+    )
+    private static let seasonEnRegex = try! NSRegularExpression(
+        pattern: #"(?:^|[\s\-_])(?:season\s*|s)0?(\d{1,2})(?=$|[\s\-_])"#,
+        options: [.caseInsensitive]
+    )
+
+    static func normalizeTitle(_ raw: String) -> String {
+        let base = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty else { return "" }
+        var s = base.precomposedStringWithCompatibilityMapping.lowercased()
+
+        // Strip bracketed quality/language/status tags while preserving meaningful brackets like (第二季)
+        let matches = noiseBracketRegex.matches(in: s, range: NSRange(s.startIndex..., in: s))
+        for m in matches.reversed() {
+            guard m.numberOfRanges >= 2,
+                  let fullRange = Range(m.range(at: 0), in: s),
+                  let innerRange = Range(m.range(at: 1), in: s) else { continue }
+            let inner = String(s[innerRange]).trimmingCharacters(in: .whitespaces)
+            if !inner.isEmpty,
+               noiseInnerRegex.firstMatch(in: inner, range: NSRange(inner.startIndex..., in: inner)) != nil {
+                s.replaceSubrange(fullRange, with: " ")
+            }
+        }
+
+        // Strip trailing noise tokens
+        let tRange = NSRange(s.startIndex..., in: s)
+        s = trailingNoiseRegex.stringByReplacingMatches(in: s, range: tRange, withTemplate: "")
+
+        // Normalize Chinese season numerals (第一季 -> 第1季)
+        let sMatches = seasonZhRegex.matches(in: s, range: NSRange(s.startIndex..., in: s))
+        for m in sMatches.reversed() {
+            guard m.numberOfRanges >= 3,
+                  let fullRange = Range(m.range(at: 0), in: s),
+                  let numRange = Range(m.range(at: 1), in: s),
+                  let unitRange = Range(m.range(at: 2), in: s) else { continue }
+            let numStr = String(s[numRange])
+            let unit = String(s[unitRange])
+            if let n = parseSeasonNumber(numStr) {
+                s.replaceSubrange(fullRange, with: "第\(n)\(unit)")
+            }
+        }
+
+        // Normalize English S2 / Season 2 -> 第2季
+        let eMatches = seasonEnRegex.matches(in: s, range: NSRange(s.startIndex..., in: s))
+        for m in eMatches.reversed() {
+            guard m.numberOfRanges >= 2,
+                  let fullRange = Range(m.range(at: 0), in: s),
+                  let numRange = Range(m.range(at: 1), in: s),
+                  let n = Int(s[numRange]), n > 0 else { continue }
+            s.replaceSubrange(fullRange, with: "第\(n)季")
+        }
+
+        // Keep letters and numbers only
+        let cleaned = String(s.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+        return cleaned.isEmpty ? base.lowercased() : cleaned
+    }
+
+    private static func parseSeasonNumber(_ raw: String) -> Int? {
+        if let n = Int(raw) { return n }
+        let digits: [Character: Int] = ["零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9]
+        if raw == "十" { return 10 }
+        if raw.contains("十") {
+            let parts = raw.split(separator: "十", omittingEmptySubsequences: false)
+            let tens = parts.first.flatMap { $0.isEmpty ? 1 : $0.first.flatMap { digits[$0] } } ?? 1
+            let ones = parts.count > 1 ? (parts[1].first.flatMap { digits[$0] } ?? 0) : 0
+            return tens * 10 + ones
+        }
+        return raw.first.flatMap { digits[$0] }
+    }
+
+    static func group(_ items: [HGSeries], pinnedSourceRawValues: Set<String> = []) -> [SearchResultGroup] {
+        var order: [String] = []
+        var buckets: [String: [HGSeries]] = [:]
+        var seenItemKeys: [String: Set<String>] = [:]
+
+        for item in items {
+            let key = normalizeTitle(item.title)
+            let dedupId = item.source.rawValue + "|" + item.seriesId
+            if buckets[key] == nil {
+                order.append(key)
+                buckets[key] = []
+                seenItemKeys[key] = []
+            }
+            if seenItemKeys[key]?.insert(dedupId).inserted == true {
+                buckets[key]?.append(item)
+            }
+        }
+
+        return order.compactMap { key in
+            guard let list = buckets[key], !list.isEmpty else { return nil }
+            let ranked = list.enumerated().sorted { lhs, rhs in
+                let a = lhs.element, b = rhs.element
+                let pa = pinnedSourceRawValues.contains(a.source.rawValue)
+                let pb = pinnedSourceRawValues.contains(b.source.rawValue)
+                if pa != pb { return pa }
+                let ca = !a.cover.isEmpty, cb = !b.cover.isEmpty
+                if ca != cb { return ca }
+                if a.episodeCount != b.episodeCount { return a.episodeCount > b.episodeCount }
+                return lhs.offset < rhs.offset
+            }.map(\.element)
+            return SearchResultGroup(key: key, items: ranked)
+        }
+    }
+}
+
 enum PinyinMatcher {
     private static var cache: [String: (full: String, initials: String)] = [:]
     private static let lock = NSLock()
@@ -54,6 +183,9 @@ struct SearchView: View {
     @State private var source: DramaSource
     @State private var scopeMode: SearchScopeMode
     @State private var showSourcePicker = false
+    @AppStorage("stv.search.groupSameTitle") private var groupSameTitle = true
+    @State private var pickedGroup: SearchResultGroup? = nil
+    @State private var pushedSeries: HGSeries? = nil
     @StateObject private var pager = Pager()
     @State private var suggestions: [HGSeries] = []
     @State private var suggestionTask: Task<Void, Never>?
@@ -195,6 +327,26 @@ struct SearchView: View {
                 }
             )
         }
+        .sheet(item: $pickedGroup) { group in
+            SearchGroupSourcesSheet(
+                group: group,
+                displayName: displayName(for:),
+                onSelect: { selected in
+                    pickedGroup = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        pushedSeries = selected
+                    }
+                }
+            )
+        }
+        .navigationDestination(isPresented: Binding(
+            get: { pushedSeries != nil },
+            set: { if !$0 { pushedSeries = nil } }
+        )) {
+            if let s = pushedSeries {
+                DramaDetailView(series: s)
+            }
+        }
         .background(STVTheme.bg.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)
         .task {
@@ -275,11 +427,57 @@ struct SearchView: View {
 
     // MARK: results
 
+    private var isMultiSourceScope: Bool {
+        if case .single = scopeMode { return false }
+        return true
+    }
+
     @ViewBuilder private var results: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let e = pager.error, pager.items.isEmpty { ErrorStateView(error: e) { run() } }
             else if !pager.isLoading && pager.items.isEmpty {
                 DSEmptyState("无搜索结果", systemImage: "magnifyingglass", message: "没有找到与“\(submitted)”相关的内容")
+            } else if isMultiSourceScope && !pager.items.isEmpty {
+                let groups = SearchResultGrouper.group(pager.items, pinnedSourceRawValues: Set(gate.pinnedSearchSources))
+                HStack(spacing: 8) {
+                    Text(groupSameTitle
+                         ? "已聚合 \(groups.count) 部（共 \(pager.items.count) 条）"
+                         : "平铺显示 · 共 \(pager.items.count) 条")
+                        .dsFont(12.5, .medium, relativeTo: .footnote)
+                        .foregroundStyle(STVTheme.secondary)
+                    Spacer(minLength: 0)
+                    Button {
+                        DS.tick()
+                        withAnimation(DS.select) { groupSameTitle.toggle() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: groupSameTitle ? "square.stack.3d.up.fill" : "square.grid.2x2")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(groupSameTitle ? "同名聚合" : "平铺显示")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(groupSameTitle ? STVTheme.accent : STVTheme.secondary)
+                        .padding(.horizontal, 10).frame(height: 28)
+                        .background(groupSameTitle ? STVTheme.accentSoft : STVTheme.glass, in: Capsule())
+                        .overlay(Capsule().strokeBorder(groupSameTitle ? STVTheme.accentLine : STVTheme.cardBorder, lineWidth: 0.8))
+                    }
+                    .buttonStyle(PressScale())
+                    .accessibilityIdentifier("search.groupToggle")
+                }
+                .padding(.horizontal, 16)
+
+                if groupSameTitle {
+                    GroupedSearchGrid(
+                        groups: groups,
+                        displayName: displayName(for:),
+                        hasMore: pager.hasMore,
+                        loading: pager.isLoading,
+                        onOpenMulti: { pickedGroup = $0 },
+                        loadMore: { pager.loadMore() }
+                    )
+                } else {
+                    NumberedGrid(items: pager.items, numbered: false, hasMore: pager.hasMore, loading: pager.isLoading) { pager.loadMore() }
+                }
             } else {
                 NumberedGrid(items: pager.items, numbered: false, hasMore: pager.hasMore, loading: pager.isLoading) { pager.loadMore() }
             }
@@ -600,6 +798,172 @@ struct SeededRNG: RandomNumberGenerator {
     var state: UInt64
     init(seed: UInt64) { state = seed &* 0x9E3779B97F4A7C15 }
     mutating func next() -> UInt64 { state ^= state << 13; state ^= state >> 7; state ^= state << 17; return state }
+}
+
+private struct GroupedSearchGrid: View {
+    let groups: [SearchResultGroup]
+    let displayName: (DramaSource) -> String
+    var hasMore = false
+    var loading = false
+    let onOpenMulti: (SearchResultGroup) -> Void
+    var loadMore: () -> Void = {}
+    @Environment(\.layoutMetrics) private var layout
+    @Environment(\.zoomNS) private var ns
+
+    private var landscape: Bool { groups.first?.primary.isLandscapeCover ?? false }
+    private var cols: [GridItem] { landscape ? layout.wideGridItems(spacing: 10) : layout.posterGridItems(spacing: 10) }
+
+    var body: some View {
+        let trigger = groups.dropLast(max(0, min(groups.count - 1, cols.count * 3))).last?.id
+        LazyVGrid(columns: cols, spacing: 16) {
+            ForEach(Array(groups.enumerated()), id: \.element.id) { i, g in
+                Group {
+                    if g.sourceCount > 1 {
+                        Button {
+                            DS.tick()
+                            onOpenMulti(g)
+                        } label: {
+                            cardBody(for: g)
+                        }
+                        .buttonStyle(PressScale(scale: 0.97))
+                    } else {
+                        NavigationLink(value: Route.series(g.primary)) {
+                            cardBody(for: g)
+                        }
+                        .buttonStyle(PressScale(scale: 0.97))
+                    }
+                }
+                .onAppear { if hasMore, !loading, g.id == trigger || i == groups.count - 1 { loadMore() } }
+            }
+            if loading {
+                ForEach(0..<cols.count, id: \.self) { _ in
+                    VStack(alignment: .leading, spacing: 6) {
+                        ShimmerBlock().aspectRatio(landscape ? 16/10 : 3/4, contentMode: .fit)
+                        ShimmerBlock(corner: 5).frame(height: 12)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        if !hasMore && !loading && !groups.isEmpty {
+            Text("没有更多了").font(.caption).foregroundStyle(STVTheme.tertiary).frame(maxWidth: .infinity).padding()
+        }
+    }
+
+    private func cardBody(for g: SearchResultGroup) -> some View {
+        let series = g.primary
+        return VStack(alignment: .leading, spacing: 6) {
+            Color.clear
+                .aspectRatio(series.isLandscapeCover ? 16/10 : 3/4, contentMode: .fit)
+                .overlay { CoverView(url: series.cover, corner: 0, maxPixelSize: series.isLandscapeCover ? CoverPixels.wide : CoverPixels.poster) }
+                .overlay(alignment: .bottom) {
+                    LinearGradient(colors: [.clear, .black.opacity(0.55)], startPoint: .center, endPoint: .bottom).allowsHitTesting(false)
+                }
+                .overlay(alignment: .topLeading) {
+                    if g.sourceCount > 1 {
+                        HStack(spacing: 3) {
+                            Image(systemName: "square.stack.3d.up.fill").font(.system(size: 9, weight: .bold))
+                            Text("\(g.sourceCount) 源").font(.system(size: 10.5, weight: .bold))
+                        }
+                        .foregroundStyle(STVTheme.onAccent)
+                        .padding(.horizontal, 6.5).padding(.vertical, 3)
+                        .background(STVTheme.accent, in: Capsule())
+                        .padding(6)
+                    } else {
+                        Text(displayName(series.source))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .padding(.horizontal, 6).padding(.vertical, 2.5)
+                            .background(.black.opacity(0.58), in: Capsule())
+                            .padding(6)
+                    }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    let m = Fmt.meta(series)
+                    if !m.isEmpty {
+                        Text(m).font(.caption2).foregroundStyle(.white.opacity(0.9)).lineLimit(1)
+                            .padding(.horizontal, 6).padding(.vertical, 4)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .zoomSource(series.id, ns)
+            Text(series.title).font(.subheadline.weight(.medium)).foregroundStyle(STVTheme.text).lineLimit(series.isLandscapeCover ? 2 : 1)
+                .multilineTextAlignment(.leading)
+        }
+        .contentShape(Rectangle())
+    }
+}
+
+private struct SearchGroupSourcesSheet: View {
+    let group: SearchResultGroup
+    let displayName: (DramaSource) -> String
+    let onSelect: (HGSeries) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 10) {
+                    ForEach(group.items) { item in
+                        Button {
+                            DS.tick()
+                            onSelect(item)
+                        } label: {
+                            HStack(spacing: 12) {
+                                CoverView(url: item.cover, corner: 8, maxPixelSize: CoverPixels.thumb)
+                                    .frame(width: 48, height: 64)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text(displayName(item.source))
+                                            .font(.system(size: 11.5, weight: .bold))
+                                            .foregroundStyle(STVTheme.accent)
+                                            .padding(.horizontal, 7).padding(.vertical, 2.5)
+                                            .background(STVTheme.accentSoft, in: Capsule())
+                                        if let sub = item.subtitle, !sub.isEmpty {
+                                            Text(sub)
+                                                .font(.system(size: 11.5, weight: .medium))
+                                                .foregroundStyle(STVTheme.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Text(item.title)
+                                        .dsFont(14.5, .semibold, relativeTo: .subheadline)
+                                        .foregroundStyle(STVTheme.text)
+                                        .lineLimit(1)
+                                    let meta = Fmt.meta(item)
+                                    if !meta.isEmpty {
+                                        Text(meta)
+                                            .dsFont(12, relativeTo: .caption)
+                                            .foregroundStyle(STVTheme.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(STVTheme.tertiary)
+                            }
+                            .padding(10)
+                            .background(STVTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(STVTheme.cardBorder, lineWidth: 0.7))
+                        }
+                        .buttonStyle(PressScale(scale: 0.99))
+                    }
+                }
+                .padding(16)
+            }
+            .background(STVTheme.bg.ignoresSafeArea())
+            .navigationTitle("\(group.primary.title)（\(group.sourceCount) 源）")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
 }
 
 private struct SearchSourcePickerSheet: View {

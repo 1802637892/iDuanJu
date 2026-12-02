@@ -28,6 +28,11 @@ struct MangaFavMeta: Codable, Equatable {
     var deleted: [String: Int64] = [:]
 }
 
+/// LWW deletion tombstones for manga reading history so deleting history propagates across devices.
+struct MangaProgressMeta: Codable, Equatable {
+    var deleted: [String: Int64] = [:]
+}
+
 /// Favorites, reading progress and offline chapters (local only).
 @MainActor
 final class MangaStore: ObservableObject {
@@ -35,6 +40,7 @@ final class MangaStore: ObservableObject {
     @Published private(set) var favorites: [MangaItem] = []
     private(set) var favMeta: MangaFavMeta = MangaFavMeta()
     @Published private(set) var progress: [String: MangaProgress] = [:]
+    private(set) var progressMeta: MangaProgressMeta = MangaProgressMeta()
     @Published private(set) var offline: [String: MangaOffline] = [:]
     private var tasks: [String: Task<Void, Never>] = [:]
     private let d = UserDefaults.standard
@@ -44,6 +50,7 @@ final class MangaStore: ObservableObject {
         favorites = load("stv.manga.favorites") ?? []
         favMeta = load("stv.manga.favMeta") ?? MangaFavMeta()
         progress = load("stv.manga.progress") ?? [:]
+        progressMeta = load("stv.manga.progressMeta") ?? MangaProgressMeta()
         offline = (load("stv.manga.offline") as [String: MangaOffline]?)?.mapValues { var o = $0; if o.state == .running { o.state = .failed; o.error = "已中断" }; return o } ?? [:]
     }
 
@@ -74,15 +81,88 @@ final class MangaStore: ObservableObject {
     }
 
     func record(_ m: MangaItem, _ c: MangaChapter, page: Int, of n: Int) {
-        progress[m.id] = MangaProgress(item: m, chapterId: c.chapterId, chapterTitle: c.title, chapterIndex: c.index, page: page, pageCount: n, updatedAt: Date())
+        let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+        let prevDel = progressMeta.deleted[m.id] ?? 0
+        let tsMs = max(nowMs, prevDel + 1)
+        progress[m.id] = MangaProgress(item: m, chapterId: c.chapterId, chapterTitle: c.title, chapterIndex: c.index, page: page, pageCount: n, updatedAt: Date(timeIntervalSince1970: Double(tsMs) / 1000.0))
+        if prevDel > 0 {
+            progressMeta.deleted.removeValue(forKey: m.id)
+            save(progressMeta, "stv.manga.progressMeta")
+        }
         save(progress, "stv.manga.progress")
     }
+
+    func removeProgress(id: String) {
+        let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+        let prevAt = progress[id].map { Int64(($0.updatedAt.timeIntervalSince1970 * 1000.0).rounded()) } ?? 0
+        progress.removeValue(forKey: id)
+        progressMeta.deleted[id] = max(nowMs, prevAt + 1, (progressMeta.deleted[id] ?? 0) + 1)
+        trimProgressDeleted()
+        save(progress, "stv.manga.progress")
+        save(progressMeta, "stv.manga.progressMeta")
+    }
+
+    func removeProgress(_ item: MangaItem) { removeProgress(id: item.id) }
+
+    func clearProgress(ids: [String]? = nil) {
+        let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+        let targetIds = ids ?? Array(progress.keys)
+        guard !targetIds.isEmpty else { return }
+        for id in targetIds {
+            let prevAt = progress[id].map { Int64(($0.updatedAt.timeIntervalSince1970 * 1000.0).rounded()) } ?? 0
+            progress.removeValue(forKey: id)
+            progressMeta.deleted[id] = max(nowMs, prevAt + 1, (progressMeta.deleted[id] ?? 0) + 1)
+        }
+        trimProgressDeleted()
+        save(progress, "stv.manga.progress")
+        save(progressMeta, "stv.manga.progressMeta")
+    }
+
+    private func trimProgressDeleted() {
+        if progressMeta.deleted.count > 400 {
+            let keep = progressMeta.deleted.sorted { $0.value > $1.value }.prefix(400)
+            progressMeta.deleted = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+        }
+    }
+
     var recent: [MangaProgress] { progress.values.sorted { $0.updatedAt > $1.updatedAt } }
 
     func reloadFromDefaults() {
         favorites = load("stv.manga.favorites") ?? []
         favMeta = load("stv.manga.favMeta") ?? MangaFavMeta()
         progress = load("stv.manga.progress") ?? [:]
+        progressMeta = load("stv.manga.progressMeta") ?? MangaProgressMeta()
+    }
+
+    nonisolated static func mergeProgress(
+        local: [String: MangaProgress],
+        localMeta: MangaProgressMeta,
+        incoming: [String: MangaProgress],
+        incomingMeta: MangaProgressMeta
+    ) -> ([String: MangaProgress], MangaProgressMeta) {
+        var deleted = localMeta.deleted
+        for (k, v) in incomingMeta.deleted where v > (deleted[k] ?? 0) { deleted[k] = v }
+        var merged = local
+        for (id, p) in incoming {
+            if let cur = merged[id] {
+                if p.updatedAt >= cur.updatedAt { merged[id] = p }
+            } else {
+                merged[id] = p
+            }
+        }
+        for (id, p) in Array(merged) {
+            let atMs = Int64((p.updatedAt.timeIntervalSince1970 * 1000.0).rounded())
+            let delMs = deleted[id] ?? 0
+            if delMs > 0 && atMs <= delMs {
+                merged.removeValue(forKey: id)
+            } else if delMs > 0 && atMs > delMs {
+                deleted.removeValue(forKey: id)
+            }
+        }
+        let trimmedDeleted: [String: Int64] = deleted.count > 400
+            ? Dictionary(uniqueKeysWithValues: deleted.sorted { $0.value > $1.value }.prefix(400).map { ($0.key, $0.value) })
+            : deleted
+        return (merged, MangaProgressMeta(deleted: trimmedDeleted))
     }
 
     nonisolated static func mergeFavorites(

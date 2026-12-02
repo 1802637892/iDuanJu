@@ -22,6 +22,7 @@ class _HomeScreenState extends State<HomeScreen> {
   final _quickUrlCtrl = TextEditingController();
   final _scrollCtrl = ScrollController();
   int _heroIdx = 0;
+  bool _showBackToTop = false;
 
   @override
   void initState() {
@@ -30,6 +31,11 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _onScroll() {
+    if (!_scrollCtrl.hasClients) return;
+    final showTop = _scrollCtrl.offset > 420;
+    if (showTop != _showBackToTop) {
+      setState(() => _showBackToTop = showTop);
+    }
     if (_scrollCtrl.position.pixels > _scrollCtrl.position.maxScrollExtent - 360) {
       widget.ctrl.loadMoreHome();
     }
@@ -83,9 +89,11 @@ class _HomeScreenState extends State<HomeScreen> {
         final folderItem = activeFolder == null
             ? null
             : ctrl.homeTopBarItems.where((x) => x.kind == 'folder' && x.id == activeFolder.id).firstOrNull;
-        return CustomScrollView(
-          controller: _scrollCtrl,
-          slivers: [
+        return Stack(
+          children: [
+            CustomScrollView(
+              controller: _scrollCtrl,
+              slivers: [
             // Full-bleed Ambient Cinema Hero Stage + Crisp Native-Ratio Portrait Poster Deck
             SliverToBoxAdapter(
               child: _buildHero(context, c, ctrl, heroPicks, safeHeroIdx, box.maxWidth),
@@ -421,6 +429,76 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
             ],
+          ],
+        ),
+            Positioned(
+              right: 26,
+              bottom: 26,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 220),
+                    transitionBuilder: (child, anim) => FadeTransition(
+                      opacity: anim,
+                      child: ScaleTransition(scale: Tween<double>(begin: 0.84, end: 1.0).animate(anim), child: child),
+                    ),
+                    child: _showBackToTop
+                        ? Padding(
+                            key: const ValueKey('backToTop'),
+                            padding: const EdgeInsets.only(bottom: 10),
+                            child: YMControlSurface(
+                              radius: 999,
+                              width: 44,
+                              height: 44,
+                              tooltip: '返回顶部',
+                              onTap: () {
+                                if (_scrollCtrl.hasClients) {
+                                  _scrollCtrl.animateTo(
+                                    0,
+                                    duration: const Duration(milliseconds: 280),
+                                    curve: Curves.easeOutCubic,
+                                  );
+                                }
+                              },
+                              child: Center(
+                                child: Icon(Icons.vertical_align_top_rounded, size: 20, color: c.text),
+                              ),
+                            ),
+                          )
+                        : const SizedBox.shrink(key: ValueKey('noBackToTop')),
+                  ),
+                  YMControlSurface(
+                    radius: 999,
+                    width: 44,
+                    height: 44,
+                    tooltip: '刷新列表',
+                    onTap: () {
+                      if (_scrollCtrl.hasClients) {
+                        _scrollCtrl.animateTo(
+                          0,
+                          duration: const Duration(milliseconds: 240),
+                          curve: Curves.easeOutCubic,
+                        );
+                      }
+                      final catId = activeCat?.id ?? ctrl.activeCategoryId;
+                      if (catId != null && catId.isNotEmpty) {
+                        ctrl.selectHomeCategory(catId);
+                      }
+                    },
+                    child: Center(
+                      child: ctrl.loadingHome
+                          ? SizedBox(
+                              width: 17,
+                              height: 17,
+                              child: CircularProgressIndicator(strokeWidth: 2, color: c.text),
+                            )
+                          : Icon(Icons.refresh_rounded, size: 20, color: c.text),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ],
         );
       },

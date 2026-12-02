@@ -2316,7 +2316,17 @@ private fun PluginEditorialPage(p: PluginStore.Installed, isPrimary: Boolean, on
     ReportScrolled(list)
 
     val subTabs: @Composable (Modifier) -> Unit = { m ->
-        SegmentedTabs(tabs, active, { it.label }, { PluginEditorialCache.selectedTab[p.id] = tabs.indexOf(it).coerceAtLeast(0) }, m)
+        if (tabs.size > 4) {
+            LazyRow(m.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(tabs, key = { it.id }) { t ->
+                    OptionChip(t.label, t == active, minHeight = 36.dp) {
+                        PluginEditorialCache.selectedTab[p.id] = tabs.indexOf(t).coerceAtLeast(0)
+                    }
+                }
+            }
+        } else {
+            SegmentedTabs(tabs, active, { it.label }, { PluginEditorialCache.selectedTab[p.id] = tabs.indexOf(it).coerceAtLeast(0) }, m)
+        }
     }
 
     if (active is PluginSubTab.ActorRank) {

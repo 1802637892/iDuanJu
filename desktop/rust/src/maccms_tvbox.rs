@@ -145,7 +145,7 @@ pub async fn maccms_home(site: &MacCmsSite) -> Result<HomeResult, String> {
             let id = c.get("type_id").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default();
             let name = c.get("type_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if !id.is_empty() && !name.is_empty() {
-                categories.push(CategoryDef { id, name, is_rank: false, group: None });
+                categories.push(CategoryDef { id, name, is_rank: false, group: None, is_home: false });
             }
         }
     }

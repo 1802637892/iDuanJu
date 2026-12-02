@@ -681,4 +681,98 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(tmp);
     }
+
+    #[test]
+    fn test_detail_blocks_and_is_home_category() {
+        let tmp = std::env::temp_dir().join(format!("idj_blocks_{}", uuid::Uuid::new_v4().simple()));
+        let eng = CoreEngine::init(tmp.clone()).unwrap();
+
+        let archive = json!({
+            "manifest": {
+                "schema": 1,
+                "id": "com.test.richblocks",
+                "name": "图文视频测试源",
+                "version": "1.0.0",
+                "author": { "name": "QA" },
+                "type": "video",
+                "adult": false,
+                "minAppVersion": "1.0.0",
+                "entry": "main.js",
+                "permissions": { "http": ["example.com"], "media": ["example.com"] },
+                "capabilities": ["home", "detail", "play"]
+            },
+            "files": {
+                "main.js": r#"
+                    export default {
+                      async home() {
+                        return {
+                          categories: [
+                            { id: 'home', name: '首页', isHome: true },
+                            { id: 'hot', name: '热门' }
+                          ],
+                          items: [{ id: 'p1', title: '测试图文', cover: 'https://example.com/c.jpg' }]
+                        };
+                      },
+                      async detail({ id }) {
+                        if (id === 'col1') {
+                          return {
+                            title: '专题合集',
+                            mode: 'list',
+                            items: [
+                              { id: 'p1', title: '子条目一', cover: 'https://example.com/c.jpg' },
+                              { id: 'p1', title: '子条目一重复' },
+                              { id: 'p2', title: '子条目二' }
+                            ]
+                          };
+                        }
+                        return {
+                          title: '测试图文',
+                          cover: 'https://example.com/c.jpg',
+                          blocks: [
+                            { type: 'text', text: '章节小标题', style: 'heading' },
+                            { type: 'text', text: '第一段\n第二行' },
+                            { type: 'image', url: 'https://example.com/1.jpg', caption: '图1' },
+                            { type: 'image', url: 'https://unlisted.invalid/x.jpg' },
+                            { type: 'video', url: 'https://example.com/v.m3u8', format: 'hls', poster: 'https://example.com/p.jpg', caption: '视频1' },
+                            { type: 'video', url: 'http://127.0.0.1/local.mp4' }
+                          ]
+                        };
+                      },
+                      async play() { return { streams: [] }; }
+                    };
+                "#
+            }
+        });
+
+        let install = eng.invoke("plugin.install_text", json!({ "text": archive.to_string() }));
+        assert!(install.ok, "install failed: {:?}", install.error);
+
+        let home = eng.invoke("plugin.home", json!({ "pluginId": "com.test.richblocks" }));
+        assert!(home.ok, "home failed: {:?}", home.error);
+        let cats = home.data.unwrap()["categories"].as_array().unwrap().clone();
+        assert_eq!(cats[0]["isHome"], true);
+        assert_eq!(cats[1]["isHome"], false);
+
+        let detail = eng.invoke("plugin.detail", json!({ "pluginId": "com.test.richblocks", "id": "p1" }));
+        assert!(detail.ok, "detail failed: {:?}", detail.error);
+        let blocks = detail.data.unwrap()["blocks"].as_array().unwrap().clone();
+        assert_eq!(blocks.len(), 4, "disallowed domain image and local video must be skipped: {:?}", blocks);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["style"], "heading");
+        assert_eq!(blocks[1]["text"], "第一段\n第二行");
+        assert_eq!(blocks[2]["type"], "image");
+        assert_eq!(blocks[2]["caption"], "图1");
+        assert_eq!(blocks[3]["type"], "video");
+        assert_eq!(blocks[3]["format"], "hls");
+        assert!(blocks[3]["proxiedUrl"].as_str().unwrap_or("").starts_with("http://127.0.0.1:"));
+
+        let list_detail = eng.invoke("plugin.detail", json!({ "pluginId": "com.test.richblocks", "id": "col1" }));
+        assert!(list_detail.ok, "list detail failed: {:?}", list_detail.error);
+        let nested = list_detail.data.unwrap()["nestedItems"].as_array().unwrap().clone();
+        assert_eq!(nested.len(), 2, "duplicate nested items must be deduped");
+        assert_eq!(nested[0]["id"], "p1");
+        assert_eq!(nested[1]["id"], "p2");
+
+        let _ = std::fs::remove_dir_all(tmp);
+    }
 }

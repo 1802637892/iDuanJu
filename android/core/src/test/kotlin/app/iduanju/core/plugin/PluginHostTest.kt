@@ -249,4 +249,36 @@ class PluginHostTest {
         assertEquals("第3季", sp.label(s3, sorted))
         assertEquals("番外", sp.label(spin, sorted))
     }
+
+    @Test fun detailBlocksAndIsHomeCategoryParsedWithDomainGuard() {
+        val cats = PluginOut.categories(JSONArray("""[{"id":"home","name":"首页","isHome":true},{"id":"hot","name":"热门"}]"""))
+        assertEquals(2, cats.size)
+        assertTrue(cats[0].isHome)
+        assertFalse(cats[1].isHome)
+
+        val m = PluginManifest.decode(manifestJSON)
+        val policy = DomainPolicy(m.mediaDomains + m.httpDomains)
+        val rawBlocks = JSONArray("""[
+            { "type": "text", "text": "小标题", "style": "heading" },
+            { "type": "text", "text": "正文第一行\n正文第二行" },
+            { "type": "image", "url": "https://cdn.example.net/1.jpg", "caption": "图1" },
+            { "type": "image", "url": "https://evil.invalid/blocked.jpg" },
+            { "type": "video", "url": "https://cdn.example.net/v1.m3u8", "format": "hls", "poster": "https://cdn.example.net/p.jpg", "caption": "视频1" },
+            { "type": "video", "url": "http://127.0.0.1/local.mp4" }
+        ]""")
+        val blocks = PluginVideo.parseBlocks(rawBlocks, policy, m.id, skipDns = true)
+        assertEquals(4, blocks.size)
+        val b0 = blocks[0] as app.iduanju.core.hongguo.HGDetailBlock.Text
+        assertEquals("小标题", b0.text)
+        assertTrue(b0.heading)
+        val b1 = blocks[1] as app.iduanju.core.hongguo.HGDetailBlock.Text
+        assertTrue(b1.text.contains("\n"))
+        assertFalse(b1.heading)
+        val b2 = blocks[2] as app.iduanju.core.hongguo.HGDetailBlock.Image
+        assertEquals("图1", b2.caption)
+        val b3 = blocks[3] as app.iduanju.core.hongguo.HGDetailBlock.Video
+        assertEquals("https://cdn.example.net/v1.m3u8", b3.url)
+        assertEquals("hls", b3.format)
+        assertEquals("视频1", b3.caption)
+    }
 }

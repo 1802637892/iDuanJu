@@ -5,6 +5,7 @@ import app.iduanju.core.cms.MacCMS
 import app.iduanju.core.hongguo.HGEpisode
 import app.iduanju.core.hongguo.HGResolvedVideo
 import app.iduanju.core.hongguo.HGSeriesDetail
+import app.iduanju.core.hongguo.HGStream
 import app.iduanju.core.plugin.PluginException
 import app.iduanju.core.plugin.PluginVideo
 import app.iduanju.core.util.ProviderException
@@ -53,12 +54,33 @@ object Catalog {
         return ""
     }
 
+    fun isDirectVideo(sid: String) = sid.startsWith("direct:")
     fun isCMS(sid: String) = sid.startsWith("cms:")
     fun isTVBox(sid: String) = TVBoxId.isVod(sid)
     /** A live channel list: no timeline, no progress, never cached. */
     fun isLive(sid: String) = TVBoxId.isLive(sid)
-    fun isHongguo(sid: String) = !TVBoxId.isTVBox(sid) && !isCMS(sid) && !PluginVideo.isPlugin(sid) &&
+    fun isHongguo(sid: String) = !isDirectVideo(sid) && !TVBoxId.isTVBox(sid) && !isCMS(sid) && !PluginVideo.isPlugin(sid) &&
         !app.iduanju.core.huangguo.HuangguoClient.isHuangguo(sid) && !TGVideo.isTG(sid)
+
+    private val directVideos = java.util.concurrent.ConcurrentHashMap<String, Pair<HGSeriesDetail, HGStream>>()
+
+    fun registerDirectVideo(title: String, cover: String, source: String, stream: HGStream): String {
+        if (directVideos.size > 32) {
+            directVideos.keys.take(16).forEach { directVideos.remove(it) }
+        }
+        val sid = "direct:" + java.util.UUID.randomUUID().toString()
+        val detail = HGSeriesDetail(
+            seriesId = sid,
+            title = title,
+            cover = cover,
+            totalEps = 1,
+            episodes = listOf(HGEpisode(1, sid, 0, title)),
+            source = source,
+        )
+        directVideos[sid] = detail to stream
+        rememberPreview(sid, title, cover)
+        return sid
+    }
 
     private fun cmsSite(sid: String) = MacCMS.parseSid(sid)?.first?.let { IdjApp.instance.cms.site(it) }
         ?: throw ProviderException.invalid("采集站已删除")
@@ -87,6 +109,7 @@ object Catalog {
                 return@synchronized enriched
             }
             val loaded = when {
+                isDirectVideo(sid) -> directVideos[sid]?.first ?: throw ProviderException.invalid("视频块已过期，请返回重试")
                 TVBoxId.isTVBox(sid) -> IdjApp.instance.tvbox.detail(sid).also { if (it.title.isEmpty()) it.title = peekTitle(sid); if (it.cover.isEmpty()) it.cover = peekCover(sid) }
                 isCMS(sid) -> MacCMS.detail(cmsSite(sid), sid)
                 PluginVideo.isPlugin(sid) -> friendly { plugin(sid).detail(sid) }
@@ -119,6 +142,10 @@ object Catalog {
     }
 
     fun resolve(ep: HGEpisode, force: Boolean = false): HGResolvedVideo = when {
+        isDirectVideo(ep.vid) -> {
+            val st = directVideos[ep.vid]?.second ?: throw ProviderException.invalid("视频块已过期，请返回重试")
+            HGResolvedVideo(vid = ep.vid, url = st.url, streams = listOf(st))
+        }
         TVBoxId.isTVBox(ep.vid) -> IdjApp.instance.tvbox.resolve(ep)
         isCMS(ep.vid) -> MacCMS.resolve(cmsSite(ep.vid), ep)
         PluginVideo.isPlugin(ep.vid) -> friendly { plugin(ep.vid).resolve(ep) }

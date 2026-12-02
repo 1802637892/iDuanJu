@@ -5,6 +5,8 @@ import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.rememberScrollState
@@ -28,7 +30,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBackIos
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -57,6 +62,8 @@ import androidx.compose.ui.unit.sp
 import app.iduanju.IdjApp
 import app.iduanju.core.manga.*
 import app.iduanju.ui.components.*
+import app.iduanju.ui.home.BackToTopDisc
+import app.iduanju.ui.home.rootBottomInset
 import app.iduanju.ui.theme.IdjDarkColors
 import app.iduanju.ui.theme.IdjThemeColors
 import coil.compose.AsyncImage
@@ -126,7 +133,13 @@ fun MangaHomePage(onOpen: (String) -> Unit) {
     val adult = IdjApp.instance.cms.adultUnlocked
     val pluginSig = IdjApp.instance.plugins.plugins.joinToString(",") { "${it.id}:${it.enabled}:${it.type}" }
     val providers = remember(pluginSig, adult) { store.providers }
-    val recent by remember { derivedStateOf { store.recent.take(10) } }
+    val adultSourceIds = remember(pluginSig) {
+        IdjApp.instance.plugins.plugins.filter { it.adult }.mapTo(HashSet()) { "p." + it.id }
+    }
+    val recentAll by remember(adult, adultSourceIds) {
+        derivedStateOf { store.recent.filter { adult || it.item.source !in adultSourceIds } }
+    }
+    val recent by remember(adult, adultSourceIds) { derivedStateOf { recentAll.take(10) } }
 
     if (providers.isEmpty()) {
         LazyColumn(
@@ -136,19 +149,7 @@ fun MangaHomePage(onOpen: (String) -> Unit) {
         ) {
             if (recent.isNotEmpty()) {
                 item("recent") {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("继续阅读", color = c.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            items(recent, key = { it.item.id }, contentType = { "recent" }) { r ->
-                                val headers = remember(r.item.source) { store.provider(r.item.source).imageHeaders }
-                                Column(Modifier.width(84.dp).pressClick(0.97f) { onOpen(store.put(r.item)) }) {
-                                    Cover(r.item.cover, headers, Modifier.size(84.dp, 112.dp), 8, RecentSize)
-                                    Text(r.item.title, color = c.text, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
-                                    Text(r.chapterTitle, color = c.secondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                        }
-                    }
+                    MangaContinueSection(recent = recent, totalCount = recentAll.size, allIds = recentAll.map { it.item.id }, store = store, onOpen = onOpen)
                 }
             }
             item("empty") {
@@ -194,9 +195,15 @@ fun MangaHomePage(onOpen: (String) -> Unit) {
     LaunchedEffect(nearEnd, items.size) { if (nearEnd && items.isNotEmpty()) more() }
     val scope = rememberCoroutineScope()
     val cols = LocalLayoutMetrics.current.posterCols
+    val showBackToTop by remember(grid, cols) {
+        derivedStateOf {
+            grid.firstVisibleItemIndex >= cols * 2 || (grid.firstVisibleItemIndex > 0 && grid.firstVisibleItemScrollOffset > 280)
+        }
+    }
 
-    LazyVerticalGrid(GridCells.Fixed(cols), state = grid, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 120.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+    Box(Modifier.fillMaxSize()) {
+        LazyVerticalGrid(GridCells.Fixed(cols), state = grid, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 120.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item(key = "header", span = { GridItemSpan(maxLineSpan) }, contentType = "header") {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(top = 6.dp)) {
                 MangaSourceStrip(providers.map { it.source to it.label }, source, { next ->
@@ -209,17 +216,7 @@ fun MangaHomePage(onOpen: (String) -> Unit) {
                     items(p.categories, contentType = { "category" }) { k -> OptionChip(k.title, k.id == cat.id, minHeight = 36.dp) { cat = k } }
                 }
                 if (recent.isNotEmpty() && searching == null) {
-                    Text("继续阅读", color = c.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        items(recent, key = { it.item.id }, contentType = { "recent" }) { r ->
-                            val headers = remember(r.item.source) { store.provider(r.item.source).imageHeaders }
-                            Column(Modifier.width(84.dp).pressClick(0.97f) { onOpen(store.put(r.item)) }) {
-                                Cover(r.item.cover, headers, Modifier.size(84.dp, 112.dp), 8, RecentSize)
-                                Text(r.item.title, color = c.text, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
-                                Text(r.chapterTitle, color = c.secondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
+                    MangaContinueSection(recent = recent, totalCount = recentAll.size, allIds = recentAll.map { it.item.id }, store = store, onOpen = onOpen)
                 }
             }
         }
@@ -242,10 +239,109 @@ fun MangaHomePage(onOpen: (String) -> Unit) {
                 Text("来源：${p.note}", color = c.secondary, fontSize = 11.sp, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
             }
         }
+        }
+        AnimatedVisibility(
+            visible = showBackToTop,
+            enter = fadeIn() + scaleIn(initialScale = 0.85f),
+            exit = fadeOut() + scaleOut(targetScale = 0.85f),
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 18.dp, bottom = rootBottomInset() + 12.dp),
+        ) {
+            BackToTopDisc(Modifier.testTag("manga.backToTop")) {
+                scope.launch { grid.animateScrollToItem(0) }
+            }
+        }
     }
 }
 
 private val RecentSize = DpSize(84.dp, 112.dp)
+
+@Composable
+private fun MangaContinueSection(
+    recent: List<MangaStore.Progress>,
+    totalCount: Int,
+    allIds: List<String>,
+    store: MangaStore,
+    onOpen: (String) -> Unit,
+) {
+    val c = IdjThemeColors
+    var managing by remember { mutableStateOf(false) }
+    var confirmClear by remember { mutableStateOf(false) }
+    var menuId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(recent.isEmpty()) {
+        if (recent.isEmpty()) managing = false
+    }
+
+    if (confirmClear) GlassConfirm(
+        onDismissRequest = { confirmClear = false },
+        title = "清空漫画观看历史？",
+        message = "只删除本机的漫画阅读记录，收藏不受影响。",
+        confirmText = "清空 $totalCount 条记录",
+        destructive = true,
+        onConfirm = {
+            store.clearProgress(allIds)
+            managing = false
+            confirmClear = false
+            GlassToast.show("已清空漫画观看历史")
+        },
+    )
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("继续阅读", color = c.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.weight(1f))
+            if (managing) {
+                GlassTextButton("清空", color = c.danger) { confirmClear = true }
+            }
+            GlassTextButton(if (managing) "完成" else "管理", color = if (managing) c.accent else c.secondary) {
+                managing = !managing
+            }
+        }
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(recent, key = { it.item.id }, contentType = { "recent" }) { r ->
+                val headers = remember(r.item.source) { store.provider(r.item.source).imageHeaders }
+                Box(Modifier.width(84.dp)) {
+                    Column(
+                        Modifier.fillMaxWidth().pressLongClick(
+                            scale = 0.97f,
+                            label = r.item.title,
+                            longLabel = "漫画观看历史操作",
+                            onLongClick = { if (!managing) menuId = r.item.id },
+                            onClick = { onOpen(store.put(r.item)) },
+                        ),
+                    ) {
+                        Box(Modifier.size(84.dp, 112.dp)) {
+                            Cover(r.item.cover, headers, Modifier.fillMaxSize(), 8, RecentSize)
+                            if (managing) {
+                                Box(
+                                    Modifier.align(Alignment.TopEnd).padding(4.dp).size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(0.68f))
+                                        .pressClick(0.90f, label = "删除 ${r.item.title} 观看历史") {
+                                            store.removeProgress(r.item.id)
+                                            GlassToast.show("已删除观看历史")
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(Icons.Rounded.Close, null, tint = Color.White, modifier = Modifier.size(13.dp))
+                                }
+                            }
+                        }
+                        Text(r.item.title, color = c.text, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
+                        Text(r.chapterTitle, color = c.secondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    GlassMenu(menuId == r.item.id, { menuId = null }) {
+                        GlassMenuItem("删除观看历史", icon = Icons.Outlined.Delete, destructive = true) {
+                            menuId = null
+                            store.removeProgress(r.item.id)
+                            GlassToast.show("已删除观看历史")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 /** iOS MangaDetailView: cover + meta, 收藏 / 开始阅读 (续读), desc, chapter list with 正序/倒序. */
 @Composable

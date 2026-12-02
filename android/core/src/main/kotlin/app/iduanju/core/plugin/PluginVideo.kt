@@ -22,7 +22,7 @@ object PluginOut {
             val id = s(c.opt("id")); val name = s(c.opt("name"), 40)
             val group = s(c.opt("group"), 30).ifEmpty { null }
             if (id.isEmpty() || name.isEmpty() || ContentFilter.isBlocked(listOf(name, id))) null
-            else CMSCategory(id, name, isRank = c.optBoolean("isRank", false), group = group) }
+            else CMSCategory(id, name, isRank = c.optBoolean("isRank", false), group = group, isHome = c.optBoolean("isHome", false)) }
     }
     fun objs(v: Any?, max: Int): List<JSONObject> { val a = v as? JSONArray ?: return emptyList(); return (0 until minOf(a.length(), max)).mapNotNull { a.optJSONObject(it) } }
 }
@@ -272,8 +272,28 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
             hotText = PluginOut.s(o.opt("hotText"), 40),
             source = m.name,
             lines = playLines,
+            blocks = parseBlocks(
+                raw = o.opt("blocks"),
+                media = media,
+                pid = pid,
+                learnedUA = inst.host.learnedUA,
+                skipDns = inst.host.fixture != null,
+                log = { inst.host.log(it) },
+            ),
+            nestedItems = if (PluginOut.s(o.opt("mode"), 20).equals("list", ignoreCase = true)) {
+                PluginOut.objs(o.opt("items"), 120).mapNotNull(::series).distinctBy { it.seriesId }
+            } else emptyList(),
         )
     }
+
+    internal fun parseBlocks(
+        raw: Any?,
+        media: DomainPolicy,
+        pid: String,
+        learnedUA: String? = null,
+        skipDns: Boolean = false,
+        log: (String) -> Unit = {},
+    ): List<HGDetailBlock> = Companion.parseBlocks(raw, media, pid, learnedUA, skipDns, log)
 
     fun resolve(ep: HGEpisode): HGResolvedVideo {
         val (_, sidRaw, eid) = parseEp(ep.vid) ?: throw ProviderException.invalid("插件剧集 id 无效")
@@ -439,6 +459,83 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
     }
 
     companion object {
+        internal fun parseBlocks(
+            raw: Any?,
+            media: DomainPolicy,
+            pid: String,
+            learnedUA: String? = null,
+            skipDns: Boolean = false,
+            log: (String) -> Unit = {},
+        ): List<HGDetailBlock> {
+            val list = PluginOut.objs(raw, 80)
+            if (list.isEmpty()) return emptyList()
+            fun transformOfObj(v: Any?): JSONObject? {
+                val o = v as? JSONObject ?: return null
+                return if (o.optString("type") in setOf("stripes", "aes", "xor")) o else null
+            }
+            fun safeImage(u: String, headers: Map<String, String> = emptyMap(), transform: JSONObject? = null): String {
+                val h = runCatching { java.net.URI(u).host }.getOrNull() ?: return ""
+                if (!media.allows(h) || NetGuard.isIPLiteral(h)) return ""
+                return if (headers.isNotEmpty() || transform != null) PluginMedia.ref(pid, u, headers, transform) else u
+            }
+            val out = ArrayList<HGDetailBlock>()
+            for ((idx, item) in list.withIndex()) {
+                when (PluginOut.s(item.opt("type"), 20).lowercase()) {
+                    "text" -> {
+                        val rawText = (item.opt("text") as? String)?.trim()?.take(12000).orEmpty()
+                        if (rawText.isEmpty() || ContentFilter.isBlocked(listOf(rawText))) continue
+                        val heading = PluginOut.s(item.opt("style"), 20).equals("heading", ignoreCase = true)
+                        out += HGDetailBlock.Text(id = "b$idx", text = rawText, heading = heading)
+                    }
+                    "image" -> {
+                        val u = PluginOut.url(item.opt("url"))
+                        val ref = safeImage(u, PluginOut.headers(item.opt("headers")), transformOfObj(item.opt("transform")))
+                        if (ref.isEmpty()) continue
+                        val caption = PluginOut.s(item.opt("caption"), 300).ifEmpty { null }
+                        if (caption != null && ContentFilter.isBlocked(listOf(caption))) continue
+                        out += HGDetailBlock.Image(id = "b$idx", url = ref, caption = caption)
+                    }
+                    "video" -> {
+                        val u = PluginOut.url(item.opt("url"))
+                        val uri = runCatching { java.net.URI(u) }.getOrNull()
+                        val host = uri?.host
+                        if (uri == null || host == null || uri.scheme != "https" || uri.rawUserInfo != null ||
+                            (uri.port != -1 && uri.port != 443) || !media.allows(host) ||
+                            NetGuard.isIPLiteral(host) || (!skipDns && NetGuard.resolvesToBlocked(host))
+                        ) {
+                            log("✕ 丢弃非公网或未授权的详情视频块 ${host ?: u.take(40)}")
+                            continue
+                        }
+                        val fmt = PluginOut.s(item.opt("format"), 16).lowercase().ifEmpty {
+                            if (u.lowercase().contains(".m3u8")) "hls" else "mp4"
+                        }
+                        val posterUrl = PluginOut.url(item.opt("poster"))
+                        val posterRef = if (posterUrl.isNotEmpty()) {
+                            safeImage(
+                                posterUrl,
+                                PluginOut.headers(item.opt("posterHeaders") ?: item.opt("headers")),
+                                transformOfObj(item.opt("posterTransform") ?: item.opt("transform")),
+                            ).ifEmpty { null }
+                        } else null
+                        val hdrs = LinkedHashMap(PluginOut.headers(item.opt("headers")))
+                        if (hdrs.keys.none { it.equals("user-agent", ignoreCase = true) }) {
+                            hdrs["User-Agent"] = learnedUA ?: PluginHost.DEFAULT_UA
+                        }
+                        val caption = PluginOut.s(item.opt("caption"), 300).ifEmpty { null }
+                        if (caption != null && ContentFilter.isBlocked(listOf(caption))) continue
+                        out += HGDetailBlock.Video(
+                            id = "b$idx",
+                            url = u,
+                            format = fmt,
+                            poster = posterRef,
+                            headers = hdrs,
+                            caption = caption,
+                        )
+                    }
+                }
+            }
+            return out
+        }
         private val DANMAKU_EXPORT_RE = Regex("""(?:async\s+)?danmaku\s*(?:\(|:)""")
         private fun b64(s: String) = Base64.getUrlEncoder().withoutPadding().encodeToString(s.toByteArray())
         private fun unb64(s: String) = String(Base64.getUrlDecoder().decode(s))

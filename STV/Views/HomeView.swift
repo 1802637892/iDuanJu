@@ -2411,9 +2411,15 @@ private struct PluginEditorialFeed: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 if tabs.count > 1 {
-                    SegmentedTabs(items: tabs, selection: selection, label: \.label, idPrefix: "home.sub")
-                        .padding(.horizontal, gutter)
-                        .padding(.top, 8)
+                    Group {
+                        if tabs.count > 4 {
+                            TextTabStrip(items: tabs, selection: selection, label: \.label)
+                        } else {
+                            SegmentedTabs(items: tabs, selection: selection, label: \.label, idPrefix: "home.sub")
+                        }
+                    }
+                    .padding(.horizontal, gutter)
+                    .padding(.top, 8)
                 }
                 if case .actorRank(let pid) = current {
                     ActorRankList(preferredPluginID: pid)
@@ -2473,6 +2479,11 @@ private struct PluginEditorialFeed: View {
     }
 }
 
+private struct FeedScrollTopOffsetKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
 /// CMS / flat JS plugin home: every returned category is a selectable module, with PosterHero & ContinueWatching on the default portrait tab.
 private struct DynamicSiteFeed: View {
     let source: DramaSource
@@ -2482,6 +2493,7 @@ private struct DynamicSiteFeed: View {
     @State private var heroIndex = 0
     @StateObject private var pager = Pager()
     @State private var didLoad = false
+    @State private var showBackToTop = false
     @Environment(\.layoutMetrics) private var layout
 
     var body: some View {
@@ -2491,7 +2503,11 @@ private struct DynamicSiteFeed: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    Color.clear.frame(height: 0).id("dynamic.top")
+                    Color.clear.frame(height: 1)
+                        .background(GeometryReader { geo in
+                            Color.clear.preference(key: FeedScrollTopOffsetKey.self, value: geo.frame(in: .named("dynamic.scroll")).minY)
+                        })
+                        .id("dynamic.top")
                     if categories.count > 1 { chips }
                     if let e = pager.error, pager.items.isEmpty {
                         ErrorStateView(error: e) { reload(selected) }
@@ -2521,27 +2537,53 @@ private struct DynamicSiteFeed: View {
                 .padding(.vertical, 8)
                 .compatScrollContent()
             }
+            .coordinateSpace(name: "dynamic.scroll")
+            .onPreferenceChange(FeedScrollTopOffsetKey.self) { minY in
+                let next = minY < -360 ? true : (minY > -160 ? false : showBackToTop)
+                if next != showBackToTop {
+                    withAnimation(DS.select) { showBackToTop = next }
+                }
+            }
             .scrollIndicators(.hidden)
             .accessibilityIdentifier("home.page.\(source.label)")
             .refreshable { await refresh() }
             .overlay(alignment: .bottomTrailing) {
-                Button {
-                    withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("dynamic.top", anchor: .top) }
-                    Task { await refresh() }
-                } label: {
-                    Group {
-                        if pager.isLoading { DSSpinner(size: 18, tint: STVTheme.text) }
-                        else { Image(systemName: "arrow.clockwise").font(.system(size: 17, weight: .semibold)).foregroundStyle(STVTheme.text) }
+                VStack(spacing: 10) {
+                    if showBackToTop {
+                        Button {
+                            DS.tick()
+                            withAnimation(.easeOut(duration: 0.28)) { proxy.scrollTo("dynamic.top", anchor: .top) }
+                        } label: {
+                            Image(systemName: "arrow.up.to.line")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(STVTheme.text)
+                                .frame(width: 48, height: 48)
+                                .liquidGlass(Circle(), interactive: true)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(GlassPress())
+                        .accessibilityLabel("返回顶部")
+                        .accessibilityIdentifier("home.dynamic.backToTop")
+                        .transition(.scale(scale: 0.82).combined(with: .opacity))
                     }
-                    .frame(width: 48, height: 48)
-                    .liquidGlass(Circle(), interactive: true)
-                    .contentShape(Circle())
+                    Button {
+                        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("dynamic.top", anchor: .top) }
+                        Task { await refresh() }
+                    } label: {
+                        Group {
+                            if pager.isLoading { DSSpinner(size: 18, tint: STVTheme.text) }
+                            else { Image(systemName: "arrow.clockwise").font(.system(size: 17, weight: .semibold)).foregroundStyle(STVTheme.text) }
+                        }
+                        .frame(width: 48, height: 48)
+                        .liquidGlass(Circle(), interactive: true)
+                        .contentShape(Circle())
+                    }
+                    .buttonStyle(GlassPress())
+                    .disabled(pager.isLoading)
+                    .accessibilityLabel("刷新列表")
+                    .accessibilityIdentifier("home.dynamic.refresh")
                 }
-                .buttonStyle(GlassPress())
-                .disabled(pager.isLoading)
                 .padding(.trailing, 18).padding(.bottom, 24)
-                .accessibilityLabel("刷新列表")
-                .accessibilityIdentifier("home.dynamic.refresh")
             }
             .homePageInset()
         }

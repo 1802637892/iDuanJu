@@ -329,24 +329,57 @@ impl ProxyServer {
         };
 
         let fetched: ImageFetchResult = async {
-            let req = apply_headers(self.client.get(&ticket.url), &ticket.headers, &HeaderMap::new());
-            let resp = match req.send().await {
-                Ok(r) if r.status().is_success() => r,
-                Ok(r) => return Err(format!("upstream HTTP {}", r.status())),
-                Err(e) => return Err(e.to_string()),
-            };
-            if let Some(len) = resp.content_length() {
-                if len > 25 * 1024 * 1024 {
-                    return Err("image exceeds 25MB limit".to_string());
+            let mut fetched = None;
+            let mut last_error = String::new();
+            for attempt in 0..3 {
+                let req = apply_headers(self.client.get(&ticket.url), &ticket.headers, &HeaderMap::new());
+                let resp = match req.send().await {
+                    Ok(r) if r.status().is_success() => r,
+                    Ok(r) => {
+                        last_error = format!("upstream HTTP {}", r.status());
+                        if attempt < 2 { continue; }
+                        return Err(last_error);
+                    }
+                    Err(e) => {
+                        last_error = e.to_string();
+                        if attempt < 2 { continue; }
+                        return Err(last_error);
+                    }
+                };
+                if let Some(len) = resp.content_length() {
+                    if len > 25 * 1024 * 1024 {
+                        return Err("image exceeds 25MB limit".to_string());
+                    }
                 }
+                let ct = resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("image/jpeg")
+                    .to_string();
+                let data = match resp.bytes().await {
+                    Ok(b) => b.to_vec(),
+                    Err(e) => {
+                        last_error = e.to_string();
+                        if attempt < 2 { continue; }
+                        return Err(last_error);
+                    }
+                };
+                let head = String::from_utf8_lossy(&data[..data.len().min(64)]).to_ascii_lowercase();
+                let challenge = ct.to_ascii_lowercase().contains("text/html")
+                    || head.contains("<!doctype")
+                    || head.contains("<html");
+                if challenge {
+                    last_error = "image upstream returned HTML challenge".to_string();
+                    if attempt < 2 { continue; }
+                    return Err(last_error);
+                }
+                fetched = Some((ct, data));
+                break;
             }
-            let mut ct = resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("image/jpeg")
-                .to_string();
-            let mut data = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+            let (mut ct, mut data) = fetched.ok_or_else(|| {
+                if last_error.is_empty() { "image load failed".to_string() } else { last_error }
+            })?;
             if data.len() > 25 * 1024 * 1024 {
                 return Err("image exceeds 25MB limit".to_string());
             }

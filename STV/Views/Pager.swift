@@ -2,6 +2,8 @@ import SwiftUI
 
 @MainActor
 final class Pager: ObservableObject {
+    /// Defensive ceiling so buggy plugins that keep returning `hasMore: true` cannot exhaust memory.
+    private let maximumItems = 600
     @Published var items: [HGSeries] = []
     @Published var hasMore = true
     @Published var isLoading = false
@@ -25,9 +27,11 @@ final class Pager: ObservableObject {
                 let p = try await fetch(prev, seen)
                 guard t == token else { return }
                 var ids = Set(items.map(\.id))
-                items += p.items.filter { ids.insert($0.id).inserted }
+                let fresh = p.items.filter { ids.insert($0.id).inserted }
+                let room = max(0, maximumItems - items.count)
+                items += fresh.prefix(room)
                 page = p
-                hasMore = p.hasMore && !p.items.isEmpty
+                hasMore = p.hasMore && !p.items.isEmpty && items.count < maximumItems
                 error = nil
             } catch {
                 guard t == token else { return }

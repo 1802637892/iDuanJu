@@ -83,6 +83,8 @@ struct DramaDetailView: View {
     @State private var pendingSheetPlayIndex: Int?
     @State private var sheetPlayIndex: Int = 0
     @State private var pushSheetPlay = false
+    @State private var activeBlockVideo: HGDetailBlock? = nil
+    @State private var lightboxImageURL: String? = nil
     @Environment(\.zoomNS) private var ns
 
     @State private var detailPinned = false
@@ -143,6 +145,49 @@ struct DramaDetailView: View {
         .zoomDestination(series.id, ns)
         .navigationDestination(isPresented: $pushSheetPlay) {
             VerticalPlayerView(series: series, startIndex: sheetPlayIndex)
+        }
+        .navigationDestination(isPresented: Binding(
+            get: { activeBlockVideo != nil },
+            set: { if !$0 { activeBlockVideo = nil } }
+        )) {
+            if let blk = activeBlockVideo,
+               case .video(let videoURL, _, let poster, let headers, let caption) = blk.kind,
+               let parsedURL = URL(string: videoURL) {
+                let clipTitle = caption?.isEmpty == false ? caption! : title
+                let clipSeries = HGSeries(
+                    source: series.source,
+                    seriesId: "\(series.seriesId)#\(blk.id)",
+                    title: clipTitle,
+                    cover: poster ?? cover,
+                    orientation: "landscape"
+                )
+                let clipDetail = HGSeriesDetail(
+                    source: series.source,
+                    seriesId: clipSeries.seriesId,
+                    title: clipTitle,
+                    cover: poster ?? cover,
+                    desc: "",
+                    author: detail?.author,
+                    actors: [],
+                    onlineTime: 0,
+                    totalEps: 1,
+                    episodes: [HGEpisode(ep: 1, vid: blk.id, duration: 0, title: clipTitle, page: nil)]
+                )
+                PlayerScreen(
+                    series: clipSeries,
+                    startIndex: 0,
+                    detail: clipDetail,
+                    resolve: { _ in .remote(parsedURL, headers) }
+                )
+            }
+        }
+        .fullScreenCover(isPresented: Binding(
+            get: { lightboxImageURL != nil },
+            set: { if !$0 { lightboxImageURL = nil } }
+        )) {
+            if let imgURL = lightboxImageURL {
+                RichBlockLightboxView(url: imgURL) { lightboxImageURL = nil }
+            }
         }
         .sheet(isPresented: $showAllEpisodes, onDismiss: {
             if let idx = pendingSheetPlayIndex {
@@ -244,7 +289,9 @@ struct DramaDetailView: View {
                             if !heroMeta.isEmpty { Text(heroMeta).dsFont(13.5, relativeTo: .footnote).foregroundStyle(STVTheme.secondary) }
                             DetailInlineStats(detail: d)
                             HStack(spacing: 10) {
-                                DetailPlayButton(series: series, multi: episodes(d).count > 1, height: 48, id: "detail.play", enabled: !d.episodes.isEmpty)
+                                if d.blocks.isEmpty && d.nestedItems.isEmpty {
+                                    DetailPlayButton(series: series, multi: episodes(d).count > 1, height: 48, id: "detail.play", enabled: !d.episodes.isEmpty)
+                                }
                                 DetailHeart(series: series, size: 48, id: "detail.favorite")
                             }
                             .padding(.top, 4)
@@ -307,7 +354,7 @@ struct DramaDetailView: View {
     /// Sticky actions: play capsule + coral heart once the inline action row scrolls off-screen.
     private var playBar: some View {
         ZStack(alignment: .bottom) {
-            if let d = detail, !d.episodes.isEmpty, actionsOut {
+            if let d = detail, d.blocks.isEmpty, d.nestedItems.isEmpty, !d.episodes.isEmpty, actionsOut {
                 HStack(spacing: 10) {
                     DetailPlayButton(series: series, multi: episodes(d).count > 1, height: 50, expand: !barCompact, floating: true, id: "detail.playbar")
                     DetailHeart(series: series, size: 50, floating: true, id: "detail.bar.favorite")
@@ -465,7 +512,9 @@ struct DramaDetailView: View {
                 if !heroMeta.isEmpty { Text(heroMeta).dsFont(14, relativeTo: .subheadline).foregroundStyle(STVTheme.secondary).lineLimit(1) }
                 DetailInlineStats(detail: d)
                 HStack(spacing: 10) {
-                    DetailPlayButton(series: series, multi: episodes(d).count > 1, height: 48, id: "detail.play", enabled: !d.episodes.isEmpty)
+                    if d.blocks.isEmpty && d.nestedItems.isEmpty {
+                        DetailPlayButton(series: series, multi: episodes(d).count > 1, height: 48, id: "detail.play", enabled: !d.episodes.isEmpty)
+                    }
                     DetailHeart(series: series, size: 48, id: "detail.favorite")
                 }
                 .padding(.top, 4)
@@ -485,9 +534,13 @@ struct DramaDetailView: View {
 
     @ViewBuilder private func detailBody(_ d: HGSeriesDetail, showActions: Bool = true) -> some View {
         if showActions {
+            let hidePlay = !d.blocks.isEmpty || !d.nestedItems.isEmpty
             HStack(spacing: 12) {
-                DetailPlayButton(series: series, multi: episodes(d).count > 1, height: 50, id: "detail.play", enabled: !d.episodes.isEmpty)
+                if !hidePlay {
+                    DetailPlayButton(series: series, multi: episodes(d).count > 1, height: 50, id: "detail.play", enabled: !d.episodes.isEmpty)
+                }
                 DetailHeart(series: series, size: 50, id: "detail.favorite")
+                if hidePlay { Spacer(minLength: 0) }
             }
             .padding(.horizontal, 20)
             .padding(.top, 16)
@@ -532,14 +585,25 @@ struct DramaDetailView: View {
                     .compatScrollBounceBasedOnSize(axes: .horizontal)
                 }
 
-                if !d.desc.isEmpty {
+                if !d.desc.isEmpty && d.blocks.isEmpty {
                     intro(d.desc)
                 }
             }
             .padding(.top, 16)
         }
 
-        if showsEpisodes(d) {
+        if !d.nestedItems.isEmpty {
+            RichNestedListView(items: d.nestedItems)
+                .padding(.top, 16)
+        } else if !d.blocks.isEmpty {
+            RichDetailBlocksView(
+                blocks: d.blocks,
+                fallbackPoster: cover,
+                onTapImage: { lightboxImageURL = $0 },
+                onTapVideo: { activeBlockVideo = $0 }
+            )
+            .padding(.top, 16)
+        } else if showsEpisodes(d) {
             if d.lines.count > 1 { lineSection(d).padding(.top, 22) }
             VStack(alignment: .leading, spacing: 0) { episodeSection(d) }
                 .padding(.top, d.lines.count > 1 ? 18 : 22)
@@ -1031,6 +1095,163 @@ private struct DetailInlineStats: View {
 
 // MARK: - Leaves Observing LibraryStore
 // Playback writes progress every few seconds; only these leaf views re-render.
+
+private struct RichNestedListView: View {
+    let items: [HGSeries]
+
+    var body: some View {
+        LazyVStack(spacing: 10) {
+            ForEach(items) { item in
+                NavigationLink(value: Route.series(item)) {
+                    HStack(spacing: 12) {
+                        if !item.cover.isEmpty {
+                            CoverView(url: item.cover, corner: 10, maxPixelSize: CoverPixels.wide, fallback: item.cover)
+                                .frame(width: 112, height: 70)
+                        }
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(item.title)
+                                .dsFont(14.5, .semibold, relativeTo: .subheadline)
+                                .foregroundStyle(STVTheme.text)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            let sub = item.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            let meta = sub.isEmpty ? Fmt.meta(item) : sub
+                            if !meta.isEmpty {
+                                Text(meta)
+                                    .dsFont(12, relativeTo: .caption)
+                                    .foregroundStyle(STVTheme.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(STVTheme.tertiary)
+                    }
+                    .padding(10)
+                    .background(STVTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(STVTheme.cardBorder, lineWidth: 0.7))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PressScale(scale: 0.985))
+            }
+        }
+        .padding(.horizontal, 20)
+    }
+}
+
+private struct RichDetailBlocksView: View {
+    let blocks: [HGDetailBlock]
+    let fallbackPoster: String
+    let onTapImage: (String) -> Void
+    let onTapVideo: (HGDetailBlock) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(blocks) { block in
+                switch block.kind {
+                case .text(let text, let heading):
+                    Text(text)
+                        .dsFont(heading ? 18 : 15, heading ? .bold : .regular, relativeTo: heading ? .headline : .body)
+                        .foregroundStyle(heading ? STVTheme.text : STVTheme.secondary)
+                        .lineSpacing(heading ? 3 : 6)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, heading ? 6 : 0)
+
+                case .image(let url, let caption):
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button {
+                            DS.tick()
+                            onTapImage(url)
+                        } label: {
+                            CoverView(url: url, corner: 12, maxPixelSize: CoverPixels.hero)
+                                .aspectRatio(16 / 10, contentMode: .fit)
+                                .frame(maxWidth: .infinity)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(STVTheme.cardBorder, lineWidth: 0.6))
+                        }
+                        .buttonStyle(PressScale(scale: 0.99))
+                        if let caption, !caption.isEmpty {
+                            Text(caption)
+                                .dsFont(12.5, relativeTo: .caption)
+                                .foregroundStyle(STVTheme.tertiary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+
+                case .video(_, let format, let poster, _, let caption):
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button {
+                            DS.tick()
+                            onTapVideo(block)
+                        } label: {
+                            ZStack {
+                                CoverView(url: poster ?? fallbackPoster, corner: 14, maxPixelSize: CoverPixels.hero)
+                                    .aspectRatio(16 / 9, contentMode: .fit)
+                                    .frame(maxWidth: .infinity)
+                                Color.black.opacity(0.28)
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 22, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 56, height: 56)
+                                    .background(.ultraThinMaterial, in: Circle())
+                                    .overlay(Circle().strokeBorder(.white.opacity(0.35), lineWidth: 1))
+                            }
+                            .overlay(alignment: .topTrailing) {
+                                Text(format.uppercased())
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7).padding(.vertical, 3)
+                                    .background(.black.opacity(0.6), in: Capsule())
+                                    .padding(10)
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(STVTheme.cardBorder, lineWidth: 0.8))
+                        }
+                        .buttonStyle(PressScale(scale: 0.985))
+                        .accessibilityLabel(caption ?? "播放视频")
+                        if let caption, !caption.isEmpty {
+                            Text(caption)
+                                .dsFont(12.5, relativeTo: .caption)
+                                .foregroundStyle(STVTheme.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+    }
+}
+
+private struct RichBlockLightboxView: View {
+    let url: String
+    let onDismiss: () -> Void
+    @State private var scale: CGFloat = 1.0
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Color.black.ignoresSafeArea()
+            CoverView(url: url, corner: 0, maxPixelSize: CoverPixels.hero)
+                .scaledToFit()
+                .scaleEffect(scale)
+                .gesture(MagnificationGesture().onChanged { scale = min(max($0, 1.0), 4.0) }.onEnded { _ in if scale < 1.05 { withAnimation(DS.select) { scale = 1.0 } } })
+                .onTapGesture(count: 2) { withAnimation(DS.select) { scale = scale > 1.5 ? 1.0 : 2.2 } }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Button { onDismiss() } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .background(.black.opacity(0.6), in: Circle())
+                    .padding(18)
+            }
+            .buttonStyle(PressScale())
+            .accessibilityLabel("关闭预览")
+        }
+    }
+}
 
 /// High-contrast cinema primary CTA (deep ink in Light Mode, luminous white in Dark Mode) with embedded progress bar.
 private struct DetailPlayButton: View {

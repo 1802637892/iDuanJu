@@ -189,4 +189,31 @@ class SyncMergeTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun mangaProgressTombstonePreventsResurrectionAndAllowsReRead() {
+        val m1 = MangaItem("p.com.test", "m1", "漫画A", "")
+        val m2 = MangaItem("p.com.test", "m2", "漫画B", "")
+        val p1 = MangaStore.Progress(m1, "c1", "第1话", 2, 10, 1000L)
+        val p2 = MangaStore.Progress(m2, "c2", "第2话", 5, 12, 1500L)
+
+        val (merged, meta) = MangaStore.mergeProgressState(
+            localItems = listOf(p1, p2),
+            localMeta = MangaStore.ProgressMeta(),
+            incomingItems = listOf(p2),
+            incomingMeta = MangaStore.ProgressMeta(deleted = mapOf(m1.id to 2000L)),
+        )
+        assertEquals(listOf(m2.id), merged.map { it.item.id })
+        assertEquals(2000L, meta.deleted[m1.id])
+
+        val p1Revived = MangaStore.Progress(m1, "c3", "第3话", 1, 8, 3000L)
+        val (revived, metaRevived) = MangaStore.mergeProgressState(
+            localItems = listOf(p1Revived, p2),
+            localMeta = meta,
+            incomingItems = listOf(p2),
+            incomingMeta = MangaStore.ProgressMeta(deleted = mapOf(m1.id to 2000L)),
+        )
+        assertEquals(listOf(m1.id, m2.id), revived.map { it.item.id })
+        assertNull(metaRevived.deleted[m1.id])
+    }
 }

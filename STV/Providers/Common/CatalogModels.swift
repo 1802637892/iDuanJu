@@ -125,6 +125,17 @@ struct HGSubtitle: Hashable {
     var format: String? = nil
 }
 
+/// Ordered read-only content block returned by idj1 plugins (`detail().blocks`).
+struct HGDetailBlock: Identifiable, Hashable {
+    enum Kind: Hashable {
+        case text(String, heading: Bool)
+        case image(url: String, caption: String?)
+        case video(url: String, format: String, poster: String?, headers: [String: String], caption: String?)
+    }
+    let id: String
+    let kind: Kind
+}
+
 struct HGSeriesDetail: Hashable {
     var source: DramaSource = .hongguo
     let seriesId: String
@@ -151,6 +162,10 @@ struct HGSeriesDetail: Hashable {
     var lines: [HGPlayLine] = []
     /// Live channel list: `episodes` are channels (`page` = group name) and there is no timeline to seek.
     var isLive: Bool = false
+    /// Optional ordered rich-content blocks (text / image / video) for idj1 plugins.
+    var blocks: [HGDetailBlock] = []
+    /// Optional secondary list items returned by `detail({ mode: "list", items })`.
+    var nestedItems: [HGSeries] = []
 }
 
 /// A celebrity (actor) from a plugin or catalog source. `pluginID` identifies which plugin owns `id`.

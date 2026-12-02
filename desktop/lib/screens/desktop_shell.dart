@@ -4,6 +4,7 @@ import 'package:desktop_drop/desktop_drop.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import '../core/app_controller.dart';
+import '../core/search_grouper.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
 import '../theme/skeleton_kit.dart';
@@ -34,6 +35,8 @@ class _DesktopShellState extends State<DesktopShell> {
   final _cmdSearchCtrl = TextEditingController();
   final _cmdPickerFilterCtrl = TextEditingController();
   bool _cmdPickerOpen = false;
+  bool _groupSameTitle = true;
+  final Set<String> _expandedSearchGroups = {};
   Timer? _suggestTimer;
   String _lastSyncedSearchQuery = '';
   final Set<NavTab> _visitedTabs = {NavTab.home};
@@ -1529,54 +1532,217 @@ class _DesktopShellState extends State<DesktopShell> {
                     const SizedBox(height: 12),
                     if (ctrl.searchingMedia)
                       const YMSearchPaletteSkeleton()
-                    else if (ctrl.searchResults.isNotEmpty)
-                      Flexible(
-                        child: ListView.separated(
-                          shrinkWrap: true,
-                          itemCount: ctrl.searchResults.length + (ctrl.searchHasMore ? 1 : 0),
-                          separatorBuilder: (_, _) => Divider(color: c.hairline, height: 1),
-                          itemBuilder: (_, i) {
-                            if (i == ctrl.searchResults.length) {
-                              return Padding(
-                                padding: const EdgeInsets.symmetric(vertical: 10),
-                                child: Center(
-                                  child: ctrl.loadingMoreSearch
-                                      ? const YMLoadMoreSkeletonPill(label: '加载下一页搜索结果…')
-                                      : YMControlSurface(
-                                          radius: 999,
-                                          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 7),
-                                          onTap: () => ctrl.searchAllMedia(ctrl.searchQuery, loadMore: true),
-                                          child: Text(
-                                            '加载更多搜索结果',
-                                            style: TextStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700),
-                                          ),
-                                        ),
+                    else if (ctrl.searchResults.isNotEmpty) ...[
+                      if (ctrl.searchPluginId.isEmpty || ctrl.searchPluginId.startsWith('folder:')) ...[
+                        Builder(builder: (_) {
+                          final groups = SearchResultGrouper.group(
+                            ctrl.searchResults,
+                            pinnedSourceIds: ctrl.settings.pinnedSearchSources.toSet(),
+                          );
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: Row(
+                              children: [
+                                Text(
+                                  _groupSameTitle
+                                      ? '已聚合 ${groups.length} 部（共 ${ctrl.searchResults.length} 条）'
+                                      : '平铺显示 · 共 ${ctrl.searchResults.length} 条',
+                                  style: TextStyle(color: c.secondary, fontSize: 11.5, fontWeight: FontWeight.w600),
                                 ),
+                                const Spacer(),
+                                YMControlSurface(
+                                  radius: 999,
+                                  focused: _groupSameTitle,
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3.5),
+                                  onTap: () => setState(() => _groupSameTitle = !_groupSameTitle),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        _groupSameTitle ? Icons.layers_rounded : Icons.view_list_rounded,
+                                        size: 12.5,
+                                        color: _groupSameTitle ? c.accent : c.secondary,
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        _groupSameTitle ? '同名聚合' : '平铺显示',
+                                        style: TextStyle(
+                                          color: _groupSameTitle ? c.accent : c.secondary,
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        }),
+                      ],
+                      Flexible(
+                        child: Builder(builder: (_) {
+                          final isMulti = ctrl.searchPluginId.isEmpty || ctrl.searchPluginId.startsWith('folder:');
+                          final useGrouped = isMulti && _groupSameTitle;
+                          final groups = useGrouped
+                              ? SearchResultGrouper.group(
+                                  ctrl.searchResults,
+                                  pinnedSourceIds: ctrl.settings.pinnedSearchSources.toSet(),
+                                )
+                              : const <SearchResultGroup>[];
+                          final rowCount = useGrouped ? groups.length : ctrl.searchResults.length;
+                          String labelOf(String pluginId) {
+                            final hit = allSearchable.where((s) => s.$1 == pluginId).firstOrNull;
+                            return hit != null ? ctrl.displaySourceName(hit.$1, hit.$2) : pluginId.split('.').last;
+                          }
+
+                          return ListView.separated(
+                            shrinkWrap: true,
+                            itemCount: rowCount + (ctrl.searchHasMore ? 1 : 0),
+                            separatorBuilder: (_, _) => Divider(color: c.hairline, height: 1),
+                            itemBuilder: (_, i) {
+                              if (i == rowCount) {
+                                return Padding(
+                                  padding: const EdgeInsets.symmetric(vertical: 10),
+                                  child: Center(
+                                    child: ctrl.loadingMoreSearch
+                                        ? const YMLoadMoreSkeletonPill(label: '加载下一页搜索结果…')
+                                        : YMControlSurface(
+                                            radius: 999,
+                                            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 7),
+                                            onTap: () => ctrl.searchAllMedia(ctrl.searchQuery, loadMore: true),
+                                            child: Text(
+                                              '加载更多搜索结果',
+                                              style: TextStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700),
+                                            ),
+                                          ),
+                                  ),
+                                );
+                              }
+                              if (useGrouped) {
+                                final group = groups[i];
+                                final item = group.primary;
+                                final expanded = _expandedSearchGroups.contains(group.key);
+                                return Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    ListTile(
+                                      dense: true,
+                                      leading: item.cover.isNotEmpty
+                                          ? ClipRRect(
+                                              borderRadius: BorderRadius.circular(6),
+                                              child: Image.network(item.cover, width: 32, height: 42, fit: BoxFit.cover,
+                                                  errorBuilder: (_, _, _) => const SizedBox(width: 32)),
+                                            )
+                                          : null,
+                                      title: Text(item.title, style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600)),
+                                      subtitle: Text(
+                                        item.displayMeta.isNotEmpty ? item.displayMeta : item.remarks,
+                                        style: TextStyle(color: c.secondary, fontSize: 12),
+                                      ),
+                                      trailing: group.sourceCount > 1
+                                          ? YMControlSurface(
+                                              radius: 999,
+                                              focused: true,
+                                              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+                                              onTap: () => setState(() {
+                                                if (expanded) {
+                                                  _expandedSearchGroups.remove(group.key);
+                                                } else {
+                                                  _expandedSearchGroups.add(group.key);
+                                                }
+                                              }),
+                                              child: Text(
+                                                '${group.sourceCount} 源 ${expanded ? "▴" : "▾"}',
+                                                style: TextStyle(color: c.accent, fontSize: 11.5, fontWeight: FontWeight.w700),
+                                              ),
+                                            )
+                                          : Text(labelOf(item.pluginId), style: IdjFonts.monoStyle(color: c.tertiary, fontSize: 11)),
+                                      onTap: () {
+                                        if (group.sourceCount > 1) {
+                                          setState(() {
+                                            if (expanded) {
+                                              _expandedSearchGroups.remove(group.key);
+                                            } else {
+                                              _expandedSearchGroups.add(group.key);
+                                            }
+                                          });
+                                        } else {
+                                          ctrl.setCommandPalette(false);
+                                          ctrl.openDetail(item);
+                                        }
+                                      },
+                                    ),
+                                    if (group.sourceCount > 1 && expanded)
+                                      Padding(
+                                        padding: const EdgeInsets.fromLTRB(48, 0, 12, 10),
+                                        child: Wrap(
+                                          spacing: 7,
+                                          runSpacing: 7,
+                                          children: group.items.map((variant) {
+                                            final meta = variant.remarks.isNotEmpty
+                                                ? variant.remarks
+                                                : (variant.displayMeta.isNotEmpty ? variant.displayMeta : '');
+                                            return YMControlSurface(
+                                              radius: 10,
+                                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                              onTap: () {
+                                                ctrl.setCommandPalette(false);
+                                                ctrl.openDetail(variant);
+                                              },
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Text(
+                                                    labelOf(variant.pluginId),
+                                                    style: TextStyle(color: c.accent, fontSize: 11.5, fontWeight: FontWeight.w700),
+                                                  ),
+                                                  if (meta.isNotEmpty) ...[
+                                                    Text(' · ', style: TextStyle(color: c.tertiary, fontSize: 11)),
+                                                    ConstrainedBox(
+                                                      constraints: const BoxConstraints(maxWidth: 160),
+                                                      child: Text(
+                                                        meta,
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow.ellipsis,
+                                                        style: TextStyle(color: c.secondary, fontSize: 11),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ],
+                                              ),
+                                            );
+                                          }).toList(),
+                                        ),
+                                      ),
+                                  ],
+                                );
+                              }
+                              final item = ctrl.searchResults[i];
+                              return ListTile(
+                                dense: true,
+                                leading: item.cover.isNotEmpty
+                                    ? ClipRRect(
+                                        borderRadius: BorderRadius.circular(6),
+                                        child: Image.network(item.cover, width: 32, height: 42, fit: BoxFit.cover,
+                                            errorBuilder: (_, _, _) => const SizedBox(width: 32)),
+                                      )
+                                    : null,
+                                title: Text(item.title, style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600)),
+                                subtitle: Text(item.displayMeta.isNotEmpty ? item.displayMeta : item.remarks,
+                                    style: TextStyle(color: c.secondary, fontSize: 12)),
+                                trailing: Text(labelOf(item.pluginId),
+                                    style: IdjFonts.monoStyle(color: c.tertiary, fontSize: 11)),
+                                onTap: () {
+                                  ctrl.setCommandPalette(false);
+                                  ctrl.openDetail(item);
+                                },
                               );
-                            }
-                            final item = ctrl.searchResults[i];
-                            return ListTile(
-                              dense: true,
-                              leading: item.cover.isNotEmpty
-                                  ? ClipRRect(
-                                      borderRadius: BorderRadius.circular(6),
-                                      child: Image.network(item.cover, width: 32, height: 42, fit: BoxFit.cover,
-                                          errorBuilder: (_, _, _) => const SizedBox(width: 32)),
-                                    )
-                                  : null,
-                              title: Text(item.title, style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600)),
-                              subtitle: Text(item.displayMeta.isNotEmpty ? item.displayMeta : item.remarks,
-                                  style: TextStyle(color: c.secondary, fontSize: 12)),
-                              trailing: Text(item.pluginId.split('.').last,
-                                  style: IdjFonts.monoStyle(color: c.tertiary, fontSize: 11)),
-                              onTap: () {
-                                ctrl.setCommandPalette(false);
-                                ctrl.openDetail(item);
-                              },
-                            );
-                          },
-                        ),
-                      )
+                            },
+                          );
+                        }),
+                      ),
+                    ]
                     else if (ctrl.searchSuggestions.isNotEmpty)
                       Flexible(
                         child: ListView.separated(

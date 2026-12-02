@@ -210,12 +210,14 @@ class CategoryDef {
   final String name;
   final bool isRank;
   final String? group;
+  final bool isHome;
 
   const CategoryDef({
     required this.id,
     required this.name,
     this.isRank = false,
     this.group,
+    this.isHome = false,
   });
 
   String? get resolvedGroup {
@@ -237,6 +239,7 @@ class CategoryDef {
         name: (j['name'] ?? '').toString(),
         isRank: j['isRank'] == true,
         group: j['group']?.toString(),
+        isHome: j['isHome'] == true,
       );
 }
 
@@ -512,6 +515,45 @@ class ComicChapter {
       );
 }
 
+class DetailBlock {
+  final String type; // text | image | video
+  final String? text;
+  final String? style; // heading
+  final String? url;
+  final String? proxiedUrl;
+  final String? format;
+  final String? poster;
+  final Map<String, String> headers;
+  final String? caption;
+
+  const DetailBlock({
+    required this.type,
+    this.text,
+    this.style,
+    this.url,
+    this.proxiedUrl,
+    this.format,
+    this.poster,
+    this.headers = const {},
+    this.caption,
+  });
+
+  bool get isHeading => style == 'heading';
+  String get playableUrl => (proxiedUrl != null && proxiedUrl!.isNotEmpty) ? proxiedUrl! : (url ?? '');
+
+  factory DetailBlock.fromJson(Map<String, dynamic> j) => DetailBlock(
+        type: (j['type'] ?? '').toString(),
+        text: j['text']?.toString(),
+        style: j['style']?.toString(),
+        url: j['url']?.toString(),
+        proxiedUrl: j['proxiedUrl']?.toString(),
+        format: j['format']?.toString(),
+        poster: j['poster']?.toString(),
+        headers: ((j['headers'] as Map?) ?? const {}).map((k, v) => MapEntry(k.toString(), v.toString())),
+        caption: j['caption']?.toString(),
+      );
+}
+
 class MediaDetail {
   final String id;
   final String pluginId;
@@ -531,6 +573,8 @@ class MediaDetail {
   final List<MediaItem> seasons;
   final List<PlayLine> lines;
   final List<ComicChapter> chapters;
+  final List<DetailBlock> blocks;
+  final List<MediaItem> nestedItems;
 
   const MediaDetail({
     required this.id,
@@ -551,6 +595,8 @@ class MediaDetail {
     this.seasons = const [],
     required this.lines,
     required this.chapters,
+    this.blocks = const [],
+    this.nestedItems = const [],
   });
 
   String get sid => '$pluginId:$id';
@@ -581,6 +627,12 @@ class MediaDetail {
             .toList(),
         chapters: ((j['chapters'] as List?) ?? const [])
             .map((e) => ComicChapter.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+        blocks: ((j['blocks'] as List?) ?? const [])
+            .map((e) => DetailBlock.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList(),
+        nestedItems: ((j['nestedItems'] as List?) ?? const [])
+            .map((e) => MediaItem.fromJson(Map<String, dynamic>.from(e as Map)))
             .toList(),
       );
 }

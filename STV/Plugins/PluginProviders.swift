@@ -86,13 +86,44 @@ enum PluginMedia {
             for (k, v) in r.headers where allowedHeaders.contains(k.lowercased()) { req.setValue(v, forHTTPHeaderField: k) }
             let cs = PluginRuntime.jar(r.plugin).cookies(for: r.url)
             for (k, v) in HTTPCookie.requestHeaderFields(with: cs) { req.setValue(v, forHTTPHeaderField: k) }
-            let guardD = RedirectGuard(policy: policy)
-            let (d, resp) = try await session.data(for: req, delegate: guardD)
-            if let b = guardD.blocked { throw ProviderError.invalid("图片跳转到未授权域名 \(b)") }
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            guard (200..<300).contains(code), !d.isEmpty else { throw ProviderError.upstream("图片 HTTP \(code) · \(host)") }
-            guard d.count <= 30 << 20 else { throw ProviderError.upstream("图片太大") }
-            data = d
+            var lastError: Error?
+            var fetched: Data?
+            for attempt in 0..<3 {
+                let guardD = RedirectGuard(policy: policy)
+                do {
+                    let (d, resp) = try await session.data(for: req, delegate: guardD)
+                    if let b = guardD.blocked { throw ProviderError.invalid("图片跳转到未授权域名 \(b)") }
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    guard (200..<300).contains(code), !d.isEmpty else {
+                        throw ProviderError.upstream("图片 HTTP \(code) · \(host)")
+                    }
+                    guard d.count <= 30 << 20 else { throw ProviderError.upstream("图片太大") }
+                    let type = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+                    let head = String(decoding: d.prefix(64), as: UTF8.self).lowercased()
+                    let challenge = type.contains("text/html") || head.contains("<!doctype") || head.contains("<html")
+                    if challenge {
+                        if attempt < 2 { continue }
+                        throw ProviderError.upstream("图片源返回验证页")
+                    }
+                    fetched = d
+                    lastError = nil
+                    break
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let err as ProviderError {
+                    if case .invalid = err { throw err }
+                    lastError = err
+                    guard attempt < 2 else { throw err }
+                } catch {
+                    lastError = error
+                    guard attempt < 2 else { throw error }
+                }
+            }
+            if let fetched {
+                data = fetched
+            } else {
+                throw lastError ?? ProviderError.upstream("图片加载失败 · \(host)")
+            }
         }
         if let t = r.transform {
             data = try apply(t, data)
@@ -217,7 +248,8 @@ enum PluginOut {
             let id = s(c["id"]), name = s(c["name"], max: 40)
             guard !id.isEmpty, !name.isEmpty, !ContentFilter.isBlocked([name, id]) else { return nil }
             let group = s(c["group"], max: 30).nilIfEmpty
-            return PluginCategory(id: id, name: name, isRank: c["isRank"] as? Bool ?? false, group: group)
+            let isHome: Bool? = (c["isHome"] as? Bool == true) ? true : nil
+            return PluginCategory(id: id, name: name, isRank: c["isRank"] as? Bool ?? false, group: group, isHome: isHome)
         }
         return unique(all) { $0.id }
     }
@@ -321,8 +353,12 @@ struct JSVideoProvider: SiteProvider {
     static let homeID = "__home"
 
     var categories: [SiteCategory] {
-        [SiteCategory(id: Self.homeID, title: "推荐", path: Self.homeID)]
-            + (PluginStore.snapshot(pluginID)?.cachedCategories ?? []).map { SiteCategory(id: $0.id, title: $0.name, path: $0.id, isRank: $0.isRank, group: $0.group) }
+        let cached = PluginStore.snapshot(pluginID)?.cachedCategories ?? []
+        let mapped = cached.map { SiteCategory(id: $0.id, title: $0.name, path: $0.id, isRank: $0.isRank, group: $0.group) }
+        if cached.contains(where: { $0.isHome == true }) {
+            return mapped
+        }
+        return [SiteCategory(id: Self.homeID, title: "推荐", path: Self.homeID)] + mapped
     }
 
     private func series(_ o: [String: Any]) -> HGSeries? {
@@ -375,7 +411,14 @@ struct JSVideoProvider: SiteProvider {
         if c.id == Self.homeID || c.id.isEmpty {
             return try await list(c, page: seenIds.isEmpty ? 1 : 2)
         }
-        let nextPage = seenIds.isEmpty ? 1 : max(2, seenIds.count / 12 + 1)
+        let nextPage: Int
+        if seenIds.isEmpty {
+            nextPage = 1
+        } else if prev.sessionId == nil, let reported = prev.nextOffset, reported >= 2 {
+            nextPage = reported
+        } else {
+            nextPage = max(2, seenIds.count / 12 + 1)
+        }
         var arg: [String: Any] = ["id": c.id, "page": nextPage, "filters": [String: String]()]
         if let off = prev.nextOffset, !seenIds.isEmpty { arg["offset"] = off }
         if let sess = prev.sessionId, !sess.isEmpty { arg["sessionId"] = sess }
@@ -555,7 +598,64 @@ struct JSVideoProvider: SiteProvider {
         det.rating = (o["rating"] as? NSNumber)?.doubleValue ?? 0
         det.ratingCount = PluginOut.s(o["ratingCount"], max: 40)
         det.hotText = PluginOut.s(o["hotText"], max: 40)
+        det.blocks = await parseDetailBlocks(o["blocks"])
+        if PluginOut.s(o["mode"], max: 20).lowercased() == "list" {
+            det.nestedItems = PluginOut.unique(((o["items"] as? [[String: Any]]) ?? []).prefix(120).compactMap(series)) { $0.id }
+        }
         return det
+    }
+
+    private func parseDetailBlocks(_ raw: Any?) async -> [HGDetailBlock] {
+        guard let list = raw as? [[String: Any]], !list.isEmpty else { return [] }
+        let rec = PluginStore.snapshot(pluginID)
+        let policy = DomainPolicy((rec?.manifest.mediaDomains ?? []) + (rec?.manifest.httpDomains ?? []) + (rec?.extraDomains ?? []))
+        var out: [HGDetailBlock] = []
+        for (idx, item) in list.prefix(80).enumerated() {
+            let kind = PluginOut.s(item["type"], max: 20).lowercased()
+            switch kind {
+            case "text":
+                let rawText = ((item["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = String(rawText.prefix(12000))
+                guard !text.isEmpty, !ContentFilter.isBlocked([text]) else { continue }
+                let heading = PluginOut.s(item["style"], max: 20).lowercased() == "heading"
+                out.append(HGDetailBlock(id: "b\(idx)", kind: .text(text, heading: heading)))
+            case "image":
+                let u = PluginOut.url(item["url"])
+                guard let url = URL(string: u), let host = url.host, url.scheme == "https" || url.scheme == "http",
+                      policy.allows(host), !NetGuard.isIPLiteral(host) else { continue }
+                let caption = PluginOut.s(item["caption"], max: 300).nilIfEmpty
+                if let caption, ContentFilter.isBlocked([caption]) { continue }
+                let ref = PluginMedia.ref(plugin: pluginID, url: u, headers: PluginOut.headers(item["headers"]), transform: PluginOut.transform(item["transform"]))
+                out.append(HGDetailBlock(id: "b\(idx)", kind: .image(url: ref, caption: caption)))
+            case "video":
+                let u = PluginOut.url(item["url"])
+                guard let url = URL(string: u), let host = url.host, url.scheme == "https",
+                      url.user == nil, url.password == nil, (url.port == nil || url.port == 443),
+                      policy.allows(host), !NetGuard.isIPLiteral(host) else { continue }
+                if PluginFixtures.responder == nil {
+                    let blocked = await Task.detached { NetGuard.resolvesToBlocked(host) }.value
+                    if blocked { continue }
+                }
+                let fmtRaw = PluginOut.s(item["format"], max: 16).lowercased()
+                let fmt = fmtRaw.isEmpty ? (u.lowercased().contains(".m3u8") ? "hls" : "mp4") : fmtRaw
+                let posterRaw = PluginOut.url(item["poster"])
+                let poster: String? = {
+                    guard !posterRaw.isEmpty, let pu = URL(string: posterRaw), let ph = pu.host,
+                          policy.allows(ph), !NetGuard.isIPLiteral(ph) else { return nil }
+                    let phdr = PluginOut.headers(item["posterHeaders"] ?? item["headers"])
+                    let ptf = PluginOut.transform(item["posterTransform"] ?? item["transform"])
+                    return PluginMedia.ref(plugin: pluginID, url: posterRaw, headers: phdr, transform: ptf)
+                }()
+                var hdrs = PluginOut.headers(item["headers"])
+                if hdrs["User-Agent"] == nil { hdrs["User-Agent"] = rec?.learnedUA ?? PluginHostContext.defaultUA }
+                let caption = PluginOut.s(item["caption"], max: 300).nilIfEmpty
+                if let caption, ContentFilter.isBlocked([caption]) { continue }
+                out.append(HGDetailBlock(id: "b\(idx)", kind: .video(url: u, format: fmt, poster: poster, headers: hdrs, caption: caption)))
+            default:
+                continue
+            }
+        }
+        return out
     }
 
     func resolve(_ s: HGSeries, _ ep: HGEpisode) async throws -> HGResolvedVideo {
