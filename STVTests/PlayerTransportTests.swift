@@ -30,6 +30,27 @@ import AVKit
         XCTFail("episode \(index) never became ready")
     }
 
+    func testAVPlayerTeardownAfterLocalPlayback() async throws {
+        guard let media = Bundle(for: PlayerTransportTests.self).url(
+            forResource: "player_landscape", withExtension: "mp4", subdirectory: "Fixtures"
+        ) else { throw XCTSkip("Local player fixture is not in the test bundle") }
+        let id = "avplayer-teardown-" + UUID().uuidString
+        let series = HGSeries(source: .telegram, seriesId: id, title: "AVPlayer teardown", cover: "")
+        let co = PlaybackCoordinator(series: series, resolve: { _ in .file(media) })
+        defer { co.teardown() }
+        co.detail = HGSeriesDetail(source: .telegram, seriesId: id, title: "AVPlayer teardown", author: nil, actors: [], onlineTime: 0, totalEps: 1,
+            episodes: [HGEpisode(ep: 1, vid: "local", duration: 60, title: "fixture")])
+        co.start()
+        co.select(0)
+        try await ready(co, 0)
+        XCTAssertNotNil(co.av.player.currentItem)
+        try await Task.sleep(for: .milliseconds(250))
+
+        co.teardown()
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertNil(co.av.player.currentItem, "leaving the player must release the current AVPlayerItem")
+    }
+
     func testTeardownIsIdempotentButAllowsANewPlaybackLifecycle() async throws {
         let e = TestPlayerEngine(); let co = coordinator(e)
         defer { co.teardown() }

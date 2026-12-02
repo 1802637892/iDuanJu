@@ -268,7 +268,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     private var statusObservation: NSKeyValueObservation?
     @Published private(set) var waitingForMedia = false
     private var audioObservers: [NSObjectProtocol] = []
-    private var nowPlaying: MPNowPlayingSession?
     @Published private(set) var pipActive = false
     @Published var pipError: String?
     @Published private(set) var restoringPiP = false
@@ -300,14 +299,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     func start() {
         guard observer == nil else { return }
         teardownCompleted = false
-        let player = av.player
-        let session = MPNowPlayingSession(players: [player])
-        session.automaticallyPublishesNowPlayingInfo = true
-        nowPlaying = session
-        let commands = session.remoteCommandCenter
-        commands.playCommand.addTarget(self, action: #selector(remotePlay))
-        commands.pauseCommand.addTarget(self, action: #selector(remotePause))
-        commands.togglePlayPauseCommand.addTarget(self, action: #selector(remoteToggle))
+        // Do not create MPNowPlayingSession for AVPlayer: on iOS 16.1 its deallocation leaves
+        // a stale KVO observance on the player, which can trap in AVPlayer's later rate callback.
+        // AVPlayer publishes Now Playing itself; shared remote commands below serve both engines.
         #if DEBUG
         // UI tests: an interruption that never ends (STV_FAKE_INTERRUPT=<seconds after start>).
         if let s = ProcessInfo.processInfo.environment["STV_FAKE_INTERRUPT"].flatMap(Double.init) {
@@ -354,7 +348,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         }
     }
 
-    /// Lock-screen / headset commands while Aether plays (AVPlayer's own MPNowPlayingSession covers the fallback).
+    /// Lock-screen / headset commands for either playback core.
     private func registerSharedCommands() {
         guard !sharedCommandsRegistered else { return }
         sharedCommandsRegistered = true
@@ -423,9 +417,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         av.stop()
         mpvInstance?.shutdown()
         mpvInstance = nil
-        if let commands = nowPlaying?.remoteCommandCenter {
-            [commands.playCommand, commands.pauseCommand, commands.togglePlayPauseCommand].forEach { $0.removeTarget(self) }
-        }
         if sharedCommandsRegistered {
             let c = MPRemoteCommandCenter.shared()
             [c.playCommand, c.pauseCommand, c.togglePlayPauseCommand].forEach { $0.removeTarget(self) }
@@ -434,7 +425,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             }
         }
-        nowPlaying = nil
         if pip?.isPictureInPictureActive == true {
             pip?.stopPictureInPicture()
         }
@@ -1001,7 +991,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                     let next = episodes.indices.filter { $0 > i && $0 <= i + 3 }.map { episodes[$0].vid }
                     Task { await HongguoClient.shared.prefetch(vids: next) }
                 }
-                if engineKind == .avplayer { _ = await nowPlaying?.becomeActiveIfPossible() } else { publishNowPlaying() }
+                publishNowPlaying()
             } catch {
                 guard activation == token, !(error is CancellationError) else { return }
                 // Resolving failed (dead line, parser down): the same episode on another line may be fine.
