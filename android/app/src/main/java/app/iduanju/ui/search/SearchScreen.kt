@@ -71,8 +71,11 @@ import app.iduanju.ui.home.HomeFmt
 import app.iduanju.ui.home.HomePosterCard
 import app.iduanju.ui.theme.IdjThemeColors
 import coil.compose.AsyncImage
-import com.kyant.backdrop.backdrops.layerBackdrop
-import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.slideInHorizontally
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -440,9 +443,23 @@ fun SearchScreen(
     }
 
     val bgColor = c.bg
-    val searchBackdrop = rememberLayerBackdrop {
-        drawRect(bgColor)
-        drawContent()
+    val reduceMotion = LocalReduceMotion.current
+    val searchBackdrop = rememberGlassBackdrop(bgColor)
+    val cancelRevealed = remember { MutableTransitionState(false).apply { targetState = true } }
+    LaunchedEffect(Unit) {
+        if (initialQuery.isEmpty() && submitted.isEmpty()) {
+            kotlinx.coroutines.delay(if (reduceMotion) 40L else 120L)
+            runCatching {
+                focusRequester.requestFocus()
+                keyboard?.show()
+            }
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            focusManager.clearFocus(force = true)
+            keyboard?.hide()
+        }
     }
     val density = LocalDensity.current
     var topBarH by remember { mutableStateOf(58.dp) }
@@ -458,7 +475,7 @@ fun SearchScreen(
 
     Box(Modifier.fillMaxSize().background(c.bg).statusBarsPadding()) {
         // Content layer recorded into backdrop for floating Liquid Glass header
-        Box(Modifier.fillMaxSize().layerBackdrop(searchBackdrop).imePadding()) {
+        Box(Modifier.fillMaxSize().glassBackdropSource(searchBackdrop, bgColor).imePadding()) {
             when {
                 sources.isEmpty() -> {
                     val go = app.iduanju.ui.LocalNavigate.current
@@ -521,22 +538,26 @@ fun SearchScreen(
                             items(groups, key = { "grp|" + it.key }, contentType = { "poster" }) { g ->
                                 val primarySrcId = vm.itemSources[g.primary.seriesId] ?: SearchResultGrouper.inferSourceId(g.primary.seriesId)
                                 val badgeLabel = if (g.sourceCount > 1) "${g.sourceCount} 源" else (sourceLabelById[primarySrcId] ?: "")
-                                GroupedSearchPosterCard(
-                                    series = g.primary,
-                                    badgeLabel = badgeLabel,
-                                    isMulti = g.sourceCount > 1,
-                                    onClick = {
-                                        if (g.sourceCount > 1) {
-                                            pickedGroup = g
-                                        } else {
-                                            app.iduanju.data.Catalog.rememberPreview(g.primary.seriesId, g.primary.title, g.primary.cover)
-                                            openFromList(g.primary.seriesId)
-                                        }
-                                    },
-                                )
+                                Box(Modifier.animateItem()) {
+                                    GroupedSearchPosterCard(
+                                        series = g.primary,
+                                        badgeLabel = badgeLabel,
+                                        isMulti = g.sourceCount > 1,
+                                        onClick = {
+                                            if (g.sourceCount > 1) {
+                                                pickedGroup = g
+                                            } else {
+                                                app.iduanju.data.Catalog.rememberPreview(g.primary.seriesId, g.primary.title, g.primary.cover)
+                                                openFromList(g.primary.seriesId)
+                                            }
+                                        },
+                                    )
+                                }
                             }
                         } else {
-                            items(items, key = { it.seriesId + "|" + it.title }, contentType = { "poster" }) { s -> HomePosterCard(s, openFromList) }
+                            items(items, key = { it.seriesId + "|" + it.title }, contentType = { "poster" }) { s ->
+                                Box(Modifier.animateItem()) { HomePosterCard(s, openFromList) }
+                            }
                         }
                         val v = verify
                         if (items.isEmpty()) when {
@@ -633,23 +654,34 @@ fun SearchScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (onBack != null) {
-                    GlassIconButton(
-                        Icons.AutoMirrored.Filled.ArrowBack,
-                        "返回",
-                        backdrop = searchBackdrop,
-                        size = 44.dp,
-                        iconSize = 20.dp,
-                        onClick = {
-                            focusManager.clearFocus()
-                            keyboard?.hide()
-                            onBack()
-                        },
-                    )
+                    AnimatedVisibility(
+                        visibleState = cancelRevealed,
+                        enter = if (reduceMotion) fadeIn(tween(Motion.REDUCED_FADE))
+                        else slideInHorizontally(tween(Motion.MENU_DRAWER, easing = Motion.ContinuityEase)) { -it / 2 } +
+                            Motion.incomingFade(Motion.MENU_DRAWER),
+                    ) {
+                        GlassIconButton(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            "返回",
+                            backdrop = searchBackdrop,
+                            size = 44.dp,
+                            iconSize = 20.dp,
+                            onClick = {
+                                focusManager.clearFocus()
+                                keyboard?.hide()
+                                onBack()
+                            },
+                        )
+                    }
                 }
 
                 Row(
                     Modifier
                         .weight(1f)
+                        .continuitySharedBounds(
+                            key = "search-bar-capsule",
+                            durationMs = Motion.MENU_DRAWER,
+                        )
                         .glassSurface(RoundedCornerShape(50), backdrop = searchBackdrop, shadowRadius = 8.dp)
                         .heightIn(min = 44.dp)
                         .padding(start = 14.dp, end = if (query.isEmpty()) 14.dp else 0.dp),
@@ -685,8 +717,20 @@ fun SearchScreen(
                 }
 
                 val hasDraftChange = query.trim().isNotEmpty() && query.trim() != submitted
-                if (submitted.isNotEmpty() && !hasDraftChange) GlassButton("重置", Modifier.heightIn(min = 40.dp), ButtonTone.Glass, ButtonSize.Small) { clearQuery() }
-                else GlassButton("搜索", Modifier.heightIn(min = 40.dp), size = ButtonSize.Small, enabled = query.trim().isNotEmpty()) { submit() }
+                AnimatedVisibility(
+                    visibleState = cancelRevealed,
+                    enter = if (reduceMotion) fadeIn(tween(Motion.REDUCED_FADE))
+                    else slideInHorizontally(tween(Motion.MENU_DRAWER, easing = Motion.ContinuityEase)) { it / 2 } +
+                        Motion.incomingFade(Motion.MENU_DRAWER),
+                ) {
+                    if (submitted.isNotEmpty() && !hasDraftChange) GlassButton("重置", Modifier.heightIn(min = 40.dp), ButtonTone.Glass, ButtonSize.Small) { clearQuery() }
+                    else if (query.trim().isEmpty() && onBack != null) GlassButton("取消", Modifier.heightIn(min = 40.dp), ButtonTone.Glass, ButtonSize.Small) {
+                        focusManager.clearFocus()
+                        keyboard?.hide()
+                        onBack()
+                    }
+                    else GlassButton("搜索", Modifier.heightIn(min = 40.dp), size = ButtonSize.Small, enabled = query.trim().isNotEmpty()) { submit() }
+                }
             }
 
             if (atMentionCandidates.isNotEmpty()) {

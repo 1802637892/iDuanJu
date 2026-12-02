@@ -44,9 +44,6 @@ import app.iduanju.core.novel.NovelSource
 import app.iduanju.ui.components.*
 import app.iduanju.ui.theme.IdjColors
 import app.iduanju.ui.theme.LocalIdjColors
-import com.kyant.backdrop.Backdrop
-import com.kyant.backdrop.backdrops.layerBackdrop
-import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.distinctUntilChanged
 import java.util.Locale
@@ -184,15 +181,15 @@ internal fun NovelReaderScreen(
         Modifier.fillMaxSize()
     }
     val colors=readerColors(settings.theme)
-    val backdrop=rememberLayerBackdrop{drawRect(bg);drawContent()}
-    val canGlass=android.os.Build.VERSION.SDK_INT>=31
+    val backdrop=rememberGlassBackdrop(bg)
+    val canGlass=android.os.Build.VERSION.SDK_INT>=33
     val menuState=remember(bookKey){MutableTransitionState(false)}
     menuState.targetState=menu
     Box(Modifier.fillMaxSize().background(bg).testTag("novel.reader"), contentAlignment = Alignment.TopCenter) {
         // Capture safe geometry once. System-bar visibility must not reflow or translate text.
         val contentPadding=with(density){PaddingValues(top=stableTop.toDp(),bottom=stableBottom.toDp())}
         // The page is recorded for the glass bars only while they are on screen, so page turns never pay for it.
-        Box(Modifier.fillMaxSize().then(if(canGlass&&(menu||menuState.currentState))Modifier.layerBackdrop(backdrop) else Modifier),contentAlignment=Alignment.TopCenter){
+        Box(Modifier.fillMaxSize().then(if(canGlass&&(menu||menuState.currentState))Modifier.glassBackdropSource(backdrop) else Modifier),contentAlignment=Alignment.TopCenter){
         if(settings.turn!="scroll" && !hasImages)AndroidView(factory={NovelPageView(it).also{v->pageView=v}},modifier=readerModifier.padding(contentPadding).testTag("novel.page").semantics{contentDescription=chapters.getOrNull(chapterIndex)?.title.orEmpty()+"\n"+body},update={v->
             v.onMenu={toggleMenu()};v.enabledTurns=!busy
             v.onEdge={d->val next=chapterIndex+d;if(next in chapters.indices){endChapter=if(d<0)next else -1;onChapter(next)}}
@@ -388,7 +385,7 @@ internal fun NovelReaderScreen(
 
 /** The reader's floating surface: the shared glass, washed with the paper's panel colour so text on it stays readable. */
 @Composable
-private fun Modifier.paperGlass(shape:CornerBasedShape,backdrop:Backdrop?,colors:IdjColors,shadow:Dp=10.dp)=glassSurface(shape,backdrop=backdrop,dark=colors.dark,base=colors.surface,shadowRadius=shadow,activeOverlay=colors.surface.copy(alpha=.84f),fallbackAlpha=2f)
+private fun Modifier.paperGlass(shape:CornerBasedShape,backdrop:GlassBackdropState?,colors:IdjColors,shadow:Dp=10.dp)=glassSurface(shape,backdrop=backdrop,dark=colors.dark,base=colors.surface,shadowRadius=shadow,activeOverlay=colors.surface.copy(alpha=.84f),fallbackAlpha=2f)
 
 /** Pill track/label thumb matching existing iOS PillSlider, with accessible adjustable semantics. [onDone] runs when a drag or tap ends. */
 @Composable

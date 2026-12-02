@@ -34,14 +34,6 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
-import com.kyant.backdrop.Backdrop
-import com.kyant.backdrop.drawBackdrop
-import com.kyant.backdrop.effects.blur
-import com.kyant.backdrop.effects.lens
-import com.kyant.backdrop.effects.vibrancy
-import com.kyant.backdrop.highlight.Highlight
-import com.kyant.backdrop.highlight.HighlightStyle
-import com.kyant.backdrop.shadow.Shadow
 import app.iduanju.ui.theme.IdjThemeColors
 
 private val PillShape = RoundedCornerShape(percent = 50)
@@ -98,7 +90,7 @@ object GlassStylePref {
     }
 
     var style: GlassStyle by mutableStateOf(
-        prefs?.getString(KEY, null)?.let { n -> GlassStyle.entries.firstOrNull { it.name == n } } ?: GlassStyle.FROSTED,
+        prefs?.getString(KEY, null)?.let { n -> GlassStyle.entries.firstOrNull { it.name == n } } ?: GlassStyle.LIQUID,
     )
         private set
 
@@ -129,43 +121,18 @@ private fun glassLerp(low: Float, high: Float, s: Float) = low + (high - low) * 
 private fun liquidFillScale(s: Float) = 1f + (0.72f - s) * 1.25f
 
 /**
- * Backdrop recorded from the root NavHost content. Only valid for overlays drawn OUTSIDE the
- * `layerBackdrop(rootBackdrop)` subtree (tab bar / rail); anything inside the NavHost must use its own local
- * `rememberLayerBackdrop()` (or [glassSurface] without a backdrop), otherwise the layer would sample itself.
- */
-val LocalRootBackdrop = compositionLocalOf<Backdrop?> { null }
-
-/** Colours shared by every glass surface so LIQUID / FROSTED look identical everywhere in the app. */
-private class GlassPalette(private val dark: Boolean) {
-    private val liquidBase = if (dark) Color.Black else Color.White
-    /** Lens-path tint: 0.58 / 0.56 at 通透度 0 → 0.05 / 0.03 at 100 %. */
-    fun liquidTint(s: Float, least: Float) =
-        liquidBase.copy(alpha = (if (dark) glassLerp(0.58f, 0.05f, s) else glassLerp(0.56f, 0.03f, s)).coerceAtLeast(least))
-    val frostTint = if (dark) Color(0xFF1C1E24).copy(alpha = 0.78f) else Color.White.copy(alpha = 0.76f)
-    val frostFallback = if (dark) Color(0xFF1C1E24).copy(alpha = 0.90f) else Color.White.copy(alpha = 0.94f)
-    val rimTop = Color.White.copy(alpha = if (dark) 0.12f else 0.45f)
-    val rimBottom = Color.White.copy(alpha = if (dark) 0.03f else 0.12f)
-    val frostBorder = if (dark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f)
-    val sheen = Color.White.copy(alpha = if (dark) 0.05f else 0.14f)
-    val shadow = Color.Black.copy(alpha = if (dark) 0.22f else 0.10f)
-}
-
-/**
- * The single glass material of the app, driven by [GlassStylePref].
+ * The single glass material of the app, driven by [GlassStylePref] and [LiquidGlassEngine].
  *
- * - [backdrop] != null on API 31+: real backdrop sampling. LIQUID (API 33+) = refractive lens + sheer tint + specular
- *   highlight; FROSTED = 18 dp blur, high-readability tint and a 0.7 dp hairline.
- * - otherwise: a static surface that visually matches the selected style (sheer fill + specular rim for LIQUID,
- *   denser frosted fill + soft hairline for FROSTED). [fallbackAlpha] scales the sheer LIQUID fallback fill
- *   (x0.36 → 0.18..0.44 dark, x0.28 → 0.14..0.36 light); FROSTED always uses its high-readability fill.
- *
- * [dark] forces the dark palette (player chrome); [base] is the surface colour of LIQUID fallbacks. [veil] is the least
- * tint whatever the 通透度: bars that carry small labels over pictures stay readable.
+ * - [backdrop] != null on API 33+ in [GlassStyle.LIQUID]: real-time AGSL Liquid Glass with
+ *   1/4-res downsampled blur atlas, adaptive control/panel optics, outward edge refraction,
+ *   inward rim bending, and specular rim highlight.
+ * - Otherwise (API <= 32, null backdrop, or [GlassStyle.FROSTED]): clean frosted/translucent
+ *   surface matching the selected style without crashing.
  */
 @Composable
 fun Modifier.glassSurface(
     shape: CornerBasedShape,
-    backdrop: Backdrop? = null,
+    backdrop: GlassBackdropState? = null,
     dark: Boolean = IdjThemeColors.dark,
     base: Color = if (dark == IdjThemeColors.dark) IdjThemeColors.surface else Color(0xFF15171C),
     shadowRadius: Dp = 18.dp,
@@ -173,96 +140,18 @@ fun Modifier.glassSurface(
     fallbackAlpha: Float = 0.90f,
     highlightAlpha: Float = 0.50f,
     veil: Float = 0f,
-): Modifier {
-    val frosted = GlassStylePref.style == GlassStyle.FROSTED
-    val s = GlassStylePref.strength
-    val p = remember(dark) { GlassPalette(dark) }
-    val canBlur = backdrop != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
-    val hasLens = canBlur && !frosted && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU
-    val shadowColor = p.shadow
-    val noLensTint = base.copy(alpha = ((if (dark) 0.50f else 0.54f) * liquidFillScale(s)).coerceIn(maxOf(0.10f, veil), 0.90f))
-    val edge = if (frosted) {
-        Modifier.border(0.7.dp, p.frostBorder, shape)
-    } else {
-        Modifier.border(0.7.dp, Brush.verticalGradient(listOf(p.rimTop, p.rimBottom)), shape)
-    }
-    return if (canBlur) {
-        this
-            .drawBackdrop(
-                backdrop = backdrop!!,
-                shape = { shape },
-                effects = {
-                    vibrancy()
-                    if (hasLens) {
-                        blur(glassLerp(12f, 1f, s).coerceAtLeast(if (veil > 0f) 9f else 0f).dp.toPx())
-                        lens(
-                            refractionHeight = glassLerp(8f, 14f, s).dp.toPx(),
-                            refractionAmount = glassLerp(12f, 32f, s).dp.toPx(),
-                            depthEffect = true,
-                            chromaticAberration = true,
-                        )
-                    } else {
-                        blur((if (frosted) 18f else 12f).dp.toPx())
-                    }
-                },
-                highlight = {
-                    when {
-                        hasLens -> Highlight(
-                            width = 0.75.dp,
-                            blurRadius = 0.5.dp,
-                            alpha = highlightAlpha,
-                            style = HighlightStyle.Default(intensity = 0.5f),
-                        )
-                        frosted -> Highlight(width = 0.5.dp, blurRadius = 0.dp, alpha = 0.22f, style = HighlightStyle.Plain)
-                        else -> Highlight(width = 0.75.dp, blurRadius = 0.dp, alpha = highlightAlpha * 0.8f, style = HighlightStyle.Plain)
-                    }
-                },
-                shadow = {
-                    Shadow(
-                        radius = shadowRadius,
-                        offset = DpOffset(0.dp, 6.dp),
-                        color = shadowColor,
-                    )
-                },
-                onDrawSurface = {
-                    drawRect(
-                        when {
-                            frosted -> p.frostTint
-                            hasLens -> p.liquidTint(s, veil)
-                            else -> noLensTint
-                        },
-                    )
-                    if (activeOverlay.alpha > 0f) drawRect(activeOverlay)
-                },
-            )
-            .then(if (!hasLens) edge else Modifier)
-    } else {
-        this
-            // A sheer LIQUID fill lets an elevation shadow show through and grey the glass, so it gets half the depth.
-            .shadow(if (frosted) shadowRadius else shadowRadius * 0.5f, shape, ambientColor = shadowColor, spotColor = shadowColor)
-            .clip(shape)
-            .then(
-                if (frosted) {
-                    // high-readability frosted fill (0.84 dark / 0.90 light) + matte hairline
-                    Modifier.background(p.frostFallback)
-                } else {
-                    // Subtle translucent surface without harsh fake specular gradients when no live backdrop is sampled.
-                    val sheer = if (dark) glassLerp(0.76f, 0.42f, s) else glassLerp(0.84f, 0.56f, s)
-                    val liquidAlpha = (sheer * fallbackAlpha / 0.90f).coerceIn(maxOf(0.28f, veil), 0.90f)
-                    Modifier
-                        .background(base.copy(alpha = liquidAlpha))
-                        .background(
-                            Brush.verticalGradient(
-                                0f to Color.White.copy(alpha = if (dark) 0.06f else 0.20f),
-                                0.35f to Color.Transparent,
-                            ),
-                        )
-                },
-            )
-            .then(if (activeOverlay.alpha > 0f) Modifier.background(activeOverlay) else Modifier)
-            .then(if (frosted) edge else Modifier.border(0.6.dp, Brush.verticalGradient(listOf(p.rimTop, p.rimBottom)), shape))
-    }
-}
+): Modifier = this.liquidGlass(
+    backdrop = backdrop,
+    shape = shape,
+    dark = dark,
+    activeOverlay = activeOverlay,
+    shadow = shadowRadius > 0.dp,
+    shadowRadius = shadowRadius,
+    strength = GlassStylePref.strength,
+    veil = veil,
+    fallbackBase = base,
+    fallbackAlpha = fallbackAlpha,
+)
 
 /** Tint floor of the tab bar and the rail. */
 @Composable
@@ -332,13 +221,13 @@ fun Modifier.glassPill(
     }
 }
 
-/** Round obsidian/paper sketch-rimmed icon button (back / favourite / more), synced with iOS `YMControlSurface`. */
+/** Round glass / sketch-rimmed icon button (back / favourite / more). */
 @Composable
 fun GlassIconButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     modifier: Modifier = Modifier,
-    backdrop: Backdrop? = null,
+    backdrop: GlassBackdropState? = null,
     size: Dp = 40.dp,
     iconSize: Dp = 20.dp,
     dark: Boolean = IdjThemeColors.dark,
@@ -348,10 +237,24 @@ fun GlassIconButton(
     onClick: () -> Unit,
 ) {
     val onMedia = (dark && !IdjThemeColors.dark) || fallbackAlpha < 0.45f
+    val useLiveGlass = backdrop != null &&
+        android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+    val surfaceMod = if (useLiveGlass) {
+        Modifier.liquidGlass(
+            backdrop = backdrop,
+            shape = CircleShape,
+            dark = dark,
+            shadow = true,
+            shadowRadius = 10.dp,
+            fallbackAlpha = fallbackAlpha,
+        )
+    } else {
+        Modifier.ymControlSurface(shape = CircleShape, onMedia = onMedia, floating = true)
+    }
     Box(
         modifier
             .size(size)
-            .ymControlSurface(shape = CircleShape, onMedia = onMedia, floating = true)
+            .then(surfaceMod)
             .pressClick(0.92f, enabled = enabled, label = label, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -362,11 +265,10 @@ fun GlassIconButton(
 @Composable
 fun GlassCapsule(
     modifier: Modifier = Modifier,
-    backdrop: Backdrop? = null,
+    backdrop: GlassBackdropState? = null,
     contentPadding: PaddingValues = PaddingValues(6.dp),
     content: @Composable RowScope.() -> Unit,
 ) {
-    val c = IdjThemeColors
     Row(
         modifier
             .glassSurface(shape = PillShape, backdrop = backdrop, shadowRadius = 18.dp)
@@ -381,7 +283,7 @@ fun GlassTabBar(
     selected: Int,
     items: List<Pair<String, @Composable (Boolean) -> Unit>>,
     onSelect: (Int) -> Unit,
-    backdrop: Backdrop? = null,
+    backdrop: GlassBackdropState? = null,
     modifier: Modifier = Modifier,
     searchSelected: Boolean = false,
     onSearch: (() -> Unit)? = null,
@@ -452,7 +354,8 @@ fun GlassTabBar(
                                         .height(48.dp)
                                         .then(
                                             when {
-                                                // glossy refractive liquid pill: white sheen + specular rim gradient
+                                                // glossy refractive liquid pill: live clear selection lens or specular rim gradient
+                                                on && liquid && backdrop != null -> Modifier.glassSelectionLens(backdrop = backdrop, shape = PillShape)
                                                 on && liquid -> Modifier.glassPill(PillShape, selected = true, neutralSelected = true)
                                                 on -> Modifier.clip(PillShape).background(if (c.dark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.08f))
                                                 else -> Modifier.clip(PillShape)
@@ -560,14 +463,14 @@ fun GlassNavigationRail(
     selected: Int,
     items: List<Pair<String, @Composable (Boolean) -> Unit>>,
     onSelect: (Int) -> Unit,
-    backdrop: Backdrop? = null,
+    backdrop: GlassBackdropState? = null,
     modifier: Modifier = Modifier,
     searchSelected: Boolean = false,
     onSearch: (() -> Unit)? = null,
     searchIcon: (@Composable (Boolean) -> Unit)? = null,
 ) {
     val c = IdjThemeColors
-    val liquid = GlassStylePref.style == GlassStyle.LIQUID
+    val effectiveBackdrop = backdrop ?: LocalGlassBackdrop.current
     Column(
         modifier
             .width(72.dp)
@@ -582,7 +485,7 @@ fun GlassNavigationRail(
                 Modifier
                     .size(48.dp)
                     .testTag("home.search")
-                    .ymDockSurface(CircleShape, shadowElevation = 12.dp)
+                    .ymDockSurface(CircleShape, shadowElevation = 12.dp, backdrop = effectiveBackdrop)
                     .pressClick(0.94f, label = "搜索", onClick = onSearch),
                 contentAlignment = Alignment.Center,
             ) {
@@ -593,7 +496,7 @@ fun GlassNavigationRail(
         Column(
             Modifier
                 .width(56.dp)
-                .ymDockSurface(RoundedCornerShape(30.dp), shadowElevation = 14.dp)
+                .ymDockSurface(RoundedCornerShape(30.dp), shadowElevation = 14.dp, backdrop = effectiveBackdrop)
                 .padding(vertical = 8.dp, horizontal = 4.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(4.dp),

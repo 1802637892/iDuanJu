@@ -351,6 +351,7 @@ extension View {
 /// 分类条联动（选中项自动滚到居中、指示条跟随）。每页：二级榜单选择 → 竖海报 hero → 真实榜单分段。
 /// 横滑冲突：hero 轮播区域内的横滑归轮播；其它区域横滑翻来源页；首页是根页面，没有系统侧滑返回。
 struct HomeView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var gate = SourceGate.shared
     @ObservedObject private var pluginStore = PluginStore.shared
     @ObservedObject private var cmsStore = CMSStore.shared
@@ -477,7 +478,7 @@ struct HomeView: View {
                             let prevIdx = scrollSourceKey.flatMap { k in sources.firstIndex(where: { $0.key == k }) }
                             let nextIdx = sources.firstIndex(of: next)
                             if let prevIdx, let nextIdx, abs(prevIdx - nextIdx) == 1 {
-                                withAnimation(DS.select) {
+                                withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
                                     scrollSourceKey = next.key
                                     proxy.scrollTo(next.key, anchor: .leading)
                                 }
@@ -821,7 +822,7 @@ struct HomeView: View {
             }
             .compatOnChange(of: source) { cur in
                 if members.contains(cur) {
-                    withAnimation(DS.select) { proxy.scrollTo(cur.key, anchor: .center) }
+                    withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { proxy.scrollTo(cur.key, anchor: .center) }
                 }
             }
             .onAppear { proxy.scrollTo(source.key, anchor: .center) }
@@ -1067,7 +1068,7 @@ struct HomeView: View {
     ) -> some View {
         Button {
             DS.tick()
-            withAnimation(DS.select) { action() }
+            withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { action() }
         } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 5) {
@@ -1191,7 +1192,7 @@ struct HomeView: View {
                                             let on = channelFilter == tab
                                             Button {
                                                 DS.tick()
-                                                withAnimation(DS.select) { channelFilter = tab }
+                                                withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { channelFilter = tab }
                                             } label: {
                                                 Text("\(tab) \(count)")
                                                     .font(.system(size: 12.5, weight: on ? .bold : .medium))
@@ -1207,7 +1208,7 @@ struct HomeView: View {
                             if !activeBuckets.isEmpty && !autoExpand {
                                 Button {
                                     DS.tick()
-                                    withAnimation(DS.select) {
+                                    withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
                                         if anyCollapsed {
                                             expandedChannelBuckets = Set(activeBuckets.map(\.rawValue))
                                         } else {
@@ -1336,7 +1337,7 @@ struct HomeView: View {
                                         Button {
                                             guard !autoExpand else { return }
                                             DS.tick()
-                                            withAnimation(DS.select) {
+                                            withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
                                                 if isOpen { expandedChannelBuckets.remove(bucket.rawValue) }
                                                 else { expandedChannelBuckets.insert(bucket.rawValue) }
                                             }
@@ -1365,7 +1366,7 @@ struct HomeView: View {
                                             let targetHide = shownCount > 0
                                             Button {
                                                 DS.tick()
-                                                withAnimation(DS.select) {
+                                                withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
                                                     gate.setHomeHiddenBatch(hideableKeys, hidden: targetHide)
                                                     refreshSources()
                                                 }
@@ -1383,7 +1384,7 @@ struct HomeView: View {
                                             .font(.system(size: 12, weight: .semibold))
                                             .foregroundStyle(STVTheme.tertiary)
                                             .rotationEffect(.degrees(isOpen ? 90 : 0))
-                                            .animation(DS.select, value: isOpen)
+                                            .animation(DS.motion(DS.select, reduce: reduceMotion), value: isOpen)
                                             .allowsHitTesting(false)
                                     }
                                     .padding(.horizontal, 13).padding(.vertical, 11)
@@ -1429,7 +1430,7 @@ struct HomeView: View {
                                                 if !isHidden && !isFirstVisible && visibleItems.count > 1 {
                                                     Button {
                                                         DS.tick()
-                                                        withAnimation(DS.select) {
+                                                        withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
                                                             var copy = visibleItems
                                                             copy.removeAll { $0.key == item.key }
                                                             copy.insert(item, at: 0)
@@ -1452,7 +1453,7 @@ struct HomeView: View {
                                                         isOn: Binding(
                                                             get: { !gate.isHiddenOnHome(item.key) },
                                                             set: { showOnHome in
-                                                                withAnimation(DS.select) {
+                                                                withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
                                                                     gate.setHomeHidden(item.key, hidden: !showOnHome)
                                                                     refreshSources()
                                                                 }
@@ -1498,7 +1499,7 @@ struct HomeView: View {
                         VStack(spacing: 0) {
                             Button {
                                 DS.tick()
-                                withAnimation(DS.select) { featuresBucketExpanded.toggle() }
+                                withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { featuresBucketExpanded.toggle() }
                             } label: {
                                 HStack(spacing: 10) {
                                     Image(systemName: "switch.2")
@@ -1519,7 +1520,7 @@ struct HomeView: View {
                                         .font(.system(size: 12, weight: .semibold))
                                         .foregroundStyle(STVTheme.tertiary)
                                         .rotationEffect(.degrees(featuresBucketExpanded ? 90 : 0))
-                                        .animation(DS.select, value: featuresBucketExpanded)
+                                        .animation(DS.motion(DS.select, reduce: reduceMotion), value: featuresBucketExpanded)
                                 }
                                 .padding(.horizontal, 13).padding(.vertical, 11)
                                 .contentShape(Rectangle())
@@ -1548,7 +1549,7 @@ struct HomeView: View {
                                     let allImportedHidden = importedItems.allSatisfy { gate.isHiddenOnHome($0.key) }
                                     Button {
                                         DS.tick()
-                                        withAnimation(DS.select) {
+                                        withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
                                             gate.setHomeHiddenBatch(importedItems.map(\.key), hidden: !allImportedHidden)
                                             refreshSources()
                                         }
@@ -1564,7 +1565,7 @@ struct HomeView: View {
                                 if !hiddenItems.isEmpty {
                                     Button {
                                         DS.tick()
-                                        withAnimation(DS.select) {
+                                        withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
                                             gate.clearHomeHidden()
                                             refreshSources()
                                         }
@@ -1580,7 +1581,7 @@ struct HomeView: View {
                                 if !gate.homeOrder.isEmpty {
                                     Button {
                                         DS.tick()
-                                        withAnimation(DS.select) {
+                                        withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
                                             gate.resetHomeOrder()
                                             refreshSources()
                                         }
@@ -1629,7 +1630,7 @@ struct HomeView: View {
                                     },
                                     onHideFromHome: { item in
                                         DS.tick()
-                                        withAnimation(DS.select) {
+                                        withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
                                             gate.setHomeHidden(item.key, hidden: true)
                                             refreshSources()
                                         }
@@ -1646,7 +1647,7 @@ struct HomeView: View {
                         if !hiddenItems.isEmpty {
                             Button {
                                 DS.tick()
-                                withAnimation(DS.select) {
+                                withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
                                     reorderingSources = false
                                     channelFilter = "已收起"
                                 }
@@ -1800,7 +1801,7 @@ struct HomeView: View {
     private func homeFeatureChip(_ label: String, on: Bool, action: @escaping () -> Void) -> some View {
         Button {
             DS.tick()
-            withAnimation(DS.select) {
+            withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
                 action()
                 refreshSources()
             }
@@ -1822,6 +1823,7 @@ struct HomeView: View {
 /// Row bodies never attach Drag/LongPress gestures so parent ScrollViews always scroll cleanly;
 /// reordering uses 1-tap ↑ / ↓ / 置顶 buttons or the dedicated trailing ≡ drag handle.
 struct HomeSourceOrderRows: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let sources: [HomeSource]
     let onChange: ([HomeSource]) -> Void
     var onPinToTop: ((HomeSource) -> Void)? = nil
@@ -1922,7 +1924,7 @@ struct HomeSourceOrderRows: View {
             dy -= rowHeight
             dragOffsetY = dy
             DS.tick()
-            withAnimation(DS.select) { onChange(copy) }
+            withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { onChange(copy) }
         } else if dy < -rowHeight * 0.52, curIdx - 1 >= 0 {
             var copy = sources
             copy.swapAt(curIdx, curIdx - 1)
@@ -1930,7 +1932,7 @@ struct HomeSourceOrderRows: View {
             dy += rowHeight
             dragOffsetY = dy
             DS.tick()
-            withAnimation(DS.select) { onChange(copy) }
+            withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { onChange(copy) }
         } else {
             dragOffsetY = dy
         }
@@ -1939,7 +1941,7 @@ struct HomeSourceOrderRows: View {
     private func finishDrag() {
         onDraggingChange?(false)
         guard draggingKey != nil || dragAnchorSet || dragOffsetY != 0 else { return }
-        withAnimation(DS.select) {
+        withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
             draggingKey = nil
             dragAnchorSet = false
             dragOffsetY = 0
@@ -1949,7 +1951,7 @@ struct HomeSourceOrderRows: View {
     private func moveTop(_ item: HomeSource) {
         if let onPin = onPinToTop {
             DS.tick()
-            withAnimation(DS.select) { onPin(item) }
+            withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { onPin(item) }
             return
         }
         guard let idx = sources.firstIndex(where: { $0.id == item.id }), idx > 0 else { return }
@@ -1957,7 +1959,7 @@ struct HomeSourceOrderRows: View {
         var copy = sources
         let picked = copy.remove(at: idx)
         copy.insert(picked, at: 0)
-        withAnimation(DS.select) { onChange(copy) }
+        withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { onChange(copy) }
     }
 
     private func move(_ item: HomeSource, by delta: Int) {
@@ -1967,7 +1969,7 @@ struct HomeSourceOrderRows: View {
         DS.tick()
         var copy = sources
         copy.swapAt(idx, target)
-        withAnimation(DS.select) { onChange(copy) }
+        withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { onChange(copy) }
     }
 }
 
@@ -2162,6 +2164,7 @@ private struct HomeHeroSection: View {
     let board: BoardSpec
     @State private var index = 0
     @Environment(\.layoutMetrics) private var layout
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         let picks = Array(feed.items.prefix(Self.count))
         let gutter = layout.pagePadding
@@ -2176,7 +2179,7 @@ private struct HomeHeroSection: View {
                     .padding(.horizontal, gutter).padding(.top, layout.useRail ? 10 : 16)
             }
         }
-        .animation(.easeOut(duration: 0.25), value: picks.isEmpty)
+        .animation(DS.motion(.easeOut(duration: 0.25), reduce: reduceMotion), value: picks.isEmpty)
         .onAppear { feed.load() }
     }
 }
@@ -2495,6 +2498,7 @@ private struct DynamicSiteFeed: View {
     @State private var didLoad = false
     @State private var showBackToTop = false
     @Environment(\.layoutMetrics) private var layout
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let isDefaultTab = selected == (categories.first?.id ?? "")
@@ -2552,7 +2556,7 @@ private struct DynamicSiteFeed: View {
                     if showBackToTop {
                         Button {
                             DS.tick()
-                            withAnimation(.easeOut(duration: 0.28)) { proxy.scrollTo("dynamic.top", anchor: .top) }
+                            withAnimation(DS.motion(.easeOut(duration: 0.28), reduce: reduceMotion)) { proxy.scrollTo("dynamic.top", anchor: .top) }
                         } label: {
                             Image(systemName: "arrow.up.to.line")
                                 .font(.system(size: 16, weight: .semibold))
@@ -2564,10 +2568,10 @@ private struct DynamicSiteFeed: View {
                         .buttonStyle(GlassPress())
                         .accessibilityLabel("返回顶部")
                         .accessibilityIdentifier("home.dynamic.backToTop")
-                        .transition(.scale(scale: 0.82).combined(with: .opacity))
+                        .transition(DS.transition(.scale(scale: 0.82).combined(with: .opacity), reduce: reduceMotion))
                     }
                     Button {
-                        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("dynamic.top", anchor: .top) }
+                        withAnimation(DS.motion(.easeOut(duration: 0.25), reduce: reduceMotion)) { proxy.scrollTo("dynamic.top", anchor: .top) }
                         Task { await refresh() }
                     } label: {
                         Group {
@@ -2600,7 +2604,7 @@ private struct DynamicSiteFeed: View {
                 LazyHStack(spacing: 8) {
                     ForEach(categories) { c in
                         let on = c.id == selected
-                        Button { DS.tick(); withAnimation(DS.select) { selected = c.id }; reload(c.id) } label: { Text(c.title) }
+                        Button { DS.tick(); withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { selected = c.id }; reload(c.id) } label: { Text(c.title) }
                             .buttonStyle(ToneChipStyle(on: on))
                             .id(c.id)
                             .accessibilityIdentifier("home.module.\(c.title)")
@@ -2610,7 +2614,7 @@ private struct DynamicSiteFeed: View {
             }
             .frame(height: 34)
             .compatScrollBounceBasedOnSize(axes: .horizontal)
-            .compatOnChange(of: selected) { id in withAnimation(DS.select) { proxy.scrollTo(id, anchor: .center) } }
+            .compatOnChange(of: selected) { id in withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { proxy.scrollTo(id, anchor: .center) } }
         }
     }
 
@@ -2691,6 +2695,7 @@ struct HomeChannelBar<T: Hashable>: View {
     var ink: Color = .white
     var horizontalPadding: CGFloat = 20
     @Namespace private var ns
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
@@ -2708,13 +2713,13 @@ struct HomeChannelBar<T: Hashable>: View {
                     }
                 }
                 .padding(.horizontal, horizontalPadding)
-                .animation(DS.select, value: selection)
-                .animation(DS.select, value: items)
+                .animation(DS.motion(DS.select, reduce: reduceMotion), value: selection)
+                .animation(DS.motion(DS.select, reduce: reduceMotion), value: items)
             }
             .accessibilityIdentifier("home.channels")
             .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.93),
                                          .init(color: .clear, location: 1)], startPoint: .leading, endPoint: .trailing))
-            .compatOnChange(of: selection) { it in withAnimation(DS.select) { proxy.scrollTo(it, anchor: .center) } }
+            .compatOnChange(of: selection) { it in withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { proxy.scrollTo(it, anchor: .center) } }
             .compatOnChange(of: items) { _ in proxy.scrollTo(selection, anchor: .center) }
             .onAppear { proxy.scrollTo(selection, anchor: .center) }
         }
@@ -2733,6 +2738,7 @@ struct HomeTopChannelBar<SourceMenu: View, FolderMenu: View>: View {
     @ViewBuilder let sourceMenu: (HomeSource) -> SourceMenu
     @ViewBuilder let folderMenu: (HomeFolder, [HomeSource]) -> FolderMenu
     @Namespace private var ns
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var activeToken: String {
         for entry in entries {
@@ -2794,15 +2800,15 @@ struct HomeTopChannelBar<SourceMenu: View, FolderMenu: View>: View {
                     }
                 }
                 .padding(.horizontal, horizontalPadding)
-                .animation(DS.select, value: activeToken)
-                .animation(DS.select, value: entries)
+                .animation(DS.motion(DS.select, reduce: reduceMotion), value: activeToken)
+                .animation(DS.motion(DS.select, reduce: reduceMotion), value: entries)
             }
             .accessibilityIdentifier("home.channels")
             .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.93),
                                          .init(color: .clear, location: 1)], startPoint: .leading, endPoint: .trailing))
             .compatOnChange(of: activeToken) { tok in
                 guard !tok.isEmpty else { return }
-                withAnimation(DS.select) { proxy.scrollTo(tok, anchor: .center) }
+                withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { proxy.scrollTo(tok, anchor: .center) }
             }
             .onAppear {
                 if !activeToken.isEmpty { proxy.scrollTo(activeToken, anchor: .center) }
@@ -3018,6 +3024,7 @@ private struct PosterHero: View {
     @Environment(\.homeHeader) private var header
     @Environment(\.rootTabActive) private var rootTabActive
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var library = LibraryStore.shared
     let board: String
     let picks: [HGSeries]
@@ -3057,7 +3064,7 @@ private struct PosterHero: View {
             guard canAutoAdvance else { return }
             try? await Task.sleep(for: .seconds(6))
             guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.5)) { index = (index + 1) % picks.count }
+            withAnimation(DS.motion(.easeInOut(duration: 0.5), reduce: reduceMotion)) { index = (index + 1) % picks.count }
         }
     }
 
@@ -3207,7 +3214,7 @@ private struct PosterHero: View {
                     .frame(width: posterW, height: posterH)
                     .overlay(YMWobblyFrame(seed: UInt64(abs(s.id.hashValue) % 97 + 11), inset: -2).stroke(Color.white.opacity(0.45), lineWidth: 1.35))
                     .shadow(color: .black.opacity(0.42), radius: 18, y: 10)
-                    .zoomSource(s.id, ns)
+                    .continuityZoomSource(s.id, in: ns)
                     .accessibilityIdentifier("home.hero.cover")
             }
             .buttonStyle(PressScale(scale: 0.98))
@@ -3223,7 +3230,7 @@ private struct PosterHero: View {
                 HStack(alignment: .top, spacing: 14) {
                     CoverView(url: s.cover, corner: 12, maxPixelSize: CoverPixels.wide)
                         .frame(width: 176, height: 99)
-                        .zoomSource(s.id, ns)
+                        .continuityZoomSource(s.id, in: ns)
                         .overlay(alignment: .bottomTrailing) { if let p = HomeFmt.progress(s) { HomeBadge(text: p).padding(5) } }
                         .accessibilityIdentifier("home.hero.cover")
                     VStack(alignment: .leading, spacing: 6) {
@@ -3256,7 +3263,7 @@ private struct PosterHero: View {
                             Text(e).font(.system(size: 11)).foregroundStyle(.white.opacity(0.9)).padding(.trailing, 8).padding(.bottom, 7)
                         }
                     }
-                    .zoomSource(s.id, ns)
+                    .continuityZoomSource(s.id, in: ns)
                 info(s, rank: rank)
             }
             .padding(14)
@@ -3300,7 +3307,7 @@ private struct PosterHero: View {
                 Capsule().fill(i == index ? YMTheme.lime : Color.white.opacity(0.38)).frame(width: i == index ? 16 : 5, height: 5)
             }
         }
-        .animation(DS.select, value: index)
+        .animation(DS.motion(DS.select, reduce: reduceMotion), value: index)
         .padding(.trailing, isTablet ? 28 : 14).padding(.bottom, isTablet ? 18 : 14 + 1 + 13.5)
         .opacity(picks.count > 1 ? 1 : 0)
         .allowsHitTesting(false)
@@ -3370,7 +3377,7 @@ struct HomeContinueRow: View {
                                 }
                             } else {
                                 CoverView(url: p.series.cover, corner: 0, maxPixelSize: CoverPixels.wide)
-                                    .zoomSource(p.series.id, ns)
+                                    .continuityZoomSource(p.series.id, in: ns)
                             }
                         }
                         .overlay {
@@ -3426,7 +3433,7 @@ struct HomeContinueRow: View {
 
     private func card(_ p: WatchProgress) -> some View {
         HStack(spacing: 12) {
-            CoverView(url: p.series.cover, corner: 10, maxPixelSize: CoverPixels.thumb).frame(width: 52, height: 52 * 4 / 3).zoomSource(p.series.id, ns)
+            CoverView(url: p.series.cover, corner: 10, maxPixelSize: CoverPixels.thumb).frame(width: 52, height: 52 * 4 / 3).continuityZoomSource(p.series.id, in: ns)
             VStack(alignment: .leading, spacing: 0) {
                 Text(p.series.title).font(.system(size: 15, weight: .semibold)).foregroundStyle(STVTheme.text).lineLimit(1)
                 Text(line(p)).font(.system(size: 12)).foregroundStyle(STVTheme.secondary).lineLimit(1).padding(.top, 2)

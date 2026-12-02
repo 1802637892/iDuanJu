@@ -2,23 +2,52 @@ import SwiftUI
 
 // MARK: - Floating Global Mini Player Bar (above iDuanJu 4-Tab) & Slim Reader Menu Bar (44pt)
 
+// MARK: - Continuity Matched Geometry Helper (Mini Bar <-> Full Player)
+
+private struct MusicContinuityMatch: ViewModifier {
+    let id: String
+    let namespace: Namespace.ID?
+    var properties: MatchedGeometryProperties = .frame
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let namespace, !reduceMotion {
+            content.matchedGeometryEffect(id: id, in: namespace, properties: properties)
+        } else {
+            content
+        }
+    }
+}
+
+private extension View {
+    func musicContinuityMatch(_ id: String, in namespace: Namespace.ID?, properties: MatchedGeometryProperties = .frame) -> some View {
+        modifier(MusicContinuityMatch(id: id, namespace: namespace, properties: properties))
+    }
+}
+
 /// 54pt circular-art optical liquid-glass MiniPlayer floating 10pt above iDuanJu's 4-Tab bar (or bottom-right on iPad).
 struct MusicMiniPlayerBar: View {
+    var playerNS: Namespace.ID? = nil
     @ObservedObject private var player = MusicPlayerEngine.shared
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dragX: CGFloat = 0
 
     var body: some View {
         if let track = player.currentTrack, !player.miniBarDismissed {
             HStack(spacing: 10) {
                 Button {
-                    player.showFullPlayer = true
+                    withAnimation(DS.motion(DS.continuityExpand, reduce: reduceMotion)) {
+                        player.showFullPlayer = true
+                    }
                 } label: {
                     HStack(spacing: 10) {
                         ZStack(alignment: .bottomTrailing) {
                             YMCoverImage(url: track.coverURL, isCircle: true)
                                 .frame(width: 40, height: 40)
                                 .overlay(Circle().stroke(Color.white.opacity(0.24), lineWidth: 1.2))
+                                .musicContinuityMatch("music.cover", in: playerNS)
                             if player.isPlaying {
                                 Circle()
                                     .fill(YMTheme.lime)
@@ -32,6 +61,7 @@ struct MusicMiniPlayerBar: View {
                                 .foregroundStyle(YMTheme.fg(scheme))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                                .musicContinuityMatch("music.title", in: playerNS, properties: .position)
                             Text("\(track.artist) · \(track.sourceDisplayLabel)")
                                 .font(.system(size: 11))
                                 .foregroundStyle(YMTheme.secondary(scheme))
@@ -52,6 +82,7 @@ struct MusicMiniPlayerBar: View {
                             .foregroundStyle(YMTheme.fg(scheme))
                             .frame(width: 34, height: 34)
                     }
+                    .musicContinuityMatch("music.play", in: playerNS)
                     .buttonStyle(.plain)
                 }
 
@@ -66,8 +97,11 @@ struct MusicMiniPlayerBar: View {
             .padding(.leading, 8)
             .padding(.trailing, 12)
             .frame(height: 54)
-            .background(YMDockSurface(shape: Capsule(style: .continuous)))
-            .offset(x: dragX)
+            .background(
+                YMDockSurface(shape: Capsule(style: .continuous))
+                    .musicContinuityMatch("music.container", in: playerNS)
+            )
+            .offset(x: reduceMotion ? 0 : dragX)
             .gesture(
                 DragGesture(minimumDistance: 16)
                     .onChanged { v in
@@ -75,10 +109,10 @@ struct MusicMiniPlayerBar: View {
                     }
                     .onEnded { v in
                         if v.translation.width < -90 {
-                            withAnimation(.easeOut(duration: 0.2)) { player.dismissMiniBar() }
+                            withAnimation(DS.motion(.easeOut(duration: 0.2), reduce: reduceMotion)) { player.dismissMiniBar() }
                             dragX = 0
                         } else {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { dragX = 0 }
+                            withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { dragX = 0 }
                         }
                     }
             )
@@ -146,7 +180,12 @@ struct ReaderMusicMiniBar: View {
 // MARK: - Full-Screen Yimeng Now Playing + LiveLyrics + SignalPath + Alternatives + iPad Vinyl Stage
 
 struct MusicNowPlayingView: View {
+    var playerNS: Namespace.ID? = nil
+    var interactiveDragProgress: Binding<CGFloat>? = nil
+    var onDismiss: (() -> Void)? = nil
+
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var player = MusicPlayerEngine.shared
     @ObservedObject private var store = MusicStore.shared
     @ObservedObject private var fxStore = MusicFXStore.shared
@@ -162,13 +201,32 @@ struct MusicNowPlayingView: View {
     @State private var showSleepSheet = false
     @State private var alternatives: [MusicAlternative] = []
     @State private var loadingAlts = false
+    @State private var dismissDragY: CGFloat = 0
+    @State private var isDraggingDismiss = false
+
+    private func closePlayer() {
+        if let onDismiss {
+            onDismiss()
+        } else {
+            dismiss()
+        }
+    }
 
     var body: some View {
         GeometryReader { geo in
             let isPadLandscape = geo.size.width >= 880 && geo.size.width > geo.size.height
             let track = player.currentTrack
+            let dragThreshold = max(geo.size.height * 0.55, 220)
+            let dragProgress = min(max(dismissDragY / dragThreshold, 0), 1)
+            let dragScale: CGFloat = reduceMotion ? 1.0 : (1.0 - 0.18 * dragProgress)
+            let dragCorner: CGFloat = (reduceMotion || dragProgress <= 0.001) ? 0 : (18 + 22 * dragProgress)
 
             ZStack {
+                // Opaque dark foundation ensures underlying page text never bleeds through mid-transition.
+                Color.black
+                    .ignoresSafeArea()
+                    .musicContinuityMatch("music.container", in: playerNS)
+
                 YMDreamField(seed: track?.seed ?? 7, dimForLyrics: showLyrics && !isPadLandscape)
                     .equatable()
 
@@ -181,7 +239,7 @@ struct MusicNowPlayingView: View {
                 } else {
                     VStack(spacing: 12) {
                         Text("暂无正在播放的歌曲").foregroundStyle(.white.opacity(0.7))
-                        Button("关闭") { dismiss() }
+                        Button("关闭") { closePlayer() }
                             .foregroundStyle(.black)
                             .padding(.horizontal, 20)
                             .frame(height: 40)
@@ -189,22 +247,62 @@ struct MusicNowPlayingView: View {
                     }
                 }
             }
-            .preferredColorScheme(.dark)
+            .clipShape(RoundedRectangle(cornerRadius: dragCorner, style: .continuous))
+            .scaleEffect(dragScale)
+            .offset(y: reduceMotion ? 0 : dismissDragY)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 14)
+                    .onChanged { v in
+                        guard !showLyrics && !isPadLandscape else { return }
+                        if !isDraggingDismiss {
+                            guard v.translation.height > 0,
+                                  abs(v.translation.height) > abs(v.translation.width) * 1.15 else { return }
+                            isDraggingDismiss = true
+                        }
+                        let clampedY = max(0, v.translation.height)
+                        dismissDragY = clampedY
+                        interactiveDragProgress?.wrappedValue = min(max(clampedY / dragThreshold, 0), 1)
+                    }
+                    .onEnded { v in
+                        guard isDraggingDismiss else { return }
+                        isDraggingDismiss = false
+                        let clampedY = max(0, v.translation.height)
+                        let velocityY = v.predictedEndTranslation.height - v.translation.height
+                        let shouldDismiss = clampedY > 120 || v.predictedEndTranslation.height > 260 || velocityY > 420
+                        if shouldDismiss {
+                            closePlayer()
+                        } else {
+                            let settleAnim: Animation = reduceMotion
+                                ? .easeOut(duration: 0.15)
+                                : .interpolatingSpring(stiffness: 260, damping: 28, initialVelocity: Double(max(-8, min(8, -velocityY / max(1, dragThreshold)))))
+                            withAnimation(settleAnim) {
+                                dismissDragY = 0
+                                interactiveDragProgress?.wrappedValue = 0
+                            }
+                        }
+                    }
+            )
+            .onDisappear {
+                dismissDragY = 0
+                isDraggingDismiss = false
+                interactiveDragProgress?.wrappedValue = 0
+            }
+            .environment(\.colorScheme, .dark)
         }
         .sheet(isPresented: $showSignalSheet) {
-            signalPathSheet
+            signalPathSheet.preferredColorScheme(.dark)
         }
         .sheet(isPresented: $showEffectsSheet) {
-            MusicEffectsSheet()
+            MusicEffectsSheet().preferredColorScheme(.dark)
         }
         .sheet(isPresented: $showAlternativesSheet) {
-            alternativesSheet
+            alternativesSheet.preferredColorScheme(.dark)
         }
         .sheet(isPresented: $showQueueSheet) {
-            queueSheet
+            queueSheet.preferredColorScheme(.dark)
         }
         .sheet(isPresented: $showSleepSheet) {
-            sleepTimerSheet
+            sleepTimerSheet.preferredColorScheme(.dark)
         }
     }
 
@@ -212,7 +310,7 @@ struct MusicNowPlayingView: View {
         VStack(spacing: 0) {
             // Top bar: Dismiss | 译梦 · 梦境 CLOUD | Heart
             HStack {
-                Button { dismiss() } label: {
+                Button { closePlayer() } label: {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
@@ -250,6 +348,7 @@ struct MusicNowPlayingView: View {
                         YMCoverImage(url: track.coverURL, corner: 14)
                             .frame(width: 266, height: 266)
                             .shadow(color: .black.opacity(0.42), radius: 20, y: 10)
+                            .musicContinuityMatch("music.cover", in: playerNS)
                     }
                     .contentShape(Rectangle())
                     .onTapGesture {
@@ -280,7 +379,7 @@ struct MusicNowPlayingView: View {
                 .allowsHitTesting(showLyrics)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .animation(.easeOut(duration: 0.16), value: showLyrics)
+            .animation(DS.motion(.easeOut(duration: 0.16), reduce: reduceMotion), value: showLyrics)
 
             // Track Info + QualityBadge
             VStack(alignment: .leading, spacing: 6) {
@@ -291,9 +390,10 @@ struct MusicNowPlayingView: View {
                             .foregroundStyle(.white)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                            .musicContinuityMatch("music.title", in: playerNS, properties: .position)
                         HStack(spacing: 6) {
                             Button {
-                                dismiss()
+                                closePlayer()
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
                                     Router.push(.musicArtist(MusicArtistRef(
                                         name: track.primaryArtistName,
@@ -319,7 +419,7 @@ struct MusicNowPlayingView: View {
                             if !track.album.isEmpty {
                                 Text("·").foregroundStyle(.white.opacity(0.4))
                                 Button {
-                                    dismiss()
+                                    closePlayer()
                                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
                                         Router.push(.musicAlbum(MusicAlbumRef(
                                             name: track.album,
@@ -402,7 +502,7 @@ struct MusicNowPlayingView: View {
     private func iPadVinylStage(track: MusicTrack) -> some View {
         VStack(spacing: 0) {
             HStack {
-                Button { dismiss() } label: {
+                Button { closePlayer() } label: {
                     Label("返回音乐", systemImage: "chevron.down")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.white)
@@ -432,6 +532,7 @@ struct MusicNowPlayingView: View {
             HStack(spacing: 40) {
                 VStack(spacing: 20) {
                     YMVinylTurntable(coverURL: track.coverURL, isPlaying: player.isPlaying, seed: track.seed)
+                        .musicContinuityMatch("music.cover", in: playerNS)
                     HStack(spacing: 10) {
                         Button { showSignalSheet = true } label: {
                             let qLabel = player.activeQualityLabel.isEmpty ? track.qualityLabel : player.activeQualityLabel
@@ -463,9 +564,10 @@ struct MusicNowPlayingView: View {
                         .foregroundStyle(.white)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .musicContinuityMatch("music.title", in: playerNS, properties: .position)
                     HStack(spacing: 8) {
                         Button {
-                            dismiss()
+                            closePlayer()
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
                                 Router.push(.musicArtist(MusicArtistRef(
                                     name: track.primaryArtistName,
@@ -489,7 +591,7 @@ struct MusicNowPlayingView: View {
                         if !track.album.isEmpty {
                             Text("·").foregroundStyle(.white.opacity(0.45))
                             Button {
-                                dismiss()
+                                closePlayer()
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
                                     Router.push(.musicAlbum(MusicAlbumRef(
                                         name: track.album,
@@ -576,6 +678,7 @@ struct MusicNowPlayingView: View {
                 .frame(width: 52, height: 52)
                 .background(Circle().fill(Color.white))
             }
+            .musicContinuityMatch("music.play", in: playerNS)
             .buttonStyle(.plain)
 
             Spacer()
@@ -830,7 +933,7 @@ struct MusicNowPlayingView: View {
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         Button(role: .destructive) {
                             DS.tick()
-                            withAnimation(.easeInOut(duration: 0.24)) {
+                            withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
                                 player.removeFromQueue(trackId: t.id)
                             }
                             if player.queue.isEmpty { showQueueSheet = false }
@@ -949,12 +1052,13 @@ private struct NowPlayingLyricsStage: View, Equatable {
             && lhs.lyrics.first?.text == rhs.lyrics.first?.text
     }
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private func jumpToActive(_ proxy: ScrollViewProxy, animated: Bool) {
         guard !lyrics.isEmpty else { return }
         let target = min(max(0, activeIndex), lyrics.count - 1)
         let targetId = lyrics[target].id
-        if animated {
-            withAnimation(.easeOut(duration: 0.30)) {
+        if animated && !reduceMotion {
+            withAnimation(DS.motion(.easeOut(duration: 0.30), reduce: reduceMotion)) {
                 proxy.scrollTo(targetId, anchor: .center)
             }
         } else {

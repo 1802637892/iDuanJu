@@ -81,6 +81,7 @@ struct ActorAvatar: View {
 /// Actor homepage + filmography (hongguo-open-player 演员主页 / 参演短剧).
 struct ActorView: View {
     let actor: HGCelebrity
+    @Environment(\.zoomNS) private var ns
     @State private var profile: HGActorProfile?
     @State private var works: [HGSeries] = []
     @State private var total = 0
@@ -135,6 +136,7 @@ struct ActorView: View {
                                     NavigationLink(value: Route.actor(c)) {
                                         VStack(spacing: 6) {
                                             ActorAvatar(url: c.avatar, size: 56)
+                                                .continuityZoomSource("actor.\(c.id)", in: ns)
                                             Text(c.name).font(.caption).foregroundStyle(STVTheme.text).lineLimit(1)
                                         }.frame(width: 68)
                                     }.buttonStyle(PressScale())
@@ -174,6 +176,7 @@ struct ActorView: View {
         }
         .compatDefaultScrollAnchor(DebugScroll.anchor)
         .dsNavigation(displayName)
+        .continuityZoomDestination("actor.\(actor.id)", in: ns)
         .task { if profile == nil && works.isEmpty { await load() } }
     }
 

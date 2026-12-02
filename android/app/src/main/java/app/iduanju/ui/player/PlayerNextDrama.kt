@@ -185,7 +185,7 @@ internal fun NextDramaCountdownCard(
     onSwap: () -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
-    backdrop: com.kyant.backdrop.Backdrop? = null,
+    backdrop: app.iduanju.ui.components.GlassBackdropState? = null,
 ) {
     val pc = IdjDarkColors
     // Only the caption follows the per-frame countdown, and only when the whole second changes.

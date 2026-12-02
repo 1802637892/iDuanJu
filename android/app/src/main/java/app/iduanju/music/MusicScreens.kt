@@ -1,17 +1,25 @@
 package app.iduanju.music
 
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import app.iduanju.ui.components.BlurredCover
 import app.iduanju.ui.components.DoodleCrayonWave
 import app.iduanju.ui.components.DoodleSparkle
+import app.iduanju.ui.components.LocalAnimatedVisibilityScope
+import app.iduanju.ui.components.LocalReduceMotion
+import app.iduanju.ui.components.Motion
+import app.iduanju.ui.components.continuitySharedBounds
+import app.iduanju.ui.components.continuitySharedElement
 import app.iduanju.ui.components.ymDashedRim
 import app.iduanju.ui.components.ymDockSurface
 import androidx.compose.foundation.background
@@ -1796,7 +1804,8 @@ fun MusicMiniPlayerBar(modifier: Modifier = Modifier) {
 
     Row(
         modifier = modifier
-            .offset { IntOffset(dragX.roundToInt(), 0) }
+            .continuitySharedBounds("music-container-${track.id}")
+            .graphicsLayer { translationX = dragX }
             .height(54.dp)
             .ymDockSurface(CircleShape, shadowElevation = 14.dp)
             .pointerInput(track.id) {
@@ -1820,20 +1829,38 @@ fun MusicMiniPlayerBar(modifier: Modifier = Modifier) {
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Box {
-                YMCoverImage(track.coverURL, Modifier.size(40.dp).border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape), isCircle = true)
+                YMCoverImage(
+                    track.coverURL,
+                    Modifier
+                        .continuitySharedElement("music-cover-${track.id}")
+                        .size(40.dp)
+                        .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape),
+                    isCircle = true,
+                )
                 if (player.isPlaying) {
                     Box(Modifier.align(Alignment.BottomEnd).size(9.dp).clip(CircleShape).background(YMColors.Lime).border(1.5.dp, Color(0xFF0A0A0C), CircleShape))
                 }
             }
             Column(Modifier.weight(1f)) {
-                Text(track.title, fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = YMColors.fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    track.title,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = YMColors.fg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.continuitySharedElement("music-title-${track.id}"),
+                )
                 Text("${track.artist} · ${track.sourceDisplayLabel}", fontSize = 11.sp, color = YMColors.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         if (player.isLoading) {
             CircularProgressIndicator(Modifier.size(18.dp), color = YMColors.accent, strokeWidth = 2.dp)
         } else {
-            IconButton(onClick = { player.togglePlayPause() }, modifier = Modifier.size(34.dp)) {
+            IconButton(
+                onClick = { player.togglePlayPause() },
+                modifier = Modifier.size(34.dp).continuitySharedElement("music-play-${track.id}"),
+            ) {
                 Icon(if (player.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow, "播放/暂停", tint = YMColors.fg)
             }
         }
@@ -1855,7 +1882,7 @@ fun ReaderMusicMiniBar(modifier: Modifier = Modifier) {
         modifier = modifier
             .height(44.dp)
             .clip(CircleShape)
-            .background(Color(0xCC121218))
+            .background(Color(0xE6121218))
             .border(0.8.dp, Color.White.copy(alpha = 0.18f), CircleShape)
             .padding(start = 7.dp, end = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1868,11 +1895,21 @@ fun ReaderMusicMiniBar(modifier: Modifier = Modifier) {
         ) {
             YMCoverImage(track.coverURL, Modifier.size(30.dp), isCircle = true)
             Column(Modifier.weight(1f)) {
-                Text(track.title, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    track.title,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Text(track.artist, fontSize = 10.5.sp, color = Color.White.copy(alpha = 0.68f), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-        IconButton(onClick = { player.togglePlayPause() }, modifier = Modifier.size(32.dp)) {
+        IconButton(
+            onClick = { player.togglePlayPause() },
+            modifier = Modifier.size(32.dp),
+        ) {
             Icon(if (player.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow, "播放/暂停", tint = Color.White, modifier = Modifier.size(18.dp))
         }
         IconButton(onClick = { player.nextTrack() }, modifier = Modifier.size(28.dp)) {
@@ -1884,11 +1921,15 @@ fun ReaderMusicMiniBar(modifier: Modifier = Modifier) {
 // ── Full-Screen Now Playing Overlay (Phone DreamField + Tablet 33⅓ rpm Vinyl) ───────────────────────
 
 @Composable
-fun MusicNowPlayingOverlay() {
+fun MusicNowPlayingOverlay(
+    onDismissDragProgress: (Float) -> Unit = {},
+) {
     val player = IdjApp.instance.musicPlayer
     val store = IdjApp.instance.musicStore
     val track = player.currentTrack
     val metrics = LocalLayoutMetrics.current
+    val reduceMotion = LocalReduceMotion.current
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
 
     var showLyricsOnly by remember { mutableStateOf(false) }
@@ -1902,17 +1943,114 @@ fun MusicNowPlayingOverlay() {
     var alts by remember { mutableStateOf<List<MusicAlternative>>(emptyList()) }
     var loadingAlts by remember { mutableStateOf(false) }
 
+    val dragOffsetY = remember { Animatable(0f) }
+    val predictiveBackProgress = remember { Animatable(0f) }
+    val dismissThresholdPx = with(density) { 280.dp.toPx() }.coerceAtLeast(1f)
+
+    val visible = player.showFullPlayer && track != null
+    val visibleState = remember { MutableTransitionState(false) }
+    visibleState.targetState = visible
+
+    // Continuous combined progress across drag & predictive back; drives RootScreen backdrop smoothly on every frame.
+    val currentCombinedProgress by remember {
+        derivedStateOf {
+            maxOf((dragOffsetY.value / dismissThresholdPx).coerceIn(0f, 1f), predictiveBackProgress.value)
+        }
+    }
+    LaunchedEffect(currentCombinedProgress) {
+        onDismissDragProgress(currentCombinedProgress)
+    }
+    // Reset drag/back state only after the exit transition finishes (or before a fresh open), never before closing.
+    LaunchedEffect(visibleState.currentState, visibleState.targetState) {
+        if (!visibleState.currentState && !visibleState.targetState) {
+            dragOffsetY.snapTo(0f)
+            predictiveBackProgress.snapTo(0f)
+            onDismissDragProgress(0f)
+        }
+    }
+
+    // System predictive back drives the exact same 1:1 scale-down (to 0.82f) and underlying page restore.
+    PredictiveBackHandler(enabled = visible) { progressFlow ->
+        try {
+            progressFlow.collect { event ->
+                predictiveBackProgress.snapTo(event.progress.coerceIn(0f, 1f))
+            }
+            // Do NOT snap back to 0 before closing; let exit transition continue from the current frame.
+            player.showFullPlayer = false
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            predictiveBackProgress.animateTo(0f, spring(dampingRatio = 0.82f, stiffness = 420f))
+        }
+    }
+
+    // The shared bounds own the expand/collapse geometry. The layer below only follows gestures.
     AnimatedVisibility(
-        visible = player.showFullPlayer && track != null,
-        enter = slideInVertically { it } + fadeIn(),
-        exit = slideOutVertically { it } + fadeOut(),
+        visibleState = visibleState,
+        enter = fadeIn(tween(if (reduceMotion) Motion.REDUCED_FADE else Motion.SHORT, easing = Motion.ContinuityEase)),
+        exit = Motion.outgoingFade(Motion.EXPAND_FULL, reduceMotion),
     ) {
         if (track == null) return@AnimatedVisibility
         val isWide = metrics.widthDp >= 720
         val fav = store.isFavorite(track)
+        val dragProgress = currentCombinedProgress
+        val cornerDp = if (reduceMotion) 0.dp else (28.dp * dragProgress)
 
-        Box(Modifier.fillMaxSize()) {
-            YMDreamField(coverURL = track.coverURL, isPlaying = player.isPlaying, dimForLyrics = !isWide && showLyricsOnly)
+        CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        if (!reduceMotion) {
+                            val s = 1f - 0.18f * dragProgress // scales smoothly to 0.82f
+                            scaleX = s
+                            scaleY = s
+                            translationY = dragOffsetY.value + (predictiveBackProgress.value * dismissThresholdPx * 0.28f)
+                            shape = RoundedCornerShape(cornerDp)
+                            clip = cornerDp > 0.dp
+                        }
+                    }
+                    .continuitySharedBounds("music-container-${track.id}")
+                    .background(Color(0xFF0A0A0E)) // Opaque panel: never leaks underlying text
+                    .pointerInput(track.id, reduceMotion) {
+                        val velocityTracker = VelocityTracker()
+                        detectVerticalDragGestures(
+                            onDragStart = {
+                                velocityTracker.resetTracking()
+                            },
+                            onVerticalDrag = { change, dragAmount ->
+                                val next = (dragOffsetY.value + dragAmount).coerceAtLeast(0f)
+                                if (next > 0f || dragOffsetY.value > 0f) {
+                                    change.consume()
+                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                    scope.launch {
+                                        dragOffsetY.snapTo(next)
+                                    }
+                                }
+                            },
+                            onDragEnd = {
+                                val velocityY = velocityTracker.calculateVelocity().y
+                                val shouldDismiss = dragOffsetY.value > dismissThresholdPx * 0.42f || velocityY > 950f
+                                if (shouldDismiss) {
+                                    // Keep dragOffsetY at current frame while exit transition finishes.
+                                    player.showFullPlayer = false
+                                } else {
+                                    scope.launch {
+                                        dragOffsetY.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
+                                            initialVelocity = velocityY,
+                                        )
+                                    }
+                                }
+                            },
+                            onDragCancel = {
+                                scope.launch {
+                                    dragOffsetY.animateTo(0f, spring(dampingRatio = 0.82f, stiffness = 420f))
+                                }
+                            },
+                        )
+                    },
+            ) {
+                YMDreamField(coverURL = track.coverURL, isPlaying = player.isPlaying, dimForLyrics = !isWide && showLyricsOnly)
 
             Column(
                 Modifier
@@ -1952,7 +2090,12 @@ fun MusicNowPlayingOverlay() {
                     // Tablet Landscape: 33⅓ rpm Vinyl Turntable left + Live Lyrics right
                     Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(28.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(0.46f), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                            YMVinylTurntable(coverURL = track.coverURL, isPlaying = player.isPlaying, size = 270.dp)
+                            YMVinylTurntable(
+                                coverURL = track.coverURL,
+                                isPlaying = player.isPlaying,
+                                size = 270.dp,
+                                coverModifier = Modifier.continuitySharedElement("music-cover-${track.id}"),
+                            )
                             NowPlayingMetaAndTransport(
                                 track = track,
                                 fav = fav,
@@ -1988,35 +2131,44 @@ fun MusicNowPlayingOverlay() {
                         }
                     }
                 } else {
-                    // Phone Portrait: keep Artwork + Live Lyrics mounted in fixed Box (zero Coil/LazyColumn rebuild stutter)
+                    // Keep the lyrics panel mounted so scrolling state survives the artwork crossfade.
                     val lyricsAlpha by animateFloatAsState(
                         targetValue = if (showLyricsOnly) 1f else 0f,
                         animationSpec = tween(160),
                         label = "lyricsAlpha",
                     )
                     Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        Box(
-                            Modifier
-                                .fillMaxSize()
-                                .zIndex(if (!showLyricsOnly) 1f else 0f)
-                                .graphicsLayer { alpha = 1f - lyricsAlpha }
-                                .clickable(enabled = !showLyricsOnly) { showLyricsOnly = true },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(18.dp)) {
-                                YMDoodleCoverHalo(coverURL = track.coverURL, isPlaying = player.isPlaying && !showLyricsOnly, size = 248.dp)
-                                val activeLine = player.lyrics.getOrNull(player.activeLyricIndex)
-                                if (activeLine != null) {
-                                    Text(
-                                        activeLine.text,
-                                        fontSize = 14.sp,
-                                        color = Color.White.copy(alpha = 0.82f),
-                                        textAlign = TextAlign.Center,
-                                        maxLines = 2,
-                                        modifier = Modifier.padding(horizontal = 16.dp),
+                        if (!showLyricsOnly || lyricsAlpha < 0.99f) {
+                            Box(
+                                Modifier
+                                    .fillMaxSize()
+                                    .zIndex(if (!showLyricsOnly) 1f else 0f)
+                                    .graphicsLayer { alpha = 1f - lyricsAlpha }
+                                    .clickable(enabled = !showLyricsOnly) { showLyricsOnly = true },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(18.dp)) {
+                                    YMDoodleCoverHalo(
+                                        coverURL = track.coverURL,
+                                        isPlaying = player.isPlaying && !showLyricsOnly,
+                                        size = 248.dp,
+                                        // Shared artwork bypasses the crossfade layer while it is in the overlay.
+                                        coverModifier = if (showLyricsOnly) Modifier
+                                        else Modifier.continuitySharedElement("music-cover-${track.id}"),
                                     )
-                                } else {
-                                    Text("轻点封面切换逐行歌词", fontSize = 12.sp, color = Color.White.copy(alpha = 0.45f))
+                                    val activeLine = player.lyrics.getOrNull(player.activeLyricIndex)
+                                    if (activeLine != null) {
+                                        Text(
+                                            activeLine.text,
+                                            fontSize = 14.sp,
+                                            color = Color.White.copy(alpha = 0.82f),
+                                            textAlign = TextAlign.Center,
+                                            maxLines = 2,
+                                            modifier = Modifier.padding(horizontal = 16.dp),
+                                        )
+                                    } else {
+                                        Text("轻点封面切换逐行歌词", fontSize = 12.sp, color = Color.White.copy(alpha = 0.45f))
+                                    }
                                 }
                             }
                         }
@@ -2063,6 +2215,7 @@ fun MusicNowPlayingOverlay() {
                     )
                 }
             }
+        }
         }
 
         // Audio Quality Switcher & Signal Path Dialog
@@ -2321,7 +2474,15 @@ private fun NowPlayingMetaAndTransport(
     Column(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(track.title, fontSize = 21.sp, fontWeight = FontWeight.ExtraBold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    track.title,
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.continuitySharedElement("music-title-${track.id}"),
+                )
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         "${track.primaryArtistName} ▸",
@@ -2397,6 +2558,7 @@ private fun NowPlayingMetaAndTransport(
             Box(
                 Modifier
                     .size(64.dp)
+                    .continuitySharedElement("music-play-${track.id}")
                     .clip(CircleShape)
                     .background(Color.White)
                     .clickable { player.togglePlayPause() },

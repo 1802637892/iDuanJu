@@ -15,6 +15,7 @@ struct MusicHomeView: View {
     @Environment(\.layoutMetrics) private var layout
     @Environment(\.railLeadingInset) private var railInset
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var store = MusicStore.shared
     @ObservedObject private var player = MusicPlayerEngine.shared
     @ObservedObject private var arbiter = AppAudioArbiter.shared
@@ -780,7 +781,7 @@ struct MusicHomeView: View {
                         Capsule()
                             .fill(i == safeIdx ? YMTheme.lime : Color.white.opacity(0.36))
                             .frame(width: i == safeIdx ? 16 : 5, height: 5)
-                            .animation(.easeOut(duration: 0.2), value: safeIdx)
+                            .animation(DS.motion(.easeOut(duration: 0.2), reduce: reduceMotion), value: safeIdx)
                     }
                 }
                 .padding(.trailing, layout.useRail ? 22 : 14)
@@ -1269,10 +1270,19 @@ struct MusicHomeView: View {
                     }
                     Spacer()
                     Button {
-                        withAnimation(.interpolatingSpring(stiffness: 200, damping: 26)) {
-                            let next = ci + 1 < n ? Double(ci + 1) : 0
-                            archiveFocus = next
-                            archiveLastIdx = Int(next)
+                        let next = ci + 1 < n ? Double(ci + 1) : 0
+                        if reduceMotion {
+                            var tx = Transaction()
+                            tx.animation = nil
+                            withTransaction(tx) {
+                                archiveFocus = next
+                                archiveLastIdx = Int(next)
+                            }
+                        } else {
+                            withAnimation(.interpolatingSpring(stiffness: 200, damping: 26)) {
+                                archiveFocus = next
+                                archiveLastIdx = Int(next)
+                            }
                         }
                         DS.tick()
                     } label: {
@@ -1304,14 +1314,15 @@ struct MusicHomeView: View {
                             .shadow(color: YMTheme.accent(scheme).opacity(0.28 * lift), radius: 26 * lift)
                             .shadow(color: .black.opacity(0.40), radius: 20, y: 14)
                             .rotation3DEffect(
-                                .degrees(rel > 0 ? -36 : min(12, -rel * 10)),
+                                .degrees(reduceMotion ? 0 : (rel > 0 ? -36 : min(12, -rel * 10))),
                                 axis: (x: 1, y: 0, z: 0),
                                 anchor: .top,
                                 perspective: 0.62
                             )
-                            .scaleEffect(1.0 - min(0.30, abs(rel) * 0.08) + 0.04 * lift)
-                            .offset(y: rel > 0 ? -CGFloat(rel) * 34 + 28 : -CGFloat(rel) * 240 + 28)
-                            .opacity(rel < -1.1 ? 0 : (rel > 4.2 ? 0 : 1))
+                            .scaleEffect(reduceMotion ? 1.0 : (1.0 - min(0.30, abs(rel) * 0.08) + 0.04 * lift))
+                            .offset(y: reduceMotion ? 0 : (rel > 0 ? -CGFloat(rel) * 34 + 28 : -CGFloat(rel) * 240 + 28))
+                            .opacity(reduceMotion ? (isFocus ? 1 : 0) : (rel < -1.1 ? 0 : (rel > 4.2 ? 0 : 1)))
+                            .animation(reduceMotion ? .easeOut(duration: 0.15) : nil, value: ci)
                             .zIndex(isFocus ? 100 : -abs(rel))
                             .id(item.id)
                     }
@@ -1338,8 +1349,14 @@ struct MusicHomeView: View {
                             let clamped = max(0.0, min(Double(n - 1), predicted))
                             archiveFocus = f
                             archiveDrag = 0
-                            withAnimation(.interpolatingSpring(stiffness: 200, damping: 26)) {
-                                archiveFocus = clamped
+                            if reduceMotion {
+                                var tx = Transaction()
+                                tx.animation = nil
+                                withTransaction(tx) { archiveFocus = clamped }
+                            } else {
+                                withAnimation(.interpolatingSpring(stiffness: 200, damping: 26)) {
+                                    archiveFocus = clamped
+                                }
                             }
                             archiveLastIdx = Int(clamped)
                         }
@@ -1351,7 +1368,7 @@ struct MusicHomeView: View {
                         .foregroundStyle(YMTheme.fg(scheme))
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .animation(.easeOut(duration: 0.18), value: current.id)
+                        .animation(DS.motion(.easeOut(duration: 0.18), reduce: reduceMotion), value: current.id)
                     HStack(spacing: 8) {
                         Button {
                             Router.push(.musicArtist(MusicArtistRef(
@@ -1923,10 +1940,10 @@ struct MusicHomeView: View {
     }
 
     private func showToast(_ msg: String) {
-        withAnimation(.easeOut(duration: 0.2)) { toastText = msg }
+        withAnimation(DS.motion(.easeOut(duration: 0.2), reduce: reduceMotion)) { toastText = msg }
         Task {
             try? await Task.sleep(nanoseconds: 2_200_000_000)
-            withAnimation(.easeIn(duration: 0.2)) {
+            withAnimation(DS.motion(.easeIn(duration: 0.2), reduce: reduceMotion)) {
                 if toastText == msg { toastText = nil }
             }
         }

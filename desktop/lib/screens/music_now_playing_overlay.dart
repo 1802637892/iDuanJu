@@ -6,6 +6,7 @@ import '../core/app_controller.dart';
 import '../core/models.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
+import '../theme/motion_kit.dart';
 import '../widgets/desktop_chrome.dart';
 
 /// Studio EQ presets applied live through libmpv `af` filter graphs in `AppController`.
@@ -168,6 +169,15 @@ class _MusicNowPlayingBodyState extends State<MusicNowPlayingBody>
   final ScrollController _lyricScrollCtrl = ScrollController();
 
   int _rightTab = 0; // 0: 歌词, 1: 播放队列, 2: 歌单与典藏
+  int _rightTabDir = 1;
+
+  void _selectRightTab(int next) {
+    if (next == _rightTab) return;
+    setState(() {
+      _rightTabDir = next > _rightTab ? 1 : -1;
+      _rightTab = next;
+    });
+  }
   bool _artworkSquareMode = false; // false: 黑胶唱机, true: 高清大封面
   bool _eqPanelOpen = false;
   double? _scrubbingValue;
@@ -720,34 +730,42 @@ class _MusicNowPlayingBodyState extends State<MusicNowPlayingBody>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Top Mode Switcher Bar — every pill strictly centered!
+          // Top Mode Switcher Bar — single shared sliding capsule (Mode g)!
           Row(
             children: [
-              _StageTabPill(
-                label: '同步歌词',
-                icon: Icons.lyrics_rounded,
-                active: _rightTab == 0,
-                onTap: () {
-                  setState(() => _rightTab = 0);
-                  _manualScrollUntil = DateTime.fromMillisecondsSinceEpoch(0);
-                  _scrollToActiveLine(activeIdx, force: true);
-                },
-              ),
-              const SizedBox(width: 8),
-              _StageTabPill(
-                label: '播放队列 (${ctrl.musicQueue.length})',
-                icon: Icons.queue_music_rounded,
-                active: _rightTab == 1,
-                onTap: () => setState(() => _rightTab = 1),
-              ),
-              const SizedBox(width: 8),
-              _StageTabPill(
-                label: '歌单与典藏',
-                icon: Icons.library_music_rounded,
-                active: _rightTab == 2,
-                onTap: () {
-                  setState(() => _rightTab = 2);
-                  if (!ctrl.musicHubLoaded) ctrl.ensureMusicHubLoaded();
+              IdjSlidingCapsuleTabs(
+                itemCount: 3,
+                selectedIndex: _rightTab,
+                height: 34,
+                spacing: 8,
+                capsuleColor: c.accentSoft,
+                capsuleBorderColor: c.accentLine,
+                itemBuilder: (idx, active) => switch (idx) {
+                  0 => _StageTabPill(
+                      label: '同步歌词',
+                      icon: Icons.lyrics_rounded,
+                      active: active,
+                      onTap: () {
+                        _selectRightTab(0);
+                        _manualScrollUntil = DateTime.fromMillisecondsSinceEpoch(0);
+                        _scrollToActiveLine(activeIdx, force: true);
+                      },
+                    ),
+                  1 => _StageTabPill(
+                      label: '播放队列 (${ctrl.musicQueue.length})',
+                      icon: Icons.queue_music_rounded,
+                      active: active,
+                      onTap: () => _selectRightTab(1),
+                    ),
+                  _ => _StageTabPill(
+                      label: '歌单与典藏',
+                      icon: Icons.library_music_rounded,
+                      active: active,
+                      onTap: () {
+                        _selectRightTab(2);
+                        if (!ctrl.musicHubLoaded) ctrl.ensureMusicHubLoaded();
+                      },
+                    ),
                 },
               ),
               const Spacer(),
@@ -803,9 +821,9 @@ class _MusicNowPlayingBodyState extends State<MusicNowPlayingBody>
           Divider(color: c.hairline, height: 1),
           const SizedBox(height: 8),
           Expanded(
-            child: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 220),
-              switchInCurve: Curves.easeOutCubic,
+            child: IdjDirectionalSwitcher(
+              direction: _rightTabDir,
+              duration: IdjMotion.capsule,
               child: switch (_rightTab) {
                 0 => _buildLyricsPane(c, ctrl, activeIdx),
                 1 => _buildQueuePane(c, ctrl),
@@ -1415,26 +1433,31 @@ class _StageTabPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.idj;
-    return YMControlSurface(
-      radius: 999,
-      height: 34,
-      focused: active,
-      padding: const EdgeInsets.symmetric(horizontal: 13),
-      onTap: onTap,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 15, color: active ? c.accent : c.secondary),
-          const SizedBox(width: 6),
-          Text(
-            label,
-            style: TextStyle(
-              color: active ? c.accent : c.text,
-              fontSize: 12.5,
-              fontWeight: active ? FontWeight.w800 : FontWeight.w600,
-            ),
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Container(
+          height: 34,
+          padding: const EdgeInsets.symmetric(horizontal: 13),
+          alignment: Alignment.center,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 15, color: active ? c.accent : c.secondary),
+              const SizedBox(width: 6),
+              Text(
+                label,
+                style: TextStyle(
+                  color: active ? c.accent : c.text,
+                  fontSize: 12.5,
+                  fontWeight: active ? FontWeight.w800 : FontWeight.w600,
+                ),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }

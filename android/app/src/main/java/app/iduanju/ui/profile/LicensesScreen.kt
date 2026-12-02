@@ -20,7 +20,7 @@ fun LicensesScreen(onBack: () -> Unit) {
         license("Jellyfin Media3 FFmpeg Decoder", "GPL-3.0", "音频软件解码。使用 org.jellyfin.media3:media3-ffmpeg-decoder:1.5.0+1，源码见 github.com/jellyfin/jellyfin-androidx-media。")
         license("OkHttp · Okio", "Apache License 2.0 · Square, Inc.", "网络请求与安全 DNS。")
         license("LibRtmp Client for Android 3.2.0", "Apache License 2.0 · Ant Media", "RTMP 播放（media3-datasource-rtmp 的依赖，未修改），封装 RTMPDump 的 librtmp（LGPL-2.1）；来源 github.com/mekya/LibRtmp-Client-for-Android。")
-        license("Haze · AndroidLiquidGlass", "Apache License 2.0 · Chris Banes · Kyant", "毛玻璃与液态玻璃材质。")
+        license("Haze", "Apache License 2.0 · Chris Banes", "毛玻璃材质。")
         license("Coil", "Apache License 2.0", "封面与漫画图片加载。")
         license("Kotlin · kotlinx.coroutines", "Apache License 2.0 · JetBrains", null)
         license("QuickJS", "MIT License", "插件与 TVBox 脚本运行时（经 QuickJS 包装库），沙箱封装为本应用代码。")

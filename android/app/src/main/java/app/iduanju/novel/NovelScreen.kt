@@ -71,7 +71,12 @@ private fun withPluginNovelSources(parsed: List<NovelSource>): List<NovelSource>
 
 /** Imported sources and reading progress are private to this installation. */
 @Composable
-fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChange: (Boolean) -> Unit = {}) {
+fun NovelScreen(
+    onBack: () -> Unit,
+    embedded: Boolean = false,
+    onFullScreenChange: (Boolean) -> Unit = {},
+    isRootTab: Boolean = false,
+) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("novel", 0) }
     // Small collections are parsed in place; a big one (megabytes of JSON) off the main thread, see [awaitSources].
@@ -756,7 +761,7 @@ fun NovelScreen(onBack: () -> Unit, embedded: Boolean = false, onFullScreenChang
         Modifier
             .fillMaxSize()
             .then(if (embedded && shelf && !searching) Modifier else Modifier.dsAmbient(cool = !shelf || searching))
-            .then(if (!embedded && shelf && !searching) Modifier.statusBarsPadding() else Modifier)
+            .then(if ((!embedded || isRootTab) && shelf && !searching) Modifier.statusBarsPadding() else Modifier)
     ) {
         val list = if (searching) searchList else rankList
         val pinned by remember(list) { derivedStateOf { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 0 } }

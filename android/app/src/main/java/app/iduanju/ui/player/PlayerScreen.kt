@@ -31,11 +31,9 @@ import app.iduanju.ui.UiEvidence
 import app.iduanju.ui.components.DS
 import app.iduanju.ui.components.LocalLayoutMetrics
 import app.iduanju.ui.components.MiniButton
+import app.iduanju.ui.components.GlassBackdropState
 import app.iduanju.ui.theme.IdjDarkColors
 import app.iduanju.ui.theme.IdjTheme
-import com.kyant.backdrop.Backdrop
-import com.kyant.backdrop.backdrops.layerBackdrop
-import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.delay
 
 /**
@@ -150,8 +148,8 @@ private fun PlayerStage(
     BoxWithConstraints(modifier.background(Color.Black).clipToBounds()) {
         val aspect = if (constraints.maxHeight > 0) constraints.maxWidth.toFloat() / constraints.maxHeight else 0.5625f
         val height = constraints.maxHeight.toFloat()
-        // Never wrap live video + danmaku in a full-screen offscreen layerBackdrop; player chrome uses smoked translucent surfaces.
-        val backdrop: Backdrop? = null
+        // Never wrap live video + danmaku in a full-screen offscreen backdrop; player chrome uses smoked translucent surfaces.
+        val backdrop: GlassBackdropState? = null
         Box(Modifier.fillMaxSize()) {
             if (padCapable) {
                 val haloCover = session.detail?.cover.orEmpty()
@@ -215,7 +213,7 @@ private fun PlayerStage(
             coverUrl = session.detail?.cover.orEmpty(), portraitVideo = isPortraitMedia(session))
         nextDrama.CountdownCard(!ui.locked, ui.panel != null, backdrop, Modifier.align(Alignment.Center).padding(horizontal = 24.dp))
         if (session.channelList) ChannelDrawer(session, ui, dims, ui.channelDrawer && !ui.locked, backdrop, Modifier.align(Alignment.CenterEnd))
-        PanelHost(session, ui, enhance, nextDrama, dims, inPip, backdrop, onSwitchSeries, onCopyTitle)
+        PanelHost(session, ui, enhance, nextDrama, dims, inPip, null, onSwitchSeries, onCopyTitle)
     }
 }
 

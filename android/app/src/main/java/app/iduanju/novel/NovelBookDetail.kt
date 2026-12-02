@@ -45,9 +45,6 @@ import androidx.compose.ui.unit.sp
 import app.iduanju.core.novel.*
 import app.iduanju.ui.components.*
 import app.iduanju.ui.theme.IdjThemeColors
-import com.kyant.backdrop.Backdrop
-import com.kyant.backdrop.backdrops.layerBackdrop
-import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 
 /** Aligned with short-drama DetailScreen: blurred cover hero, single 3-column metrics strip, ink CTA + round actions, open hairline sections. */
 @Composable
@@ -96,14 +93,11 @@ internal fun NovelBookDetail(
     val tags = remember(kind) { kind.split('·', '/', ',', '，', '|').map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(5) }
     // Local backdrop of the page content: the back button and the floating bar are siblings drawn on top of it.
     val ground = c.bg
-    val pageBackdrop = rememberLayerBackdrop {
-        drawRect(ground)
-        drawContent()
-    }
+    val pageBackdrop = rememberGlassBackdrop(ground)
     val contentWidth = LocalLayoutMetrics.current.detailMaxWidth
 
     Box(Modifier.fillMaxSize().background(c.bg).testTag("novel.detail"), contentAlignment = Alignment.TopCenter) {
-      Box(Modifier.fillMaxSize().layerBackdrop(pageBackdrop), contentAlignment = Alignment.TopCenter) {
+      Box(Modifier.fillMaxSize().glassBackdropSource(pageBackdrop), contentAlignment = Alignment.TopCenter) {
         Column(
             Modifier
                 .then(if (contentWidth != Dp.Unspecified) Modifier.widthIn(max = contentWidth) else Modifier)
@@ -454,7 +448,7 @@ internal fun NovelBookDetail(
 
 /** Own scope, so the title fade recomposes the bar only. */
 @Composable
-private fun DetailNav(title: String, pinned: Boolean, backdrop: Backdrop, onBack: () -> Unit) {
+private fun DetailNav(title: String, pinned: Boolean, backdrop: GlassBackdropState, onBack: () -> Unit) {
     val c = IdjThemeColors
     val alpha by animateFloatAsState(if (pinned) 1f else 0f, Motion.fade(), label = "novelDetailNav")
     Box(Modifier.fillMaxWidth().dsPinned(pinned)) {

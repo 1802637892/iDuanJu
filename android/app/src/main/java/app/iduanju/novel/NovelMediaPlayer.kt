@@ -56,9 +56,6 @@ import app.iduanju.ui.player.PlayerScreen
 import app.iduanju.ui.player.VideoQueueSession
 import app.iduanju.ui.theme.IdjThemeColors
 import coil.compose.AsyncImage
-import com.kyant.backdrop.Backdrop
-import com.kyant.backdrop.backdrops.layerBackdrop
-import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -186,13 +183,10 @@ private fun AudioBookPlayer(
     val c = IdjThemeColors
     var listOpen by remember { mutableStateOf(false) }
     val ground = c.bg
-    val backdrop = rememberLayerBackdrop {
-        drawRect(ground)
-        drawContent()
-    }
+    val backdrop = rememberGlassBackdrop(ground)
     Box(Modifier.fillMaxSize().background(c.bg)) {
         // The only blurred layer of the page; the nav and the play button sample it.
-        Box(Modifier.fillMaxSize().layerBackdrop(backdrop)) { AudioGround(state.queue.cover) }
+        Box(Modifier.fillMaxSize().glassBackdropSource(backdrop)) { AudioGround(state.queue.cover) }
         Column(Modifier.fillMaxSize().safeDrawingPadding()) {
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 16.dp, vertical = 4.dp),
@@ -270,7 +264,7 @@ private fun AudioControls(
     position: () -> Long,
     duration: () -> Long,
     playing: () -> Boolean,
-    backdrop: Backdrop,
+    backdrop: GlassBackdropState,
     player: Player,
     onSeek: (Long) -> Unit,
 ) {
@@ -324,7 +318,7 @@ private fun AudioTimeline(index: Int, ready: Boolean, position: () -> Long, dura
 }
 
 @Composable
-private fun AudioPlayButton(loading: Boolean, enabled: Boolean, playing: () -> Boolean, backdrop: Backdrop, onClick: () -> Unit) {
+private fun AudioPlayButton(loading: Boolean, enabled: Boolean, playing: () -> Boolean, backdrop: GlassBackdropState, onClick: () -> Unit) {
     val c = IdjThemeColors
     val src = remember { MutableInteractionSource() }
     Box(

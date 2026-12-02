@@ -7,6 +7,7 @@ import '../core/app_controller.dart';
 import '../core/search_grouper.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
+import '../theme/motion_kit.dart';
 import '../theme/skeleton_kit.dart';
 import '../widgets/desktop_chrome.dart';
 import '../widgets/source_manage_modal.dart';
@@ -33,13 +34,17 @@ class DesktopShell extends StatefulWidget {
 class _DesktopShellState extends State<DesktopShell> {
   bool _draggingFile = false;
   final _cmdSearchCtrl = TextEditingController();
+  final _cmdSearchFocus = FocusNode(debugLabel: 'DesktopCommandSearch');
   final _cmdPickerFilterCtrl = TextEditingController();
   bool _cmdPickerOpen = false;
   bool _groupSameTitle = true;
   final Set<String> _expandedSearchGroups = {};
+  bool _cmdOpenedByKeyboard = true;
   Timer? _suggestTimer;
   String _lastSyncedSearchQuery = '';
   final Set<NavTab> _visitedTabs = {NavTab.home};
+  NavTab _lastActiveTab = NavTab.home;
+  int _tabDirection = 1;
   bool _miniBarManualCollapsed = false;
   Offset? _miniBarOffset;
 
@@ -47,8 +52,123 @@ class _DesktopShellState extends State<DesktopShell> {
   void dispose() {
     _suggestTimer?.cancel();
     _cmdSearchCtrl.dispose();
+    _cmdSearchFocus.dispose();
     _cmdPickerFilterCtrl.dispose();
     super.dispose();
+  }
+
+  Rect _miniMusicDockRect(Size bounds, AppController ctrl) {
+    final autoCompact = ctrl.activeTab == NavTab.comic;
+    final collapsed = _miniBarManualCollapsed || autoCompact;
+    final dockW = collapsed ? 54.0 : 388.0;
+    final dockH = collapsed ? 54.0 : 58.0;
+    final maxX = (bounds.width - dockW - 14).clamp(14.0, bounds.width);
+    final maxY = (bounds.height - dockH - 14).clamp(56.0, bounds.height);
+    final raw = _miniBarOffset ?? Offset(maxX - 8, maxY - 4);
+    final left = raw.dx.clamp(14.0, maxX);
+    final top = raw.dy.clamp(56.0, maxY);
+    return Rect.fromLTWH(left, top, dockW, dockH);
+  }
+
+  Widget? _buildDetailOriginPreview(IdjColors c, AppController ctrl) {
+    final cover = ctrl.inspectingDetail?.cover ?? IdjMotionOrigin.detailCoverUrl ?? '';
+    if (cover.isEmpty) return null;
+    return DecoratedBox(
+      decoration: BoxDecoration(color: c.surface),
+      child: Image.network(
+        cover,
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+        errorBuilder: (_, _, _) => ColoredBox(color: c.surface),
+      ),
+    );
+  }
+
+  Widget? _buildActorOriginPreview(IdjColors c, AppController ctrl) {
+    final avatar = ctrl.inspectingActor?.actor.avatar ?? IdjMotionOrigin.actorAvatarUrl ?? '';
+    if (avatar.isEmpty) return null;
+    return DecoratedBox(
+      decoration: BoxDecoration(color: c.surface),
+      child: Image.network(
+        avatar,
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+        errorBuilder: (_, _, _) => ColoredBox(color: c.surface),
+      ),
+    );
+  }
+
+  Widget? _buildMiniDockOriginPreview(IdjColors c, AppController ctrl) {
+    final track = ctrl.currentTrack;
+    if (track == null) return null;
+    return Container(
+      color: c.dockBg,
+      padding: const EdgeInsets.symmetric(horizontal: 20),
+      alignment: Alignment.center,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(14),
+            child: track.cover.isNotEmpty
+                ? Image.network(
+                    track.cover,
+                    width: 64,
+                    height: 64,
+                    fit: BoxFit.cover,
+                    gaplessPlayback: true,
+                    errorBuilder: (_, _, _) => Container(
+                      width: 64,
+                      height: 64,
+                      color: c.surface,
+                      child: Icon(Icons.music_note_rounded, color: c.accent, size: 28),
+                    ),
+                  )
+                : Container(
+                    width: 64,
+                    height: 64,
+                    color: c.surface,
+                    child: Icon(Icons.music_note_rounded, color: c.accent, size: 28),
+                  ),
+          ),
+          const SizedBox(width: 16),
+          Flexible(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  track.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: c.text, fontSize: 18, fontWeight: FontWeight.w800),
+                ),
+                if (track.artist.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    track.artist,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: c.secondary, fontSize: 13),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(width: 18),
+          Container(
+            width: 44,
+            height: 44,
+            decoration: BoxDecoration(color: c.accent, shape: BoxShape.circle),
+            child: Icon(
+              ctrl.musicPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+              color: c.onAccent,
+              size: 24,
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -75,15 +195,25 @@ class _DesktopShellState extends State<DesktopShell> {
 
           if (ctrl.activeTab != NavTab.player) {
             _visitedTabs.add(ctrl.activeTab);
+            if (ctrl.activeTab != _lastActiveTab) {
+              final oldIdx = _cachedTabs.indexOf(_lastActiveTab);
+              final newIdx = _cachedTabs.indexOf(ctrl.activeTab);
+              if (oldIdx >= 0 && newIdx >= 0 && oldIdx != newIdx) {
+                _tabDirection = newIdx > oldIdx ? 1 : -1;
+              }
+              _lastActiveTab = ctrl.activeTab;
+            }
           }
 
           return CallbackShortcuts(
             bindings: {
               const SingleActivator(LogicalKeyboardKey.keyK, meta: true): () {
+                _cmdOpenedByKeyboard = true;
                 if (!ctrl.commandPaletteOpen) ctrl.ensureHotSearchLoaded();
                 ctrl.setCommandPalette(!ctrl.commandPaletteOpen);
               },
               const SingleActivator(LogicalKeyboardKey.keyK, control: true): () {
+                _cmdOpenedByKeyboard = true;
                 if (!ctrl.commandPaletteOpen) ctrl.ensureHotSearchLoaded();
                 ctrl.setCommandPalette(!ctrl.commandPaletteOpen);
               },
@@ -119,48 +249,63 @@ class _DesktopShellState extends State<DesktopShell> {
                 child: Scaffold(
                   backgroundColor: c.bg,
                   body: LayoutBuilder(
-                    builder: (_, shellBox) => Stack(
+                    builder: (shellCtx, shellBox) {
+                      final detailOrigin = IdjMotionOrigin.toLocalRect(
+                        shellCtx,
+                        IdjMotionOrigin.freshDetailRect,
+                      );
+                      final actorOrigin = IdjMotionOrigin.toLocalRect(
+                        shellCtx,
+                        IdjMotionOrigin.freshActorRect,
+                      );
+                      final miniDockCollapsed =
+                          _miniBarManualCollapsed || ctrl.activeTab == NavTab.comic;
+                      final miniDockOrigin = ctrl.currentTrack != null
+                          ? _miniMusicDockRect(shellBox.biggest, ctrl)
+                          : null;
+
+                      return Stack(
                       children: [
-                        // Active Screen Canvas (keep-alive tabs + smooth fade/slide transitions)
+                        // Active Screen Canvas (keep-alive tabs + directional continuity transitions)
                         Positioned.fill(
                           child: _buildActiveScreen(c, ctrl),
                         ),
 
-                        // 42:58 Cinema Detail Overlay (smooth fade + gentle rise, preserves underlying scroll!)
+                        // Mode b: 42:58 Cinema Detail Overlay (card-rect origin morph, opaque, interruptible)
                         Positioned.fill(
-                          child: IgnorePointer(
-                            ignoring: ctrl.inspectingDetail == null,
-                            child: AnimatedSwitcher(
-                              duration: const Duration(milliseconds: 220),
-                              switchInCurve: Curves.easeOutCubic,
-                              switchOutCurve: Curves.easeInCubic,
-                              transitionBuilder: _slideFadeTransition,
-                              child: ctrl.inspectingDetail != null
-                                  ? DramaDetailScreen(
-                                      key: ValueKey('detail_${ctrl.inspectingDetail!.sid}'),
-                                      ctrl: ctrl,
-                                    )
-                                  : const SizedBox.shrink(),
-                            ),
+                          child: IdjRectMorphOverlay(
+                            visible: ctrl.inspectingDetail != null,
+                            originRect: detailOrigin,
+                            originRadius: IdjMotionOrigin.detailRadius,
+                            surfaceColor: c.bg,
+                            duration: IdjMotion.expand,
+                            originPreview: _buildDetailOriginPreview(c, ctrl),
+                            child: ctrl.inspectingDetail != null
+                                ? DramaDetailScreen(
+                                    key: ValueKey('detail_${ctrl.inspectingDetail!.sid}'),
+                                    ctrl: ctrl,
+                                    initialDetail: ctrl.inspectingDetail,
+                                  )
+                                : null,
                           ),
                         ),
 
-                        // Actor Profile & Filmography Overlay (smooth transition)
+                        // Mode b: Actor Profile & Filmography Overlay (card/avatar-rect origin morph, opaque, interruptible)
                         Positioned.fill(
-                          child: IgnorePointer(
-                            ignoring: ctrl.inspectingActor == null,
-                            child: AnimatedSwitcher(
-                              duration: const Duration(milliseconds: 220),
-                              switchInCurve: Curves.easeOutCubic,
-                              switchOutCurve: Curves.easeInCubic,
-                              transitionBuilder: _slideFadeTransition,
-                              child: ctrl.inspectingActor != null
-                                  ? ActorProfileScreen(
-                                      key: ValueKey('actor_${ctrl.inspectingActor!.actor.id}'),
-                                      ctrl: ctrl,
-                                    )
-                                  : const SizedBox.shrink(),
-                            ),
+                          child: IdjRectMorphOverlay(
+                            visible: ctrl.inspectingActor != null,
+                            originRect: actorOrigin,
+                            originRadius: IdjMotionOrigin.actorRadius,
+                            surfaceColor: c.bg,
+                            duration: IdjMotion.expand,
+                            originPreview: _buildActorOriginPreview(c, ctrl),
+                            child: ctrl.inspectingActor != null
+                                ? ActorProfileScreen(
+                                    key: ValueKey('actor_${ctrl.inspectingActor!.actor.id}'),
+                                    ctrl: ctrl,
+                                    initialProfile: ctrl.inspectingActor,
+                                  )
+                                : null,
                           ),
                         ),
 
@@ -187,22 +332,21 @@ class _DesktopShellState extends State<DesktopShell> {
                         if (showMiniMusic)
                           _buildDraggableMiniMusicDock(c, ctrl, shellBox.biggest),
 
-                        // Global Full-Bleed Music Now Playing Overlay (smooth slide-up + fade!)
+                        // Mode c: Global Full-Bleed Music Now Playing Overlay (morphs from mini dock rect, opaque, interruptible)
                         Positioned.fill(
-                          child: IgnorePointer(
-                            ignoring: !ctrl.musicNowPlayingOpen,
-                            child: AnimatedSwitcher(
-                              duration: const Duration(milliseconds: 240),
-                              switchInCurve: Curves.easeOutCubic,
-                              switchOutCurve: Curves.easeInCubic,
-                              transitionBuilder: _slideFadeTransition,
-                              child: ctrl.musicNowPlayingOpen
-                                  ? MusicNowPlayingOverlay(
-                                      key: const ValueKey('music_overlay'),
-                                      ctrl: ctrl,
-                                    )
-                                  : const SizedBox.shrink(),
-                            ),
+                          child: IdjRectMorphOverlay(
+                            visible: ctrl.musicNowPlayingOpen,
+                            originRect: miniDockOrigin,
+                            originRadius: miniDockCollapsed ? 27.0 : 29.0,
+                            surfaceColor: c.bg,
+                            duration: IdjMotion.miniDockExpand,
+                            originPreview: _buildMiniDockOriginPreview(c, ctrl),
+                            child: ctrl.musicNowPlayingOpen
+                                ? MusicNowPlayingOverlay(
+                                    key: const ValueKey('music_overlay'),
+                                    ctrl: ctrl,
+                                  )
+                                : null,
                           ),
                         ),
 
@@ -237,37 +381,35 @@ class _DesktopShellState extends State<DesktopShell> {
                             ),
                           ),
 
-                        // ⌘K Global Command Palette Modal (smooth fade + scale)
+                        // Mode d: ⌘K Global Command Palette Modal (top-anchored continuity + focus transfer/return)
                         Positioned.fill(
-                          child: IgnorePointer(
-                            ignoring: !ctrl.commandPaletteOpen,
-                            child: AnimatedSwitcher(
-                              duration: const Duration(milliseconds: 180),
-                              switchInCurve: Curves.easeOutCubic,
-                              transitionBuilder: _modalFadeScaleTransition,
-                              child: ctrl.commandPaletteOpen
-                                  ? _buildCommandPalette(c, ctrl)
-                                  : const SizedBox.shrink(),
-                            ),
+                          child: IdjTopAnchoredOverlay(
+                            visible: ctrl.commandPaletteOpen,
+                            keyboardTriggered: _cmdOpenedByKeyboard,
+                            initialFocusNode: _cmdSearchFocus,
+                            onDismiss: () {
+                              _cmdPickerOpen = false;
+                              ctrl.setCommandPalette(false);
+                            },
+                            child: ctrl.commandPaletteOpen
+                                ? _buildCommandPalette(c, ctrl)
+                                : null,
                           ),
                         ),
 
-                        // Mobile-Parity Top Source Bar Management Modal
+                        // Mode f: Top-right corner-anchored Source Management Modal
                         Positioned.fill(
-                          child: IgnorePointer(
-                            ignoring: !ctrl.sourceManageOpen,
-                            child: AnimatedSwitcher(
-                              duration: const Duration(milliseconds: 200),
-                              switchInCurve: Curves.easeOutCubic,
-                              transitionBuilder: _modalFadeScaleTransition,
-                              child: ctrl.sourceManageOpen
-                                  ? SourceManageModal(
-                                      key: const ValueKey('source_manage'),
-                                      ctrl: ctrl,
-                                      onClose: () => ctrl.setSourceManageOpen(false),
-                                    )
-                                  : const SizedBox.shrink(),
-                            ),
+                          child: IdjCornerRevealOverlay(
+                            visible: ctrl.sourceManageOpen,
+                            originAlignment: Alignment.topRight,
+                            duration: IdjMotion.drawer,
+                            child: ctrl.sourceManageOpen
+                                ? SourceManageModal(
+                                    key: const ValueKey('source_manage'),
+                                    ctrl: ctrl,
+                                    onClose: () => ctrl.setSourceManageOpen(false),
+                                  )
+                                : null,
                           ),
                         ),
 
@@ -360,7 +502,8 @@ class _DesktopShellState extends State<DesktopShell> {
                             ),
                           ),
                       ],
-                    ),
+                    );
+                    },
                   ),
                 ),
               ),
@@ -371,20 +514,9 @@ class _DesktopShellState extends State<DesktopShell> {
     );
   }
 
-  static Widget _slideFadeTransition(Widget child, Animation<double> anim) {
-    final offsetAnim = Tween<Offset>(
-      begin: const Offset(0, 0.025),
-      end: Offset.zero,
-    ).animate(CurvedAnimation(parent: anim, curve: Curves.easeOutCubic));
-    return FadeTransition(
-      opacity: anim,
-      child: SlideTransition(position: offsetAnim, child: child),
-    );
-  }
-
   static Widget _modalFadeScaleTransition(Widget child, Animation<double> anim) {
     final scaleAnim = Tween<double>(begin: 0.965, end: 1.0)
-        .animate(CurvedAnimation(parent: anim, curve: Curves.easeOutCubic));
+        .animate(CurvedAnimation(parent: anim, curve: IdjMotion.continuityCurve));
     return FadeTransition(
       opacity: anim,
       child: ScaleTransition(scale: scaleAnim, child: child),
@@ -428,6 +560,7 @@ class _DesktopShellState extends State<DesktopShell> {
               key: ValueKey('keepalive_${tab.name}'),
               child: _KeepAliveTabLayer(
                 active: !inPlayer && ctrl.activeTab == tab,
+                direction: _tabDirection,
                 bgColor: c.bg,
                 child: _buildTabWidget(tab, ctrl),
               ),
@@ -495,37 +628,47 @@ class _DesktopShellState extends State<DesktopShell> {
                         )
                       : HorizontalWheelScrollView(
                           height: 42,
-                          child: Row(
-                            children: topItems.map((it) {
+                          child: IdjSlidingCapsuleTabs(
+                            itemCount: topItems.length,
+                            selectedIndex: topItems.indexWhere((it) => it.kind == 'folder'
+                                ? it.members.any((m) => m.$1 == ctrl.activeSourceId)
+                                : ctrl.activeSourceId == it.id),
+                            height: 33,
+                            spacing: 6,
+                            capsuleColor: c.accentSoft,
+                            capsuleBorderColor: c.accentLine,
+                            itemBuilder: (idx, on) {
+                              final it = topItems[idx];
                               final isFolder = it.kind == 'folder';
-                              final on = isFolder
-                                  ? it.members.any((m) => m.$1 == ctrl.activeSourceId)
-                                  : ctrl.activeSourceId == it.id;
-                              return Padding(
-                                padding: const EdgeInsets.only(right: 6),
-                                child: GestureDetector(
-                                  onSecondaryTapDown: (details) => _showTopBarContextMenu(
-                                    context,
-                                    c,
-                                    ctrl,
-                                    details.globalPosition,
-                                    it,
-                                  ),
-                                  child: isFolder
-                                      ? YMControlSurface(
-                                          radius: 999,
-                                          height: 33,
-                                          focused: on,
-                                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                                          onTap: () {
-                                            if (on) {
-                                              ctrl.editingHomeFolderId = it.id;
-                                              ctrl.setSourceManageOpen(true);
-                                            } else {
-                                              ctrl.selectHomeFolder(it.id);
-                                            }
-                                          },
-                                          child: Row(
+                              return GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onSecondaryTapDown: (details) => _showTopBarContextMenu(
+                                  context,
+                                  c,
+                                  ctrl,
+                                  details.globalPosition,
+                                  it,
+                                ),
+                                onTap: () {
+                                  if (isFolder) {
+                                    if (on) {
+                                      ctrl.editingHomeFolderId = it.id;
+                                      ctrl.setSourceManageOpen(true);
+                                    } else {
+                                      ctrl.selectHomeFolder(it.id);
+                                    }
+                                  } else {
+                                    ctrl.selectHomeSource(it.id);
+                                  }
+                                },
+                                child: MouseRegion(
+                                  cursor: SystemMouseCursors.click,
+                                  child: Container(
+                                    height: 33,
+                                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                                    alignment: Alignment.center,
+                                    child: isFolder
+                                        ? Row(
                                             mainAxisSize: MainAxisSize.min,
                                             children: [
                                               Icon(
@@ -559,16 +702,19 @@ class _DesktopShellState extends State<DesktopShell> {
                                                 ),
                                               ),
                                             ],
+                                          )
+                                        : Text(
+                                            it.label,
+                                            style: TextStyle(
+                                              color: on ? c.text : c.secondary,
+                                              fontSize: 13.5,
+                                              fontWeight: on ? FontWeight.w800 : FontWeight.w600,
+                                            ),
                                           ),
-                                        )
-                                      : YMDoodleTab(
-                                          label: it.label,
-                                          active: on,
-                                          onTap: () => ctrl.selectHomeSource(it.id),
-                                        ),
+                                  ),
                                 ),
                               );
-                            }).toList(),
+                            },
                           ),
                         ),
                 ),
@@ -663,6 +809,7 @@ class _DesktopShellState extends State<DesktopShell> {
                   width: 196,
                   padding: const EdgeInsets.symmetric(horizontal: 12),
                   onTap: () {
+                    _cmdOpenedByKeyboard = false;
                     ctrl.ensureHotSearchLoaded();
                     ctrl.setCommandPalette(true);
                   },
@@ -722,33 +869,33 @@ class _DesktopShellState extends State<DesktopShell> {
       (NavTab.plugins, YMTabGlyph.profile, '我的'),
     ];
     final expanded = ctrl.railExpanded;
+    final selectedIdx = items.indexWhere((it) => it.$1 == ctrl.activeTab);
     return YMDockSurface(
       radius: 28,
       padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
+      child: SizedBox(
         width: expanded ? 168 : 48,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            ...items.map((it) {
-              final active = ctrl.activeTab == it.$1;
-              return Padding(
-                padding: const EdgeInsets.symmetric(vertical: 3),
-                child: MouseRegion(
+            IdjSlidingCapsuleRail(
+              itemCount: items.length,
+              selectedIndex: selectedIdx,
+              expanded: expanded,
+              capsuleColor: c.text.withValues(alpha: 0.11),
+              capsuleBorderColor: c.accentLine.withValues(alpha: 0.32),
+              itemBuilder: (idx, active) {
+                final it = items[idx];
+                return MouseRegion(
                   cursor: SystemMouseCursors.click,
                   child: Tooltip(
                     message: expanded ? '' : it.$3,
                     child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
                       onTap: () => ctrl.setTab(it.$1),
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 150),
+                      child: Container(
                         height: 42,
                         padding: EdgeInsets.symmetric(horizontal: expanded ? 12 : 0),
-                        decoration: BoxDecoration(
-                          color: active ? c.text.withValues(alpha: 0.11) : Colors.transparent,
-                          borderRadius: BorderRadius.circular(999),
-                        ),
                         child: Row(
                           mainAxisAlignment:
                               expanded ? MainAxisAlignment.start : MainAxisAlignment.center,
@@ -770,9 +917,9 @@ class _DesktopShellState extends State<DesktopShell> {
                       ),
                     ),
                   ),
-                ),
-              );
-            }),
+                );
+              },
+            ),
             const SizedBox(height: 6),
             Divider(color: c.hairline, height: 1, indent: 8, endIndent: 8),
             const SizedBox(height: 6),
@@ -1061,126 +1208,111 @@ class _DesktopShellState extends State<DesktopShell> {
   ) async {
     final isFolder = item.kind == 'folder';
     final folders = ctrl.settings.homeFolders;
-    final res = await showMenu<String>(
+    final res = await showIdjCornerMenu<String>(
       context: context,
-      position: RelativeRect.fromLTRB(pos.dx, pos.dy + 6, pos.dx + 1, pos.dy + 7),
-      color: c.elevated,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: BorderSide(color: c.hairline, width: 1),
-      ),
-      items: isFolder
-          ? <PopupMenuEntry<String>>[
-              PopupMenuItem(
+      globalPosition: Offset(pos.dx, pos.dy + 6),
+      backgroundColor: c.elevated,
+      borderColor: c.hairline,
+      entries: isFolder
+          ? <IdjCornerMenuEntry<String>>[
+              IdjCornerMenuEntry(
                 value: 'edit_folder',
-                height: 36,
                 child: Row(children: [
                   Icon(Icons.edit_note_rounded, size: 17, color: c.secondary),
                   const SizedBox(width: 9),
                   Text('编辑文件夹', style: TextStyle(color: c.text, fontSize: 13)),
                 ]),
               ),
-              PopupMenuItem(
+              IdjCornerMenuEntry(
                 value: 'edit_folder',
-                height: 36,
                 child: Row(children: [
                   Icon(Icons.add_circle_outline_rounded, size: 16, color: c.secondary),
                   const SizedBox(width: 9),
                   Text('添加 / 移出片源', style: TextStyle(color: c.text, fontSize: 13)),
                 ]),
               ),
-              PopupMenuItem(
+              IdjCornerMenuEntry(
                 value: 'search_folder',
-                height: 36,
                 child: Row(children: [
                   Icon(Icons.search_rounded, size: 16, color: c.accent),
                   const SizedBox(width: 9),
                   Text('仅在此文件夹搜剧', style: TextStyle(color: c.text, fontSize: 13)),
                 ]),
               ),
-              PopupMenuItem(
+              IdjCornerMenuEntry(
                 value: 'disable_folder',
-                height: 36,
                 child: Row(children: [
                   Icon(Icons.pause_circle_outline_rounded, size: 16, color: c.secondary),
                   const SizedBox(width: 9),
                   Text('整组停用片源', style: TextStyle(color: c.text, fontSize: 13)),
                 ]),
               ),
-              PopupMenuItem(
+              IdjCornerMenuEntry(
                 value: 'pin_top',
-                height: 36,
                 child: Row(children: [
                   Icon(Icons.push_pin_outlined, size: 16, color: c.secondary),
                   const SizedBox(width: 9),
                   Text('置顶此文件夹', style: TextStyle(color: c.text, fontSize: 13)),
                 ]),
               ),
-              const PopupMenuDivider(height: 8),
-              PopupMenuItem(
+              const IdjCornerMenuEntry.divider(),
+              const IdjCornerMenuEntry(
                 value: 'dissolve_folder',
-                height: 36,
                 child: Row(children: [
-                  const Icon(Icons.delete_outline_rounded, size: 16, color: Color(0xFFFF453A)),
-                  const SizedBox(width: 9),
-                  const Text('解散文件夹', style: TextStyle(color: Color(0xFFFF453A), fontSize: 13, fontWeight: FontWeight.w600)),
+                  Icon(Icons.delete_outline_rounded, size: 16, color: Color(0xFFFF453A)),
+                  SizedBox(width: 9),
+                  Text('解散文件夹', style: TextStyle(color: Color(0xFFFF453A), fontSize: 13, fontWeight: FontWeight.w600)),
                 ]),
               ),
             ]
-          : <PopupMenuEntry<String>>[
-              PopupMenuItem(
+          : <IdjCornerMenuEntry<String>>[
+              IdjCornerMenuEntry(
                 value: 'pin_top',
-                height: 36,
                 child: Row(children: [
                   Icon(Icons.push_pin_outlined, size: 16, color: c.secondary),
                   const SizedBox(width: 9),
                   Text('置顶到最前', style: TextStyle(color: c.text, fontSize: 13)),
                 ]),
               ),
-              ...folders.map((f) => PopupMenuItem(
+              ...folders.map((f) => IdjCornerMenuEntry(
                     value: 'move_to:${f.id}',
-                    height: 34,
                     child: Row(children: [
                       Icon(Icons.folder_outlined, size: 16, color: c.accent),
                       const SizedBox(width: 9),
                       Expanded(child: Text('加入「${f.name}」(${f.sourceKeys.length})', style: TextStyle(color: c.text, fontSize: 12.8))),
                     ]),
                   )),
-              PopupMenuItem(
+              IdjCornerMenuEntry(
                 value: 'new_folder_with_src',
-                height: 36,
                 child: Row(children: [
                   Icon(Icons.create_new_folder_outlined, size: 16, color: c.accent),
                   const SizedBox(width: 9),
                   Text('新建文件夹并移入…', style: TextStyle(color: c.accent, fontSize: 13, fontWeight: FontWeight.w600)),
                 ]),
               ),
-              PopupMenuItem(
+              IdjCornerMenuEntry(
                 value: 'rename_alias',
-                height: 36,
                 child: Row(children: [
                   Icon(Icons.edit_outlined, size: 16, color: c.secondary),
                   const SizedBox(width: 9),
                   Text('修改顶栏短别名', style: TextStyle(color: c.text, fontSize: 13)),
                 ]),
               ),
-              PopupMenuItem(
+              IdjCornerMenuEntry(
                 value: 'fold_src',
-                height: 36,
                 child: Row(children: [
                   Icon(Icons.visibility_off_outlined, size: 16, color: c.secondary),
                   const SizedBox(width: 9),
                   Text('仅从顶栏收起 (保留搜剧)', style: TextStyle(color: c.text, fontSize: 13)),
                 ]),
               ),
-              const PopupMenuDivider(height: 8),
-              PopupMenuItem(
+              const IdjCornerMenuEntry.divider(),
+              const IdjCornerMenuEntry(
                 value: 'disable_src',
-                height: 36,
                 child: Row(children: [
-                  const Icon(Icons.pause_circle_outline_rounded, size: 16, color: Color(0xFFFF453A)),
-                  const SizedBox(width: 9),
-                  const Text('停用该片源', style: TextStyle(color: Color(0xFFFF453A), fontSize: 13, fontWeight: FontWeight.w600)),
+                  Icon(Icons.pause_circle_outline_rounded, size: 16, color: Color(0xFFFF453A)),
+                  SizedBox(width: 9),
+                  Text('停用该片源', style: TextStyle(color: Color(0xFFFF453A), fontSize: 13, fontWeight: FontWeight.w600)),
                 ]),
               ),
             ],
@@ -1287,29 +1419,20 @@ class _DesktopShellState extends State<DesktopShell> {
           }).take(6).toList()
         : const <(String, String, String)>[];
 
-    return GestureDetector(
+    return ConstrainedBox(
       key: const ValueKey('cmd_palette'),
-      onTap: () {
-        _cmdPickerOpen = false;
-        ctrl.setCommandPalette(false);
-      },
-        child: Container(
-          color: Colors.black.withValues(alpha: 0.52),
-          alignment: const Alignment(0, -0.28),
-          child: GestureDetector(
-            onTap: () {},
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 640, maxHeight: 560),
-              child: YMDockSurface(
-                radius: 20,
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    YMTextField(
-                      controller: _cmdSearchCtrl,
-                      placeholder: '搜索短剧、影视、音乐（输入 @片源名 可直接锁定片源）…',
+      constraints: const BoxConstraints(maxWidth: 640, maxHeight: 560),
+      child: YMDockSurface(
+        radius: 20,
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            YMTextField(
+              controller: _cmdSearchCtrl,
+              focusNode: _cmdSearchFocus,
+              placeholder: '搜索短剧、影视、音乐（输入 @片源名 可直接锁定片源）…',
                       leadingIcon: Icons.search_rounded,
                       onChanged: (q) {
                         setState(() {
@@ -1831,20 +1954,19 @@ class _DesktopShellState extends State<DesktopShell> {
                   ],
                 ),
               ),
-            ),
-          ),
-        ),
-      );
+            );
   }
 }
 
 class _KeepAliveTabLayer extends StatefulWidget {
   final bool active;
+  final int direction;
   final Color bgColor;
   final Widget child;
 
   const _KeepAliveTabLayer({
     required this.active,
+    required this.direction,
     required this.bgColor,
     required this.child,
   });
@@ -1857,27 +1979,24 @@ class _KeepAliveTabLayerState extends State<_KeepAliveTabLayer>
     with SingleTickerProviderStateMixin {
   late final AnimationController _ac;
   late final Animation<double> _fade;
-  late final Animation<Offset> _slide;
 
   @override
   void initState() {
     super.initState();
     _ac = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 170),
+      duration: IdjMotion.capsule,
       value: widget.active ? 1.0 : 0.0,
     );
-    _fade = CurvedAnimation(parent: _ac, curve: Curves.easeOutCubic);
-    _slide = Tween<Offset>(
-      begin: const Offset(0, 0.010),
-      end: Offset.zero,
-    ).animate(CurvedAnimation(parent: _ac, curve: Curves.easeOutCubic));
+    _fade = CurvedAnimation(parent: _ac, curve: IdjMotion.continuityCurve);
   }
 
   @override
   void didUpdateWidget(covariant _KeepAliveTabLayer old) {
     super.didUpdateWidget(old);
     if (widget.active && !old.active) {
+      final reduced = IdjMotion.isReducedMotion(context);
+      _ac.duration = reduced ? IdjMotion.reducedFade : IdjMotion.capsule;
       _ac.forward(from: 0.0);
     } else if (!widget.active && old.active) {
       _ac.value = 0.0;
@@ -1892,18 +2011,31 @@ class _KeepAliveTabLayerState extends State<_KeepAliveTabLayer>
 
   @override
   Widget build(BuildContext context) {
+    final reduced = IdjMotion.isReducedMotion(context);
+    final dir = widget.direction >= 0 ? 1.0 : -1.0;
     return Offstage(
       offstage: !widget.active,
       child: TickerMode(
         enabled: widget.active,
         child: ColoredBox(
           color: widget.bgColor,
-          child: FadeTransition(
-            opacity: _fade,
-            child: SlideTransition(
-              position: _slide,
-              child: widget.child,
-            ),
+          child: AnimatedBuilder(
+            animation: _fade,
+            builder: (_, child) {
+              if (reduced) {
+                return Opacity(opacity: _fade.value.clamp(0.0, 1.0), child: child);
+              }
+              final offsetY = (1.0 - _fade.value) * 14.0 * dir;
+              return Opacity(
+                opacity: _fade.value.clamp(0.0, 1.0),
+                child: Transform.translate(
+                  offset: Offset(0, offsetY),
+                  transformHitTests: false,
+                  child: child,
+                ),
+              );
+            },
+            child: widget.child,
           ),
         ),
       ),

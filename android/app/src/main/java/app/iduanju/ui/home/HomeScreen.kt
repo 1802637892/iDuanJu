@@ -117,8 +117,8 @@ import app.iduanju.plugin.PluginStore
 import app.iduanju.ui.Routes
 import app.iduanju.ui.theme.IdjThemeColors
 import coil.compose.AsyncImage
-import com.kyant.backdrop.backdrops.layerBackdrop
-import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.togetherWith
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -555,6 +555,10 @@ fun HomeScreen(onOpenDetail: (String) -> Unit, onSearch: () -> Unit = {}, onPlay
                             Modifier
                                 .weight(1f)
                                 .height(42.dp)
+                                .continuitySharedBounds(
+                                    key = "search-bar-capsule",
+                                    durationMs = Motion.MENU_DRAWER,
+                                )
                                 .ymControlSurface(CircleShape, floating = true)
                                 .testTag("home.search")
                                 .pressClick(0.98f, label = "搜索") {
@@ -860,16 +864,25 @@ private fun AiPage(onOpen: (String) -> Unit) {
     val aiTabs = remember { listOf("红果 AI剧", "黄果 AI 站") }
     val sel = (HomeSubSel.map[HomeSource.ai.label] ?: 0).coerceIn(0, 1)
     val metrics = LocalLayoutMetrics.current
+    val reduceMotion = LocalReduceMotion.current
     Column(Modifier.fillMaxSize()) {
-        SegmentedTabs(
+        ContinuityCapsuleTabs(
             items = aiTabs,
             selected = aiTabs[sel],
             label = { it },
             onSelect = { HomeSubSel.map[HomeSource.ai.label] = aiTabs.indexOf(it) },
             modifier = Modifier.padding(horizontal = metrics.pagePadding).padding(bottom = 12.dp),
         )
-        Box(Modifier.weight(1f)) {
-            if (sel == 1) app.iduanju.huangguo.HuangguoFeedPage(onOpen, aiOnly = true)
+        AnimatedContent(
+            targetState = sel,
+            modifier = Modifier.weight(1f),
+            transitionSpec = {
+                val dir = (targetState - initialState).coerceIn(-1, 1)
+                Motion.tabEnter(dir, reduceMotion) togetherWith Motion.tabExit(dir, reduceMotion)
+            },
+            label = "aiSubTab",
+        ) { activeIdx ->
+            if (activeIdx == 1) app.iduanju.huangguo.HuangguoFeedPage(onOpen, aiOnly = true)
             else FeedPage(HomeSource.ai, onOpen)
         }
     }
@@ -993,7 +1006,7 @@ private fun ChannelSheet(
                 onTapImported = { manageMode = !manageMode },
             )
 
-            SegmentedTabs(
+            ContinuityCapsuleTabs(
                 items = listOf(false, true),
                 selected = manageMode,
                 label = { if (it) "顶栏排序 (${visibleItems.size})" else "频道工作台 (${allItems.size})" },
@@ -2164,7 +2177,7 @@ private fun FeedPage(source: HomeSource, onOpen: (String) -> Unit) {
     LaunchedEffect(tab) { boards.firstOrNull()?.let { BoardCache.load(it) } }
 
     val subTabs: @Composable (Modifier) -> Unit = { m ->
-        SegmentedTabs(subs, tab, { it.subLabel }, { HomeSubSel.map[source.label] = subs.indexOf(it) }, m)
+        ContinuityCapsuleTabs(subs, tab, { it.subLabel }, { HomeSubSel.map[source.label] = subs.indexOf(it) }, m)
     }
     if (tab == HomeTab.ActorRank) {
         app.iduanju.ui.profile.ActorRankList(rootBottomInset() + 16.dp, list) { subTabs(Modifier.padding(bottom = 6.dp)) }
@@ -2325,7 +2338,7 @@ private fun PluginEditorialPage(p: PluginStore.Installed, isPrimary: Boolean, on
                 }
             }
         } else {
-            SegmentedTabs(tabs, active, { it.label }, { PluginEditorialCache.selectedTab[p.id] = tabs.indexOf(it).coerceAtLeast(0) }, m)
+            ContinuityCapsuleTabs(tabs, active, { it.label }, { PluginEditorialCache.selectedTab[p.id] = tabs.indexOf(it).coerceAtLeast(0) }, m)
         }
     }
 
@@ -2681,20 +2694,44 @@ private fun homeShelfMeta(s: HGSeries): String {
     return if (parts.isEmpty()) (if (s.playCount > 0) DS.count(s.playCount) + "热度" else HomeFmt.meta(s)) else parts.joinToString(" · ")
 }
 
+private object HomeSharedCardGate {
+    var activeKey by mutableStateOf<String?>(null)
+}
+
 /** iOS HomePosterCard: 3:4 poster r10 + 0.6 border, 13 semibold 2 lines, 11 meta. */
 @Composable
 fun HomePosterCard(s: HGSeries, onOpen: (String) -> Unit) {
     val c = IdjThemeColors
+    val slotHash = androidx.compose.runtime.currentCompositeKeyHash
+    val cardKey = remember(slotHash, s.seriesId) { "$slotHash:${s.seriesId}" }
+    val shareActive by remember(cardKey) { derivedStateOf { HomeSharedCardGate.activeKey == cardKey } }
     Column(Modifier.pressClick(0.97f) {
+        HomeSharedCardGate.activeKey = cardKey
         app.iduanju.data.Catalog.rememberPreview(s.seriesId, s.title, s.cover)
         onOpen(s.seriesId)
     }) {
-        Box(Modifier.fillMaxWidth().aspectRatio(3f / 4f).clip(RoundedCornerShape(10.dp)).background(c.glass).border(0.6.dp, c.text.copy(0.12f), RoundedCornerShape(10.dp))) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(3f / 4f)
+                .then(if (shareActive) Modifier.continuitySharedElement("poster-${s.seriesId}") else Modifier)
+                .clip(RoundedCornerShape(10.dp))
+                .background(c.glass)
+                .border(0.6.dp, c.text.copy(0.12f), RoundedCornerShape(10.dp)),
+        ) {
             AsyncImage(s.cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
             HomeFmt.progress(s)?.let { HomeBadge(it, Modifier.align(Alignment.BottomEnd).padding(5.dp)) }
         }
-        Text(s.title, color = c.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis,
-            lineHeight = 17.sp, modifier = Modifier.padding(top = 7.dp))
+        Text(
+            s.title,
+            color = c.text,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            lineHeight = 17.sp,
+            modifier = Modifier.padding(top = 7.dp).then(if (shareActive) Modifier.continuitySharedElement("title-${s.seriesId}") else Modifier),
+        )
         val meta = HomeFmt.meta(s)
         if (meta.isNotEmpty()) Text(meta, color = c.secondary, fontSize = 11.sp, maxLines = 1, modifier = Modifier.padding(top = 2.dp))
     }

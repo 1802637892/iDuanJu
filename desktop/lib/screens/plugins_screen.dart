@@ -5,6 +5,7 @@ import '../core/app_controller.dart';
 import '../core/models.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
+import '../theme/motion_kit.dart';
 import '../widgets/desktop_chrome.dart';
 import '../widgets/pc_management_dialogs.dart';
 import 'detail_actor_screens.dart';
@@ -28,7 +29,16 @@ class _PluginsScreenState extends State<PluginsScreen> {
   final _subSearchCtrl = TextEditingController();
   final _cmsSearchCtrl = TextEditingController();
   int _subTab = 0; // 0: 片库与账号, 1: 插件与订阅, 2: 运行日志, 3: 设置与同步
+  int _subTabDir = 1;
   String? _selectedLogPluginId;
+
+  void _selectSubTab(int next) {
+    if (next == _subTab) return;
+    setState(() {
+      _subTabDir = next > _subTab ? 1 : -1;
+      _subTab = next;
+    });
+  }
 
   // Scheme B: Channel-Folded Plugin Workbench state
   int _pluginMode = 0; // 0: 频道工作台, 1: 订阅源, 2: 采集站
@@ -116,24 +126,45 @@ class _PluginsScreenState extends State<PluginsScreen> {
         children: [
           Row(
             children: [
-              YMDoodleTab(label: '片库与账号', active: _subTab == 0, onTap: () => setState(() => _subTab = 0)),
-              const SizedBox(width: 8),
-              YMDoodleTab(
-                label: '插件与订阅 (${ctrl.plugins.length})',
-                active: _subTab == 1,
-                onTap: () => setState(() => _subTab = 1),
-              ),
-              const SizedBox(width: 8),
-              YMDoodleTab(
-                label: '运行日志',
-                active: _subTab == 2,
-                onTap: () {
-                  setState(() => _subTab = 2);
-                  ctrl.refreshLogs();
+              IdjSlidingCapsuleTabs(
+                itemCount: 4,
+                selectedIndex: _subTab,
+                height: 34,
+                spacing: 8,
+                capsuleColor: c.accentSoft,
+                capsuleBorderColor: c.accentLine,
+                itemBuilder: (idx, active) {
+                  final label = switch (idx) {
+                    0 => '片库与账号',
+                    1 => '插件与订阅 (${ctrl.plugins.length})',
+                    2 => '运行日志',
+                    _ => '设置与同步',
+                  };
+                  return MouseRegion(
+                    cursor: SystemMouseCursors.click,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {
+                        _selectSubTab(idx);
+                        if (idx == 2) ctrl.refreshLogs();
+                      },
+                      child: Container(
+                        height: 34,
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        alignment: Alignment.center,
+                        child: Text(
+                          label,
+                          style: TextStyle(
+                            color: active ? c.text : c.secondary,
+                            fontSize: 13.5,
+                            fontWeight: active ? FontWeight.w800 : FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
                 },
               ),
-              const SizedBox(width: 8),
-              YMDoodleTab(label: '设置与同步', active: _subTab == 3, onTap: () => setState(() => _subTab = 3)),
               const Spacer(),
               YMAsyncButton(
                 label: '导入本地文件 / 备份',
@@ -154,12 +185,19 @@ class _PluginsScreenState extends State<PluginsScreen> {
           ),
           const SizedBox(height: 18),
           Expanded(
-            child: switch (_subTab) {
-              0 => _buildLibraryAndAccounts(c, ctrl),
-              1 => _buildPluginsAndSubscriptions(c, ctrl),
-              2 => _buildLogsConsole(c, ctrl),
-              _ => _buildSettingsAndSync(c, ctrl),
-            },
+            child: IdjDirectionalSwitcher(
+              direction: _subTabDir,
+              duration: IdjMotion.capsule,
+              child: KeyedSubtree(
+                key: ValueKey('plugins_sub_$_subTab'),
+                child: switch (_subTab) {
+                  0 => _buildLibraryAndAccounts(c, ctrl),
+                  1 => _buildPluginsAndSubscriptions(c, ctrl),
+                  2 => _buildLogsConsole(c, ctrl),
+                  _ => _buildSettingsAndSync(c, ctrl),
+                },
+              ),
+            ),
           ),
         ],
       ),
@@ -1086,11 +1124,15 @@ class _PluginsScreenState extends State<PluginsScreen> {
                             collapsed: item.collapsed,
                           );
                         }
-                        return _buildWorkbenchPluginRow(
-                          c,
-                          ctrl,
-                          item.plugin!,
-                          isLast: item.isLast,
+                        return IdjReorderMotionItem(
+                          key: ValueKey('pwb_${item.plugin!.id}'),
+                          index: index,
+                          child: _buildWorkbenchPluginRow(
+                            c,
+                            ctrl,
+                            item.plugin!,
+                            isLast: item.isLast,
+                          ),
                         );
                       },
                     ),

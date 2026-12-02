@@ -190,3 +190,58 @@ class IdjThemeScope extends InheritedWidget {
 extension IdjThemeContext on BuildContext {
   IdjColors get idj => IdjThemeScope.of(this);
 }
+
+/// Unified Desktop Continuity Motion Tokens (2/3 of mobile timings, interruptible, reduced-motion aware).
+class IdjMotion {
+  IdjMotion._();
+
+  /// Fast-start, gentle-settle continuity curve: cubic-bezier(0.32, 0.72, 0.0, 1.0).
+  static const Curve continuityCurve = Cubic(0.32, 0.72, 0.0, 1.0);
+
+  /// Same-screen internal displacement curve (reorder, filter, list shift).
+  static const Curve internalCurve = Curves.easeInOutCubic;
+
+  /// Panel / card-origin expand duration on desktop (240-360ms).
+  static const Duration expand = Duration(milliseconds: 320);
+
+  /// Mini music dock <-> full player overlay morph duration (280-340ms).
+  static const Duration miniDockExpand = Duration(milliseconds: 300);
+
+  /// Menus, drawers, and corner-anchored modals (200-280ms).
+  static const Duration drawer = Duration(milliseconds: 240);
+
+  /// Shared sliding capsule indicator duration for pointer triggers (240-280ms).
+  static const Duration capsule = Duration(milliseconds: 260);
+
+  /// Faster duration for keyboard-triggered transitions (~180ms).
+  static const Duration keyboard = Duration(milliseconds: 180);
+
+  /// List filter / reorder displacement duration.
+  static const Duration reorder = Duration(milliseconds: 220);
+
+  /// Per-item stagger interval for menu/panel entries (20-50ms).
+  static const Duration itemStagger = Duration(milliseconds: 25);
+
+  /// Pure opacity fade duration when OS Reduce Motion is enabled.
+  static const Duration reducedFade = Duration(milliseconds: 150);
+
+  /// Outgoing content fades out in the first 30% of travel; incoming fades in after 48%.
+  static const double exitFadeEnd = 0.30;
+  static const double enterFadeStart = 0.48;
+
+  /// Respects OS-level Reduce Motion / Disable Animations accessibility preference.
+  static bool isReducedMotion(BuildContext context) {
+    return MediaQuery.disableAnimationsOf(context);
+  }
+
+  /// Resolves the effective duration given reduced-motion state and input modality.
+  static Duration resolveDuration(
+    BuildContext context,
+    Duration normal, {
+    bool keyboardTriggered = false,
+  }) {
+    if (isReducedMotion(context)) return reducedFade;
+    if (keyboardTriggered) return keyboard;
+    return normal;
+  }
+}

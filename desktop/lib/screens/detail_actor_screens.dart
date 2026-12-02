@@ -7,6 +7,7 @@ import '../core/app_controller.dart';
 import '../core/models.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
+import '../theme/motion_kit.dart';
 import '../theme/skeleton_kit.dart';
 import '../widgets/desktop_chrome.dart';
 
@@ -42,20 +43,30 @@ class _MediaPosterCardState extends State<MediaPosterCard> {
     final c = context.idj;
     final it = widget.item;
     final meta = it.displayMeta;
+    final reduced = IdjMotion.isReducedMotion(context);
+    final hoverScale = (!reduced && _hovered) ? 1.03 : 1.0;
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
-        onTap: widget.onTap,
+        onTap: () {
+          IdjMotionOrigin.captureDetail(
+            context,
+            borderRadius: 14.0,
+            coverUrl: it.cover,
+            title: it.title,
+          );
+          widget.onTap();
+        },
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Expanded(
               child: AnimatedContainer(
-                duration: const Duration(milliseconds: 160),
-                curve: Curves.easeOutCubic,
-                transform: Matrix4.diagonal3Values(_hovered ? 1.03 : 1.0, _hovered ? 1.03 : 1.0, 1.0),
+                duration: reduced ? Duration.zero : const Duration(milliseconds: 160),
+                curve: IdjMotion.continuityCurve,
+                transform: Matrix4.diagonal3Values(hoverScale, hoverScale, 1.0),
                 transformAlignment: Alignment.center,
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(14),
@@ -225,7 +236,8 @@ class _MediaPosterCardState extends State<MediaPosterCard> {
 /// 42:58 Cinema Detail Page matching Direction 1 Obsidian Doodle & STV/Views/DramaDetailView.swift.
 class DramaDetailScreen extends StatefulWidget {
   final AppController ctrl;
-  const DramaDetailScreen({super.key, required this.ctrl});
+  final MediaDetail? initialDetail;
+  const DramaDetailScreen({super.key, required this.ctrl, this.initialDetail});
 
   @override
   State<DramaDetailScreen> createState() => _DramaDetailScreenState();
@@ -235,12 +247,28 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
   int _selectedLine = 0;
   int _selectedGroup = 0;
   static const int _groupSize = 30;
+  MediaDetail? _retainedDetail;
+
+  @override
+  void initState() {
+    super.initState();
+    _retainedDetail = widget.ctrl.inspectingDetail ?? widget.initialDetail;
+  }
+
+  @override
+  void didUpdateWidget(covariant DramaDetailScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final live = widget.ctrl.inspectingDetail ?? widget.initialDetail;
+    if (live != null) _retainedDetail = live;
+  }
 
   @override
   Widget build(BuildContext context) {
     final c = context.idj;
     final ctrl = widget.ctrl;
-    final detail = ctrl.inspectingDetail;
+    final liveDetail = ctrl.inspectingDetail;
+    if (liveDetail != null) _retainedDetail = liveDetail;
+    final detail = liveDetail ?? widget.initialDetail ?? _retainedDetail;
     if (detail == null) return const SizedBox.shrink();
 
     final lines = detail.lines;
@@ -597,35 +625,42 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
                                         cursor: SystemMouseCursors.click,
                                         child: Tooltip(
                                           message: canPerson ? '查看演员主页' : '搜索「${actor.name}」相关作品',
-                                          child: GestureDetector(
-                                            onTap: () {
-                                              if (canPerson) {
-                                                ctrl.openActorProfile(
-                                                  detail.pluginId,
-                                                  actor.id,
-                                                  fallbackName: actor.name,
-                                                );
-                                              } else {
-                                                ctrl.openSearch(actor.name, pluginId: detail.pluginId);
-                                              }
-                                            },
-                                            child: SizedBox(
-                                              width: 76,
-                                              child: Column(
-                                                children: [
-                                                  Container(
-                                                    width: 60,
-                                                    height: 60,
-                                                    decoration: BoxDecoration(
-                                                      shape: BoxShape.circle,
-                                                      color: c.surface,
-                                                      border: Border.all(
-                                                        color: c.text.withValues(alpha: 0.22),
-                                                        width: 1.5,
+                                          child: Builder(
+                                            builder: (chipCtx) => GestureDetector(
+                                              onTap: () {
+                                                if (canPerson) {
+                                                  IdjMotionOrigin.captureActor(
+                                                    chipCtx,
+                                                    borderRadius: 999.0,
+                                                    avatarUrl: actor.avatar,
+                                                    name: actor.name,
+                                                  );
+                                                  ctrl.openActorProfile(
+                                                    detail.pluginId,
+                                                    actor.id,
+                                                    fallbackName: actor.name,
+                                                  );
+                                                } else {
+                                                  ctrl.openSearch(actor.name, pluginId: detail.pluginId);
+                                                }
+                                              },
+                                              child: SizedBox(
+                                                width: 76,
+                                                child: Column(
+                                                  children: [
+                                                    Container(
+                                                      width: 60,
+                                                      height: 60,
+                                                      decoration: BoxDecoration(
+                                                        shape: BoxShape.circle,
+                                                        color: c.surface,
+                                                        border: Border.all(
+                                                          color: c.text.withValues(alpha: 0.22),
+                                                          width: 1.5,
+                                                        ),
                                                       ),
-                                                    ),
-                                                    child: ClipOval(
-                                                      child: actor.avatar.isNotEmpty
+                                                      child: ClipOval(
+                                                        child: actor.avatar.isNotEmpty
                                                           ? Image.network(
                                                               actor.avatar,
                                                               fit: BoxFit.cover,
@@ -655,6 +690,7 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
                                                 ],
                                               ),
                                             ),
+                                          ),
                                           ),
                                         ),
                                       ),
@@ -1086,14 +1122,38 @@ class _AvatarInitial extends StatelessWidget {
 }
 
 /// Actor Profile & Filmography Page (`person({ id })`).
-class ActorProfileScreen extends StatelessWidget {
+class ActorProfileScreen extends StatefulWidget {
   final AppController ctrl;
-  const ActorProfileScreen({super.key, required this.ctrl});
+  final ActorProfileResult? initialProfile;
+  const ActorProfileScreen({super.key, required this.ctrl, this.initialProfile});
+
+  @override
+  State<ActorProfileScreen> createState() => _ActorProfileScreenState();
+}
+
+class _ActorProfileScreenState extends State<ActorProfileScreen> {
+  ActorProfileResult? _retainedProfile;
+
+  @override
+  void initState() {
+    super.initState();
+    _retainedProfile = widget.ctrl.inspectingActor ?? widget.initialProfile;
+  }
+
+  @override
+  void didUpdateWidget(covariant ActorProfileScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final live = widget.ctrl.inspectingActor ?? widget.initialProfile;
+    if (live != null) _retainedProfile = live;
+  }
 
   @override
   Widget build(BuildContext context) {
     final c = context.idj;
-    final profile = ctrl.inspectingActor;
+    final ctrl = widget.ctrl;
+    final liveProfile = ctrl.inspectingActor;
+    if (liveProfile != null) _retainedProfile = liveProfile;
+    final profile = liveProfile ?? widget.initialProfile ?? _retainedProfile;
     if (profile == null) return const SizedBox.shrink();
     final actor = profile.actor;
 
@@ -1228,9 +1288,18 @@ class ActorProfileScreen extends StatelessWidget {
                                 padding: EdgeInsets.only(right: i < profile.related.length - 1 ? 14 : 0),
                                 child: MouseRegion(
                                   cursor: SystemMouseCursors.click,
-                                  child: GestureDetector(
-                                    onTap: () => ctrl.openActorProfile(r.pluginId, r.id, fallbackName: r.name),
-                                    child: SizedBox(
+                                  child: Builder(
+                                    builder: (chipCtx) => GestureDetector(
+                                      onTap: () {
+                                        IdjMotionOrigin.captureActor(
+                                          chipCtx,
+                                          borderRadius: 999.0,
+                                          avatarUrl: r.avatar,
+                                          name: r.name,
+                                        );
+                                        ctrl.openActorProfile(r.pluginId, r.id, fallbackName: r.name);
+                                      },
+                                      child: SizedBox(
                                       width: 68,
                                       child: Column(
                                         children: [
@@ -1250,6 +1319,7 @@ class ActorProfileScreen extends StatelessWidget {
                                         ],
                                       ),
                                     ),
+                                  ),
                                   ),
                                 ),
                               );

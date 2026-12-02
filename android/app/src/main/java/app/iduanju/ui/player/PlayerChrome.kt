@@ -47,9 +47,9 @@ import app.iduanju.ui.components.GlassIconButton
 import app.iduanju.ui.components.GlassSpinner
 import app.iduanju.ui.components.Motion
 import app.iduanju.ui.components.glassSurface
+import app.iduanju.ui.components.GlassBackdropState
 import app.iduanju.ui.components.pressClick
 import app.iduanju.ui.theme.IdjDarkColors
-import com.kyant.backdrop.Backdrop
 
 private val titleShadow = TextStyle(shadow = Shadow(Color.Black.copy(0.65f), blurRadius = 6f))
 
@@ -148,7 +148,7 @@ internal fun TopBar(
 
 /** −10 s · play / pause · +10 s (live: previous channel · play / pause · next channel). */
 @Composable
-internal fun CenterTransport(session: PlayerSession, dims: PlayerDimens, visible: Boolean, backdrop: Backdrop?, modifier: Modifier) {
+internal fun CenterTransport(session: PlayerSession, dims: PlayerDimens, visible: Boolean, backdrop: GlassBackdropState?, modifier: Modifier) {
     AnimatedVisibility(visible, modifier, enter = Motion.modalEnter, exit = Motion.modalExit) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (dims.tablet) 84.dp else 52.dp)) {
             if (session.live) CircleBtn(Icons.Filled.SkipPrevious, "上一个频道", session.hasPrev, dims.side, dims.side * 0.52f) { session.prev() }
@@ -172,7 +172,7 @@ internal fun CenterTransport(session: PlayerSession, dims: PlayerDimens, visible
 /** Bottom console: overlays the video, never reserves space in its viewport. */
 @Composable
 internal fun BottomConsole(
-    session: PlayerSession, ui: PlayerUi, dims: PlayerDimens, label: String, enabled: Boolean, seekPreview: SeekPreviewState, backdrop: Backdrop?,
+    session: PlayerSession, ui: PlayerUi, dims: PlayerDimens, label: String, enabled: Boolean, seekPreview: SeekPreviewState, backdrop: GlassBackdropState?,
     alpha: () -> Float, canToggleOrientation: Boolean, onOrientation: () -> Unit, modifier: Modifier = Modifier,
 ) {
     val d = session.detail
@@ -388,7 +388,7 @@ private fun LinePill(session: PlayerSession, enabled: Boolean, onClick: () -> Un
 
 /** Loading caption, error card, 2× badge and the short hint. */
 @Composable
-internal fun BoxScope.PlayerStatus(session: PlayerSession, backdrop: Backdrop?) {
+internal fun BoxScope.PlayerStatus(session: PlayerSession, backdrop: GlassBackdropState?) {
     val waiting = session.error == null && session.status.isEmpty() && session.handoff == null && (session.buffering || !session.firstFrame)
     var slow by remember { mutableStateOf(false) }
     // Short grace period so locally cached instant switches never flash a spinner.
@@ -468,7 +468,7 @@ private fun Hint(session: PlayerSession, modifier: Modifier) {
 }
 
 @Composable
-private fun ErrorCard(session: PlayerSession, message: String, backdrop: Backdrop?, modifier: Modifier) {
+private fun ErrorCard(session: PlayerSession, message: String, backdrop: GlassBackdropState?, modifier: Modifier) {
     val pc = IdjDarkColors
     Column(
         modifier.padding(28.dp).widthIn(max = 320.dp)

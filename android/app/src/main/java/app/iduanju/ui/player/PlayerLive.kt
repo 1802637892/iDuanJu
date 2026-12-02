@@ -53,9 +53,9 @@ import app.iduanju.ui.components.Motion
 import app.iduanju.ui.components.OptionChip
 import app.iduanju.ui.components.PlainIconButton
 import app.iduanju.ui.components.glassSurface
+import app.iduanju.ui.components.GlassBackdropState
 import app.iduanju.ui.components.pressClick
 import app.iduanju.ui.theme.IdjDarkColors
-import com.kyant.backdrop.Backdrop
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -255,7 +255,7 @@ internal fun GuidePanel(session: PlayerSession, modifier: Modifier, close: () ->
 
 /** Landscape / tablet: the channel list as a drawer on the right edge. */
 @Composable
-internal fun ChannelDrawer(session: PlayerSession, ui: PlayerUi, dims: PlayerDimens, visible: Boolean, backdrop: Backdrop?, modifier: Modifier) {
+internal fun ChannelDrawer(session: PlayerSession, ui: PlayerUi, dims: PlayerDimens, visible: Boolean, backdrop: GlassBackdropState?, modifier: Modifier) {
     AnimatedVisibility(visible, modifier, enter = Motion.sideEnter, exit = Motion.sideExit) {
         Box(Modifier.fillMaxHeight().padding(vertical = 12.dp).padding(end = 12.dp).width(if (dims.tablet) 360.dp else 320.dp)
             .glassSurface(RoundedCornerShape(28.dp), backdrop = backdrop, dark = true, base = PlayerGlass, shadowRadius = 20.dp, fallbackAlpha = 0.7f, activeOverlay = Color.Black.copy(0.28f))

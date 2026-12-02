@@ -62,7 +62,7 @@ android {
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { buildConfig = true; compose = true }
     lint {
-        // lifecycle 2.9.x (pulled by backdrop/Compose 1.9) lint detector crashes under AGP 8.7.3 Kotlin Analysis API
+        // lifecycle 2.9.x lint detector crashes under AGP 8.7.3 Kotlin Analysis API
         disable += "NullSafeMutableLiveData"
     }
     packaging { resources.excludes += "/META-INF/{AL2.0,LGPL2.1}" }
@@ -113,8 +113,11 @@ tasks.named("preBuild") { dependsOn(copyBundledPlugins, copySharedLicenses, copy
 dependencies {
     implementation(project(":core"))
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
-    implementation("androidx.compose.ui:ui")
-    implementation("androidx.compose.ui:ui-tooling-preview")
+    implementation("androidx.compose.ui:ui:1.9.4")
+    implementation("androidx.compose.ui:ui-tooling-preview:1.9.4")
+    implementation("androidx.compose.foundation:foundation:1.9.4")
+    implementation("androidx.compose.animation:animation:1.9.4")
+    implementation("androidx.compose.runtime:runtime:1.9.4")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.activity:activity-compose:1.9.3")
@@ -137,8 +140,6 @@ dependencies {
     implementation("androidx.media3:media3-datasource-okhttp:1.5.1")
     // Haze (Apache-2.0): backdrop blur for sticky bars/sheets
     implementation("dev.chrisbanes.haze:haze:1.5.0")
-    // AndroidLiquidGlass (Apache-2.0): liquid glass backdrop refraction & vibrancy for floating navigation
-    implementation("io.github.kyant0:backdrop:1.0.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("wang.harlon.quickjs:wrapper-android:3.2.3")
     // Host API of TVBox jars (com.github.catvod.utils.Json and jars compiled against the host's gson)

@@ -195,7 +195,9 @@ struct SearchView: View {
     /// 搜索发现 picks for the current seed (shuffled once, not per body).
     @State private var discover: [String] = []
     @State private var editingHistory = false
+    @FocusState private var searchFocused: Bool
     @Environment(\.layoutMetrics) private var layout
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var gate = SourceGate.shared
     @ObservedObject private var pluginStore = PluginStore.shared
 
@@ -256,6 +258,10 @@ struct SearchView: View {
         gate.searchSources.isEmpty ? "请先安装片源插件" : "搜索\(activeScopeTitle)（支持 @片源 语法）"
     }
 
+    private var searchActive: Bool {
+        pushed || searchFocused || !query.isEmpty || !submitted.isEmpty
+    }
+
     var body: some View {
         ScrollView {
             if gate.searchSources.isEmpty {
@@ -268,19 +274,90 @@ struct SearchView: View {
             } else if submitted.isEmpty {
                 if !suggestions.isEmpty {
                     suggestionList
+                        .transition(DS.transition(.move(edge: .bottom).combined(with: .opacity), reduce: reduceMotion))
                 } else {
                     landing
+                        .transition(.opacity)
                 }
             } else {
                 results
+                    .transition(DS.transition(.move(edge: .bottom).combined(with: .opacity), reduce: reduceMotion))
             }
         }
+        .animation(DS.motion(DS.select, reduce: reduceMotion), value: submitted)
+        .animation(DS.motion(DS.select, reduce: reduceMotion), value: suggestions.isEmpty)
         .scrollDismissesKeyboard(.immediately)
         .liquidTopBar {
             let sources = gate.searchSources
             VStack(alignment: .leading, spacing: 6) {
-                SearchField(text: $query, placeholder: searchPlaceholder, floating: true, onSubmit: submit, onCancel: pushed ? { dismiss() } : (submitted.isEmpty ? nil : { query = ""; submitted = "" }))
-                    .padding(.horizontal, 16)
+                if !pushed && !searchActive {
+                    Text("搜索")
+                        .dsFont(24, .heavy, relativeTo: .title2)
+                        .foregroundStyle(STVTheme.text)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 2)
+                        .transition(DS.transition(.move(edge: .top).combined(with: .opacity), reduce: reduceMotion))
+                }
+
+                HStack(spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(STVTheme.secondary)
+                            .accessibilityHidden(true)
+                        TextField(searchPlaceholder, text: $query, prompt: Text(searchPlaceholder).foregroundColor(STVTheme.tertiary))
+                            .focused($searchFocused)
+                            .submitLabel(.search)
+                            .onSubmit(submit)
+                            .font(.system(size: 16))
+                            .foregroundStyle(STVTheme.text)
+                            .tint(STVTheme.accent)
+                            .accessibilityIdentifier("search.input")
+                        if !query.isEmpty {
+                            Button {
+                                query = ""
+                                searchFocused = true
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(STVTheme.tertiary)
+                                    .frame(width: 32, height: 32)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("清除")
+                            .transition(DS.transition(.scale(scale: 0.6).combined(with: .opacity), reduce: reduceMotion))
+                        }
+                    }
+                    .padding(.leading, 14)
+                    .padding(.trailing, 8)
+                    .frame(height: 44)
+                    .background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
+
+                    if searchActive {
+                        Button("取消") {
+                            if pushed && query.isEmpty && submitted.isEmpty {
+                                searchFocused = false
+                                dismiss()
+                            } else {
+                                withAnimation(DS.motion(DS.continuityDrawer, reduce: reduceMotion)) {
+                                    query = ""
+                                    submitted = ""
+                                    suggestions = []
+                                    searchFocused = false
+                                }
+                                if pushed { dismiss() }
+                            }
+                        }
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(STVTheme.accent)
+                        .buttonStyle(.plain)
+                        .transition(DS.transition(.move(edge: .trailing).combined(with: .opacity), reduce: reduceMotion))
+                    }
+                }
+                .padding(.horizontal, 16)
+                .animation(DS.geometryMotion(DS.continuityDrawer, reduce: reduceMotion), value: searchActive)
+                .animation(DS.geometryMotion(DS.select, reduce: reduceMotion), value: query.isEmpty)
 
                 if !atMentionCandidates.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -313,6 +390,7 @@ struct SearchView: View {
                 }
             }
             .padding(.top, 4).padding(.bottom, 8)
+            .animation(DS.geometryMotion(DS.continuityDrawer, reduce: reduceMotion), value: searchActive)
         }
         .sheet(isPresented: $showSourcePicker) {
             SearchSourcePickerSheet(
@@ -352,6 +430,7 @@ struct SearchView: View {
         .task {
             if startEditingHistory { editingHistory = true }
             if let q = initialQuery, submitted.isEmpty, !q.isEmpty { query = q; submit() }
+            else if pushed && !startEditingHistory { searchFocused = true }
             if hot.isEmpty { await loadHot() }
         }
         .onDisappear {
@@ -390,7 +469,7 @@ struct SearchView: View {
     private func reshuffle() {
         guard hot.count > 3 else { discover = []; return }
         var rng = SeededRNG(seed: UInt64(discoverSeed + 1))
-        withAnimation(DS.select) { discover = Array(hot.dropFirst(3).map(\.title).shuffled(using: &rng).prefix(8)) }
+        withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { discover = Array(hot.dropFirst(3).map(\.title).shuffled(using: &rng).prefix(8)) }
     }
 
     @ViewBuilder private var landing: some View {
@@ -582,7 +661,7 @@ struct SearchView: View {
     private func scopePill(title: String, icon: String?, active: Bool, action: @escaping () -> Void) -> some View {
         Button {
             DS.tick()
-            withAnimation(DS.select) { action() }
+            withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { action() }
         } label: {
             HStack(spacing: 4) {
                 if let icon {
@@ -768,6 +847,7 @@ private struct SearchHistorySection: View {
     @Binding var editing: Bool
     let pick: (String) -> Void
     @ObservedObject private var library = LibraryStore.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         if !library.searchHistory.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
@@ -775,9 +855,9 @@ private struct SearchHistorySection: View {
                     HStack(spacing: 18) {
                         if editing {
                             Button("全部删除") { library.clearSearch(); editing = false }.foregroundStyle(DSTone.danger)
-                            Button("完成") { withAnimation(DS.select) { editing = false } }.foregroundStyle(STVTheme.accent)
+                            Button("完成") { withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { editing = false } }.foregroundStyle(STVTheme.accent)
                         } else {
-                            Button { withAnimation(DS.select) { editing = true } } label: {
+                            Button { withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { editing = true } } label: {
                                 Image(systemName: "trash").foregroundStyle(STVTheme.secondary).contentShape(Rectangle().inset(by: -12))
                             }
                             .accessibilityLabel("编辑历史搜索")
@@ -786,8 +866,8 @@ private struct SearchHistorySection: View {
                     .font(.system(size: 14, weight: .medium))
                     .buttonStyle(PressScale())
                 }
-                ChipFlow(items: library.searchHistory, onRemove: editing ? { t in withAnimation(DS.select) { library.removeSearch(t) } } : nil) { t in
-                    if editing { withAnimation(DS.select) { library.removeSearch(t) } } else { pick(t) }
+                ChipFlow(items: library.searchHistory, onRemove: editing ? { t in withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { library.removeSearch(t) } } : nil) { t in
+                    if editing { withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { library.removeSearch(t) } } else { pick(t) }
                 }
             }
         }

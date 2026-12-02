@@ -88,6 +88,7 @@ struct DramaDetailView: View {
     @Environment(\.zoomNS) private var ns
 
     @State private var detailPinned = false
+    @State private var titleCollapse: CGFloat = 0
     @State private var actionsOut = false
     @State private var barCompact = false
     @State private var scrollTrack = ScrollTrack()
@@ -95,6 +96,7 @@ struct DramaDetailView: View {
     @State private var introClamped = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.layoutMetrics) private var layout
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Scroll bookkeeping that must not invalidate the page.
     private final class ScrollTrack { var turn: CGFloat = 0 }
@@ -142,7 +144,7 @@ struct DramaDetailView: View {
         .overlay(alignment: .top) { navBar }
         .overlay(alignment: .bottom) { if !isTabletLayout { playBar } }
         .toolbar(.hidden, for: .navigationBar)
-        .zoomDestination(series.id, ns)
+        .continuityZoomDestination(series.id, in: ns)
         .navigationDestination(isPresented: $pushSheetPlay) {
             VerticalPlayerView(series: series, startIndex: sheetPlayIndex)
         }
@@ -248,6 +250,11 @@ struct DramaDetailView: View {
         .coordinateSpace(name: "detail")
         .compatOnScrolled(threshold: series.isLandscapeCover ? 200 : 230) { if detailPinned != $0 { detailPinned = $0 } }
         .compatOnScrollY { y in
+            let collapseStart: CGFloat = series.isLandscapeCover ? 140 : 165
+            let progress = min(max((y - collapseStart) / 75, 0), 1)
+            if abs(progress - titleCollapse) > 0.015 || (progress == 0 && titleCollapse != 0) || (progress == 1 && titleCollapse != 1) {
+                titleCollapse = progress
+            }
             if y > scrollTrack.turn + 36 { scrollTrack.turn = y; if !barCompact { barCompact = true } }
             else if y < scrollTrack.turn - 36 { scrollTrack.turn = y; if barCompact { barCompact = false } }
         }
@@ -316,11 +323,13 @@ struct DramaDetailView: View {
     // MARK: - Nav + Sticky Play Bar
 
     private var navBar: some View {
-        ZStack {
+        let navTitleProgress = isTabletLayout ? (pinned ? 1.0 : 0.0) : max(Double(titleCollapse), pinned ? 1.0 : 0.0)
+        return ZStack {
             Text(title).dsFont(17, .semibold, relativeTo: .headline).foregroundStyle(STVTheme.text).lineLimit(1)
                 .padding(.horizontal, 64)
-                .opacity(pinned ? 1 : 0).offset(y: pinned ? 0 : 6)
-                .accessibilityHidden(!pinned)
+                .opacity(navTitleProgress)
+                .offset(y: reduceMotion ? 0 : (1 - CGFloat(navTitleProgress)) * 8)
+                .accessibilityHidden(navTitleProgress < 0.5)
             HStack(spacing: 0) {
                 DSBackButton(tone: overArt ? .overlay : .glass) { dismiss() }
                 Spacer(minLength: 0)
@@ -339,8 +348,8 @@ struct DramaDetailView: View {
         }
         .frame(height: 44)
         .padding(.horizontal, 16).padding(.top, 2).padding(.bottom, 8)
-        .background { LiquidEdgeFade(visible: pinned) }
-        .animation(.easeOut(duration: 0.2), value: pinned)
+        .background { LiquidEdgeFade(visible: pinned || titleCollapse > 0.65) }
+        .animation(DS.motion(.easeOut(duration: 0.2), reduce: reduceMotion), value: pinned)
     }
 
     /// Bars sit on the artwork (phone layout, before it scrolls away).
@@ -361,11 +370,11 @@ struct DramaDetailView: View {
                     if barCompact { Spacer(minLength: 0) }
                 }
                 .padding(.horizontal, 20).padding(.bottom, 4)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(DS.transition(.move(edge: .bottom).combined(with: .opacity), reduce: reduceMotion))
             }
         }
-        .animation(DS.panel, value: barCompact)
-        .animation(DS.panel, value: actionsOut)
+        .animation(DS.motion(DS.panel, reduce: reduceMotion), value: barCompact)
+        .animation(DS.motion(DS.panel, reduce: reduceMotion), value: actionsOut)
     }
 
     // MARK: - Hero (Portrait Editorial vs 16:9 Widescreen Cinema)
@@ -417,6 +426,8 @@ struct DramaDetailView: View {
                         .foregroundStyle(STVTheme.text)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
+                        .scaleEffect(reduceMotion ? 1 : (1 - 0.14 * titleCollapse), anchor: .leading)
+                        .opacity(max(0, 1 - Double(titleCollapse) * 1.4))
                         .contextMenu { Button("复制剧名", systemImage: "doc.on.doc") { UIPasteboard.general.string = title } }
                     if !heroMeta.isEmpty {
                         Text(heroMeta)
@@ -479,6 +490,8 @@ struct DramaDetailView: View {
                     .foregroundStyle(STVTheme.text)
                     .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
+                    .scaleEffect(reduceMotion ? 1 : (1 - 0.14 * titleCollapse), anchor: .leading)
+                    .opacity(max(0, 1 - Double(titleCollapse) * 1.4))
                     .contextMenu { Button("复制剧名", systemImage: "doc.on.doc") { UIPasteboard.general.string = title } }
                 if let d = detail {
                     DetailInlineStats(detail: d)
@@ -643,7 +656,7 @@ struct DramaDetailView: View {
             if introClamped {
                 Button {
                     DS.tick()
-                    withAnimation(DS.panel) { introOpen.toggle() }
+                    withAnimation(DS.motion(DS.panel, reduce: reduceMotion)) { introOpen.toggle() }
                 } label: {
                     HStack(spacing: 3) {
                         Text(introOpen ? "收起" : "展开简介")
@@ -658,7 +671,7 @@ struct DramaDetailView: View {
             }
         }
         .contentShape(Rectangle())
-        .onTapGesture { if introClamped { withAnimation(DS.panel) { introOpen.toggle() } } }
+        .onTapGesture { if introClamped { withAnimation(DS.motion(DS.panel, reduce: reduceMotion)) { introOpen.toggle() } } }
         .padding(.horizontal, 20)
         .accessibilityIdentifier("detail.intro")
     }
@@ -697,7 +710,7 @@ struct DramaDetailView: View {
         guard line.id != lineID else { return }
         DS.tick()
         PlayLinePrefs.set(line.id, for: series)
-        withAnimation(DS.select) {
+        withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
             lineID = line.id
             namedEpisodes = series.source.isLongVideo && EpisodeGroups.named(line.episodes)
         }
@@ -797,7 +810,7 @@ struct DramaDetailView: View {
                                 ForEach(order, id: \.self) { i in
                                     Button {
                                         DS.tick()
-                                        withAnimation(DS.select) { group = i }
+                                        withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { group = i }
                                     } label: {
                                         Text(EpisodeGroups.label(ranges[i], episodes: list))
                                     }
@@ -859,6 +872,7 @@ struct DramaDetailView: View {
                                         .background(LinearGradient(colors: [STVTheme.accent, STVTheme.accentWarm], startPoint: .topLeading, endPoint: .bottomTrailing), in: Circle())
                                 } else {
                                     ActorAvatar(url: c.avatar, size: 56)
+                                .continuityZoomSource("actor.\(c.id)", in: ns)
                                 }
                             }
                             .overlay(Circle().strokeBorder(STVTheme.hairline, lineWidth: 0.8))
@@ -975,7 +989,7 @@ struct DramaDetailView: View {
         VStack(alignment: .leading, spacing: 0) {
             CoverView(url: s.cover, corner: 12, maxPixelSize: CoverPixels.poster)
                 .frame(width: 104, height: 139)
-                .zoomSource(s.id, ns)
+                .continuityZoomSource(s.id, in: ns)
                 .overlay(alignment: .topLeading) {
                     if current {
                         Text("当前").font(.system(size: 10.5, weight: .bold)).foregroundStyle(STVTheme.onAccent)
@@ -1331,12 +1345,13 @@ private struct DetailHeart: View {
     var floating: Bool = false
     var id = "detail.favorite"
     @ObservedObject private var library = LibraryStore.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let on = library.isFavorite(series)
         Button {
             DS.tick()
-            withAnimation(DS.press) { library.toggleFavorite(series) }
+            withAnimation(DS.motion(DS.press, reduce: reduceMotion)) { library.toggleFavorite(series) }
         } label: {
             Image(systemName: on ? "heart.fill" : "heart")
                 .font(.system(size: 19, weight: .semibold))

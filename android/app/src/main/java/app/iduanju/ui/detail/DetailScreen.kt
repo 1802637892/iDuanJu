@@ -70,7 +70,11 @@ import app.iduanju.data.WatchProgress
 import app.iduanju.ui.components.*
 import app.iduanju.ui.theme.IdjThemeColors
 import coil.compose.AsyncImage
-import com.kyant.backdrop.backdrops.layerBackdrop
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.Dispatchers
@@ -181,12 +185,28 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
         }
     }
     val density = LocalDensity.current
-    val pinThresholdPx = with(density) { 210.dp.toPx() }
+    val reduceMotion = LocalReduceMotion.current
+    val pinThresholdPx = with(density) { 210.dp.toPx() }.coerceAtLeast(1f)
+    val collapseProgress by remember(pinThresholdPx) {
+        derivedStateOf { (scroll.value / pinThresholdPx).coerceIn(0f, 1f) }
+    }
     val pinned by remember(pinThresholdPx) { derivedStateOf { scroll.value > pinThresholdPx } }
+    var episodeDrawerOpen by remember { mutableStateOf(false) }
+    val predictiveBackProgress = remember { Animatable(0f) }
+    PredictiveBackHandler(enabled = !episodeDrawerOpen) { progressFlow ->
+        try {
+            progressFlow.collect { event ->
+                predictiveBackProgress.snapTo(event.progress.coerceIn(0f, 1f))
+            }
+            // Keep final gesture progress through pop exit so the card does not snap back before leaving.
+            onBack()
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            predictiveBackProgress.animateTo(0f, tween(Motion.SHORT, easing = Motion.ContinuityEase))
+        }
+    }
     var actionsBottom by remember { mutableFloatStateOf(Float.MAX_VALUE) }
     val actionsThresholdPx = with(density) { 96.dp.toPx() }
     val actionsOut by remember(actionsThresholdPx) { derivedStateOf { actionsBottom < actionsThresholdPx } }
-    var episodeDrawerOpen by remember { mutableStateOf(false) }
 
     val live = d?.isLive == true
     val resumeEp = resume?.let { r -> eps.firstOrNull { it.ep == r.episodeNumber } ?: eps.getOrNull(r.episodeIndex) }
@@ -208,10 +228,29 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
     val usePortraitEditorial = !useTwoPane && isTabletPortrait && d != null
     val isTabletLayout = useTwoPane || usePortraitEditorial
     val haze = remember { HazeState() }
+    val detailBackdrop = rememberGlassBackdrop(c.bg)
 
-    Box(Modifier.fillMaxSize().background(c.bg), contentAlignment = Alignment.TopCenter) {
+    val backCorner = if (reduceMotion) 0.dp else (24.dp * predictiveBackProgress.value)
+    Box(
+        Modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                val backP = predictiveBackProgress.value
+                if (!reduceMotion && backP > 0.001f) {
+                    val s = 1f - 0.14f * backP
+                    scaleX = s
+                    scaleY = s
+                    translationX = size.width * 0.06f * backP
+                    shape = RoundedCornerShape(backCorner)
+                    clip = true
+                }
+            }
+            .background(c.bg),
+        contentAlignment = Alignment.TopCenter,
+    ) {
         Box(
             Modifier.fillMaxSize()
+                .glassBackdropSource(detailBackdrop, c.bg)
                 .then(if (android.os.Build.VERSION.SDK_INT >= 31) Modifier.hazeSource(haze) else Modifier),
             contentAlignment = Alignment.TopCenter,
         ) {
@@ -255,12 +294,20 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
                                         .fillMaxWidth()
                                         .aspectRatio(3f / 4f)
                                         .heightIn(max = 430.dp)
+                                        .continuitySharedElement("poster-$seriesId")
                                         .shadow(20.dp, RoundedCornerShape(20.dp), ambientColor = Color.Black.copy(0.45f), spotColor = Color.Black.copy(0.45f)),
                                 ) {
                                     PosterArt(dd.cover, Modifier.fillMaxSize(), corner = 20.dp)
                                 }
                                 if (dd.source.isNotBlank()) DSStatus(dd.source, StatusTone.Accent)
-                                Text(dd.title, color = c.text, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold, lineHeight = 32.sp)
+                                Text(
+                                    dd.title,
+                                    color = c.text,
+                                    fontSize = 26.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    lineHeight = 32.sp,
+                                    modifier = Modifier.continuitySharedElement("title-$seriesId"),
+                                )
                                 val meta = listOfNotNull(
                                     if (dd.episodeLabel.isEmpty()) total.takeIf { it.isNotEmpty() } else DS.spaced(dd.episodeLabel),
                                     dd.author.ifEmpty { null },
@@ -377,6 +424,7 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
                             sid = seriesId,
                             coverHint = remember(seriesId) { app.iduanju.data.Catalog.peekCover(seriesId) },
                             titleHint = remember(seriesId) { app.iduanju.data.Catalog.peekTitle(seriesId) },
+                            collapseProgress = if (reduceMotion) 0f else collapseProgress,
                         )
                         val dd = d
                         when {
@@ -406,12 +454,17 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
             }
         }
 
-        // Pinned glass nav header with real Haze blur
+        // Pinned glass nav header with smooth scroll-driven title collapse (transform/alpha only, zero relayout)
+        val topBarTitleAlpha = when {
+            useTwoPane -> 1f
+            reduceMotion -> if (pinned) 1f else 0f
+            else -> ((collapseProgress - 0.48f) / 0.42f).coerceIn(0f, 1f)
+        }
         Box(Modifier.fillMaxWidth().dsPinned(pinned || useTwoPane, haze)) {
             DSNavBar(
                 d?.title ?: "",
                 Modifier.statusBarsPadding().padding(bottom = 6.dp),
-                titleAlpha = animateFloatAsState(if (pinned || useTwoPane) 1f else 0f, label = "t").value,
+                titleAlpha = topBarTitleAlpha,
                 leading = {
                     val onHero = !(pinned || isTabletLayout)
                     GlassIconButton(
@@ -428,11 +481,11 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
         AnimatedVisibility(
             !isTabletLayout && d?.blocks.isNullOrEmpty() && d?.nestedItems.isNullOrEmpty() && eps.isNotEmpty() && actionsOut,
             Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(horizontal = 16.dp).padding(bottom = 6.dp),
-            enter = slideInVertically(DS.panel()) { it } + fadeIn(),
-            exit = slideOutVertically(DS.panel()) { it } + fadeOut(),
+            enter = Motion.riseEnter(reduceMotion),
+            exit = Motion.riseExit(reduceMotion),
         ) {
             Row(
-                Modifier.fillMaxWidth().ymDockSurface(RoundedCornerShape(32.dp), shadowElevation = 18.dp).padding(8.dp),
+                Modifier.fillMaxWidth().ymDockSurface(RoundedCornerShape(32.dp), shadowElevation = 18.dp, backdrop = detailBackdrop).padding(8.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -534,7 +587,13 @@ private fun PrimaryPlayButton(
 
 /** Cinema Editorial Hero: adapts between 3:4 portrait short dramas and 16:9 widescreen single-episode videos. */
 @Composable
-private fun DetailHero(d: HGSeriesDetail?, sid: String, coverHint: String = "", titleHint: String = "") {
+private fun DetailHero(
+    d: HGSeriesDetail?,
+    sid: String,
+    coverHint: String = "",
+    titleHint: String = "",
+    collapseProgress: Float = 0f,
+) {
     val c = IdjThemeColors
     val coverUrl = d?.cover?.takeIf { it.isNotEmpty() } ?: coverHint
     val displayTitle = d?.title?.takeIf { it.isNotEmpty() } ?: titleHint
@@ -596,6 +655,7 @@ private fun DetailHero(d: HGSeriesDetail?, sid: String, coverHint: String = "", 
             Box(
                 Modifier
                     .size(114.dp, 152.dp)
+                    .continuitySharedElement("poster-$sid")
                     .shadow(16.dp, RoundedCornerShape(14.dp), ambientColor = Color.Black.copy(0.42f), spotColor = Color.Black.copy(0.42f))
                     .border(0.7.dp, Color.White.copy(if (c.dark) 0.16f else 0.45f), RoundedCornerShape(14.dp)),
             ) {
@@ -612,7 +672,18 @@ private fun DetailHero(d: HGSeriesDetail?, sid: String, coverHint: String = "", 
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     lineHeight = 28.sp,
-                    modifier = Modifier.copyOnLongPress(displayTitle),
+                    modifier = Modifier
+                        .continuitySharedElement("title-$sid")
+                        .graphicsLayer {
+                            val t = collapseProgress.coerceIn(0f, 1f)
+                            val s = 1f - 0.14f * t
+                            transformOrigin = TransformOrigin(0f, 0.5f)
+                            scaleX = s
+                            scaleY = s
+                            translationY = -14f * t
+                            alpha = (1f - (t / 0.65f)).coerceIn(0f, 1f)
+                        }
+                        .copyOnLongPress(displayTitle),
                 )
                 val epsText = d?.let(::episodeCountText)?.takeIf { it.isNotEmpty() }
                 val meta = listOfNotNull(

@@ -67,7 +67,11 @@ import app.iduanju.ui.components.glassSurface
 import app.iduanju.ui.components.pressClick
 import app.iduanju.ui.detail.EpisodeGroups
 import app.iduanju.ui.theme.IdjDarkColors
-import com.kyant.backdrop.Backdrop
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.unit.IntOffset
+import app.iduanju.ui.components.GlassBackdropState
+import app.iduanju.ui.components.LocalReduceMotion
 
 /**
  * The one settings sheet: 选集 / 倍速 / 画质 / 音轨字幕 / 更多 / 弹幕设置 / 频道. Tablets get a centred floating glass
@@ -76,9 +80,10 @@ import com.kyant.backdrop.Backdrop
  */
 @Composable
 internal fun BoxScope.PanelHost(
-    session: PlayerSession, ui: PlayerUi, enhance: EnhanceState, nextDrama: NextDramaController, dims: PlayerDimens, inPip: Boolean, backdrop: Backdrop?,
+    session: PlayerSession, ui: PlayerUi, enhance: EnhanceState, nextDrama: NextDramaController, dims: PlayerDimens, inPip: Boolean, backdrop: GlassBackdropState?,
     onSwitchSeries: (String) -> Unit, onCopyTitle: () -> Unit,
 ) {
+    val reduceMotion = LocalReduceMotion.current
     val open = ui.panel
     val last = remember { arrayOfNulls<PlayerPanel>(1) }
     if (open != null) last[0] = open
@@ -98,14 +103,13 @@ internal fun BoxScope.PanelHost(
             else -> Modifier.align(Alignment.BottomCenter).navigationBarsPadding().imePadding().padding(horizontal = 12.dp)
                 .padding(bottom = if (dims.landscape || danmaku) 16.dp else 78.dp)
         },
-        enter = when { centered -> Motion.modalEnter; side -> Motion.sideEnter; else -> Motion.riseEnter },
-        exit = when { centered -> Motion.modalExit; side -> Motion.sideExit; else -> Motion.riseExit },
+        enter = when { centered -> Motion.modalEnter(reduceMotion); side -> Motion.sideEnter(reduceMotion); else -> Motion.riseEnter(reduceMotion) },
+        exit = when { centered -> Motion.modalExit(reduceMotion); side -> Motion.sideExit(reduceMotion); else -> Motion.riseExit(reduceMotion) },
     ) {
         val liquid = GlassStylePref.style == GlassStyle.LIQUID
         val maxW = when { centered -> 540.dp; side -> if (dims.tablet) 380.dp else 340.dp; else -> 520.dp }
         val maxH = when { centered -> metrics.heightDp * 0.80f; side -> metrics.heightDp * 0.86f; danmaku -> metrics.heightDp * 0.48f; else -> metrics.heightDp * 0.74f }
         // Grids and channel lists scroll themselves; everything else scrolls as one column.
-        val lazy = shown == PlayerPanel.Episodes || shown == PlayerPanel.Channels || shown == PlayerPanel.Guide
         Column(
             Modifier.widthIn(max = maxW).fillMaxWidth().heightIn(max = maxH.dp)
                 // One glass layer over the video. LIQUID: lens glass plus a smoke layer so the text stays legible over
@@ -115,19 +119,32 @@ internal fun BoxScope.PanelHost(
                     activeOverlay = if (liquid) Color.Black.copy(alpha = if (danmaku) 0.28f else 0.40f) else Color.Black.copy(alpha = 0.10f))
                 .pointerInput(Unit) { detectTapGestures { } }
                 .semantics { paneTitle = panelName(shown) }
-                .then(if (lazy) Modifier else Modifier.verticalScroll(rememberScrollState()))
                 .padding(start = if (centered) 20.dp else 16.dp, end = if (centered) 20.dp else 16.dp, top = if (centered) 20.dp else 16.dp, bottom = if (centered) 18.dp else 14.dp),
         ) {
-            when (shown) {
-                PlayerPanel.Episodes -> EpisodesPanel(session, onPick = { session.select(it); ui.panel = null }, onSeason = { ui.panel = null; onSwitchSeries(it) })
-                PlayerPanel.Speed -> SpeedPanel(session) { ui.panel = null }
-                PlayerPanel.Quality -> QualityPanel(session) { ui.panel = null }
-                PlayerPanel.Tracks -> TracksPanel(session)
-                PlayerPanel.More -> MorePanel(session, ui, enhance, nextDrama, onCopyTitle)
-                PlayerPanel.Danmaku -> DanmakuSettingsSheet(pc = IdjDarkColors, onDismiss = { ui.panel = null }, onReset = { session.hint = "弹幕设置已重置" })
-                PlayerPanel.Channels -> ChannelList(session, Modifier.fillMaxWidth().weight(1f, fill = false)) { session.select(it) }
-                PlayerPanel.Guide -> GuidePanel(session, Modifier.fillMaxWidth().weight(1f, fill = false)) { ui.panel = null }
-                null -> Unit
+            AnimatedContent(
+                targetState = shown,
+                transitionSpec = {
+                    (Motion.incomingFade(Motion.MENU_DRAWER, reduceMotion) togetherWith
+                        Motion.outgoingFade(Motion.MENU_DRAWER, reduceMotion))
+                        .using(if (reduceMotion) null else SizeTransform(clip = false))
+                },
+                label = "playerPanelSwitch",
+            ) { activePanel ->
+                val scrollable = activePanel != PlayerPanel.Episodes &&
+                    activePanel != PlayerPanel.Channels && activePanel != PlayerPanel.Guide
+                Column((if (scrollable) Modifier.verticalScroll(rememberScrollState()) else Modifier).fillMaxWidth()) {
+                    when (activePanel) {
+                        PlayerPanel.Episodes -> EpisodesPanel(session, onPick = { session.select(it); ui.panel = null }, onSeason = { ui.panel = null; onSwitchSeries(it) })
+                        PlayerPanel.Speed -> SpeedPanel(session) { ui.panel = null }
+                        PlayerPanel.Quality -> QualityPanel(session) { ui.panel = null }
+                        PlayerPanel.Tracks -> TracksPanel(session)
+                        PlayerPanel.More -> MorePanel(session, ui, enhance, nextDrama, onCopyTitle)
+                        PlayerPanel.Danmaku -> DanmakuSettingsSheet(pc = IdjDarkColors, onDismiss = { ui.panel = null }, onReset = { session.hint = "弹幕设置已重置" })
+                        PlayerPanel.Channels -> ChannelList(session, Modifier.fillMaxWidth().weight(1f, fill = false)) { session.select(it) }
+                        PlayerPanel.Guide -> GuidePanel(session, Modifier.fillMaxWidth().weight(1f, fill = false)) { ui.panel = null }
+                        null -> Unit
+                    }
+                }
             }
         }
     }
@@ -201,14 +218,32 @@ internal fun ColumnScope.EpisodesPanel(session: PlayerSession, onPick: (Int) -> 
     if (ranges.size > 1) ChipScroller(Modifier.padding(top = 10.dp)) {
         (if (reversed) ranges.indices.reversed() else ranges.indices).forEach { r -> OptionChip(EpisodeGroups.label(ranges[r], eps), r == group, onMedia = true, minHeight = 28.dp) { group = r } }
     }
+    val reduceMotion = LocalReduceMotion.current
     val cells = remember(eps, group, reversed) { ranges.getOrNull(group)?.toList().orEmpty().let { if (reversed) it.reversed() else it } }
-    AnimatedContent(cells, Modifier.weight(1f, fill = false), label = "eps", transitionSpec = { fadeIn(DS.select()) togetherWith fadeOut(DS.select()) }) { list ->
+    AnimatedContent(
+        cells,
+        Modifier.weight(1f, fill = false),
+        label = "eps",
+        transitionSpec = {
+            if (reduceMotion) fadeIn(tween(Motion.REDUCED_FADE)) togetherWith fadeOut(tween(Motion.REDUCED_FADE))
+            else fadeIn(DS.select()) togetherWith fadeOut(DS.select())
+        },
+    ) { list ->
         val grid = rememberLazyGridState(initialFirstVisibleItemIndex = list.indexOf(current).coerceAtLeast(0))
         LazyVerticalGrid(if (textual) GridCells.Adaptive(96.dp) else GridCells.Adaptive(52.dp), Modifier.fillMaxWidth().padding(top = 12.dp), state = grid,
             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(list, key = { it }) { i ->
                 val ep = eps.getOrNull(i) ?: return@items
-                EpisodeCell(EpisodeNames.cell(ep, textual), i == current, Modifier.fillMaxWidth(), textual, IdjDarkColors, label = EpisodeNames.full(ep)) { onPick(i) }
+                EpisodeCell(
+                    EpisodeNames.cell(ep, textual),
+                    i == current,
+                    Modifier.fillMaxWidth().animateItem(
+                        placementSpec = if (reduceMotion) null else tween<IntOffset>(Motion.MENU_DRAWER, easing = Motion.ContinuityEase),
+                    ),
+                    textual,
+                    IdjDarkColors,
+                    label = EpisodeNames.full(ep),
+                ) { onPick(i) }
             }
         }
     }

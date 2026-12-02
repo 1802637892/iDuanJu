@@ -1,12 +1,19 @@
 package app.iduanju.ui
 
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -26,13 +33,20 @@ import androidx.compose.ui.draw.clip
 import app.iduanju.ui.components.YMTabGlyph
 import app.iduanju.ui.components.YMTabIcon
 import app.iduanju.ui.components.ymDockSurface
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -43,22 +57,22 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
-import com.kyant.backdrop.Backdrop
-import com.kyant.backdrop.backdrops.layerBackdrop
-import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import app.iduanju.ui.category.CategoryScreen
 import app.iduanju.ui.components.GlassNavigationRail
 import app.iduanju.ui.components.GlassToastHost
 import app.iduanju.ui.components.GlassStyle
 import app.iduanju.ui.components.GlassStylePref
 import app.iduanju.ui.components.LayoutMetrics
+import app.iduanju.ui.components.LocalAnimatedVisibilityScope
+import app.iduanju.ui.components.LocalGlassBackdrop
 import app.iduanju.ui.components.LocalLayoutMetrics
-import app.iduanju.ui.components.LocalRootBackdrop
+import app.iduanju.ui.components.LocalReduceMotion
+import app.iduanju.ui.components.LocalSharedTransitionScope
 import app.iduanju.ui.components.Motion
-import app.iduanju.ui.components.glassPill
-import app.iduanju.ui.components.dockLabel
-import app.iduanju.ui.components.dockVeil
-import app.iduanju.ui.components.glassSurface
+import app.iduanju.ui.components.glassBackdropSource
+import app.iduanju.ui.components.glassSelectionLens
+import app.iduanju.ui.components.rememberGlassBackdrop
+import app.iduanju.ui.components.rememberSystemReduceMotion
 import app.iduanju.ui.detail.DetailScreen
 import app.iduanju.ui.home.HomeScreen
 import app.iduanju.ui.player.PlayerScreen
@@ -67,7 +81,9 @@ import app.iduanju.ui.search.SearchScreen
 import app.iduanju.ui.theme.IdjThemeColors
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /** The root tab pages: they cross-fade, everything else is pushed. */
 private val RootRoutes = setOf("home", "tvbox", "category", "music", "novel", "profile")
@@ -205,92 +221,170 @@ fun RootScreen(initialRoute: String? = null) {
                 goHome()
             } else nav.navigate(r)
         }
-        androidx.compose.runtime.CompositionLocalProvider(
-            LocalNavigate provides navigate,
-            LocalLayoutMetrics provides metrics,
-            // Dock & rail render with flat ymDockSurface; skip recording the entire NavHost into an offscreen LayerBackdrop.
-            LocalRootBackdrop provides null,
-        ) {
-            Row(Modifier.fillMaxSize().background(if (route == "music") app.iduanju.music.YMColors.base else IdjThemeColors.bg)) {
-                if (showChromeNav && metrics.useRail) {
-                    GlassNavigationRail(
-                        selected = tab,
-                        items = navItems,
-                        onSelect = onSelectTab,
-                        backdrop = null,
-                        onSearch = { nav.navigate("search") },
-                        searchIcon = { on -> YMTabIcon(YMTabGlyph.SEARCH, size = 20.dp, active = on) },
-                    )
-                }
-                NavHost(
-                    nav,
-                    startDestination = "home",
-                    modifier = Modifier.weight(1f).fillMaxHeight(),
-                        // The library default is a 700 ms cross-fade; back stack and predictive back are untouched.
-                        // Keep underlying page 100% opaque when popping back from dark player / manga reader (eliminates light-mode black flash).
-                        enterTransition = { if (targetState.destination.route in RootRoutes) Motion.tabEnter else Motion.pagePushEnter },
-                        exitTransition = {
-                            val to = targetState.destination.route
-                            when {
-                                to in RootRoutes -> Motion.tabExit
-                                to?.startsWith("player/") == true || to?.startsWith("mangaRead/") == true -> androidx.compose.animation.ExitTransition.None
-                                else -> Motion.pagePushExit
-                            }
-                        },
-                        popEnterTransition = {
-                            val from = initialState.destination.route
-                            when {
-                                from in RootRoutes -> Motion.tabEnter
-                                from?.startsWith("player/") == true || from?.startsWith("mangaRead/") == true -> androidx.compose.animation.EnterTransition.None
-                                else -> Motion.pagePopEnter
-                            }
-                        },
-                        popExitTransition = { if (initialState.destination.route in RootRoutes) Motion.tabExit else Motion.pagePopExit },
+        val reduceMotion = rememberSystemReduceMotion()
+        val fullMusicVisible = musicPlayer.showFullPlayer && musicPlayer.currentTrack != null
+        var musicDragDismissFraction by remember { mutableFloatStateOf(0f) }
+        val musicOverlayOpenProgress by animateFloatAsState(
+            targetValue = if (fullMusicVisible) 1f else 0f,
+            animationSpec = if (reduceMotion) tween(Motion.REDUCED_FADE) else tween(Motion.EXPAND_FULL, easing = Motion.ContinuityEase),
+            label = "musicOverlayBackdrop",
+        )
+        val effectiveMusicBackdrop = (musicOverlayOpenProgress * (1f - musicDragDismissFraction)).coerceIn(0f, 1f)
+
+        val rootBg = if (route == "music") app.iduanju.music.YMColors.base else IdjThemeColors.bg
+        val rootBackdrop = rememberGlassBackdrop(rootBg)
+
+        @OptIn(ExperimentalSharedTransitionApi::class)
+        SharedTransitionLayout(Modifier.fillMaxSize()) {
+            androidx.compose.runtime.CompositionLocalProvider(
+                LocalNavigate provides navigate,
+                LocalLayoutMetrics provides metrics,
+                LocalReduceMotion provides reduceMotion,
+                LocalSharedTransitionScope provides this,
+                LocalGlassBackdrop provides if (metrics.useRail) null else rootBackdrop,
+            ) {
+                Box(Modifier.fillMaxSize()) {
+                    Row(
+                        Modifier
+                            .fillMaxSize()
+                            .background(rootBg)
+                            .graphicsLayer {
+                                if (!reduceMotion && effectiveMusicBackdrop > 0.001f) {
+                                    val s = 1f - 0.06f * effectiveMusicBackdrop // scales smoothly to 0.94f
+                                    scaleX = s
+                                    scaleY = s
+                                }
+                            },
                     ) {
-                        composable("home") {
-                            HomeScreen(
-                                onOpenDetail = { nav.navigate(Routes.detail(it)) },
+                        if (showChromeNav && metrics.useRail) {
+                            GlassNavigationRail(
+                                selected = tab,
+                                items = navItems,
+                                onSelect = onSelectTab,
+                                backdrop = null,
                                 onSearch = { nav.navigate("search") },
-                                onPlay = { nav.navigate(Routes.player(it, 0)) },
-                                onOpenManga = { nav.navigate("manga/" + android.net.Uri.encode(it)) },
-                                onImmersiveChanged = { novelImmersive = it },
+                                searchIcon = { on -> YMTabIcon(YMTabGlyph.SEARCH, size = 20.dp, active = on) },
                             )
                         }
-                        composable("tvbox") {
-                            app.iduanju.tvbox.TVBoxHubScreen(
-                                onOpenConfig = { nav.navigate("tvbox/config") },
-                                onOpenDetail = { sid -> nav.navigate(Routes.detail(sid)) },
-                                onPlay = { sid, ep -> nav.navigate(Routes.player(sid, ep)) },
-                            )
-                        }
-                        composable("tvbox/config") { app.iduanju.tvbox.TVBoxConfigScreen(onBack = { nav.popBackStack() }) }
-                        composable("search") {
-                            SearchScreen(
-                                onOpenDetail = { nav.navigate(Routes.detail(it)) },
-                                onBack = { nav.popBackStack() },
-                            )
-                        }
-                        composable("category") {
-                            CategoryScreen(
-                                onOpenDetail = { nav.navigate(Routes.detail(it)) },
-                                onSearch = { nav.navigate("search") },
-                            )
-                        }
-                        composable("library/{kind}") { e ->
-                            app.iduanju.ui.library.LibraryListScreen(
-                                kind = e.arguments!!.getString("kind")!!,
-                                onBack = { nav.popBackStack() },
-                                onOpenDetail = { nav.navigate(Routes.detail(it)) },
-                                onPlay = { sid, ep -> nav.navigate(Routes.player(sid, ep)) },
-                            )
-                        }
+                        NavHost(
+                            nav,
+                            startDestination = "home",
+                            modifier = Modifier.weight(1f).fillMaxHeight().then(
+                                if (metrics.useRail) Modifier else Modifier.glassBackdropSource(rootBackdrop, rootBg)
+                            ),
+                            // Directional tab transitions + continuity push/pop (respects LocalReduceMotion).
+                            // Keep underlying page 100% opaque when popping back from dark player / manga reader.
+                            enterTransition = {
+                                val from = initialState.destination.route
+                                val to = targetState.destination.route
+                                if (to in RootRoutes) {
+                                    val dir = if (from in RootRoutes) {
+                                        val fi = tabRoutes.indexOf(from)
+                                        val ti = tabRoutes.indexOf(to)
+                                        if (fi >= 0 && ti >= 0) (ti - fi).coerceIn(-1, 1) else 0
+                                    } else 0
+                                    Motion.tabEnter(dir, reduceMotion)
+                                } else Motion.pagePushEnter(reduceMotion)
+                            },
+                            exitTransition = {
+                                val from = initialState.destination.route
+                                val to = targetState.destination.route
+                                when {
+                                    to in RootRoutes -> {
+                                        val dir = if (from in RootRoutes) {
+                                            val fi = tabRoutes.indexOf(from)
+                                            val ti = tabRoutes.indexOf(to)
+                                            if (fi >= 0 && ti >= 0) (ti - fi).coerceIn(-1, 1) else 0
+                                        } else 0
+                                        Motion.tabExit(dir, reduceMotion)
+                                    }
+                                    to?.startsWith("player/") == true || to?.startsWith("mangaRead/") == true -> androidx.compose.animation.ExitTransition.None
+                                    else -> Motion.pagePushExit(reduceMotion)
+                                }
+                            },
+                            popEnterTransition = {
+                                val from = initialState.destination.route
+                                val to = targetState.destination.route
+                                when {
+                                    from in RootRoutes -> {
+                                        val dir = if (to in RootRoutes) {
+                                            val fi = tabRoutes.indexOf(from)
+                                            val ti = tabRoutes.indexOf(to)
+                                            if (fi >= 0 && ti >= 0) (ti - fi).coerceIn(-1, 1) else 0
+                                        } else 0
+                                        Motion.tabEnter(dir, reduceMotion)
+                                    }
+                                    from?.startsWith("player/") == true || from?.startsWith("mangaRead/") == true -> androidx.compose.animation.EnterTransition.None
+                                    else -> Motion.pagePopEnter(reduceMotion)
+                                }
+                            },
+                            popExitTransition = {
+                                val from = initialState.destination.route
+                                val to = targetState.destination.route
+                                if (from in RootRoutes) {
+                                    val dir = if (to in RootRoutes) {
+                                        val fi = tabRoutes.indexOf(from)
+                                        val ti = tabRoutes.indexOf(to)
+                                        if (fi >= 0 && ti >= 0) (ti - fi).coerceIn(-1, 1) else 0
+                                    } else 0
+                                    Motion.tabExit(dir, reduceMotion)
+                                } else Motion.pagePopExit(reduceMotion)
+                            },
+                        ) {
+                            composable("home") {
+                                CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
+                                    HomeScreen(
+                                        onOpenDetail = { nav.navigate(Routes.detail(it)) },
+                                        onSearch = { nav.navigate("search") },
+                                        onPlay = { nav.navigate(Routes.player(it, 0)) },
+                                        onOpenManga = { nav.navigate("manga/" + android.net.Uri.encode(it)) },
+                                        onImmersiveChanged = { novelImmersive = it },
+                                    )
+                                }
+                            }
+                            composable("tvbox") {
+                                CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
+                                    app.iduanju.tvbox.TVBoxHubScreen(
+                                        onOpenConfig = { nav.navigate("tvbox/config") },
+                                        onOpenDetail = { sid -> nav.navigate(Routes.detail(sid)) },
+                                        onPlay = { sid, ep -> nav.navigate(Routes.player(sid, ep)) },
+                                    )
+                                }
+                            }
+                            composable("tvbox/config") { app.iduanju.tvbox.TVBoxConfigScreen(onBack = { nav.popBackStack() }) }
+                            composable("search") {
+                                CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
+                                    SearchScreen(
+                                        onOpenDetail = { nav.navigate(Routes.detail(it)) },
+                                        onBack = { nav.popBackStack() },
+                                    )
+                                }
+                            }
+                            composable("category") {
+                                CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
+                                    CategoryScreen(
+                                        onOpenDetail = { nav.navigate(Routes.detail(it)) },
+                                        onSearch = { nav.navigate("search") },
+                                    )
+                                }
+                            }
+                            composable("library/{kind}") { e ->
+                                CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
+                                    app.iduanju.ui.library.LibraryListScreen(
+                                        kind = e.arguments!!.getString("kind")!!,
+                                        onBack = { nav.popBackStack() },
+                                        onOpenDetail = { nav.navigate(Routes.detail(it)) },
+                                        onPlay = { sid, ep -> nav.navigate(Routes.player(sid, ep)) },
+                                    )
+                                }
+                            }
                         composable("profile") { ProfileScreen(onOpenDetail = { nav.navigate(Routes.detail(it)) }) }
                         composable("webdav") { app.iduanju.ui.profile.WebDAVSyncScreen(onBack = { nav.popBackStack() }) }
                         composable("hongguo-login") { app.iduanju.ui.profile.HongguoLoginScreen(onBack = { nav.popBackStack() }) }
                         composable("sources") { app.iduanju.ui.profile.SourcesScreen(onBack = { nav.popBackStack() }) }
                         composable("plugins") { app.iduanju.ui.profile.PluginsScreen(onBack = { nav.popBackStack() }) }
                         composable("content-filter") { app.iduanju.ui.profile.ContentFilterScreen(onBack = { nav.popBackStack() }) }
-                        composable("novel") { app.iduanju.novel.NovelScreen(onBack = { nav.popBackStack() }, embedded = true, onFullScreenChange = { novelImmersive = it }) }
+                        composable("novel") { app.iduanju.novel.NovelScreen(onBack = { nav.popBackStack() }, embedded = true, isRootTab = true, onFullScreenChange = { novelImmersive = it }) }
                         composable("music") { app.iduanju.music.MusicHomePage(isRootTab = true, onBack = { nav.popBackStack() }) }
                         composable("music/daily") { app.iduanju.music.MusicDailyRecScreen(onBack = { nav.popBackStack() }) }
                         composable("music/settings") { app.iduanju.music.MusicSettingsScreen(onBack = { nav.popBackStack() }) }
@@ -365,14 +459,27 @@ fun RootScreen(initialRoute: String? = null) {
                             "actorSearch/{name}?source={source}",
                             arguments = listOf(navArgument("source") { defaultValue = "" }),
                         ) { e ->
-                            SearchScreen(
-                                onOpenDetail = { nav.navigate(Routes.detail(it)) },
-                                initialQuery = e.arguments!!.getString("name")!!,
-                                initialSource = e.arguments?.getString("source").orEmpty(),
-                                onBack = { nav.popBackStack() },
-                            )
+                            CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
+                                SearchScreen(
+                                    onOpenDetail = { nav.navigate(Routes.detail(it)) },
+                                    initialQuery = e.arguments!!.getString("name")!!,
+                                    initialSource = e.arguments?.getString("source").orEmpty(),
+                                    onBack = { nav.popBackStack() },
+                                )
+                            }
                         }
-                        composable("board/{genre}/{sub}") { e -> app.iduanju.ui.category.BoardScreen(app.iduanju.ui.home.BoardSpec.Hongguo(app.iduanju.core.hongguo.HGRankGenre.valueOf(e.arguments!!.getString("genre")!!), app.iduanju.core.hongguo.HGRankSub.valueOf(e.arguments!!.getString("sub")!!)), onBack = { nav.popBackStack() }, onOpenDetail = { nav.navigate(Routes.detail(it)) }) }
+                        composable("board/{genre}/{sub}") { e ->
+                            CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
+                                app.iduanju.ui.category.BoardScreen(
+                                    app.iduanju.ui.home.BoardSpec.Hongguo(
+                                        app.iduanju.core.hongguo.HGRankGenre.valueOf(e.arguments!!.getString("genre")!!),
+                                        app.iduanju.core.hongguo.HGRankSub.valueOf(e.arguments!!.getString("sub")!!),
+                                    ),
+                                    onBack = { nav.popBackStack() },
+                                    onOpenDetail = { nav.navigate(Routes.detail(it)) },
+                                )
+                            }
+                        }
                         composable("plugin-board/{pid}/{cid}/{title}/{isRank}") { e ->
                             val a = requireNotNull(e.arguments)
                             val spec = app.iduanju.ui.home.BoardSpec.Plugin(
@@ -381,16 +488,20 @@ fun RootScreen(initialRoute: String? = null) {
                                 title = android.net.Uri.decode(a.getString("title").orEmpty()),
                                 isRank = a.getString("isRank") == "true",
                             )
-                            app.iduanju.ui.category.BoardScreen(spec, onBack = { nav.popBackStack() }, onOpenDetail = { nav.navigate(Routes.detail(it)) })
+                            CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
+                                app.iduanju.ui.category.BoardScreen(spec, onBack = { nav.popBackStack() }, onOpenDetail = { nav.navigate(Routes.detail(it)) })
+                            }
                         }
                         composable("detail/{sid}", arguments = listOf(navArgument("sid") { type = NavType.StringType })) { e ->
                             val sid = e.arguments!!.getString("sid")!!
-                            DetailScreen(
-                                seriesId = sid,
-                                onBack = { nav.popBackStack() },
-                                onPlay = { s, ep -> nav.navigate(Routes.player(s, ep)) },
-                                onOpenSeries = { nav.navigate(Routes.detail(it)) },
-                            )
+                            CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
+                                DetailScreen(
+                                    seriesId = sid,
+                                    onBack = { nav.popBackStack() },
+                                    onPlay = { s, ep -> nav.navigate(Routes.player(s, ep)) },
+                                    onOpenSeries = { nav.navigate(Routes.detail(it)) },
+                                )
+                            }
                         }
                         composable("manga/{id}") { e -> app.iduanju.manga.MangaDetailScreen(e.arguments!!.getString("id")!!, onBack = { nav.popBackStack() },
                                 onRead = { id, i, p -> nav.navigate("mangaRead/" + android.net.Uri.encode(id) + "/$i/$p") }) }
@@ -402,10 +513,10 @@ fun RootScreen(initialRoute: String? = null) {
                                 navArgument("sid") { type = NavType.StringType },
                                 navArgument("ep") { type = NavType.IntType },
                             ),
-                            enterTransition = { androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(180)) },
-                            exitTransition = { androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(160)) },
+                            enterTransition = { androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(if (reduceMotion) Motion.REDUCED_FADE else 180)) },
+                            exitTransition = { androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(if (reduceMotion) Motion.REDUCED_FADE else 160)) },
                             popEnterTransition = { androidx.compose.animation.EnterTransition.None },
-                            popExitTransition = { androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(160)) },
+                            popExitTransition = { androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(if (reduceMotion) Motion.REDUCED_FADE else 160)) },
                         ) { e ->
                             PlayerScreen(
                                 seriesId = e.arguments!!.getString("sid")!!,
@@ -415,210 +526,355 @@ fun RootScreen(initialRoute: String? = null) {
                             )
                         }
                     }
+                    }
+
+                    // Mode c backdrop dim (30% dim synchronized with full music player open & drag-dismiss)
+                    if (effectiveMusicBackdrop > 0.001f) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.30f * effectiveMusicBackdrop)),
+                        )
+                    }
+
+                    val showGlobalMiniBar = musicPlayer.shouldShowGlobalMiniBar && !(route == "home" && novelImmersive) && !fullMusicVisible
+                    val miniPlayerEnter = fadeIn(tween(if (reduceMotion) Motion.REDUCED_FADE else Motion.SHORT, easing = Motion.ContinuityEase))
+                    val miniPlayerExit = Motion.outgoingFade(Motion.EXPAND_FULL, reduceMotion)
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .windowInsetsPadding(WindowInsets.navigationBars)
+                            .padding(bottom = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = !metrics.useRail && showGlobalMiniBar,
+                            enter = miniPlayerEnter,
+                            exit = miniPlayerExit,
+                        ) {
+                            CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
+                                app.iduanju.music.MusicMiniPlayerBar(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+                                )
+                            }
+                        }
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = showChromeNav && !metrics.useRail,
+                            enter = Motion.riseEnter(reduceMotion),
+                            exit = Motion.riseExit(reduceMotion),
+                        ) {
+                            SwipeableGlassTabBar(
+                                selected = tab,
+                                items = navItems,
+                                onSelect = onSelectTab,
+                            )
+                        }
+                    }
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = metrics.useRail && showGlobalMiniBar,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .navigationBarsPadding()
+                            .padding(end = 20.dp, bottom = 16.dp),
+                        enter = miniPlayerEnter,
+                        exit = miniPlayerExit,
+                    ) {
+                        CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
+                            app.iduanju.music.MusicMiniPlayerBar(
+                                modifier = Modifier.widthIn(max = 360.dp).fillMaxWidth(),
+                            )
+                        }
+                    }
+                    GlassToastHost(
+                        Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
+                            .padding(start = 20.dp, end = 20.dp, bottom = if (showChromeNav && !metrics.useRail) 82.dp else 28.dp),
+                        backdrop = null,
+                    )
+                    app.iduanju.music.MusicNowPlayingOverlay(
+                        onDismissDragProgress = { musicDragDismissFraction = it },
+                    )
+                    app.iduanju.update.UpdateDialog(updater)
+                    app.iduanju.ui.components.SiteVerifyHostOverlay()
                 }
             }
-        val showGlobalMiniBar = musicPlayer.shouldShowGlobalMiniBar && !(route == "home" && novelImmersive)
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .windowInsetsPadding(WindowInsets.navigationBars)
-                .padding(bottom = 6.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            androidx.compose.animation.AnimatedVisibility(
-                visible = !metrics.useRail && showGlobalMiniBar,
-                enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(180)) +
-                    androidx.compose.animation.slideInVertically(androidx.compose.animation.core.tween(220)) { it + 32 },
-                exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(140)) +
-                    androidx.compose.animation.slideOutVertically(androidx.compose.animation.core.tween(180)) { it + 32 },
-            ) {
-                app.iduanju.music.MusicMiniPlayerBar(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
-                )
-            }
-            androidx.compose.animation.AnimatedVisibility(
-                visible = showChromeNav && !metrics.useRail,
-                enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(180)) +
-                    androidx.compose.animation.slideInVertically(androidx.compose.animation.core.tween(220)) { it + 48 },
-                exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(140)) +
-                    androidx.compose.animation.slideOutVertically(androidx.compose.animation.core.tween(180)) { it + 48 },
-            ) {
-                SwipeableGlassTabBar(
-                    selected = tab,
-                    items = navItems,
-                    onSelect = onSelectTab,
-                    backdrop = null,
-                )
-            }
         }
-        androidx.compose.animation.AnimatedVisibility(
-            visible = metrics.useRail && showGlobalMiniBar,
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .navigationBarsPadding()
-                .padding(end = 20.dp, bottom = 16.dp),
-            enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(180)),
-            exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(140)),
-        ) {
-            app.iduanju.music.MusicMiniPlayerBar(
-                modifier = Modifier.widthIn(max = 360.dp).fillMaxWidth(),
-            )
-        }
-        GlassToastHost(
-            Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
-                .padding(start = 20.dp, end = 20.dp, bottom = if (showChromeNav && !metrics.useRail) 82.dp else 28.dp),
-            backdrop = null,
-        )
-        androidx.compose.runtime.CompositionLocalProvider(
-            LocalNavigate provides navigate,
-            LocalLayoutMetrics provides metrics,
-        ) {
-            app.iduanju.music.MusicNowPlayingOverlay()
-        }
-        app.iduanju.update.UpdateDialog(updater)
-        app.iduanju.ui.components.SiteVerifyHostOverlay()
     }
 }
 
 private val DockPillShape = RoundedCornerShape(percent = 50)
 
 /**
- * Symmetrical floating bottom Liquid Glass dock (`首页 · TVBox · 找剧 · 我的`)
- * with horizontal finger-slide tab scrubbing, sliding glass indicator pill, and haptic ticks.
+ * Mode g — Symmetrical floating bottom Liquid Glass dock (`首页 · TVBox · 找剧 · 我的`)
+ * with leading-edge-first / trailing-edge-follow capsule stretch (~15% mid-flight height squeeze),
+ * horizontal finger-slide tab scrubbing, and haptic ticks. Transform-only via [graphicsLayer].
  */
 @Composable
 private fun SwipeableGlassTabBar(
     selected: Int,
     items: List<Pair<String, @Composable (Boolean) -> Unit>>,
     onSelect: (Int) -> Unit,
-    backdrop: Backdrop? = null,
     modifier: Modifier = Modifier,
 ) {
     val c = IdjThemeColors
-    val liquid = GlassStylePref.style == GlassStyle.LIQUID
     val haptic = LocalHapticFeedback.current
+    val reduceMotion = LocalReduceMotion.current
 
-    var isDragging by remember { mutableStateOf(false) }
+    var isPressed by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(selected.toFloat()) }
     var hoveredIdx by remember { mutableIntStateOf(selected) }
+    var smoothedVx by remember { mutableFloatStateOf(0f) }
     val latestSelected by rememberUpdatedState(selected)
     val latestOnSelect by rememberUpdatedState(onSelect)
 
-    LaunchedEffect(selected) {
-        if (!isDragging) {
-            dragFraction = selected.toFloat()
+    val leftEdge = remember { Animatable(selected.toFloat()) }
+    val rightEdge = remember { Animatable((selected + 1).toFloat()) }
+
+    LaunchedEffect(selected, isPressed, reduceMotion) {
+        if (!isPressed) {
             hoveredIdx = selected
+            smoothedVx = 0f
+            val targetLeft = selected.toFloat()
+            val targetRight = (selected + 1).toFloat()
+            if (reduceMotion) {
+                leftEdge.snapTo(targetLeft)
+                rightEdge.snapTo(targetRight)
+            } else {
+                val movingRight = targetLeft >= leftEdge.value
+                val leadMs = (Motion.CAPSULE * 0.60f).toInt()
+                val trailMs = Motion.CAPSULE
+                if (movingRight) {
+                    launch { rightEdge.animateTo(targetRight, tween(leadMs, easing = Motion.ContinuityEase)) }
+                    launch { leftEdge.animateTo(targetLeft, tween(trailMs, easing = Motion.ContinuityEase)) }
+                } else {
+                    launch { leftEdge.animateTo(targetLeft, tween(leadMs, easing = Motion.ContinuityEase)) }
+                    launch { rightEdge.animateTo(targetRight, tween(trailMs, easing = Motion.ContinuityEase)) }
+                }
+            }
         }
     }
 
-    val activeTab = if (isDragging) hoveredIdx else selected
-    val indicatorFraction by animateFloatAsState(
-        targetValue = if (isDragging) dragFraction else selected.toFloat(),
-        animationSpec = if (isDragging) snap() else spring(dampingRatio = 0.78f, stiffness = 420f),
-        label = "dockIndicator",
+    val activeTab = if (isPressed) hoveredIdx else selected
+    val liftProgress by animateFloatAsState(
+        targetValue = if (isPressed && !reduceMotion) 1f else 0f,
+        animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.72f, stiffness = 420f),
+        label = "dockLensLift",
     )
-    val indicatorScale by animateFloatAsState(
-        targetValue = if (isDragging) 1.04f else 1f,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = 480f),
-        label = "dockIndicatorScale",
+    val dragPositionWeight by animateFloatAsState(
+        targetValue = if (isPressed && !reduceMotion) 1f else 0f,
+        animationSpec = if (isPressed || reduceMotion) snap() else spring(dampingRatio = 0.78f, stiffness = 360f),
+        label = "dockLensSettle",
+    )
+    val dockPressScale by animateFloatAsState(
+        targetValue = if (isPressed && !reduceMotion) 1.018f else 1f,
+        animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.76f, stiffness = 420f),
+        label = "dockBarPressScale",
+    )
+    val velocityStretch by animateFloatAsState(
+        targetValue = if (isPressed && !reduceMotion) (1f + (abs(smoothedVx) / 2400f).coerceIn(0f, 0.24f)) else 1f,
+        animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.68f, stiffness = 440f),
+        label = "dockLensVelocityStretch",
     )
 
+    val markColor = if (c.dark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.085f)
+    val markRim = remember(c.dark) {
+        Brush.verticalGradient(listOf(Color.White.copy(alpha = if (c.dark) 0.27f else 0.58f), Color.Transparent))
+    }
+
     Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-        Box(
+        val density = LocalDensity.current
+        BoxWithConstraints(
             Modifier
                 .widthIn(max = 420.dp)
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp)
-                .height(58.dp)
-                .ymDockSurface(DockPillShape, shadowElevation = 18.dp)
-                .padding(5.dp),
-            contentAlignment = Alignment.Center,
+                .height(58.dp),
+            contentAlignment = Alignment.CenterStart,
         ) {
-            BoxWithConstraints(
-                Modifier.fillMaxSize(),
+            val count = items.size.coerceAtLeast(1)
+            val innerWidth = (maxWidth - 10.dp).coerceAtLeast(1.dp)
+            val slotWidth = innerWidth / count
+            val slotWidthPx = with(density) { slotWidth.toPx() }.coerceAtLeast(1f)
+            val padPx = with(density) { 5.dp.toPx() }
+            val maxIdx = (count - 1).toFloat()
+
+            val currentSlotPos = run {
+                val l = leftEdge.value.coerceIn(0f, maxIdx)
+                val r = rightEdge.value.coerceIn(l + 0.5f, count.toFloat())
+                val resting = l + ((r - l).coerceAtLeast(1f) - 1f) * 0.5f
+                val weight = if (isPressed) 1f else dragPositionWeight
+                resting + (dragFraction - resting) * weight
+            }
+
+            // Layer 1: Outer dock Liquid Glass surface + resting inset selection mark
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = dockPressScale
+                        scaleY = dockPressScale
+                    }
+                    .ymDockSurface(DockPillShape, shadowElevation = 18.dp)
+                    .padding(5.dp),
                 contentAlignment = Alignment.CenterStart,
             ) {
-                val count = items.size.coerceAtLeast(1)
-                val slotWidth = maxWidth / count
-                val slotWidthPx = with(LocalDensity.current) { slotWidth.toPx() }.coerceAtLeast(1f)
-                val maxIdx = (count - 1).toFloat()
-
                 Box(
                     Modifier
-                        .offset {
-                            IntOffset((indicatorFraction.coerceIn(0f, maxIdx) * slotWidthPx).roundToInt(), 0)
-                        }
                         .width(slotWidth)
                         .height(48.dp)
                         .graphicsLayer {
-                            scaleX = indicatorScale
-                            scaleY = indicatorScale
+                            transformOrigin = TransformOrigin.Center
+                            alpha = (1f - liftProgress * 1.15f).coerceIn(0f, 1f)
+                            if (reduceMotion) {
+                                translationX = activeTab.coerceIn(0, count - 1) * slotWidthPx
+                                scaleX = 1f
+                                scaleY = 1f
+                            } else {
+                                val l = leftEdge.value.coerceIn(0f, maxIdx)
+                                val r = rightEdge.value.coerceIn(l + 0.5f, count.toFloat())
+                                val span = (r - l).coerceAtLeast(1f)
+                                val extraStretch = (span - 1f).coerceIn(0f, 1.5f)
+                                val squeezeY = 1f - 0.15f * (extraStretch / 0.85f).coerceIn(0f, 1f)
+                                val restingPosition = l + (span - 1f) * 0.5f
+                                translationX = (restingPosition + (dragFraction - restingPosition) * dragPositionWeight) * slotWidthPx
+                                scaleX = span + (1f - span) * dragPositionWeight
+                                scaleY = squeezeY + (1f - squeezeY) * dragPositionWeight
+                            }
                         }
                         .clip(DockPillShape)
-                        .background(if (c.dark) Color.White.copy(alpha = 0.11f) else Color.Black.copy(alpha = 0.08f)),
+                        .background(markColor)
+                        .border(0.5.dp, markRim, DockPillShape),
                 )
+            }
 
-                Row(
+            // Layer 2: Unclipped floating crystal lens BETWEEN dock surface and icons (refracts page & rim with chromatic dispersion)
+            if (!reduceMotion && liftProgress > 0.01f) {
+                val lensX = padPx + currentSlotPos * slotWidthPx
+                val liftScaleX = (1f + 0.22f * liftProgress) * velocityStretch
+                val liftScaleY = (1f + 0.28f * liftProgress) / sqrt(velocityStretch.coerceAtLeast(1f))
+                Box(
                     Modifier
-                        .fillMaxSize()
-                        .pointerInput(count, slotWidthPx) {
-                            if (count <= 1) return@pointerInput
-                            detectHorizontalDragGestures(
-                                onDragStart = { startOffset ->
-                                    isDragging = true
-                                    val idx = (startOffset.x / slotWidthPx).toInt().coerceIn(0, count - 1)
-                                    dragFraction = (startOffset.x / slotWidthPx - 0.5f).coerceIn(0f, maxIdx)
-                                    if (idx != hoveredIdx) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        .offset { IntOffset(lensX.roundToInt(), 0) }
+                        .width(slotWidth)
+                        .height(48.dp)
+                        .graphicsLayer {
+                            transformOrigin = TransformOrigin.Center
+                            scaleX = liftScaleX
+                            scaleY = liftScaleY
+                            alpha = liftProgress.coerceIn(0f, 1f)
+                            clip = false
+                        }
+                        .glassSelectionLens(
+                            backdrop = LocalGlassBackdrop.current,
+                            shape = DockPillShape,
+                            tint = if (c.dark) Color.White.copy(alpha = 0.06f) else Color.White.copy(alpha = 0.22f),
+                            lensStrength = liftProgress.coerceIn(0f, 1f),
+                        ),
+                )
+            }
+
+            // Layer 3: Razor-sharp tab icons & labels ON TOP of the crystal lens (with press-down + 1:1 slide gesture)
+            Row(
+                Modifier
+                    .fillMaxSize()
+                    .padding(5.dp)
+                    .pointerInput(count, slotWidthPx, padPx, reduceMotion) {
+                        if (count <= 1) return@pointerInput
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val downX = down.position.x.coerceIn(0f, count * slotWidthPx)
+                            val downIdx = (downX / slotWidthPx).toInt().coerceIn(0, count - 1)
+                            isPressed = true
+                            smoothedVx = 0f
+                            dragFraction = (downX / slotWidthPx - 0.5f).coerceIn(0f, maxIdx)
+                            hoveredIdx = downIdx
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+
+                            var lastX = down.position.x
+                            var lastTimeMs = down.uptimeMillis
+                            var canceled = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change == null) {
+                                    canceled = true
+                                    break
+                                }
+                                if (!change.pressed) {
+                                    if (change.isConsumed) {
+                                        canceled = true
+                                    } else {
+                                        change.consume()
                                     }
+                                    break
+                                }
+                                val curX = change.position.x
+                                val dtMs = (change.uptimeMillis - lastTimeMs).coerceAtLeast(1L)
+                                val instVx = ((curX - lastX) / dtMs) * 1000f
+                                smoothedVx = smoothedVx * 0.65f + instVx * 0.35f
+                                lastX = curX
+                                lastTimeMs = change.uptimeMillis
+
+                                val clampedX = curX.coerceIn(0f, count * slotWidthPx)
+                                dragFraction = (clampedX / slotWidthPx - 0.5f).coerceIn(0f, maxIdx)
+                                val idx = (clampedX / slotWidthPx).toInt().coerceIn(0, count - 1)
+                                if (idx != hoveredIdx) {
                                     hoveredIdx = idx
-                                },
-                                onHorizontalDrag = { change, _ ->
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                if (abs(curX - down.position.x) > 4f) {
                                     change.consume()
-                                    val x = change.position.x
-                                    dragFraction = (x / slotWidthPx - 0.5f).coerceIn(0f, maxIdx)
-                                    val idx = (x / slotWidthPx).toInt().coerceIn(0, count - 1)
-                                    if (idx != hoveredIdx) {
-                                        hoveredIdx = idx
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    }
-                                },
-                                onDragEnd = {
-                                    val target = hoveredIdx
-                                    isDragging = false
-                                    if (target != latestSelected) latestOnSelect(target)
-                                },
-                                onDragCancel = {
-                                    isDragging = false
-                                    hoveredIdx = latestSelected
-                                    dragFraction = latestSelected.toFloat()
-                                },
-                            )
-                        },
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    items.forEachIndexed { i, (label, icon) ->
-                        val on = i == activeTab
-                        Box(
-                            Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .clip(DockPillShape)
-                                .clickable { latestOnSelect(i) },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                icon(on)
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    label,
-                                    color = if (on) c.accent else c.text.copy(alpha = 0.62f),
-                                    fontSize = 10.sp,
-                                    fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
-                                    maxLines = 1,
-                                )
+                                }
                             }
+                            val target = hoveredIdx
+                            isPressed = false
+                            smoothedVx = 0f
+                            if (!canceled) {
+                                latestOnSelect(target)
+                            } else {
+                                hoveredIdx = latestSelected
+                            }
+                        }
+                    },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                items.forEachIndexed { i, (label, icon) ->
+                    val on = i == activeTab
+                    val prox = if (!reduceMotion && liftProgress > 0.01f) {
+                        (1f - abs(currentSlotPos - i)).coerceIn(0f, 1f) * liftProgress
+                    } else {
+                        0f
+                    }
+                    val glyphZoom = 1f + 0.10f * prox
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .focusable()
+                            .semantics(mergeDescendants = true) {
+                                role = Role.Tab
+                                this.selected = on
+                                onClick(label = label) {
+                                    latestOnSelect(i)
+                                    true
+                                }
+                            }
+                            .graphicsLayer {
+                                scaleX = glyphZoom
+                                scaleY = glyphZoom
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            icon(on)
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                label,
+                                color = if (on) c.accent else c.text.copy(alpha = 0.62f),
+                                fontSize = 10.sp,
+                                fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                            )
                         }
                     }
                 }

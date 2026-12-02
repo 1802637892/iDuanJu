@@ -3,6 +3,7 @@ import '../core/app_controller.dart';
 import '../core/models.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
+import '../theme/motion_kit.dart';
 
 /// Scheme B Channel-Folded Workbench for Home Top Source Bar (`顶部片源管理`):
 /// - 3-card overview strip (首页显示 / 已收起 / 频道分组)
@@ -28,7 +29,16 @@ class _SourceManageModalState extends State<SourceManageModal> {
   final _searchCtrl = TextEditingController();
   final _folderNameCtrl = TextEditingController();
   int _mode = 0; // 0: 频道工作台, 1: 顶栏排序, 2: 编辑/新建文件夹
+  int _modeDir = 1;
   String _query = '';
+
+  void _setMode(int next) {
+    if (next == _mode) return;
+    setState(() {
+      _modeDir = next > _mode ? 1 : -1;
+      _mode = next;
+    });
+  }
   String _filter = 'all'; // all | visible | hidden
   final Set<String> _collapsedBuckets = {};
   final Set<String> _autoCollapsedBuckets = {};
@@ -241,9 +251,10 @@ class _SourceManageModalState extends State<SourceManageModal> {
                         selectedIndex: _mode,
                         onChanged: (i) {
                           if (i == 2 && _mode != 2) {
+                            _modeDir = 1;
                             _openFolderEditor(ctrl.settings.homeFolders.firstOrNull);
                           } else {
-                            setState(() => _mode = i);
+                            _setMode(i);
                           }
                         },
                       ),
@@ -325,14 +336,21 @@ class _SourceManageModalState extends State<SourceManageModal> {
                   Divider(color: c.hairline, height: 1),
                   const SizedBox(height: 10),
 
-                  // 3. Body
+                  // 3. Body (directional continuity switcher)
                   Flexible(
                     fit: FlexFit.loose,
-                    child: _mode == 0
-                        ? _buildChannelWorkbench(c, ctrl, all, visible, hidden, filteredAll, hiddenSet, cmsKeys)
-                        : (_mode == 1
-                            ? _buildOrderMode(c, ctrl, visible, filteredVisible, hidden, cmsKeys, q.isEmpty)
-                            : _buildFolderEditorMode(c, ctrl, all)),
+                    child: IdjDirectionalSwitcher(
+                      direction: _modeDir,
+                      duration: IdjMotion.drawer,
+                      child: KeyedSubtree(
+                        key: ValueKey('src_mode_$_mode'),
+                        child: _mode == 0
+                            ? _buildChannelWorkbench(c, ctrl, all, visible, hidden, filteredAll, hiddenSet, cmsKeys)
+                            : (_mode == 1
+                                ? _buildOrderMode(c, ctrl, visible, filteredVisible, hidden, cmsKeys, q.isEmpty)
+                                : _buildFolderEditorMode(c, ctrl, all)),
+                      ),
+                    ),
                   ),
                 ],
               ),
@@ -717,7 +735,10 @@ class _SourceManageModalState extends State<SourceManageModal> {
                 final s = row.source!;
                 final isHidden = hiddenSet.contains(s.$1);
                 final isActive = ctrl.activeSourceId == s.$1;
-                return Container(
+                return IdjReorderMotionItem(
+                  key: ValueKey('wb_${s.$1}'),
+                  index: index,
+                  child: Container(
                   decoration: BoxDecoration(
                     color: isActive ? c.accentSoft : c.surface.withValues(alpha: 0.65),
                     borderRadius: row.isLast ? const BorderRadius.vertical(bottom: Radius.circular(14)) : BorderRadius.zero,
@@ -799,6 +820,7 @@ class _SourceManageModalState extends State<SourceManageModal> {
                       ),
                     ),
                   ),
+                ),
                 );
               },
             ),
@@ -997,17 +1019,20 @@ class _SourceManageModalState extends State<SourceManageModal> {
                       itemCount: filteredVisible.length,
                       itemBuilder: (_, i) {
                         final s = filteredVisible[i];
-                        return _buildVisibleRow(
+                        return IdjReorderMotionItem(
                           key: ValueKey('vis_${s.$1}'),
-                          c: c,
-                          ctrl: ctrl,
-                          source: s,
-                          cmsKeys: cmsKeys,
                           index: i,
-                          total: filteredVisible.length,
-                          showDragHandle: false,
-                          onMoveUp: () => moveStep(s.$1, -1),
-                          onMoveDown: () => moveStep(s.$1, 1),
+                          child: _buildVisibleRow(
+                            c: c,
+                            ctrl: ctrl,
+                            source: s,
+                            cmsKeys: cmsKeys,
+                            index: i,
+                            total: filteredVisible.length,
+                            showDragHandle: false,
+                            onMoveUp: () => moveStep(s.$1, -1),
+                            onMoveDown: () => moveStep(s.$1, 1),
+                          ),
                         );
                       },
                     ),
@@ -1051,7 +1076,7 @@ class _SourceManageModalState extends State<SourceManageModal> {
   }
 
   Widget _buildVisibleRow({
-    required Key key,
+    Key? key,
     required IdjColors c,
     required AppController ctrl,
     required (String, String, String) source,

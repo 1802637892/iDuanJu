@@ -379,7 +379,7 @@ fun YMDreamField(
 
 /** Hand-drawn Doodle halo around Now Playing artwork (render-layer rotation, zero 60fps recomposition). */
 @Composable
-fun YMDoodleCoverHalo(coverURL: String, isPlaying: Boolean, size: Dp = 250.dp) {
+fun YMDoodleCoverHalo(coverURL: String, isPlaying: Boolean, size: Dp = 250.dp, coverModifier: Modifier = Modifier) {
     val spinState = if (isPlaying) {
         rememberInfiniteTransition(label = "halo").animateFloat(
             initialValue = 0f,
@@ -411,7 +411,7 @@ fun YMDoodleCoverHalo(coverURL: String, isPlaying: Boolean, size: Dp = 250.dp) {
         YMCoverImage(
             url = coverURL,
             corner = 26.dp,
-            modifier = Modifier
+            modifier = coverModifier
                 .size(size)
                 .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(26.dp)),
         )
@@ -420,7 +420,7 @@ fun YMDoodleCoverHalo(coverURL: String, isPlaying: Boolean, size: Dp = 250.dp) {
 
 /** 33⅓ rpm Vinyl Turntable for Android Tablet landscape Now Playing (render-layer rotation, zero 60fps recomposition). */
 @Composable
-fun YMVinylTurntable(coverURL: String, isPlaying: Boolean, size: Dp = 280.dp) {
+fun YMVinylTurntable(coverURL: String, isPlaying: Boolean, size: Dp = 280.dp, coverModifier: Modifier = Modifier) {
     val angleState = if (isPlaying) {
         rememberInfiniteTransition(label = "vinyl").animateFloat(
             initialValue = 0f,
@@ -460,7 +460,7 @@ fun YMVinylTurntable(coverURL: String, isPlaying: Boolean, size: Dp = 280.dp) {
         YMCoverImage(
             url = coverURL,
             isCircle = true,
-            modifier = Modifier
+            modifier = coverModifier
                 .size(size * 0.44f)
                 .graphicsLayer { rotationZ = angleState?.value ?: 0f }
                 .border(2.dp, Color(0xFF0A0A0C), CircleShape),

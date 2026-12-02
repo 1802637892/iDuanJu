@@ -16,8 +16,8 @@ import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import app.iduanju.IdjApp
+import app.iduanju.ui.components.GlassBackdropState
 import app.iduanju.ui.components.Motion
-import com.kyant.backdrop.Backdrop
 import kotlinx.coroutines.delay
 
 /** 播完连刷推荐 countdown before the recommended drama starts. */
@@ -137,7 +137,7 @@ internal class NextDramaController(private val ctx: Context, private val session
     }
 
     @Composable
-    fun CountdownCard(visible: Boolean, paused: Boolean, backdrop: Backdrop?, modifier: Modifier) {
+    fun CountdownCard(visible: Boolean, paused: Boolean, backdrop: GlassBackdropState?, modifier: Modifier) {
         AnimatedVisibility(visible && countdownOn, modifier, enter = Motion.modalEnter, exit = Motion.modalExit) {
             NextDramaCountdownCard(
                 pick = pick,

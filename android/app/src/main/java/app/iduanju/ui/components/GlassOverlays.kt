@@ -4,7 +4,9 @@ import android.os.Build
 import android.view.Window
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,6 +32,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -53,7 +57,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import app.iduanju.ui.theme.IdjThemeColors
-import com.kyant.backdrop.Backdrop
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -121,9 +124,10 @@ fun GlassDialog(
     Dialog(onDismissRequest, DialogProperties(dismissOnBackPress = dismissible, dismissOnClickOutside = dismissible, usePlatformDefaultWidth = false)) {
         WindowGlass(18.dp, if (IdjThemeColors.dark) 0.42f else 0.26f)
         val cfg = LocalConfiguration.current
+        val reduceMotion = LocalReduceMotion.current
         val width = minOf(cfg.screenWidthDp.dp - 48.dp, maxWidth)
         val shown = remember { MutableTransitionState(false).apply { targetState = true } }
-        AnimatedVisibility(shown, enter = Motion.modalEnter, exit = Motion.modalExit) {
+        AnimatedVisibility(shown, enter = Motion.modalEnter(reduceMotion), exit = Motion.modalExit(reduceMotion)) {
             Column(
                 modifier.width(width).heightIn(max = cfg.screenHeightDp.dp * 0.86f).overlaySurface(DialogShape)
                     .semantics { if (title != null) paneTitle = title }
@@ -290,20 +294,55 @@ private fun SheetHeader(title: String, doneText: String?, onDone: () -> Unit, le
 
 // MARK: menu
 
-/** Anchored popup menu; fill it with [GlassMenuItem]s. */
+private val LocalMenuStaggerActive = compositionLocalOf { false }
+
+/**
+ * Mode f — Corner-origin anchored popup menu; expands from [origin] with transform-only scaling
+ * and triggers 25ms staggered item fade-in after half-open. Fill it with [GlassMenuItem]s.
+ */
 @Composable
 fun GlassMenu(
     expanded: Boolean,
     onDismissRequest: () -> Unit,
     modifier: Modifier = Modifier,
     offset: DpOffset = DpOffset(0.dp, 6.dp),
+    origin: TransformOrigin = TransformOrigin(1f, 0f),
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val c = IdjThemeColors
+    val reduceMotion = LocalReduceMotion.current
+    val expandProgress = remember { Animatable(0f) }
+    val reducedAlpha = if (reduceMotion) rememberWallClockFadeAlpha(expanded, Motion.REDUCED_FADE) else 1f
+    LaunchedEffect(expanded, reduceMotion) {
+        if (expanded && !reduceMotion) {
+            expandProgress.snapTo(0f)
+            expandProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = Motion.MENU_DRAWER,
+                    easing = Motion.ContinuityEase,
+                ),
+            )
+        }
+    }
     DropdownMenu(
         expanded = expanded,
         onDismissRequest = onDismissRequest,
-        modifier = modifier.widthIn(min = 168.dp, max = 320.dp).padding(horizontal = 6.dp),
+        modifier = modifier
+            .widthIn(min = 168.dp, max = 320.dp)
+            .graphicsLayer {
+                if (reduceMotion) {
+                    alpha = reducedAlpha
+                } else {
+                    val p = expandProgress.value
+                    transformOrigin = origin
+                    val s = 0.86f + 0.14f * p
+                    scaleX = s
+                    scaleY = s
+                    alpha = p.coerceIn(0f, 1f)
+                }
+            }
+            .padding(horizontal = 6.dp),
         offset = offset,
         shape = MenuShape,
         containerColor = c.sheet.copy(alpha = 0.985f),
@@ -311,24 +350,60 @@ fun GlassMenu(
         shadowElevation = 14.dp,
         border = androidx.compose.foundation.BorderStroke(0.8.dp, Brush.verticalGradient(
             if (c.dark) listOf(Color.White.copy(0.20f), Color.White.copy(0.06f)) else listOf(Color.White, Color.Black.copy(0.08f)))),
-        content = content,
-    )
+    ) {
+        CompositionLocalProvider(LocalMenuStaggerActive provides expanded) {
+            content()
+        }
+    }
 }
 
 @Composable
 fun GlassMenuItem(
-    text: String, modifier: Modifier = Modifier, icon: ImageVector? = null, selected: Boolean = false, destructive: Boolean = false,
-    enabled: Boolean = true, detail: String? = null, onClick: () -> Unit,
+    text: String,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    selected: Boolean = false,
+    destructive: Boolean = false,
+    enabled: Boolean = true,
+    detail: String? = null,
+    staggerIndex: Int = 0,
+    onClick: () -> Unit,
 ) {
     val c = IdjThemeColors
+    val reduceMotion = LocalReduceMotion.current
+    val inMenu = LocalMenuStaggerActive.current
+    val itemAlpha = remember { Animatable(if (inMenu && !reduceMotion) 0f else 1f) }
+    LaunchedEffect(inMenu, staggerIndex, reduceMotion) {
+        if (!inMenu) return@LaunchedEffect
+        if (reduceMotion) {
+            itemAlpha.animateTo(1f, tween(Motion.REDUCED_FADE))
+        } else {
+            itemAlpha.snapTo(0f)
+            val halfOpenMs = (Motion.MENU_DRAWER * 0.45f).toLong()
+            delay(halfOpenMs + (staggerIndex.coerceAtLeast(0) * Motion.STAGGER_STEP).toLong())
+            itemAlpha.animateTo(1f, tween((Motion.MENU_DRAWER * 0.45f).toInt(), easing = Motion.ContinuityEase))
+        }
+    }
     val src = remember { MutableInteractionSource() }
     val ink = when { !enabled -> c.tertiary; destructive -> c.danger; selected -> c.accent; else -> c.text }
     Row(
-        modifier.fillMaxWidth().pressScale(src, 0.98f).clip(RoundedCornerShape(12.dp)).background(if (selected) c.accentSoft else Color.Transparent)
+        modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                alpha = itemAlpha.value
+                if (!reduceMotion && inMenu) {
+                    translationY = (1f - itemAlpha.value) * 6f
+                }
+            }
+            .pressScale(src, 0.98f)
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (selected) c.accentSoft else Color.Transparent)
             .clickable(src, null, enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { if (selected) this.selected = true }
-            .heightIn(min = 44.dp).padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+            .heightIn(min = 44.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (icon != null) Icon(icon, null, Modifier.size(19.dp), tint = ink)
         Text(text, color = ink, fontSize = 15.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal, modifier = Modifier.weight(1f))
@@ -360,7 +435,7 @@ object GlassToast {
 }
 
 @Composable
-fun GlassToastHost(modifier: Modifier = Modifier, backdrop: Backdrop? = null) {
+fun GlassToastHost(modifier: Modifier = Modifier, backdrop: GlassBackdropState? = null) {
     DisposableEffect(Unit) {
         GlassToast.hosts++
         onDispose { GlassToast.hosts-- }
@@ -371,11 +446,12 @@ fun GlassToastHost(modifier: Modifier = Modifier, backdrop: Backdrop? = null) {
     LaunchedEffect(msg) {
         if (msg != null) { delay(msg.durationMs); if (GlassToast.current === msg) GlassToast.current = null }
     }
-    AnimatedVisibility(msg != null, modifier, enter = Motion.riseEnter, exit = Motion.riseExit) {
+    val reduceMotion = LocalReduceMotion.current
+    AnimatedVisibility(msg != null, modifier, enter = Motion.riseEnter(reduceMotion), exit = Motion.riseExit(reduceMotion)) {
         val m = last[0] ?: return@AnimatedVisibility
         val c = IdjThemeColors
         Row(
-            Modifier.widthIn(max = 420.dp).glassSurface(CircleShapeCorner, backdrop = backdrop, shadowRadius = 16.dp, fallbackAlpha = 2.2f)
+            Modifier.widthIn(max = 420.dp).glassSurface(CircleShapeCorner, backdrop = backdrop, shadowRadius = 16.dp, fallbackAlpha = 0.94f)
                 .semantics { liveRegion = LiveRegionMode.Polite }
                 .padding(horizontal = 18.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),

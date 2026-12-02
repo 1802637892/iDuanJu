@@ -1,10 +1,8 @@
 package app.iduanju.ui.library
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -58,6 +56,7 @@ fun LibraryListScreen(
     val lib = IdjApp.instance.library
     val fav = kind == "favorites"
     val haptics = rememberHaptics()
+    val reduceMotion = LocalReduceMotion.current
     var confirmClear by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf(false) }
     val selected = remember { mutableStateListOf<String>() }
@@ -130,9 +129,14 @@ fun LibraryListScreen(
                             FavoriteManageCell(
                                 title = title,
                                 cover = cover,
+                                seriesId = sid,
                                 editing = editing,
                                 selected = isSel,
-                                modifier = Modifier.animateItem(),
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = tween(if (reduceMotion) Motion.REDUCED_FADE else Motion.MEDIUM, easing = Motion.ContinuityEase),
+                                    fadeOutSpec = tween(if (reduceMotion) Motion.REDUCED_FADE else Motion.SHORT, easing = Motion.ContinuityEase),
+                                    placementSpec = if (reduceMotion) null else tween<IntOffset>(Motion.MENU_DRAWER, easing = Motion.ContinuityEase),
+                                ),
                                 onOpenDetail = {
                                     if (editing) {
                                         haptics.tick()
@@ -157,8 +161,8 @@ fun LibraryListScreen(
                     AnimatedVisibility(
                         visible = editing && favItems.isNotEmpty(),
                         modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp),
-                        enter = slideInVertically(DS.panel()) { it } + fadeIn(),
-                        exit = slideOutVertically(DS.panel()) { it } + fadeOut(),
+                        enter = Motion.riseEnter(reduceMotion),
+                        exit = Motion.riseExit(reduceMotion),
                     ) {
                         val allSelected = selected.size == favItems.size && favItems.isNotEmpty()
                         Row(
@@ -206,7 +210,16 @@ fun LibraryListScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 items(items, key = { it.seriesId }, contentType = { "history" }) { p ->
-                    HistoryRow(p, onOpenDetail, { lib.removeProgress(it) }, Modifier.animateItem())
+                    HistoryRow(
+                        p,
+                        onOpenDetail,
+                        { lib.removeProgress(it) },
+                        Modifier.animateItem(
+                            fadeInSpec = tween(if (reduceMotion) Motion.REDUCED_FADE else Motion.MEDIUM, easing = Motion.ContinuityEase),
+                            fadeOutSpec = tween(if (reduceMotion) Motion.REDUCED_FADE else Motion.SHORT, easing = Motion.ContinuityEase),
+                            placementSpec = if (reduceMotion) null else tween<IntOffset>(Motion.MENU_DRAWER, easing = Motion.ContinuityEase),
+                        ),
+                    )
                 }
             }
         }
@@ -218,6 +231,7 @@ fun LibraryListScreen(
 internal fun FavoriteManageCell(
     title: String,
     cover: String,
+    seriesId: String = "",
     editing: Boolean = false,
     selected: Boolean = false,
     modifier: Modifier = Modifier,
@@ -239,7 +253,9 @@ internal fun FavoriteManageCell(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Box(
-                Modifier.fillMaxWidth().aspectRatio(0.75f).clip(PosterShape).background(c.glass)
+                Modifier.fillMaxWidth().aspectRatio(0.75f)
+                    .then(if (seriesId.isNotEmpty()) Modifier.continuitySharedElement("poster-$seriesId") else Modifier)
+                    .clip(PosterShape).background(c.glass)
                     .then(if (editing && selected) Modifier.border(2.dp, c.accent, PosterShape) else Modifier),
             ) {
                 AsyncImage(cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -269,9 +285,9 @@ internal fun FavoriteManageCell(
             Text(title, color = c.text, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         GlassMenu(menu, { menu = false }) {
-            GlassMenuItem("立即播放", icon = Icons.Outlined.PlayArrow) { menu = false; onPlay() }
-            GlassMenuItem("查看详情", icon = Icons.Outlined.Info) { menu = false; onOpenDetail() }
-            GlassMenuItem("移出收藏", icon = Icons.Outlined.Delete, destructive = true) { menu = false; onRemove() }
+            GlassMenuItem("立即播放", icon = Icons.Outlined.PlayArrow, staggerIndex = 0) { menu = false; onPlay() }
+            GlassMenuItem("查看详情", icon = Icons.Outlined.Info, staggerIndex = 1) { menu = false; onOpenDetail() }
+            GlassMenuItem("移出收藏", icon = Icons.Outlined.Delete, destructive = true, staggerIndex = 2) { menu = false; onRemove() }
         }
     }
 }
@@ -285,7 +301,7 @@ private fun HistoryRow(p: WatchProgress, onOpen: (String) -> Unit, onRemove: (St
             Modifier.fillMaxWidth().pressLongClick(0.98f, longLabel = "删除观看记录", onLongClick = { menu = true }) { onOpen(p.seriesId) },
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Box(Modifier.size(64.dp, 86.dp).clip(RoundedCornerShape(8.dp)).background(c.glass)) {
+            Box(Modifier.size(64.dp, 86.dp).continuitySharedElement("poster-${p.seriesId}").clip(RoundedCornerShape(8.dp)).background(c.glass)) {
                 AsyncImage(p.cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -297,7 +313,7 @@ private fun HistoryRow(p: WatchProgress, onOpen: (String) -> Unit, onRemove: (St
             PlainIconButton(Icons.Rounded.Close, "删除观看记录", tint = c.secondary, iconSize = 18.dp) { onRemove(p.seriesId) }
         }
         GlassMenu(menu, { menu = false }) {
-            GlassMenuItem("删除观看记录", icon = Icons.Outlined.Delete, destructive = true) { menu = false; onRemove(p.seriesId) }
+            GlassMenuItem("删除观看记录", icon = Icons.Outlined.Delete, destructive = true, staggerIndex = 0) { menu = false; onRemove(p.seriesId) }
         }
     }
 }

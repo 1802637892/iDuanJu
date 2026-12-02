@@ -69,9 +69,6 @@ import app.iduanju.ui.theme.IdjThemeColors
 import coil.compose.AsyncImage
 import coil.imageLoader
 import coil.request.ImageRequest
-import com.kyant.backdrop.Backdrop
-import com.kyant.backdrop.backdrops.layerBackdrop
-import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -539,16 +536,13 @@ fun MangaReaderScreen(id: String, startIndex: Int, startPage: Int, onBack: () ->
             }
         }
     }
-    val backdrop = rememberLayerBackdrop {
-        drawRect(Color.Black)
-        drawContent()
-    }
-    val canGlass = android.os.Build.VERSION.SDK_INT >= 31
+    val backdrop = rememberGlassBackdrop(Color.Black)
+    val canGlass = android.os.Build.VERSION.SDK_INT >= 33
     val chromeState = remember { MutableTransitionState(true) }
     chromeState.targetState = chrome
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         // Recorded for the glass bars only while they are on screen, so plain reading never pays for it.
-        Box(Modifier.fillMaxSize().then(if (canGlass && (chrome || chromeState.currentState)) Modifier.layerBackdrop(backdrop) else Modifier)) {
+        Box(Modifier.fillMaxSize().then(if (canGlass && (chrome || chromeState.currentState)) Modifier.glassBackdropSource(backdrop) else Modifier)) {
             if (pages.isEmpty()) {
                 Column(Modifier.align(Alignment.Center).padding(horizontal = 32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     val failure = error

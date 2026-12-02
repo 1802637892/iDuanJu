@@ -392,10 +392,33 @@ fun YMTabIcon(glyph: YMTabGlyph, size: Dp = 21.dp, active: Boolean = false, modi
     }
 }
 
-/** Crystal-clear Yimeng floating dock surface: deep obsidian dark / warm cream light + dashed sketch rim. */
+/**
+ * Floating dock surface: real-time AGSL Liquid Glass on API 33+ when [GlassStylePref.style] == [GlassStyle.LIQUID]
+ * and a [GlassBackdropState] is available (explicit or via [LocalGlassBackdrop]); otherwise obsidian/warm-paper
+ * translucent surface with signature dashed sketch rim.
+ */
 @Composable
-fun Modifier.ymDockSurface(shape: Shape = CircleShape, shadowElevation: Dp = 16.dp): Modifier {
+fun Modifier.ymDockSurface(
+    shape: Shape = CircleShape,
+    shadowElevation: Dp = 16.dp,
+    backdrop: GlassBackdropState? = null,
+): Modifier {
     val c = IdjThemeColors
+    val effectiveBackdrop = backdrop ?: LocalGlassBackdrop.current
+    val useLiveGlass = effectiveBackdrop != null &&
+        shape is androidx.compose.foundation.shape.CornerBasedShape &&
+        android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+    if (useLiveGlass && shape is androidx.compose.foundation.shape.CornerBasedShape) {
+        return this.liquidGlass(
+            backdrop = effectiveBackdrop,
+            shape = shape,
+            dark = c.dark,
+            shadow = shadowElevation > 0.dp,
+            shadowRadius = shadowElevation,
+            strength = GlassStylePref.strength,
+            veil = 0f,
+        )
+    }
     val fill = if (c.dark) Color(0xE60E0E12) else Color(0xF2FAF9F6)
     val rim = if (c.dark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.09f)
     val shadowCol = Color.Black.copy(alpha = if (c.dark) 0.45f else 0.12f)
@@ -666,14 +689,20 @@ fun <T> SegmentedTabs(items: List<T>, selected: T, label: (T) -> String, onSelec
     BoxWithConstraints(modifier.fillMaxWidth().height(scaledHeight(40.dp)).then(track).padding(3.5.dp)) {
         val w = maxWidth / items.size.coerceAtLeast(1)
         val x by animateDpAsState(w * idx, DS.select(), label = "seg")
-        Box(Modifier.offset(x = x).width(w).fillMaxHeight()
-            .then(if (!c.dark) Modifier.shadow(2.dp, thumbShape, ambientColor = c.shadowThumb, spotColor = c.shadowThumb) else Modifier)
-            .clip(thumbShape)
-            .background(c.text))
+        val thumbMod = if (liquid) {
+            Modifier.glassPill(thumbShape, selected = true, dark = c.dark, neutralSelected = true)
+        } else {
+            Modifier
+                .then(if (!c.dark) Modifier.shadow(2.dp, thumbShape, ambientColor = c.shadowThumb, spotColor = c.shadowThumb) else Modifier)
+                .clip(thumbShape)
+                .background(c.text)
+        }
+        Box(Modifier.offset(x = x).width(w).fillMaxHeight().then(thumbMod))
         Row(Modifier.fillMaxSize()) {
             items.forEachIndexed { i, it ->
                 val on = i == idx
-                val col by animateColorAsState(if (on) c.bg else c.secondary, label = "segc")
+                val activeInk = if (liquid) c.text else c.bg
+                val col by animateColorAsState(if (on) activeInk else c.secondary, label = "segc")
                 Box(Modifier.weight(1f).fillMaxHeight().selectable(on, remember { MutableInteractionSource() }, null, role = Role.Tab) { onSelect(it) }
                     .semantics { contentDescription = "seg.${label(it)}" }, contentAlignment = Alignment.Center) {
                     Text(label(it), color = col, fontSize = 13.5.sp, fontWeight = if (on) FontWeight.Bold else FontWeight.Medium, maxLines = 1)

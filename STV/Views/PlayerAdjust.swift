@@ -96,7 +96,7 @@ final class PlayerAdjuster: ObservableObject {
         hideTask = Task {
             try? await Task.sleep(for: .seconds(0.8))
             guard !Task.isCancelled else { return }
-            withAnimation(.easeIn(duration: 0.2)) { hud = nil }
+            withAnimation(DS.motion(DS.continuityDrawer, reduce: UIAccessibility.isReduceMotionEnabled)) { hud = nil }
         }
     }
 
@@ -168,35 +168,99 @@ struct HiddenVolumeView: UIViewRepresentable {
 }
 
 /// Compact precision HUD pinned near the top edge: icon + film-signal bar + percentage.
+/// Expands from its triggering edge corner with 25ms item stagger (Mode f) and GPU transform-only fill bar.
 struct PlayerAdjustHUD: View {
     let side: AdjustSide
     let value: Double
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appeared = false
+
     private var icon: String {
         switch side {
         case .brightness: value < 0.34 ? "sun.min.fill" : "sun.max.fill"
         case .volume: value <= 0.001 ? "speaker.slash.fill" : value < 0.34 ? "speaker.wave.1.fill" : value < 0.67 ? "speaker.wave.2.fill" : "speaker.wave.3.fill"
         }
     }
+
+    private var originAnchor: UnitPoint {
+        side == .brightness ? .topLeading : .topTrailing
+    }
+
     var body: some View {
+        let clamped = min(max(value.isFinite ? value : 0, 0), 1)
         HStack(spacing: 10) {
             Image(systemName: icon)
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(width: 18)
-            ZStack(alignment: .leading) {
-                Capsule().fill(.white.opacity(0.24))
-                Capsule().fill(.white).frame(width: max(4, 112 * value))
-            }
-            .frame(width: 112, height: 4)
-            Text("\(Int((value * 100).rounded()))%")
+                .modifier(ContinuityDrawerItem(index: 0, visible: appeared))
+            Capsule()
+                .fill(.white.opacity(0.24))
+                .overlay(alignment: .leading) {
+                    Capsule()
+                        .fill(.white)
+                        .scaleEffect(x: max(0.04, clamped), y: 1, anchor: .leading)
+                }
+                .clipShape(Capsule())
+                .frame(width: 112, height: 4)
+                .animation(DS.motion(.easeOut(duration: 0.14), reduce: reduceMotion), value: clamped)
+                .modifier(ContinuityDrawerItem(index: 1, visible: appeared))
+            Text("\(Int((clamped * 100).rounded()))%")
                 .font(.system(size: 12, weight: .semibold).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.92))
                 .frame(width: 34, alignment: .trailing)
+                .modifier(ContinuityDrawerItem(index: 2, visible: appeared))
         }
         .padding(.horizontal, 14).padding(.vertical, 9)
         .liquidGlassCapsule(tone: .clear, onMedia: true)
         .shadow(color: .black.opacity(0.32), radius: 10, y: 4)
+        .scaleEffect((appeared || reduceMotion) ? 1 : 0.88, anchor: originAnchor)
+        .opacity(appeared ? 1 : 0)
+        .animation(DS.motion(DS.continuityDrawer, reduce: reduceMotion), value: appeared)
+        .onAppear { appeared = true }
+        .onDisappear { appeared = false }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(side == .brightness ? "亮度 \(Int(value * 100))%" : "音量 \(Int(value * 100))%")
+        .accessibilityLabel(side == .brightness ? "亮度 \(Int(clamped * 100))%" : "音量 \(Int(clamped * 100))%")
+    }
+}
+
+/// Mode f helper: staggered 25ms fade/slide entrance for items inside corner-origin drawers and player menus.
+struct ContinuityDrawerItem: ViewModifier {
+    let index: Int
+    let visible: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        let delay = reduceMotion ? 0 : Double(max(0, index)) * DS.continuityStagger
+        content
+            .opacity(visible ? 1 : 0)
+            .offset(y: (visible || reduceMotion) ? 0 : 6)
+            .animation(DS.motion(DS.continuityDrawer.delay(delay), reduce: reduceMotion), value: visible)
+    }
+}
+
+/// Mode f container transition: expands a control drawer from its trigger corner with Reduce Motion fallback.
+struct ContinuityCornerDrawerModifier: ViewModifier {
+    let anchor: UnitPoint
+    let isPresented: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect((isPresented || reduceMotion) ? 1 : 0.86, anchor: anchor)
+            .opacity(isPresented ? 1 : 0)
+            .animation(DS.motion(DS.continuityDrawer, reduce: reduceMotion), value: isPresented)
+    }
+}
+
+extension View {
+    /// Applies a corner-origin continuous drawer expansion (Mode f), degrading to opacity-only under Reduce Motion.
+    func continuityCornerDrawer(anchor: UnitPoint = .topTrailing, isPresented: Bool) -> some View {
+        modifier(ContinuityCornerDrawerModifier(anchor: anchor, isPresented: isPresented))
+    }
+
+    /// Staggers a drawer or menu item entrance by `index * 25ms` (Mode f).
+    func continuityDrawerItem(index: Int, visible: Bool) -> some View {
+        modifier(ContinuityDrawerItem(index: index, visible: visible))
     }
 }

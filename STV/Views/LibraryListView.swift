@@ -5,6 +5,7 @@ struct LibraryListView: View {
     let kind: Kind
     @ObservedObject private var library = LibraryStore.shared
     @Environment(\.layoutMetrics) private var layout
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var confirmClear = false
     @State private var managingFavorites = false
     @State private var selectedFavIDs: Set<String> = []
@@ -27,12 +28,13 @@ struct LibraryListView: View {
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
+                .animation(DS.motion(DS.select, reduce: reduceMotion), value: history.map(\.id))
             }
         }
         .dsNavigation(kind == .favorites ? "我的收藏" : "观看历史") {
             if kind == .favorites, !favorites.isEmpty {
                 DSBarButton(title: managingFavorites ? "完成" : "管理") {
-                    withAnimation(DS.select) {
+                    withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
                         managingFavorites.toggle()
                         if !managingFavorites { selectedFavIDs.removeAll() }
                     }
@@ -43,10 +45,10 @@ struct LibraryListView: View {
             }
         }
         .dsConfirm("清空全部观看记录？", isPresented: $confirmClear, message: "只删除本机的观看进度，收藏不受影响。", confirm: "清空 \(history.count) 条记录") {
-            withAnimation { library.clearHistory() }
+            withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { library.clearHistory() }
         }
         .dsConfirm("清空全部收藏？", isPresented: $confirmClearFavorites, message: "将移除当前可见的 \(favorites.count) 部收藏，观看记录不受影响。", confirm: "清空 \(favorites.count) 部收藏") {
-            withAnimation {
+            withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
                 library.clearFavorites()
                 selectedFavIDs.removeAll()
                 managingFavorites = false
@@ -86,7 +88,7 @@ struct LibraryListView: View {
                                     },
                                     onDelete: {
                                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        withAnimation(DS.select) {
+                                        withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
                                             selectedFavIDs.remove(s.id)
                                             library.removeFavorite(s)
                                             if library.favorites.isEmpty { managingFavorites = false }
@@ -96,6 +98,8 @@ struct LibraryListView: View {
                             }
                         }
                         .padding(.horizontal, 16)
+                        .animation(DS.motion(DS.select, reduce: reduceMotion), value: favorites.map(\.id))
+                        .animation(DS.motion(DS.select, reduce: reduceMotion), value: managingFavorites)
                     }
                     .padding(.vertical, 8)
                     .padding(.bottom, managingFavorites ? 84 : 16)
@@ -103,7 +107,7 @@ struct LibraryListView: View {
 
                 if managingFavorites {
                     favoritesManageBar(favorites)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .transition(DS.transition(.move(edge: .bottom).combined(with: .opacity), reduce: reduceMotion))
                 }
             }
         }
@@ -128,7 +132,7 @@ struct LibraryListView: View {
 
             Button {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                withAnimation(DS.select) {
+                withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
                     library.removeFavorites(selectedFavIDs)
                     selectedFavIDs.removeAll()
                     if library.favorites.isEmpty { managingFavorites = false }
@@ -230,7 +234,7 @@ struct FavoriteManageCell: View {
                             .strokeBorder(STVTheme.accent, lineWidth: 2.5)
                     }
                 }
-                .zoomSource(series.id, ns)
+                .continuityZoomSource(series.id, in: ns)
             Text(series.title)
                 .dsFont(13, .semibold, relativeTo: .footnote)
                 .foregroundStyle(STVTheme.text)
@@ -250,12 +254,13 @@ struct FavoriteManageCell: View {
 private struct HistoryRow: View {
     let progress: WatchProgress
     @Environment(\.zoomNS) private var ns
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let p = progress
         HStack(spacing: 12) {
             HStack(spacing: 12) {
-                CoverView(url: p.series.cover, corner: 10, maxPixelSize: CoverPixels.thumb).frame(width: 64, height: 86).zoomSource(p.series.id, ns)
+                CoverView(url: p.series.cover, corner: 10, maxPixelSize: CoverPixels.thumb).frame(width: 64, height: 86).continuityZoomSource(p.series.id, in: ns)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(p.series.title).dsFont(16, .semibold).foregroundStyle(STVTheme.text).lineLimit(1)
                     Text(p.series.source.isLongVideo ? Fmt.resume(p) : "看到第\(p.episodeNumber)集 · \(Fmt.duration(Int(p.seconds)))")
@@ -268,7 +273,7 @@ private struct HistoryRow: View {
             .contentShape(Rectangle())
             // Hidden link: a NavigationLink directly in a List row adds a disclosure chevron next to the ✕.
             .background { NavigationLink(value: Route.series(p.series)) { EmptyView() }.opacity(0) }
-            Button { withAnimation { LibraryStore.shared.removeProgress(p.series) } } label: {
+            Button { withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { LibraryStore.shared.removeProgress(p.series) } } label: {
                 Image(systemName: "xmark").font(.system(size: 13, weight: .semibold)).foregroundStyle(STVTheme.tertiary)
                     .frame(width: 40, height: 44).contentShape(Rectangle())
             }

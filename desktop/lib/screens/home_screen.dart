@@ -6,6 +6,7 @@ import '../core/app_controller.dart';
 import '../core/models.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
+import '../theme/motion_kit.dart';
 import '../theme/skeleton_kit.dart';
 import '../widgets/desktop_chrome.dart';
 import 'detail_actor_screens.dart';
@@ -125,14 +126,20 @@ class _HomeScreenState extends State<HomeScreen> {
                             padding: const EdgeInsets.only(right: 7),
                             child: GestureDetector(
                               onSecondaryTapDown: (d) async {
-                                final act = await showMenu<String>(
+                                final act = await showIdjCornerMenu<String>(
                                   context: context,
-                                  position: RelativeRect.fromLTRB(d.globalPosition.dx, d.globalPosition.dy, d.globalPosition.dx + 1, d.globalPosition.dy + 1),
-                                  color: c.elevated,
-                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12), side: BorderSide(color: c.hairline)),
-                                  items: [
-                                    PopupMenuItem(value: 'out', height: 34, child: Text('移出文件夹到顶栏', style: TextStyle(color: c.text, fontSize: 12.8))),
-                                    PopupMenuItem(value: 'disable', height: 34, child: const Text('停用该片源', style: TextStyle(color: Color(0xFFFF453A), fontSize: 12.8))),
+                                  globalPosition: d.globalPosition,
+                                  backgroundColor: c.elevated,
+                                  borderColor: c.hairline,
+                                  entries: [
+                                    IdjCornerMenuEntry(
+                                      value: 'out',
+                                      child: Text('移出文件夹到顶栏', style: TextStyle(color: c.text, fontSize: 12.8)),
+                                    ),
+                                    const IdjCornerMenuEntry(
+                                      value: 'disable',
+                                      child: Text('停用该片源', style: TextStyle(color: Color(0xFFFF453A), fontSize: 12.8)),
+                                    ),
                                   ],
                                 );
                                 if (act == 'out') {
@@ -187,21 +194,39 @@ class _HomeScreenState extends State<HomeScreen> {
                         Expanded(
                           child: HorizontalWheelScrollView(
                             height: 42,
-                            child: Row(
-                              children: groups.map((g) {
-                                final on = (ctrl.activeHomeGroup ?? groups.first) == g;
-                                return Padding(
-                                  padding: const EdgeInsets.only(right: 6),
-                                  child: YMDoodleTab(
-                                    label: g,
-                                    active: on,
+                            child: IdjSlidingCapsuleTabs(
+                              itemCount: groups.length,
+                              selectedIndex: groups.indexOf(ctrl.activeHomeGroup ?? groups.first).clamp(0, groups.length - 1),
+                              height: 34,
+                              spacing: 6,
+                              capsuleColor: c.accentSoft,
+                              capsuleBorderColor: c.accentLine,
+                              itemBuilder: (idx, on) {
+                                final g = groups[idx];
+                                return MouseRegion(
+                                  cursor: SystemMouseCursors.click,
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
                                     onTap: () {
                                       setState(() => _heroIdx = 0);
                                       ctrl.selectHomeGroup(g);
                                     },
+                                    child: Container(
+                                      height: 34,
+                                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                                      alignment: Alignment.center,
+                                      child: Text(
+                                        g,
+                                        style: TextStyle(
+                                          color: on ? c.text : c.secondary,
+                                          fontSize: 13.5,
+                                          fontWeight: on ? FontWeight.w800 : FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
                                   ),
                                 );
-                              }).toList(),
+                              },
                             ),
                           ),
                         )
@@ -735,16 +760,26 @@ class _HomeScreenState extends State<HomeScreen> {
                               ),
                             ),
                             const SizedBox(width: 10),
-                            YMControlSurface(
-                              radius: 999,
-                              height: 42,
-                              padding: const EdgeInsets.symmetric(horizontal: 18),
-                              onTap: () => ctrl.openDetail(item),
-                              child: Center(
-                                widthFactor: 1.0,
-                                child: Text(
-                                  '详情与选集',
-                                  style: TextStyle(color: c.text, fontSize: 13.5, fontWeight: FontWeight.w700),
+                            Builder(
+                              builder: (btnCtx) => YMControlSurface(
+                                radius: 999,
+                                height: 42,
+                                padding: const EdgeInsets.symmetric(horizontal: 18),
+                                onTap: () {
+                                  IdjMotionOrigin.captureDetail(
+                                    btnCtx,
+                                    borderRadius: 21.0,
+                                    coverUrl: item.cover,
+                                    title: item.title,
+                                  );
+                                  ctrl.openDetail(item);
+                                },
+                                child: Center(
+                                  widthFactor: 1.0,
+                                  child: Text(
+                                    '详情与选集',
+                                    style: TextStyle(color: c.text, fontSize: 13.5, fontWeight: FontWeight.w700),
+                                  ),
                                 ),
                               ),
                             ),
@@ -1158,18 +1193,30 @@ class _HeroPosterCardState extends State<_HeroPosterCard> {
   Widget build(BuildContext context) {
     final c = context.idj;
     final radius = widget.active ? 16.0 : 13.0;
+    final reduced = IdjMotion.isReducedMotion(context);
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hover = true),
       onExit: (_) => setState(() => _hover = false),
       child: GestureDetector(
-        onTap: widget.onTap,
+        onTap: () {
+          if (widget.active) {
+            IdjMotionOrigin.captureDetail(
+              context,
+              borderRadius: radius,
+              coverUrl: widget.item.cover,
+              title: widget.item.title,
+            );
+          }
+          widget.onTap();
+        },
         child: AnimatedOpacity(
-          duration: const Duration(milliseconds: 180),
+          duration: reduced ? IdjMotion.reducedFade : const Duration(milliseconds: 180),
           opacity: _hover ? 1.0 : widget.opacity,
           child: AnimatedScale(
-            duration: const Duration(milliseconds: 180),
-            scale: _hover ? 1.035 : 1.0,
+            duration: reduced ? Duration.zero : const Duration(milliseconds: 180),
+            curve: IdjMotion.continuityCurve,
+            scale: (!reduced && _hover) ? 1.035 : 1.0,
             child: Container(
               width: widget.width,
               height: widget.height,
