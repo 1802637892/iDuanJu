@@ -349,6 +349,9 @@ class AppController extends ChangeNotifier {
         playerBuffering = buf;
         notifyListeners();
       }
+      if (!buf) {
+        _checkMarkFirstFrameReady();
+      }
     }));
     _subs.add(videoPlayer.stream.width.listen((w) {
       if (_disposed) return;
@@ -385,7 +388,7 @@ class AppController extends ChangeNotifier {
     }));
     _subs.add(videoPlayer.stream.position.listen((pos) {
       if (_disposed) return;
-      if (pos.inMilliseconds > 80) {
+      if (!videoFirstFrameReady && pos.inMilliseconds >= 50) {
         _checkMarkFirstFrameReady();
       }
       if (activeDetail != null && pos.inSeconds > 0 && pos.inSeconds % 10 == 0) {
@@ -419,6 +422,21 @@ class AppController extends ChangeNotifier {
     } catch (_) {}
   }
 
+  static bool shouldMarkFirstFrameReady({
+    required int width,
+    required int height,
+    required Duration position,
+    required bool buffering,
+  }) {
+    if (buffering) return false;
+    // Wait until initial buffering finishes and playback actually advances instead of lifting
+    // the loading curtain merely because playlist metadata / duration arrived.
+    if (width > 0 && height > 0) {
+      return position.inMilliseconds >= 50;
+    }
+    return position.inMilliseconds >= 300;
+  }
+
   void _checkMarkFirstFrameReady() {
     if (_disposed || _openingVideo || videoFirstFrameReady || loadingPlayer || !hasActiveVideo) {
       return;
@@ -426,32 +444,49 @@ class AppController extends ChangeNotifier {
     final w = videoPlayer.state.width ?? videoPlayer.state.videoParams.w ?? 0;
     final h = videoPlayer.state.height ?? videoPlayer.state.videoParams.h ?? 0;
     final pos = videoPlayer.state.position;
-    final dur = videoPlayer.state.duration;
-    // Require real decoded video dimensions (or confirmed audio/video timeline advance) before lifting curtain
-    if ((w > 0 && h > 0) && (pos > Duration.zero || dur > Duration.zero || videoPlayer.state.playing)) {
+    final buffering = videoPlayer.state.buffering;
+    if (shouldMarkFirstFrameReady(width: w, height: h, position: pos, buffering: buffering)) {
       videoFirstFrameReady = true;
-      playerBuffering = false;
+      playerBuffering = buffering;
       _blackScreenWatchdog?.cancel();
       notifyListeners();
       _schedulePrebufferNextEpisodes(_playGen);
     }
   }
 
-  void _armBlackScreenWatchdog(int gen) {
+  void _armBlackScreenWatchdog(int gen, {int stage = 0}) {
     _blackScreenWatchdog?.cancel();
-    _blackScreenWatchdog = Timer(const Duration(milliseconds: 6500), () {
+    final wait = stage == 0 ? const Duration(milliseconds: 6500) : const Duration(milliseconds: 11500);
+    _blackScreenWatchdog = Timer(wait, () {
       if (_disposed || gen != _playGen || videoFirstFrameReady || loadingPlayer || floatingVideoActive) {
         return;
       }
       if (!hasActiveVideo || _activeStreamUrl == null || _activeStreamUrl!.isEmpty) return;
+      final w = videoPlayer.state.width ?? videoPlayer.state.videoParams.w ?? 0;
+      final h = videoPlayer.state.height ?? videoPlayer.state.videoParams.h ?? 0;
+      final pos = videoPlayer.state.position;
+      // Only trigger quick GPU black-screen fallback when playback is already advancing without video dimensions.
+      if (!usingSoftwareFallback && pos > Duration.zero && (w == 0 || h == 0)) {
+        unawaited(_fallbackToSoftwareDecode(gen));
+        return;
+      }
+      // Slow overseas / long-video CDNs may still be buffering segment 0 at 6.5s: allow up to 18s total.
+      if (stage == 0 && (videoPlayer.state.buffering || pos == Duration.zero)) {
+        _armBlackScreenWatchdog(gen, stage: 1);
+        return;
+      }
       if (!usingSoftwareFallback) {
         unawaited(_fallbackToSoftwareDecode(gen));
-      } else if (videoPlayer.state.position == Duration.zero &&
-          videoPlayer.state.duration == Duration.zero &&
-          (videoPlayer.state.width ?? 0) == 0) {
-        playerBuffering = false;
-        playerError = '视频加载超时或出现黑屏，请点击重试或切换清晰度/线路';
-        notifyListeners();
+      } else {
+        final streams = activePlayResult?.streams ?? const [];
+        if (activeStreamIndex + 1 < streams.length) {
+          showToast('当前线路加载超时，已自动切换备用线路');
+          unawaited(selectStream(activeStreamIndex + 1));
+        } else {
+          playerBuffering = false;
+          playerError = '视频加载超时或出现黑屏，请点击重试或切换清晰度/线路';
+          notifyListeners();
+        }
       }
     });
   }

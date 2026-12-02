@@ -208,8 +208,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// Container found by reading the first bytes of an address that does not say what it is.
     private var probed: [String: MediaContainer] = [:]
     private var watchdog: Task<Void, Never>?
-    /// True once the current item has shown a frame (or moved its clock: audio-only streams).
-    private var started = false
+    /// True once the current item has actually rendered a frame or begun advancing playback
+    /// (not merely loaded playlist metadata / duration).
+    @Published private(set) var hasFirstFrame = false
     private var startPosition = 0.0
     /// Position to keep when the same episode is reopened from another 线路.
     private var carryPosition: (index: Int, seconds: Double)?
@@ -301,7 +302,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         teardownCompleted = false
         // Do not create MPNowPlayingSession for AVPlayer: on iOS 16.1 its deallocation leaves
         // a stale KVO observance on the player, which can trap in AVPlayer's later rate callback.
-        // AVPlayer publishes Now Playing itself; shared remote commands below serve both engines.
+        // Shared remote commands and MPNowPlayingInfoCenter.default() serve both engines.
         #if DEBUG
         // UI tests: an interruption that never ends (STV_FAKE_INTERRUPT=<seconds after start>).
         if let s = ProcessInfo.processInfo.environment["STV_FAKE_INTERRUPT"].flatMap(Double.init) {
@@ -359,7 +360,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     }
 
     private func publishNowPlaying() {
-        guard engineKind == .mpv, let i = readyIndex, episodes.indices.contains(i) else { return }
+        guard AppAudioArbiter.shared.canClearNowPlaying(for: .video), let i = readyIndex, episodes.indices.contains(i) else { return }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
             MPMediaItemPropertyTitle: detail?.title ?? series.title,
             MPMediaItemPropertyAlbumTitle: series.source.isLongVideo ? series.source.label : "第\(episodes[i].ep)集",
@@ -433,6 +434,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         pipActive = false
         pipPossible = false
         readyIndex = nil
+        hasFirstFrame = false
+        waitingForMedia = false
         current = nil
         finaleEnded = false
         backgrounded = false
@@ -499,6 +502,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         streams[i] = list
         chosen[i] = stream
         readyIndex = nil
+        hasFirstFrame = false
         wantsPlayback = true
         activate(i)
     }
@@ -518,8 +522,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             attempts.removeAll()
             PlayLinePrefs.set(lines[index].id, for: series)
         }
-        if started, !isLive { carryPosition = (next, seekHold?.target ?? engine.currentTime) }
+        if hasFirstFrame, !isLive { carryPosition = (next, seekHold?.target ?? engine.currentTime) }
         readyIndex = nil
+        hasFirstFrame = false
         tasks.values.forEach { $0.cancel() }
         tasks.removeAll()
         prefetchTokens.values.forEach { LocalHLSProxy.shared.release($0) }
@@ -840,7 +845,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         seekTask = nil
         pendingSeekTarget = nil
         watchdog?.cancel()
-        started = false
+        hasFirstFrame = false
+        waitingForMedia = wantsPlayback
         steady = 0
         nextPrepared = false
         if (attempts[i]?.failures ?? 0) == 0 { openedAt = Date() }
@@ -983,6 +989,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 if continuePiP { engine.setPiPActive(true) }
                 refreshPiP()
                 if wantsPlayback, !interrupted { play() }
+                waitingForMedia = wantsPlayback && !interrupted && !next.hasRenderedFrame
                 if !series.source.isDynamic { armWatchdog(i, src: src, token: token) }
                 if pipActive, engine.pipIdentity == pipIdentity { continuePiP = false }
                 scheduleShortDramaPrefetch(after: i, token: token)
@@ -1022,8 +1029,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         }
     }
 
-    /// Seconds to the first frame. Short for dynamic sources (several lines, often dead ones).
-    private var patience: Double { isLive ? 6 : (series.source.isDynamic ? 8 : 15) }
+    /// Seconds to the first frame. Short for dynamic short-drama/TVBox sources; long-video overseas CDNs get 15 s.
+    private var patience: Double { isLive ? 6 : (series.source.isLongVideo ? 15 : (series.source.isDynamic ? 8 : 15)) }
 
     /// No frame after a while: move on instead of leaving a spinner. A user pause, an interruption or background time never
     /// counts as a stall.
@@ -1034,7 +1041,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             var waited = 0.0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
-                guard let self, !Task.isCancelled, self.activation == token, !self.started else { return }
+                guard let self, !Task.isCancelled, self.activation == token, !self.hasFirstFrame else { return }
                 guard self.wantsPlayback, !self.interrupted, !self.backgrounded else { continue }
                 waited += 0.5
                 guard waited >= patience else { continue }
@@ -1212,6 +1219,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// that sends nothing to one core sends nothing to the other.
     private func playbackFailed(_ i: Int, src: Source, container: MediaContainer, engine kind: PlayerEngineKind, error: Error?, stalled: Bool = false) {
         readyIndex = nil
+        hasFirstFrame = false
+        waitingForMedia = false
         watchdog?.cancel()
         var a = attempts[i] ?? Attempts()
         a.engines.insert(kind)
@@ -1251,6 +1260,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     private func fail(_ i: Int, error: Error?, stalled: Bool) {
         activation = UUID()   // whatever is still opening does not matter any more
         readyIndex = nil
+        hasFirstFrame = false
+        waitingForMedia = false
         if stalled { engine.stop() } else { engine.pause() }
         let at = resolvedAt[i]
         dropAddress(i)
@@ -1670,15 +1681,15 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         }
         let s = engine.presentationSize
         if s.width > 0, s != videoSize { videoSize = s }
-        if !started, (s.width > 0 && !waiting) || t > startPosition + 0.5 {
-            started = true
+        if !hasFirstFrame, (!waiting && !stopped && engine.hasRenderedFrame) || (!waiting && !stopped && t > startPosition + 0.15) {
+            hasFirstFrame = true
             watchdog?.cancel()
             if let i = readyIndex { attempts[i]?.engines = [] }
         }
         // a minute without trouble earns a fresh failure budget
-        if started, !stopped, !waiting { steady += 0.25 }
+        if hasFirstFrame, !stopped, !waiting { steady += 0.25 }
         if steady >= 60, let i = readyIndex, attempts[i] != nil { attempts[i] = nil }
-        if started, !nextPrepared, autoNext, series.source.tvboxUID != nil, d.isFinite, d > 0, d - t <= 60, let i = readyIndex, episodes.indices.contains(i + 1) {
+        if hasFirstFrame, !nextPrepared, autoNext, series.source.tvboxUID != nil, d.isFinite, d > 0, d - t <= 60, let i = readyIndex, episodes.indices.contains(i + 1) {
             nextPrepared = true
             Task { [weak self] in _ = try? await self?.prepare(i + 1) }
         }
@@ -1711,7 +1722,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         guard let i = readyIndex, episodes.indices.contains(i) else { return }
         guard force || Date().timeIntervalSince(lastSave) > 4 else { return }
         // A seek in flight counts from its target; before the first frame the core still reports the old item's clock.
-        guard started || !force else { return }
+        guard hasFirstFrame || !force else { return }
         let seconds = seekHold?.target ?? (force ? engine.currentTime : time)
         guard seconds.isFinite, seconds > 0 else { return }
         lastSave = Date()

@@ -117,9 +117,9 @@ final class MPVMetalView: UIView {
     /// frame; hopping each change onto the main actor flooded the main queue while playing.
     private final class State: @unchecked Sendable {
         struct Values {
-            var time = 0.0, duration = 0.0, buffered = 0.0
+            var time = 0.0, duration = 0.0, buffered = 0.0, startTime = 0.0
             var size = CGSize.zero
-            var waiting = false, paused = true
+            var pausedForCache = false, coreIdle = true, playbackStarted = false, eofReached = false, paused = true
             /// Bumped by `load`: late events of the previous file must not overwrite the new file's state.
             var accepting = true
         }
@@ -133,7 +133,6 @@ final class MPVMetalView: UIView {
     private var cachedDuration: Double { get { state.read { $0.duration } } set { state.write { $0.duration = newValue } } }
     private var cachedBuffered: Double { get { state.read { $0.buffered } } set { state.write { $0.buffered = newValue } } }
     private var cachedSize: CGSize { get { state.read { $0.size } } set { state.write { $0.size = newValue } } }
-    private var cachedWaiting: Bool { get { state.read { $0.waiting } } set { state.write { $0.waiting = newValue } } }
     private var cachedPaused: Bool { get { state.read { $0.paused } } set { state.write { $0.paused = newValue } } }
     private var cachedAudioTracks: [MediaTrack] = []
     private var cachedSubtitleTracks: [MediaTrack] = []
@@ -330,6 +329,7 @@ final class MPVMetalView: UIView {
         mpv_observe_property(handle, 8, "dheight", MPV_FORMAT_INT64)
         mpv_observe_property(handle, 9, "aid", MPV_FORMAT_INT64)
         mpv_observe_property(handle, 10, "sid", MPV_FORMAT_INT64)
+        mpv_observe_property(handle, 11, "core-idle", MPV_FORMAT_FLAG)
     }
 
     private func startEventLoop() {
@@ -349,6 +349,9 @@ final class MPVMetalView: UIView {
                 switch event.event_id {
                 case MPV_EVENT_FILE_LOADED:
                     Task { @MainActor [weak self] in self?.handleFileLoaded() }
+
+                case MPV_EVENT_PLAYBACK_RESTART:
+                    state.write { if $0.accepting { $0.playbackStarted = true } }
 
                 case MPV_EVENT_END_FILE:
                     let end = event.data.assumingMemoryBound(to: mpv_event_end_file.self).pointee
@@ -381,7 +384,9 @@ final class MPVMetalView: UIView {
     }
 
     private func handleFileLoaded() {
-        state.write { $0.waiting = false; $0.accepting = true }
+        // Do not clear waiting here: FILE_LOADED fires as soon as playlist metadata / duration is parsed,
+        // before the first video frame is actually decoded and output (core-idle -> false / PLAYBACK_RESTART).
+        state.write { $0.accepting = true }
         refreshTrackLists()
         if let cont = loadContinuation {
             loadContinuation = nil
@@ -417,11 +422,17 @@ final class MPVMetalView: UIView {
 
     /// True when the file reached its end (the only flag the main actor has to act on).
     nonisolated private static func storeFlag(_ tag: UInt64, _ val: Bool, in state: State) -> Bool {
-        if tag == 6 { return val }
+        if tag == 6 {
+            state.write { $0.eofReached = val }
+            return val
+        }
         state.write { v in
             switch tag {
-            case 4: v.waiting = val
+            case 4: v.pausedForCache = val
             case 5: v.paused = val
+            case 11:
+                v.coreIdle = val
+                if !val && !v.paused && v.accepting { v.playbackStarted = true }
             default: break
             }
         }
@@ -501,7 +512,12 @@ final class MPVMetalView: UIView {
         let gen = generation
         mounted = false
         state.write { v in
-            v.waiting = true
+            v.pausedForCache = false
+            v.coreIdle = true
+            v.playbackStarted = false
+            v.eofReached = false
+            v.paused = true
+            v.startTime = start ?? 0
             v.time = start ?? 0
             v.duration = 0
             v.buffered = 0
@@ -593,7 +609,7 @@ final class MPVMetalView: UIView {
         }
         var flag: Int32 = 0
         _ = mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &flag)
-        cachedPaused = false
+        state.write { $0.paused = false; $0.eofReached = false }
     }
 
     func pause() {
@@ -612,7 +628,7 @@ final class MPVMetalView: UIView {
 
     func seek(to seconds: Double) async {
         command(["seek", String(format: "%.3f", max(0, seconds)), "absolute"])
-        cachedTime = max(0, seconds)
+        state.write { $0.time = max(0, seconds); $0.eofReached = false }
     }
 
     func stop() {
@@ -652,7 +668,19 @@ final class MPVMetalView: UIView {
     var duration: Double { cachedDuration }
     var bufferedUntil: Double { max(cachedTime, cachedBuffered) }
     var presentationSize: CGSize { cachedSize }
-    var isWaiting: Bool { cachedWaiting }
+    var isWaiting: Bool {
+        state.read { v in
+            if v.paused || v.eofReached { return false }
+            return v.pausedForCache || v.coreIdle || !v.playbackStarted
+        }
+    }
+    var hasRenderedFrame: Bool {
+        state.read { v in
+            guard v.accepting, !v.pausedForCache else { return false }
+            if v.playbackStarted && !v.coreIdle { return true }
+            return v.time > v.startTime + 0.08 && !v.coreIdle
+        }
+    }
     var isPaused: Bool { cachedPaused }
     var maxRate: Double { 3.0 }
 

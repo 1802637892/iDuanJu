@@ -95,6 +95,8 @@ struct MediaTrack: Identifiable, Hashable, Sendable {
     var duration: Double { get }
     var bufferedUntil: Double { get }
     var presentationSize: CGSize { get }
+    /// True once the current item has actually started rendering/advancing playback (not merely parsed duration/metadata).
+    var hasRenderedFrame: Bool { get }
     var isWaiting: Bool { get }
     var isPaused: Bool { get }
     var muted: Bool { get set }
@@ -126,6 +128,7 @@ struct MediaTrack: Identifiable, Hashable, Sendable {
 }
 
 extension PlayerEngine {
+    var hasRenderedFrame: Bool { !isWaiting && !isPaused && presentationSize.width > 0 }
     func setSharpen(_ level: Int) {}
     func setSdrToHdr(_ enabled: Bool) {}
 }

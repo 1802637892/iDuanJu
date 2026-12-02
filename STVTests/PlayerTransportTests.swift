@@ -1,6 +1,7 @@
 import XCTest
 import AVFoundation
 import AVKit
+import MediaPlayer
 @testable import STV
 
 @MainActor final class PlayerTransportTests: XCTestCase {
@@ -40,15 +41,18 @@ import AVKit
         defer { co.teardown() }
         co.detail = HGSeriesDetail(source: .telegram, seriesId: id, title: "AVPlayer teardown", author: nil, actors: [], onlineTime: 0, totalEps: 1,
             episodes: [HGEpisode(ep: 1, vid: "local", duration: 60, title: "fixture")])
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         co.start()
         co.select(0)
         try await ready(co, 0)
         XCTAssertNotNil(co.av.player.currentItem)
+        XCTAssertEqual(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "AVPlayer teardown")
         try await Task.sleep(for: .milliseconds(250))
 
         co.teardown()
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertNil(co.av.player.currentItem, "leaving the player must release the current AVPlayerItem")
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo, "leaving the player must clear Now Playing metadata")
     }
 
     func testTeardownIsIdempotentButAllowsANewPlaybackLifecycle() async throws {
@@ -373,6 +377,35 @@ import AVKit
         XCTAssertEqual(FeedDriftMath.offset(feedY: 1052, index: 1, page: 852, active: true), -200)
         XCTAssertEqual(FeedDriftMath.offset(feedY: 0, index: 5, page: 852, active: true), 852)
     }
+
+    func testHasFirstFrameStaysFalseUntilRenderedEvenAfterDurationAndDimensionsArrive() async throws {
+        let e = TestPlayerEngine()
+        e.duration = 3600
+        e.presentationSize = CGSize(width: 1280, height: 720)
+        e.isWaiting = true
+        e.renderedFrame = false
+        let co = coordinator(e)
+        defer { co.teardown() }
+
+        co.select(0)
+        try await ready(co, 0)
+        try await Task.sleep(for: .milliseconds(400))
+        // Playlist duration & dimensions already arrived, but engine is still waiting before frame 0 renders.
+        XCTAssertEqual(co.duration, 3600, accuracy: 0.1)
+        XCTAssertFalse(co.hasFirstFrame, "must not dismiss loading state just because duration/dimensions arrived")
+        XCTAssertTrue(co.waitingForMedia)
+
+        // Even if engine transiently reports not waiting before any frame renders or clock advances, stay loading.
+        e.isWaiting = false
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertFalse(co.hasFirstFrame)
+
+        // Once the first frame actually renders / playback starts, hasFirstFrame flips true.
+        e.renderedFrame = true
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertTrue(co.hasFirstFrame)
+        XCTAssertFalse(co.waitingForMedia)
+    }
 }
 
 @MainActor private final class TestPlayerEngine: PlayerEngine {
@@ -385,6 +418,8 @@ import AVKit
     var duration: Double = 60
     var bufferedUntil: Double = 60
     var presentationSize: CGSize = .init(width:640,height:360)
+    var renderedFrame = true
+    var hasRenderedFrame: Bool { renderedFrame && !isWaiting && !isPaused && presentationSize.width > 0 }
     var isWaiting = false
     var isPaused = true
     var muted = false

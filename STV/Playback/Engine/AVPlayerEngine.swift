@@ -57,7 +57,8 @@ import UIKit
         guard let item = PlaybackCoordinator.makeItem(src, stream: stream) else { throw URLError(.badURL) }
         // Only bypass buffering prediction when starting fresh at 0; resuming at `start > 0` lets AVPlayer
         // prime both audio and video buffers at the seek point so video never races ahead without sound.
-        awaitingFirstPlay = (start ?? 0) <= 0
+        loadedStart = start ?? 0
+        awaitingFirstPlay = loadedStart <= 0
         player.volume = 1.0
         item.nowPlayingInfo = [MPMediaItemPropertyTitle: title]
         audioGroup = nil; legibleGroup = nil; audioTracks = []; subtitleTracks = []; selectedAudio = nil; selectedSubtitle = nil
@@ -122,6 +123,7 @@ import UIKit
     /// Set by `load`: the first play of an item starts on the first decodable data instead of waiting until
     /// AVPlayer predicts it can play through (that prediction is what makes slow CDNs sit on a spinner).
     private var awaitingFirstPlay = false
+    private var loadedStart = 0.0
 
     func play(rate: Double) {
         transport.expectPaused(false)
@@ -170,6 +172,12 @@ import UIKit
         return r.map { ($0.start + $0.duration).seconds } ?? 0
     }
     var presentationSize: CGSize { player.currentItem?.presentationSize ?? .zero }
+    var hasRenderedFrame: Bool {
+        guard let item = player.currentItem, item.status == .readyToPlay else { return false }
+        guard player.timeControlStatus == .playing else { return false }
+        if currentTime > loadedStart + 0.05 { return true }
+        return view.playerLayer.isReadyForDisplay && item.presentationSize.width > 0
+    }
     var isWaiting: Bool { player.timeControlStatus == .waitingToPlayAtSpecifiedRate }
     var isPaused: Bool { player.timeControlStatus == .paused }
     var muted: Bool { get { player.isMuted } set { player.isMuted = newValue } }

@@ -64,7 +64,7 @@ struct PlayerCenterControls: View {
     var spacing: CGFloat = 44
 
     var body: some View {
-        let loading = co.readyIndex == nil || (co.waitingForMedia && !co.paused)
+        let loading = co.readyIndex == nil || ((!co.hasFirstFrame || co.waitingForMedia) && !co.paused)
         LiquidGlassGroup(spacing: 12) {
             HStack(spacing: spacing) {
                 if !co.isLive { skip(-10, "gobackward.10", "快退10秒", "player.back10") }

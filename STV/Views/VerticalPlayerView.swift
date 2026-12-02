@@ -337,29 +337,29 @@ struct PlayerScreen: View {
                 }
             }
         }
-        .compatOnChange(of: co.readyIndex) { index in
-            guard index != nil else { return }
-            showLoadingSpinner = false
+        .compatOnChange(of: co.hasFirstFrame) { started in
+            guard started else { return }
             if showChrome && !co.lastAdvanceWasAuto { rearmAutoHide() }
         }
-        .task(id: co.readyIndex) {
-            guard let idx = co.readyIndex else {
+        .task(id: "\(co.readyIndex ?? -1)|\(co.hasFirstFrame)") {
+            guard let idx = co.readyIndex, co.hasFirstFrame else {
                 revealedIndex = nil
                 return
             }
             try? await Task.sleep(for: .milliseconds(90))
-            guard !Task.isCancelled, co.readyIndex == idx else { return }
+            guard !Task.isCancelled, co.readyIndex == idx, co.hasFirstFrame else { return }
             revealedIndex = idx
             releaseHeldIfSettled()
         }
-        .task(id: "\(co.current ?? -1)|\(co.readyIndex ?? -1)|\(co.current.flatMap { co.errors[$0] } != nil)") {
-            guard let cur = co.current, co.readyIndex != cur, co.errors[cur] == nil else {
+        .task(id: "\(co.current ?? -1)|\(currentIsLoadingOrBuffering)") {
+            guard currentIsLoadingOrBuffering else {
                 showLoadingSpinner = false
                 return
             }
-            showLoadingSpinner = false
-            try? await Task.sleep(for: .milliseconds(280))
-            if !Task.isCancelled, co.current == cur, co.readyIndex != cur, co.errors[cur] == nil {
+            if !showLoadingSpinner {
+                try? await Task.sleep(for: .milliseconds(280))
+            }
+            if !Task.isCancelled, currentIsLoadingOrBuffering {
                 showLoadingSpinner = true
             }
         }
@@ -555,7 +555,14 @@ struct PlayerScreen: View {
     }
     @State private var feedSettled = true
     @State private var showLoadingSpinner = false
-    /// Trails `co.readyIndex` by ~90 ms so MPVMetalLayer / AVPlayerLayer presents frame 0 before
+    /// True while the current episode is resolving, waiting for its real first frame, or rebuffering mid-playback.
+    private var currentIsLoadingOrBuffering: Bool {
+        guard let cur = co.current, co.errors[cur] == nil else { return false }
+        if co.readyIndex != cur { return true }
+        if co.paused { return false }
+        return !co.hasFirstFrame || co.waitingForMedia
+    }
+    /// Trails `co.hasFirstFrame` by ~90 ms so MPVMetalLayer / AVPlayerLayer presents frame 0 before
     /// the pre-decoded `firstFrames[i]` cover lifts, preventing any 1-frame black flash.
     @State private var revealedIndex: Int?
 
@@ -619,16 +626,20 @@ struct PlayerScreen: View {
                     showOSD(fill ? "画面：铺满全屏" : "画面：完整自适应")
                 }
             )
-            if co.readyIndex != i {
-                if let error = co.errors[i] {
-                    PlayerErrorCard(message: error, canVerify: co.verifyTargets[i] != nil,
-                                    hasLines: co.lines.count > 1 || (co.streams[i]?.count ?? 0) > 1,
-                                    onVerify: { verifyTarget = co.verifyTargets[i] },
-                                    onLines: { toggle(.quality) },
-                                    onRetry: { co.retry(i) })
-                } else if i == co.current, showLoadingSpinner {
-                    PlayerLoading(text: co.isLive ? "正在连接" : "正在载入分集").allowsHitTesting(false).accessibilityIdentifier("player.loading")
-                }
+            if co.readyIndex != i, let error = co.errors[i] {
+                PlayerErrorCard(message: error, canVerify: co.verifyTargets[i] != nil,
+                                hasLines: co.lines.count > 1 || (co.streams[i]?.count ?? 0) > 1,
+                                onVerify: { verifyTarget = co.verifyTargets[i] },
+                                onLines: { toggle(.quality) },
+                                onRetry: { co.retry(i) })
+            } else if i == co.current, showLoadingSpinner,
+                      !(co.isLive && controlsVisible && !centerSuppressed && co.readyIndex == i && !scrubbing && panel == nil) {
+                let loadingText: String = {
+                    if co.isLive { return co.readyIndex != i ? "正在连接" : "正在缓冲…" }
+                    if co.readyIndex != i { return "正在载入分集" }
+                    return co.hasFirstFrame ? "正在缓冲…" : "正在加载视频…"
+                }()
+                PlayerLoading(text: loadingText).allowsHitTesting(false).accessibilityIdentifier("player.loading")
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
