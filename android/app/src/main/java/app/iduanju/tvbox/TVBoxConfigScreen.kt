@@ -7,13 +7,16 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Link
@@ -81,6 +84,7 @@ fun TVBoxConfigScreen(onBack: () -> Unit) {
     var busy by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
     var pasting by remember { mutableStateOf(false) }
+    var addingManual by remember { mutableStateOf(false) }
     var depot by remember { mutableStateOf<DepotPick?>(null) }
     var asking by remember { mutableStateOf<TVBoxRepo?>(null) }
     var menu by remember { mutableStateOf<TVBoxRepo?>(null) }
@@ -109,7 +113,7 @@ fun TVBoxConfigScreen(onBack: () -> Unit) {
             try {
                 when (val r = work()) {
                     is ImportResult.Imported -> {
-                        url = ""; pasting = false; depot = null
+                        url = ""; pasting = false; addingManual = false; depot = null
                         notice = "已导入「${r.repo.name}」：${r.repo.sites.size} 个站点 · ${r.repo.lives.size} 个直播源" to false
                         if (r.repo.needsTrust) asking = r.repo
                     }
@@ -134,9 +138,10 @@ fun TVBoxConfigScreen(onBack: () -> Unit) {
                         TvField(url, { url = it }, "配置、多仓或直播列表地址", icon = Icons.Rounded.Link, ime = ImeAction.Go, keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri), onAction = submit) {
                             PillButton(if (busy != null) "…" else "导入", small = true, enabled = busy == null && url.isNotBlank(), onClick = submit)
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             CapsuleButton("粘贴内容", Icons.Rounded.ContentPaste) { pasting = true }
                             CapsuleButton("本地文件", Icons.Rounded.Description) { picker.launch(arrayOf("*/*")) }
+                            CapsuleButton("手动加站", Icons.Rounded.Add) { addingManual = true }
                         }
                         busy?.let { Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) { TvSpinner(14); Text(it, color = c.secondary, fontSize = 13.sp) } }
                         notice?.let { (text, bad) -> Text(text, color = if (bad) c.accentWarm else c.secondary, fontSize = 13.sp, lineHeight = 19.sp) }
@@ -258,6 +263,23 @@ fun TVBoxConfigScreen(onBack: () -> Unit) {
         TvDialog("粘贴内容", if (busy != null) "正在解析…" else "导入", { run("正在解析…", { store.importText(text) }) }, { pasting = false }, enabled = busy == null && text.isNotBlank()) {
             TvField(text, { text = it }, "配置 JSON、M3U / TXT 频道列表或地址", singleLine = false, minHeight = 140, modifier = Modifier.heightIn(max = 280.dp))
             notice?.takeIf { it.second }?.let { Text(it.first, color = c.accentWarm, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp)) }
+        }
+    }
+    if (addingManual) {
+        var siteName by remember { mutableStateOf("") }
+        var siteApi by remember { mutableStateOf("") }
+        var siteAdult by remember { mutableStateOf(false) }
+        val ready = busy == null && siteApi.isNotBlank()
+        TvDialog("手动添加苹果 CMS 站点", if (busy != null) "正在保存…" else "添加", { run("正在保存…", { store.addManualSite(siteName, siteApi, adult && siteAdult) }) }, { addingManual = false }, enabled = ready) {
+            TvField(siteName, { siteName = it }, "站点名称（可空）")
+            Spacer(Modifier.height(10.dp))
+            TvField(siteApi, { siteApi = it }, "采集接口 http(s)://…/api.php/provide/vod/", keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri), ime = ImeAction.Done, onAction = { if (ready) run("正在保存…", { store.addManualSite(siteName, siteApi, adult && siteAdult) }) })
+            if (adult) {
+                Spacer(Modifier.height(8.dp))
+                TvRow("成人站（解锁后才显示）") { TvSwitch(siteAdult, "成人站") { siteAdult = it } }
+            }
+            TvText("支持 http / https / IP 与局域网接口，自动归入「自建配置」。")
+            notice?.takeIf { it.second }?.let { Text(it.first, color = c.accentWarm, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp)) }
         }
     }
     depot?.let { pick ->

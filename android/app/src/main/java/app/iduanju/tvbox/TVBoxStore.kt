@@ -308,6 +308,34 @@ class TVBoxStore(private val ctx: Context) {
         return accept(parsed, text, url, name, null, false)
     }
 
+    /** A single 苹果 CMS site, collected in a config of its own (1:1 with iOS TVBoxStore.addManualSite). */
+    suspend fun addManualSite(name: String, api: String, adult: Boolean): ImportResult {
+        ready.await()
+        val address = ConfigLoader.normalize(api)
+        if (!TVBoxUrl.isHttp(address)) throw ProviderException.invalid("需要 http(s) 的采集接口地址")
+        val existing = withContext(disk) {
+            val f = File(localDir, "manual.json")
+            if (f.isFile) runCatching { app.iduanju.core.tvbox.LenientJson.objectOrNull(f.readText()) }.getOrNull() else null
+        }
+        val sites = JSONArray()
+        existing?.optJSONArray("sites")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                if (item.optString("api") != address) sites.put(item)
+            }
+        }
+        val title = name.trim().ifEmpty { TVBoxUrl.host(address).ifEmpty { "采集站" } }
+        sites.put(
+            JSONObject()
+                .put("key", RepoRecord.id(address))
+                .put("name", title)
+                .put("type", 1)
+                .put("api", address)
+                .put("adult", adult),
+        )
+        return importLocal(JSONObject().put("sites", sites).toString().toByteArray(), "manual.json", "自建配置")
+    }
+
     private suspend fun accept(parsed: ParsedConfig, text: String, url: String, name: String, depot: DepotRecord?, nested: Boolean): ImportResult = when (parsed) {
         is ParsedConfig.Depot -> {
             if (nested) throw ProviderException.unsupported("多仓嵌套过深")

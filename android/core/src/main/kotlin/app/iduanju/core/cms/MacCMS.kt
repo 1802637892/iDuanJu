@@ -45,7 +45,13 @@ data class CMSSite(
  */
 object MacCMS {
     const val UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
-    private val http = OkHttpClient.Builder().callTimeout(15, TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false).build()
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
     /** Test hook: url → body. */
     @Volatile var fixture: ((String) -> String?)? = null
 
@@ -63,7 +69,12 @@ object MacCMS {
 
     fun normalize(raw: String): String {
         var s = raw.trim()
-        if (s.startsWith("http://")) s = "https://" + s.removePrefix("http://")
+        s = when {
+            s.startsWith("http://", ignoreCase = true) -> "https://" + s.substring(7)
+            s.startsWith("https://", ignoreCase = true) -> "https://" + s.substring(8)
+            s.isNotEmpty() && !s.contains("://") && s.contains('.') && !s.contains(' ') -> "https://$s"
+            else -> s
+        }
         val u = s.toHttpUrlOrNull()
         if (u == null || u.scheme != "https" || u.host.isEmpty() || NetGuard.isIPLiteral(u.host)) throw ProviderException.invalid("需要 https 的采集接口地址（不支持 IP / 内网地址）")
         val b = u.newBuilder().fragment(null)
@@ -86,7 +97,10 @@ object MacCMS {
             var responseBody: String? = null
             for (hop in 0..5) {
                 val cur = nextUrl.toHttpUrlOrNull() ?: throw ProviderException.invalid("采集接口地址无效")
-                if (cur.scheme != "https" || NetGuard.isIPLiteral(cur.host) || NetGuard.resolvesToBlocked(cur.host)) {
+                if (cur.scheme != "https" && cur.scheme != "http") {
+                    throw ProviderException.invalid("采集接口跳转到不支持的协议")
+                }
+                if (NetGuard.isIPLiteral(cur.host) || NetGuard.resolvesToBlocked(cur.host)) {
                     throw ProviderException.invalid("采集接口解析或跳转到内网地址")
                 }
                 http.newCall(Request.Builder().url(cur).header("User-Agent", UA).build()).execute().use { r ->
@@ -105,8 +119,18 @@ object MacCMS {
             }
             responseBody ?: throw ProviderException.upstream("采集站重定向过多")
         }
-        val result = try { if (body.trimStart().startsWith("<")) MacCMSXml.parse(body) else JSONObject(body) } catch (_: Exception) { throw ProviderException.upstream("采集站没有返回有效的 CMS JSON / XML") }
-        if (result.has("code") && s(result.opt("code")) != "1") throw ProviderException.upstream("采集站：" + result.optString("msg", "请求失败"))
+        val cleaned = body.trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+        val result = try {
+            if (cleaned.startsWith("<")) MacCMSXml.parse(cleaned) else JSONObject(cleaned)
+        } catch (_: Exception) {
+            try { MacCMSXml.parse(cleaned) } catch (_: Exception) {
+                throw ProviderException.upstream("采集站没有返回有效的 CMS JSON / XML")
+            }
+        }
+        if (result.has("code")) {
+            val code = s(result.opt("code"))
+            if (code != "1" && code != "200") throw ProviderException.upstream("采集站：" + result.optString("msg", "请求失败"))
+        }
         return result
     }
 

@@ -13,9 +13,10 @@ internal object MacCMSXml {
         "des" to "vod_content", "year" to "vod_year", "area" to "vod_area", "tid" to "type_id")
 
     fun parse(body: String): JSONObject {
-        require(!body.contains("<!DOCTYPE", ignoreCase = true))
+        val cleaned = body.trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+        require(!cleaned.contains("<!DOCTYPE", ignoreCase = true))
         val parser = XmlPullParserFactory.newInstance().newPullParser()
-        parser.setInput(StringReader(body))
+        parser.setInput(StringReader(cleaned))
         val result = JSONObject()
         val videos = JSONArray()
         val classes = JSONArray()

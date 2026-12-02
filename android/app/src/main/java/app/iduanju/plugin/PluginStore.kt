@@ -375,13 +375,17 @@ class PluginStore(private val ctx: Context,
     fun interpret(text: String, origin: String? = null, name: String? = null): Pasted {
         val t = text.trim()
         if (M3UImport.isChannelList(t)) return Pasted.Plugin(installM3U(t, null, name, origin ?: "paste"))
-        if (!t.startsWith("https://") && !t.startsWith("http://")) {
+        if (!t.startsWith("https://", ignoreCase = true) && !t.startsWith("http://", ignoreCase = true)) {
             if (isTVBox(t)) return Pasted.TVBox(t)
+            val decoded = runCatching { app.iduanju.core.tvbox.TVBoxDecoder.decode(t.toByteArray()) }.getOrNull()
+            if (decoded != null && isTVBox(decoded)) return Pasted.TVBox(decoded)
             return Pasted.Plugin(install(t, origin ?: "paste"))
         }
         val body = download(t)
         if (M3UImport.isChannelList(body)) return Pasted.Plugin(installM3U(body, t, name, origin ?: t))
         if (isTVBox(body)) return Pasted.TVBox(t)
+        val decodedBody = runCatching { app.iduanju.core.tvbox.TVBoxDecoder.decode(body.toByteArray()) }.getOrNull()
+        if (decodedBody != null && isTVBox(decodedBody)) return Pasted.TVBox(t)
         val o = runCatching { JSONObject(body) }.getOrNull() ?: throw PluginException("E_INSTALL", "这个链接不是插件 manifest / .idjplugin / 订阅列表 / M3U")
         return when {
             PluginSubscription.isSubscription(o) -> Pasted.Subscription(addSubscription(t))
@@ -399,7 +403,8 @@ class PluginStore(private val ctx: Context,
     /** Comments, trailing commas and bare keys are normal in these configs. */
     private fun isTVBox(text: String): Boolean {
         val o = app.iduanju.core.tvbox.LenientJson.objectOrNull(text) ?: return false
-        return o.has("sites") || o.has("spider") || o.has("lives") || o.has("storeHouse")
+        return o.has("sites") || o.has("spider") || o.has("lives") || o.has("storeHouse") ||
+            (o.optJSONArray("urls") != null && !o.has("plugins"))
     }
 
     /** A reviewed M3U channel list becomes a static video plugin, under the same rules as scripts/source-compat/m3u_to_idj.py. */

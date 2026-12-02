@@ -438,7 +438,7 @@ fun PluginsScreen(onBack: () -> Unit) {
             dialog = null; run { describe(store.interpret(text)) }
         }
         "paste" -> PasteDialog(onDismiss = { dialog = null }) { text -> dialog = null; run { describe(store.interpret(text, "paste")) } }
-        "cms" -> CMSDialog(onDismiss = { dialog = null }) { name, api, isAdult ->
+        "cms" -> CMSDialog(adultUnlocked = adult, onDismiss = { dialog = null }) { name, api, isAdult ->
             dialog = null; run { val s = cms.add(name, api, isAdult); "已添加「${s.name}」· ${s.categories.size} 个分类" }
         }
     }
@@ -1307,7 +1307,8 @@ private fun SubscriptionDetailContent(
             item("sub_cms_hdr") {
                 Text("附带采集站（${subVisibleCms.size}）", color = c.secondary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 4.dp, top = 4.dp))
             }
-            items(subVisibleCms, key = { "subc_${it.api}" }) { e ->
+            val uniqueSubCms = subVisibleCms.distinctBy { it.api }
+            items(uniqueSubCms, key = { "subc_${it.api}" }) { e ->
                 val added = cms.sites.any { st -> runCatching { app.iduanju.core.cms.MacCMS.normalize(e.api) == st.api }.getOrDefault(false) }
                 Box(Modifier.fillMaxWidth().dsCard(15.dp)) {
                     EntryRow(
@@ -1823,9 +1824,10 @@ private val UrlKeyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAc
 @Composable
 private fun InputDialog(title: String, hint: String, onDismiss: () -> Unit, onDone: (String) -> Unit) {
     var text by remember { mutableStateOf("") }
-    val ready = text.trim().startsWith("https://")
-    GlassConfirm(onDismiss, title, "添加", { onDone(text.trim()) }, message = hint, confirmEnabled = ready) {
-        GlassTextField(text, { text = it }, placeholder = "https://…", keyboardOptions = UrlKeyboard, keyboardActions = KeyboardActions(onDone = { if (ready) onDone(text.trim()) }))
+    val trimmed = text.trim()
+    val ready = trimmed.isNotEmpty()
+    GlassConfirm(onDismiss, title, "添加", { onDone(trimmed) }, message = hint, confirmEnabled = ready) {
+        GlassTextField(text, { text = it }, placeholder = "https://…", keyboardOptions = UrlKeyboard, keyboardActions = KeyboardActions(onDone = { if (ready) onDone(trimmed) }))
     }
 }
 
@@ -1840,15 +1842,16 @@ private fun PasteDialog(onDismiss: () -> Unit, onDone: (String) -> Unit) {
 }
 
 @Composable
-private fun CMSDialog(onDismiss: () -> Unit, onDone: (String, String, Boolean) -> Unit) {
+private fun CMSDialog(adultUnlocked: Boolean, onDismiss: () -> Unit, onDone: (String, String, Boolean) -> Unit) {
     var name by remember { mutableStateOf("") }
     var api by remember { mutableStateOf("") }
     var adult by remember { mutableStateOf(false) }
-    GlassConfirm(onDismiss, "添加采集站", "添加", { onDone(name.trim(), api.trim(), adult) }, confirmEnabled = api.trim().startsWith("https://")) {
+    val ready = api.trim().isNotEmpty()
+    GlassConfirm(onDismiss, "添加采集站", "添加", { onDone(name.trim(), api.trim(), adultUnlocked && adult) }, message = "支持 http(s)://，http 地址会自动改用 https；如需纯 http / IP 接口请在「TVBox 配置 → 手动加站」添加。", confirmEnabled = ready) {
         GlassTextField(name, { name = it }, label = "名称（可空）")
         Spacer(Modifier.height(10.dp))
-        GlassTextField(api, { api = it }, label = "采集接口", placeholder = "https://…/api.php/provide/vod/", keyboardOptions = UrlKeyboard)
-        CheckRow("成人站（解锁成人内容后才显示）", adult, { adult = it })
+        GlassTextField(api, { api = it }, label = "采集接口", placeholder = "https://…/api.php/provide/vod/", keyboardOptions = UrlKeyboard, keyboardActions = KeyboardActions(onDone = { if (ready) onDone(name.trim(), api.trim(), adultUnlocked && adult) }))
+        if (adultUnlocked) CheckRow("成人站（解锁成人内容后才显示）", adult, { adult = it })
     }
 }
 

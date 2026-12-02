@@ -45,7 +45,21 @@ class MacCMSTest {
         assertEquals(listOf("u1", "u2"), lines[0].eps.map { it.second })
         assertThrows(Exception::class.java) { MacCMS.normalize("http://127.0.0.1/api.php") }
         assertEquals("https://cms.example.com/api.php/provide/vod/", MacCMS.normalize("http://cms.example.com/api.php/provide/vod/?ac=list"))
+        assertEquals("https://cms.example.com/api.php/provide/vod/", MacCMS.normalize("HTTP://cms.example.com/api.php/provide/vod/"))
+        assertEquals("https://cms.example.com/api.php/provide/vod/", MacCMS.normalize("cms.example.com/api.php/provide/vod/"))
         assertEquals("abc" to "7", MacCMS.parseSid("cms:abc:7#1"))
+    }
+
+    @Test fun xmlWithBomAndLeadingWhitespaceAndCode200() {
+        val xml = "\uFEFF\n  <?xml version=\"1.0\" encoding=\"utf-8\"?><rss version=\"5.1\"><class><ty id=\"1\">电影</ty></class><list pagecount=\"1\"><video><id>7</id><name>示例</name><tid>1</tid><type>电影</type><dl><dd flag=\"m3u8\">正片\$https://cdn.example.com/a.m3u8</dd></dl></video></list></rss>"
+        try {
+            MacCMS.fixture = { xml }
+            val doc = MacCMS.fetch("https://example.com/api.php/provide/vod/", mapOf("ac" to "list"))
+            assertEquals(listOf("电影"), MacCMS.parseCategories(doc).map { it.name })
+            MacCMS.fixture = { """{"code":200,"class":[{"type_id":2,"type_name":"连续剧"}],"list":[]}""" }
+            val doc200 = MacCMS.fetch("https://example.com/api.php/provide/vod/", mapOf("ac" to "list"))
+            assertEquals(listOf("连续剧"), MacCMS.parseCategories(doc200).map { it.name })
+        } finally { MacCMS.fixture = null }
     }
 
     @Test fun minorsFilter() {
