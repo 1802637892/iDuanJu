@@ -141,6 +141,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   void _seekRelative(int seconds) {
+    if (widget.ctrl.isPlayingLive) return;
     final p = widget.ctrl.videoPlayer;
     final cur = p.state.position;
     final dur = p.state.duration;
@@ -154,6 +155,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   void _startHold2x() {
+    if (widget.ctrl.isPlayingLive) return;
     _savedRateBeforeHold = widget.ctrl.playbackSpeed;
     _longPressSpeedActive = true;
     widget.ctrl.videoPlayer.setRate(2.0);
@@ -163,8 +165,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
   void _endHold2x() {
     if (!_longPressSpeedActive) return;
     _longPressSpeedActive = false;
-    widget.ctrl.videoPlayer.setRate(_savedRateBeforeHold);
+    widget.ctrl.videoPlayer.setRate(widget.ctrl.isPlayingLive ? 1.0 : _savedRateBeforeHold);
     setState(() {});
+  }
+
+  IconData _volumeIcon(double vol, bool muted) {
+    if (muted || vol <= 0.001) return Icons.volume_off_rounded;
+    if (vol < 0.5) return Icons.volume_down_rounded;
+    return Icons.volume_up_rounded;
   }
 
   KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
@@ -177,9 +185,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _flashChrome();
       return KeyEventResult.handled;
     } else if (key == LogicalKeyboardKey.arrowRight) {
+      if (ctrl.isPlayingLive) return KeyEventResult.handled;
       _seekRelative(5);
       return KeyEventResult.handled;
     } else if (key == LogicalKeyboardKey.arrowLeft) {
+      if (ctrl.isPlayingLive) return KeyEventResult.handled;
       _seekRelative(-5);
       return KeyEventResult.handled;
     } else if (key == LogicalKeyboardKey.arrowUp) {
@@ -189,6 +199,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _stepEpisode(1);
       return KeyEventResult.handled;
     } else if (key == LogicalKeyboardKey.bracketRight) {
+      if (ctrl.isPlayingLive) return KeyEventResult.handled;
       final idx = _speeds.indexWhere((s) => s > ctrl.playbackSpeed + 0.01);
       if (idx != -1) {
         ctrl.setPlaybackSpeed(_speeds[idx]);
@@ -196,11 +207,27 @@ class _PlayerScreenState extends State<PlayerScreen> {
       }
       return KeyEventResult.handled;
     } else if (key == LogicalKeyboardKey.bracketLeft) {
+      if (ctrl.isPlayingLive) return KeyEventResult.handled;
       final idx = _speeds.lastIndexWhere((s) => s < ctrl.playbackSpeed - 0.01);
       if (idx != -1) {
         ctrl.setPlaybackSpeed(_speeds[idx]);
         _showOsd('倍速 ${_fmtRate(_speeds[idx])}');
       }
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.keyM) {
+      ctrl.toggleVideoMute();
+      _showOsd(ctrl.videoMuted ? '已静音' : '音量 ${(ctrl.effectiveVideoVolume * 100).round()}%');
+      _flashChrome();
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.equal || key == LogicalKeyboardKey.numpadAdd) {
+      ctrl.stepVideoVolume(0.05);
+      _showOsd('音量 ${(ctrl.effectiveVideoVolume * 100).round()}%');
+      _flashChrome();
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.minus || key == LogicalKeyboardKey.numpadSubtract) {
+      ctrl.stepVideoVolume(-0.05);
+      _showOsd(ctrl.videoMuted ? '已静音' : '音量 ${(ctrl.effectiveVideoVolume * 100).round()}%');
+      _flashChrome();
       return KeyEventResult.handled;
     } else if (key == LogicalKeyboardKey.keyD) {
       final next = !ctrl.settings.danmakuEnabled;
@@ -647,7 +674,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   ),
 
                 // Speed Popover anchored above bottom bar
-                if (_showSpeedPopover)
+                if (_showSpeedPopover && !ctrl.isPlayingLive)
                   Positioned(
                     right: 20,
                     bottom: 84,
@@ -744,30 +771,80 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                 const SizedBox(width: 12),
                                 _buildTimeText(ctrl),
                                 const Spacer(),
-                                StreamBuilder<double>(
-                                  stream: ctrl.videoPlayer.stream.volume,
-                                  initialData: ctrl.videoPlayer.state.volume,
-                                  builder: (_, snap) {
-                                    final vol = snap.data ?? 100.0;
-                                    final muted = vol <= 0.5;
-                                    return _CircleGlassIcon(
-                                      icon: muted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
-                                      size: 34,
-                                      iconSize: 16,
-                                      tooltip: muted ? '取消静音' : '静音',
-                                      onTap: () {
-                                        ctrl.videoPlayer.setVolume(muted ? 100.0 : 0.0);
-                                        _showOsd(muted ? '音量已恢复' : '已静音');
-                                      },
+                                Builder(
+                                  builder: (_) {
+                                    final vol = ctrl.effectiveVideoVolume;
+                                    final muted = ctrl.videoMuted || vol <= 0.001;
+                                    final pct = (vol * 100).round();
+                                    return Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        _CircleGlassIcon(
+                                          icon: _volumeIcon(vol, muted),
+                                          size: 34,
+                                          iconSize: 16,
+                                          accent: muted,
+                                          tooltip: muted ? '取消静音 (M)' : '静音 (M)',
+                                          onTap: () {
+                                            ctrl.toggleVideoMute();
+                                            _showOsd(ctrl.videoMuted
+                                                ? '已静音'
+                                                : '音量 ${(ctrl.effectiveVideoVolume * 100).round()}%');
+                                            _flashChrome();
+                                          },
+                                        ),
+                                        const SizedBox(width: 4),
+                                        SizedBox(
+                                          width: 84,
+                                          child: SliderTheme(
+                                            data: SliderThemeData(
+                                              trackHeight: 3,
+                                              activeTrackColor: c.accent,
+                                              inactiveTrackColor: Colors.white.withValues(alpha: 0.24),
+                                              thumbColor: Colors.white,
+                                              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5.5),
+                                              overlayShape: const RoundSliderOverlayShape(overlayRadius: 11),
+                                            ),
+                                            child: Slider(
+                                              value: vol,
+                                              onChanged: (v) {
+                                                ctrl.setVideoVolume(v);
+                                                _flashChrome();
+                                              },
+                                              onChangeEnd: (v) {
+                                                ctrl.setVideoVolume(v, persist: true);
+                                                _showOsd(ctrl.videoMuted
+                                                    ? '已静音'
+                                                    : '音量 ${(ctrl.effectiveVideoVolume * 100).round()}%');
+                                              },
+                                            ),
+                                          ),
+                                        ),
+                                        SizedBox(
+                                          width: 34,
+                                          child: Text(
+                                            '$pct%',
+                                            textAlign: TextAlign.right,
+                                            style: const TextStyle(
+                                              color: Colors.white70,
+                                              fontSize: 11,
+                                              fontFamily: IdjFonts.mono,
+                                              fontFamilyFallback: IdjFonts.monoFallback,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
                                     );
                                   },
                                 ),
-                                const SizedBox(width: 8),
-                                _DockPill(
-                                  label: _fmtRate(ctrl.playbackSpeed),
-                                  active: (ctrl.playbackSpeed - 1.0).abs() > 0.01 || _showSpeedPopover,
-                                  onTap: () => setState(() => _showSpeedPopover = !_showSpeedPopover),
-                                ),
+                                if (!ctrl.isPlayingLive) ...[
+                                  const SizedBox(width: 8),
+                                  _DockPill(
+                                    label: _fmtRate(ctrl.playbackSpeed),
+                                    active: (ctrl.playbackSpeed - 1.0).abs() > 0.01 || _showSpeedPopover,
+                                    onTap: () => setState(() => _showSpeedPopover = !_showSpeedPopover),
+                                  ),
+                                ],
                                 const SizedBox(width: 8),
                                 _DockPill(
                                   icon: Icons.subtitles_outlined,
@@ -962,18 +1039,19 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                             tooltip: isFav ? '取消收藏' : '收藏',
                                             onTap: () => ctrl.toggleFavorite(detail),
                                           ),
-                                        StreamBuilder<double>(
-                                          stream: ctrl.videoPlayer.stream.volume,
-                                          initialData: ctrl.videoPlayer.state.volume,
-                                          builder: (_, snap) {
-                                            final muted = (snap.data ?? 100.0) <= 0.5;
+                                        Builder(
+                                          builder: (_) {
+                                            final vol = ctrl.effectiveVideoVolume;
+                                            final muted = ctrl.videoMuted || vol <= 0.001;
                                             return _MiniClusterIcon(
-                                              icon: muted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+                                              icon: _volumeIcon(vol, muted),
                                               color: muted ? c.accent : Colors.white,
-                                              tooltip: muted ? '取消静音' : '静音',
+                                              tooltip: muted ? '取消静音 (M)' : '静音 (M)',
                                               onTap: () {
-                                                ctrl.videoPlayer.setVolume(muted ? 100.0 : 0.0);
-                                                _showOsd(muted ? '音量已恢复' : '已静音');
+                                                ctrl.toggleVideoMute();
+                                                _showOsd(ctrl.videoMuted
+                                                    ? '已静音'
+                                                    : '音量 ${(ctrl.effectiveVideoVolume * 100).round()}%');
                                               },
                                             );
                                           },
@@ -1154,12 +1232,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                     ),
                                   ),
                                 ),
-                                const SizedBox(width: 6),
-                                _DockPill(
-                                  label: _fmtRate(ctrl.playbackSpeed),
-                                  active: (ctrl.playbackSpeed - 1.0).abs() > 0.01,
-                                  onTap: () => setState(() => _miniSheet = _MiniSheet.rates),
-                                ),
+                                if (!ctrl.isPlayingLive) ...[
+                                  const SizedBox(width: 6),
+                                  _DockPill(
+                                    label: _fmtRate(ctrl.playbackSpeed),
+                                    active: (ctrl.playbackSpeed - 1.0).abs() > 0.01,
+                                    onTap: () => setState(() => _miniSheet = _MiniSheet.rates),
+                                  ),
+                                ],
                                 const SizedBox(width: 6),
                                 _CircleGlassIcon(
                                   icon: ctrl.settings.danmakuEnabled
@@ -1193,7 +1273,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 ),
 
               // 7) Mobile Slide-Up Sheets inside Mini Window (`EpisodePickerSheet` / `SpeedSheet`)
-              if (_miniSheet != _MiniSheet.none)
+              if (_miniSheet != _MiniSheet.none && !(_miniSheet == _MiniSheet.rates && ctrl.isPlayingLive))
                 Positioned(
                   left: 0,
                   right: 0,
@@ -1392,14 +1472,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        _CircleGlassIcon(
-          icon: Icons.replay_10_rounded,
-          size: skipSize,
-          iconSize: compact ? 21 : 24,
-          tooltip: '快退 10 秒',
-          onTap: () => _seekRelative(-10),
-        ),
-        SizedBox(width: gap),
+        if (!ctrl.isPlayingLive) ...[
+          _CircleGlassIcon(
+            icon: Icons.replay_10_rounded,
+            size: skipSize,
+            iconSize: compact ? 21 : 24,
+            tooltip: '快退 10 秒',
+            onTap: () => _seekRelative(-10),
+          ),
+          SizedBox(width: gap),
+        ],
         StreamBuilder<bool>(
           stream: ctrl.videoPlayer.stream.playing,
           initialData: ctrl.videoPlayer.state.playing,
@@ -1416,19 +1498,22 @@ class _PlayerScreenState extends State<PlayerScreen> {
             );
           },
         ),
-        SizedBox(width: gap),
-        _CircleGlassIcon(
-          icon: Icons.forward_10_rounded,
-          size: skipSize,
-          iconSize: compact ? 21 : 24,
-          tooltip: '快进 10 秒',
-          onTap: () => _seekRelative(10),
-        ),
+        if (!ctrl.isPlayingLive) ...[
+          SizedBox(width: gap),
+          _CircleGlassIcon(
+            icon: Icons.forward_10_rounded,
+            size: skipSize,
+            iconSize: compact ? 21 : 24,
+            tooltip: '快进 10 秒',
+            onTap: () => _seekRelative(10),
+          ),
+        ],
       ],
     );
   }
 
   Widget _buildTimeline(IdjColors c, AppController ctrl, {bool showTimestampsInline = false}) {
+    if (ctrl.isPlayingLive) return const SizedBox.shrink();
     return StreamBuilder<Duration>(
       stream: ctrl.videoPlayer.stream.position,
       initialData: ctrl.videoPlayer.state.position,
@@ -1490,6 +1575,19 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Widget _buildTimeText(AppController ctrl) {
+    if (ctrl.isPlayingLive) {
+      return const Text(
+        'LIVE',
+        style: TextStyle(
+          color: Color(0xFFC8F542),
+          fontSize: 11.5,
+          fontWeight: FontWeight.w800,
+          letterSpacing: 1.0,
+          fontFamily: IdjFonts.mono,
+          fontFamilyFallback: IdjFonts.monoFallback,
+        ),
+      );
+    }
     return StreamBuilder<Duration>(
       stream: ctrl.videoPlayer.stream.position,
       initialData: ctrl.videoPlayer.state.position,
@@ -1822,6 +1920,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
         cap('长按画面', '2.0×'),
         const SizedBox(width: 14),
         cap('D', '弹幕'),
+        const SizedBox(width: 14),
+        cap('M / ±', '音量'),
         const SizedBox(width: 14),
         cap('P', '9:16 小窗'),
         const Spacer(),

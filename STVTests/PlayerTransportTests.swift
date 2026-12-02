@@ -406,6 +406,32 @@ import MediaPlayer
         XCTAssertTrue(co.hasFirstFrame)
         XCTAssertFalse(co.waitingForMedia)
     }
+
+    func testLiveChannelIgnoresSavedPlaybackRateAndKeepsRateAtOne() async throws {
+        let oldRate = UserDefaults.standard.object(forKey: "stv.player.rate")
+        defer { UserDefaults.standard.set(oldRate, forKey: "stv.player.rate") }
+        UserDefaults.standard.set(2.0, forKey: "stv.player.rate")
+
+        let e = TestPlayerEngine(); e.duration = 0
+        let co = coordinator(e); defer { co.teardown() }
+        co.detail?.isLive = true
+
+        XCTAssertEqual(co.playbackRate, 2.0, accuracy: 0.001, "saved VOD playback rate preference should be preserved")
+        XCTAssertEqual(co.effectiveRate, 1.0, accuracy: 0.001, "live channel effective rate must stay 1.0x")
+
+        co.select(0); try await ready(co, 0)
+        XCTAssertEqual(e.lastPlayedRate ?? -1, 1.0, accuracy: 0.001, "live channel must start at 1.0x even when saved rate is 2.0x")
+
+        co.applyRate(1.75)
+        XCTAssertEqual(e.rateCalls.last ?? -1, 1.0, accuracy: 0.001, "applying rate during live playback must clamp engine rate to 1.0x")
+        XCTAssertEqual(co.playbackRate, 2.0, accuracy: 0.001, "live playback must not clobber saved VOD speed")
+
+        // Leaving live mode (e.g. replay or VOD) restores effectiveRate to saved VOD speed.
+        co.detail?.isLive = false
+        XCTAssertEqual(co.effectiveRate, 2.0, accuracy: 0.001)
+        co.applyRate(1.5)
+        XCTAssertEqual(e.rateCalls.last ?? -1, 1.5, accuracy: 0.001)
+    }
 }
 
 @MainActor private final class TestPlayerEngine: PlayerEngine {
@@ -452,6 +478,8 @@ import MediaPlayer
     var activeSeeks = 0
     var maxConcurrentSeeks = 0
     var seekTargets: [Double] = []
+    var lastPlayedRate: Double?
+    var rateCalls: [Double] = []
     func supports(_ src: PlaybackCoordinator.Source) -> Bool { true }
     func load(_ src: PlaybackCoordinator.Source, stream: HGStream?, start: Double?, title: String) async throws {
         try await Task.sleep(for:loadDelay); isPaused = true
@@ -461,9 +489,9 @@ import MediaPlayer
         if failLoad { throw URLError(.cannotOpenFile) }
         if replacePiPOnLoad { pipLayer = AVPlayerLayer() }
     }
-    func play(rate: Double) { isPaused = false }
+    func play(rate: Double) { isPaused = false; lastPlayedRate = rate }
     func pause() { isPaused = true; if notifyInternalPause { onPlaybackRequested?(false) } }
-    func setRate(_ rate: Double) {}
+    func setRate(_ rate: Double) { rateCalls.append(rate) }
     func seek(to seconds: Double) async {
         activeSeeks += 1
         maxConcurrentSeeks = max(maxConcurrentSeeks, activeSeeks)

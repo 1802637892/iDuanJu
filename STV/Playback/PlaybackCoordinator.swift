@@ -162,6 +162,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     @Published private(set) var replay: LiveProgram?
     /// Live signal on screen: no timeline, no speed.
     var isLive: Bool { channelList && replay == nil }
+    /// Effective playback rate sent to the core: live streams always run at 1.0× without clobbering VOD speed preference.
+    var effectiveRate: Double { isLive ? 1.0 : min(playbackRate, engine.maxRate) }
     /// Short non-blocking message (automatic failover); the page shows it as an OSD.
     @Published var notice: String?
     /// 弹幕 address delivered by the source for an episode (TVBox).
@@ -242,7 +244,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// a jump (seek, stall, new episode) re-anchors immediately, small drift is pulled in gently.
     var playhead: Double {
         let raw = engine.currentTime, now = CACurrentMediaTime()
-        let rate = paused || readyIndex == nil ? 0 : min(playbackRate, engine.maxRate)
+        let rate = paused || readyIndex == nil ? 0 : effectiveRate
         guard let a = clockAnchor else { clockAnchor = (raw, now, raw); return raw }
         var est = a.time + (now - a.at) * rate
         if raw != a.raw {
@@ -366,7 +368,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             MPMediaItemPropertyAlbumTitle: series.source.isLongVideo ? series.source.label : "第\(episodes[i].ep)集",
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: time,
-            MPNowPlayingInfoPropertyPlaybackRate: paused ? 0.0 : playbackRate,
+            MPNowPlayingInfoPropertyPlaybackRate: paused ? 0.0 : effectiveRate,
         ]
     }
 
@@ -753,6 +755,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     // MARK: Rate
 
     func applyRate(_ rate: Double) {
+        if isLive {
+            if wantsPlayback, !interrupted, readyIndex != nil { engine.setRate(1.0) }
+            return
+        }
         let r = Self.nearestStep(rate)
         let clamped = min(r, engine.maxRate)
         playbackRate = clamped
@@ -760,6 +766,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     }
 
     func lockRate(_ rate: Double) {
+        guard !isLive else { return }
         let r = Self.nearestStep(rate)
         lockedRate = r == 1.0 ? nil : r
         UserDefaults.standard.set(r, forKey: "stv.player.rate")
@@ -767,6 +774,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     }
 
     func unlockRate() {
+        guard !isLive else { return }
         lockedRate = nil
         UserDefaults.standard.set(1.0, forKey: "stv.player.rate")
         applyRate(1.0)
@@ -1520,7 +1528,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         startTimer()
         setPrefetchPaused(false)
         activateAudioSession()
-        let rate = min(playbackRate, engine.maxRate)
+        let rate = effectiveRate
         let recover = recoverInterruptedTransport
         recoverInterruptedTransport = false
         engine.play(rate: rate)

@@ -1037,6 +1037,8 @@ pub struct AppSettings {
     pub danmaku_font_size: f64,
     #[serde(default = "default_playback_speed")]
     pub default_playback_speed: f64,
+    #[serde(default = "default_video_volume")]
+    pub video_volume: f64,
     #[serde(default = "default_true")]
     pub auto_next_episode: bool,
     #[serde(default = "default_prebuffer_episodes")]
@@ -1085,6 +1087,9 @@ fn default_dm_font_size() -> f64 {
 fn default_playback_speed() -> f64 {
     1.0
 }
+fn default_video_volume() -> f64 {
+    1.0
+}
 fn default_prebuffer_episodes() -> u32 {
     2
 }
@@ -1116,6 +1121,7 @@ impl Default for AppSettings {
             danmaku_top_ratio: default_dm_area(),
             danmaku_font_size: default_dm_font_size(),
             default_playback_speed: default_playback_speed(),
+            video_volume: default_video_volume(),
             auto_next_episode: true,
             prebuffer_episodes: default_prebuffer_episodes(),
             font_preset: default_font_preset(),

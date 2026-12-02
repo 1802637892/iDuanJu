@@ -321,6 +321,11 @@ struct PlayerScreen: View {
             showOSD(text)
             co.notice = nil
         }
+        .compatOnChange(of: co.isLive) { live in
+            guard live else { return }
+            if panel == .rates { panel = nil }
+            speedMode = false
+        }
         .compatOnChange(of: co.current) { new in
             scrubbing = false
             if let new, co.channelList, co.episodes.indices.contains(new) {
@@ -1363,6 +1368,7 @@ struct PlayerScreen: View {
     private let edgeBackWidth: CGFloat = 36
 
     private func enterSpeedMode() {
+        guard !co.isLive else { return }
         let base = co.lockedRate ?? co.playbackRate
         // Instant 2.0× boost on long-press when watching at normal/sub-2× rate; slide left/right to fine-tune.
         let boosted = base < 2.0 ? min(2.0, co.engine.maxRate) : base

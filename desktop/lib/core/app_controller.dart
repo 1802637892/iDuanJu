@@ -161,6 +161,8 @@ class AppController extends ChangeNotifier {
   bool verticalDramaMode = false;
   bool playerDrawerOpen = true;
   double playbackSpeed = 1.0;
+  double videoVolume = 1.0;
+  bool videoMuted = false;
   bool loadingPlayer = false;
   bool playerBuffering = false;
   bool videoFirstFrameReady = false;
@@ -530,7 +532,7 @@ class AppController extends ChangeNotifier {
     try {
       await videoPlayer.stop();
       await videoPlayer.open(_buildVideoMedia(_activeStreamUrl!, _activeStreamHeaders));
-      await videoPlayer.setRate(playbackSpeed);
+      await videoPlayer.setRate(effectiveVideoRate);
     } catch (_) {}
     _openingVideo = false;
     if (_disposed || gen != _playGen) return;
@@ -610,7 +612,9 @@ class AppController extends ChangeNotifier {
         videoFirstFrameReady = false;
         playerBuffering = true;
         floatingVideoActive = false;
-        playbackSpeed = rate;
+        if (!isPlayingLive) {
+          playbackSpeed = rate;
+        }
         musicNowPlayingOpen = false;
         inspectingDetail = null;
         inspectingActor = null;
@@ -623,7 +627,7 @@ class AppController extends ChangeNotifier {
             Media(_activeStreamUrl!, httpHeaders: _activeStreamHeaders),
             play: playing,
           );
-          await videoPlayer.setRate(rate);
+          await videoPlayer.setRate(effectiveVideoRate);
           if (posMs > 800) {
             await Future<void>.delayed(const Duration(milliseconds: 220));
             await videoPlayer.seek(Duration(milliseconds: posMs));
@@ -660,7 +664,7 @@ class AppController extends ChangeNotifier {
         if (_activeStreamUrl != null && _activeStreamUrl!.isNotEmpty) {
           await videoPlayer.stop();
           await videoPlayer.open(Media(_activeStreamUrl!, httpHeaders: _activeStreamHeaders));
-          await videoPlayer.setRate(playbackSpeed);
+          await videoPlayer.setRate(effectiveVideoRate);
           _openingVideo = false;
           _checkMarkFirstFrameReady();
           _armBlackScreenWatchdog(gen);
@@ -682,6 +686,9 @@ class AppController extends ChangeNotifier {
       await refreshSnapshot();
       await refreshLogs();
       playbackSpeed = settings.defaultPlaybackSpeed.clamp(0.5, 3.0);
+      videoVolume = settings.videoVolume.clamp(0.0, 1.0).toDouble();
+      videoMuted = videoVolume <= 0.001;
+      unawaited(videoPlayer.setVolume(effectiveVideoVolume * 100.0).catchError((_) {}));
       await _configureMpvProperties(useHardware: settings.hardwareDecode);
       await _applyMusicEqPreset(settings.musicEqPreset);
       if (!settings.onboardingCompleted) {
@@ -1363,6 +1370,12 @@ class AppController extends ChangeNotifier {
   // ==================== Shell & UI State ====================
 
   bool get hasActiveVideo => activeDetail != null || activeLiveChannelTitle != null;
+  bool get isPlayingLive => activeLiveChannelTitle != null;
+  double get effectiveVideoRate => effectiveRateFor(playbackSpeed, isLive: isPlayingLive);
+  double get effectiveVideoVolume => videoMuted ? 0.0 : videoVolume.clamp(0.0, 1.0).toDouble();
+
+  static double effectiveRateFor(double speed, {required bool isLive}) =>
+      isLive ? 1.0 : speed.clamp(0.5, 3.0).toDouble();
 
   void showToast(String msg) {
     toastMessage = msg;
@@ -1468,10 +1481,18 @@ class AppController extends ChangeNotifier {
     final hwChanged = next.hardwareDecode != settings.hardwareDecode;
     final eqChanged = next.musicEqPreset != settings.musicEqPreset;
     final speedChanged = (next.defaultPlaybackSpeed - settings.defaultPlaybackSpeed).abs() > 0.01;
+    final volChanged = (next.videoVolume - settings.videoVolume).abs() > 0.005;
     settings = next;
     if (speedChanged) {
       playbackSpeed = next.defaultPlaybackSpeed.clamp(0.5, 3.0);
-      unawaited(videoPlayer.setRate(playbackSpeed).catchError((_) {}));
+      if (!isPlayingLive) {
+        unawaited(videoPlayer.setRate(playbackSpeed).catchError((_) {}));
+      }
+    }
+    if (volChanged) {
+      videoVolume = next.videoVolume.clamp(0.0, 1.0).toDouble();
+      videoMuted = videoVolume <= 0.001;
+      unawaited(videoPlayer.setVolume(effectiveVideoVolume * 100.0).catchError((_) {}));
     }
     notifyListeners();
     if (hwChanged) {
@@ -2917,7 +2938,7 @@ class AppController extends ChangeNotifier {
       await videoPlayer.stop();
       await _configureMpvProperties(useHardware: forceSoftware ? false : settings.hardwareDecode);
       await videoPlayer.open(Media(_activeStreamUrl!, httpHeaders: _activeStreamHeaders));
-      await videoPlayer.setRate(playbackSpeed);
+      await videoPlayer.setRate(effectiveVideoRate);
       _openingVideo = false;
       _armBlackScreenWatchdog(gen);
     }
@@ -3116,11 +3137,15 @@ class AppController extends ChangeNotifier {
     musicNowPlayingOpen = false;
     await _resetVideoStageForNewPlayback(clearPlayCache: true);
     final gen = _playGen;
+    activeDetail = null;
+    activePlayResult = null;
     activeLiveChannelTitle = ch.name;
     _activeStreamUrl = ch.url;
     _activeStreamHeaders = const {};
     _interruptMusicForVideo();
     await videoPlayer.open(Media(ch.url));
+    if (_disposed || gen != _playGen) return;
+    await videoPlayer.setRate(1.0);
     _openingVideo = false;
     _checkMarkFirstFrameReady();
     _armBlackScreenWatchdog(gen);
@@ -3129,12 +3154,45 @@ class AppController extends ChangeNotifier {
 
   Future<void> setPlaybackSpeed(double speed, {bool persistDefault = true}) async {
     playbackSpeed = speed;
-    await videoPlayer.setRate(speed);
+    if (!isPlayingLive) {
+      await videoPlayer.setRate(speed);
+    }
     if (persistDefault && (settings.defaultPlaybackSpeed - speed).abs() > 0.01) {
       await updateSettings(settings.copyWith(defaultPlaybackSpeed: speed));
     } else {
       notifyListeners();
     }
+  }
+
+  Future<void> setVideoVolume(double v, {bool persist = false}) async {
+    final clamped = v.clamp(0.0, 1.0).toDouble();
+    videoVolume = clamped;
+    videoMuted = clamped <= 0.001;
+    unawaited(videoPlayer.setVolume(effectiveVideoVolume * 100.0).catchError((_) {}));
+    if (persist && (settings.videoVolume - clamped).abs() > 0.005) {
+      await updateSettings(settings.copyWith(videoVolume: clamped));
+    } else {
+      notifyListeners();
+    }
+  }
+
+  Future<void> stepVideoVolume(double delta) async {
+    final base = videoMuted ? 0.0 : videoVolume;
+    final snapped = ((base + delta) * 20).round() / 20.0;
+    await setVideoVolume(snapped.clamp(0.0, 1.0).toDouble(), persist: true);
+  }
+
+  Future<void> toggleVideoMute() async {
+    if (videoMuted || videoVolume <= 0.001) {
+      videoMuted = false;
+      if (videoVolume <= 0.01) {
+        videoVolume = 0.5;
+      }
+    } else {
+      videoMuted = true;
+    }
+    unawaited(videoPlayer.setVolume(effectiveVideoVolume * 100.0).catchError((_) {}));
+    notifyListeners();
   }
 
   void toggleVerticalDramaMode(bool vertical) {
@@ -3186,7 +3244,7 @@ class AppController extends ChangeNotifier {
     }
     try {
       final posMs = videoPlayer.state.position.inMilliseconds;
-      final vol = videoPlayer.state.volume;
+      final vol = effectiveVideoVolume * 100.0;
       await videoPlayer.pause();
       if (miniDramaWindowMode) {
         await toggleMiniDramaWindow();
@@ -3202,10 +3260,11 @@ class AppController extends ChangeNotifier {
         'episodeCount': eps.length,
         'episodeNames': eps.map((e) => e.name).toList(),
         'isFavorited': detail != null && isFavorited(detail.sid),
-        'positionMs': posMs,
-        'rate': playbackSpeed,
+        'positionMs': isPlayingLive ? 0 : posMs,
+        'rate': effectiveVideoRate,
         'volume': vol,
         'isVertical': verticalDramaMode,
+        'isLive': isPlayingLive,
       });
       floatingVideoActive = true;
       // Return main window immediately to full-size browsing so user can search/browse while watching!

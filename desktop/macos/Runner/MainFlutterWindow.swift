@@ -56,6 +56,7 @@ final class FloatingPlayerStore: ObservableObject {
   @Published var activeSheet: FloatingSheet = .none
   @Published var epGroupIndex: Int = 0
   @Published var isVertical: Bool = true
+  @Published var isLive: Bool = false
 
   enum FloatingSheet {
     case none
@@ -146,7 +147,8 @@ final class FloatingPlayerStore: ObservableObject {
     positionMs: Int,
     rate: Double,
     volume: Double?,
-    isVertical: Bool?
+    isVertical: Bool?,
+    isLive: Bool = false
   ) {
     if let t = title { self.title = t }
     self.episodeTitle = episodeTitle
@@ -155,10 +157,12 @@ final class FloatingPlayerStore: ObservableObject {
     if let names = episodeNames { self.episodeNames = names }
     if let fav = isFavorited { self.isFavorited = fav }
     if let vert = isVertical { self.isVertical = vert }
+    self.isLive = isLive
+    if isLive && self.activeSheet == .speeds { self.activeSheet = .none }
     self.epGroupIndex = max(0, episodeIndex / 30)
-    self.rate = rate
-    self.pendingSeekMs = max(0, positionMs)
-    self.currentSeconds = Double(positionMs) / 1000.0
+    self.rate = isLive ? 1.0 : rate
+    self.pendingSeekMs = isLive ? 0 : max(0, positionMs)
+    self.currentSeconds = isLive ? 0 : Double(positionMs) / 1000.0
     self.durationSeconds = 0
     self.isLoading = true
     self.lastReportedSec = -10
@@ -228,7 +232,7 @@ final class FloatingPlayerStore: ObservableObject {
     }
 
     player.replaceCurrentItem(with: item)
-    player.playImmediately(atRate: Float(rate))
+    player.playImmediately(atRate: Float(self.rate))
     flashChrome()
   }
 
@@ -246,6 +250,7 @@ final class FloatingPlayerStore: ObservableObject {
   }
 
   func seek(toSeconds sec: Double) {
+    guard !isLive else { return }
     let clamped = max(0, durationSeconds > 0 ? min(sec, durationSeconds) : sec)
     currentSeconds = clamped
     let t = CMTime(seconds: clamped, preferredTimescale: 600)
@@ -254,11 +259,13 @@ final class FloatingPlayerStore: ObservableObject {
   }
 
   func seekRelative(_ delta: Double) {
+    guard !isLive else { return }
     seek(toSeconds: currentSeconds + delta)
     showOsd(delta > 0 ? "快进 \(Int(delta))s" : "快退 \(Int(-delta))s")
   }
 
   func setPlaybackRate(_ newRate: Double) {
+    guard !isLive else { return }
     rate = newRate
     if isPlaying {
       player.rate = Float(newRate)
@@ -295,7 +302,7 @@ final class FloatingPlayerStore: ObservableObject {
   }
 
   func startHold2x() {
-    guard !hold2xActive else { return }
+    guard !isLive, !hold2xActive else { return }
     savedRateBeforeHold = rate
     hold2xActive = true
     player.rate = 2.0
@@ -649,14 +656,18 @@ struct FloatingPlayerOverlayView: View {
       // 4) Center Mobile Controls (`⟲10 · ▶/⏸ · ⟳10`)
       if store.activeSheet == .none && !store.isLoading {
         HStack(spacing: 22) {
-          circleBtn(systemName: "gobackward.10", size: 40, iconSize: 17) {
-            store.seekRelative(-10)
+          if !store.isLive {
+            circleBtn(systemName: "gobackward.10", size: 40, iconSize: 17) {
+              store.seekRelative(-10)
+            }
           }
           circleBtn(systemName: store.isPlaying ? "pause.fill" : "play.fill", size: 54, iconSize: 22) {
             store.togglePlayPause()
           }
-          circleBtn(systemName: "goforward.10", size: 40, iconSize: 17) {
-            store.seekRelative(10)
+          if !store.isLive {
+            circleBtn(systemName: "goforward.10", size: 40, iconSize: 17) {
+              store.seekRelative(10)
+            }
           }
         }
         .opacity(showChrome ? 1 : 0)
@@ -796,49 +807,51 @@ struct FloatingPlayerOverlayView: View {
       }
 
       // Interactive Scrub Bar + Live Timestamps
-      VStack(spacing: 4) {
-        GeometryReader { geo in
-          let w = max(1, geo.size.width)
-          ZStack(alignment: .leading) {
-            Capsule()
-              .fill(Color.white.opacity(0.24))
-              .frame(height: scrubbing ? 5 : 3.5)
-            Capsule()
-              .fill(accent)
-              .frame(width: w * CGFloat(shownFrac), height: scrubbing ? 5 : 3.5)
-            Circle()
-              .fill(Color.white)
-              .frame(width: scrubbing ? 13 : 10, height: scrubbing ? 13 : 10)
-              .offset(x: max(0, min(w - (scrubbing ? 13 : 10), w * CGFloat(shownFrac) - (scrubbing ? 6.5 : 5))))
+      if !store.isLive {
+        VStack(spacing: 4) {
+          GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            ZStack(alignment: .leading) {
+              Capsule()
+                .fill(Color.white.opacity(0.24))
+                .frame(height: scrubbing ? 5 : 3.5)
+              Capsule()
+                .fill(accent)
+                .frame(width: w * CGFloat(shownFrac), height: scrubbing ? 5 : 3.5)
+              Circle()
+                .fill(Color.white)
+                .frame(width: scrubbing ? 13 : 10, height: scrubbing ? 13 : 10)
+                .offset(x: max(0, min(w - (scrubbing ? 13 : 10), w * CGFloat(shownFrac) - (scrubbing ? 6.5 : 5))))
+            }
+            .frame(height: 18)
+            .contentShape(Rectangle())
+            .gesture(
+              DragGesture(minimumDistance: 0)
+                .onChanged { val in
+                  scrubbing = true
+                  scrubFraction = min(1, max(0, Double(val.location.x / w)))
+                  store.flashChrome()
+                }
+                .onEnded { val in
+                  let f = min(1, max(0, Double(val.location.x / w)))
+                  scrubbing = false
+                  if store.durationSeconds > 0 {
+                    store.seek(toSeconds: f * store.durationSeconds)
+                  }
+                }
+            )
           }
           .frame(height: 18)
-          .contentShape(Rectangle())
-          .gesture(
-            DragGesture(minimumDistance: 0)
-              .onChanged { val in
-                scrubbing = true
-                scrubFraction = min(1, max(0, Double(val.location.x / w)))
-                store.flashChrome()
-              }
-              .onEnded { val in
-                let f = min(1, max(0, Double(val.location.x / w)))
-                scrubbing = false
-                if store.durationSeconds > 0 {
-                  store.seek(toSeconds: f * store.durationSeconds)
-                }
-              }
-          )
-        }
-        .frame(height: 18)
 
-        HStack {
-          Text(store.formatTime(shownSec))
-            .font(.system(size: 10.5, design: .monospaced))
-            .foregroundColor(.white.opacity(0.75))
-          Spacer()
-          Text(store.formatTime(store.durationSeconds))
-            .font(.system(size: 10.5, design: .monospaced))
-            .foregroundColor(.white.opacity(0.55))
+          HStack {
+            Text(store.formatTime(shownSec))
+              .font(.system(size: 10.5, design: .monospaced))
+              .foregroundColor(.white.opacity(0.75))
+            Spacer()
+            Text(store.formatTime(store.durationSeconds))
+              .font(.system(size: 10.5, design: .monospaced))
+              .foregroundColor(.white.opacity(0.55))
+          }
         }
       }
 
@@ -872,17 +885,19 @@ struct FloatingPlayerOverlayView: View {
 
         Spacer(minLength: 4)
 
-        Button(action: { store.activeSheet = .speeds }) {
-          Text(store.formatRate(store.rate))
-            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-            .foregroundColor(abs(store.rate - 1.0) > 0.01 ? accent : .white)
-            .padding(.horizontal, 10)
-            .frame(height: 32)
-            .background(abs(store.rate - 1.0) > 0.01 ? accent.opacity(0.20) : Color.black.opacity(0.48))
-            .overlay(Capsule().stroke(abs(store.rate - 1.0) > 0.01 ? accent.opacity(0.55) : Color.white.opacity(0.18), lineWidth: 0.8))
-            .clipShape(Capsule())
+        if !store.isLive {
+          Button(action: { store.activeSheet = .speeds }) {
+            Text(store.formatRate(store.rate))
+              .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+              .foregroundColor(abs(store.rate - 1.0) > 0.01 ? accent : .white)
+              .padding(.horizontal, 10)
+              .frame(height: 32)
+              .background(abs(store.rate - 1.0) > 0.01 ? accent.opacity(0.20) : Color.black.opacity(0.48))
+              .overlay(Capsule().stroke(abs(store.rate - 1.0) > 0.01 ? accent.opacity(0.55) : Color.white.opacity(0.18), lineWidth: 0.8))
+              .clipShape(Capsule())
+          }
+          .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
 
         circleBtn(
           systemName: "arrow.up.left.and.arrow.down.right",
@@ -1202,6 +1217,7 @@ final class FloatingVideoPanelController {
       let rate = (args["rate"] as? Double) ?? 1.0
       let vol = args["volume"] as? Double
       let isVert = args["isVertical"] as? Bool
+      let isLive = (args["isLive"] as? Bool) ?? false
       store.loadStream(
         urlString: url,
         headers: headers,
@@ -1214,7 +1230,8 @@ final class FloatingVideoPanelController {
         positionMs: posMs,
         rate: rate,
         volume: vol,
-        isVertical: isVert
+        isVertical: isVert,
+        isLive: isLive
       )
     }
   }

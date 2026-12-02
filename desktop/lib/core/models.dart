@@ -1214,6 +1214,7 @@ class AppSettings {
   final double danmakuTopRatio;
   final double danmakuFontSize;
   final double defaultPlaybackSpeed;
+  final double videoVolume;
   final bool autoNextEpisode;
   final int prebufferEpisodes;
   final String fontPreset; // 'bundled' | 'system'
@@ -1242,6 +1243,7 @@ class AppSettings {
     this.danmakuTopRatio = 0.24,
     this.danmakuFontSize = 20.0,
     this.defaultPlaybackSpeed = 1.0,
+    this.videoVolume = 1.0,
     this.autoNextEpisode = true,
     this.prebufferEpisodes = 2,
     this.fontPreset = 'bundled',
@@ -1271,6 +1273,7 @@ class AppSettings {
     double? danmakuTopRatio,
     double? danmakuFontSize,
     double? defaultPlaybackSpeed,
+    double? videoVolume,
     bool? autoNextEpisode,
     int? prebufferEpisodes,
     String? fontPreset,
@@ -1299,6 +1302,7 @@ class AppSettings {
         danmakuTopRatio: danmakuTopRatio ?? this.danmakuTopRatio,
         danmakuFontSize: danmakuFontSize ?? this.danmakuFontSize,
         defaultPlaybackSpeed: defaultPlaybackSpeed ?? this.defaultPlaybackSpeed,
+        videoVolume: videoVolume ?? this.videoVolume,
         autoNextEpisode: autoNextEpisode ?? this.autoNextEpisode,
         prebufferEpisodes: prebufferEpisodes ?? this.prebufferEpisodes,
         fontPreset: fontPreset ?? this.fontPreset,
@@ -1328,6 +1332,7 @@ class AppSettings {
         'danmakuTopRatio': danmakuTopRatio,
         'danmakuFontSize': danmakuFontSize,
         'defaultPlaybackSpeed': defaultPlaybackSpeed,
+        'videoVolume': videoVolume,
         'autoNextEpisode': autoNextEpisode,
         'prebufferEpisodes': prebufferEpisodes,
         'fontPreset': fontPreset,
@@ -1357,6 +1362,7 @@ class AppSettings {
         danmakuTopRatio: (j['danmakuTopRatio'] as num?)?.toDouble() ?? 0.24,
         danmakuFontSize: (j['danmakuFontSize'] as num?)?.toDouble() ?? 20.0,
         defaultPlaybackSpeed: (j['defaultPlaybackSpeed'] as num?)?.toDouble() ?? 1.0,
+        videoVolume: ((j['videoVolume'] as num?)?.toDouble() ?? 1.0).clamp(0.0, 1.0).toDouble(),
         autoNextEpisode: j['autoNextEpisode'] != false,
         prebufferEpisodes: (j['prebufferEpisodes'] as num?)?.toInt() ?? 2,
         fontPreset: (j['fontPreset'] ?? 'bundled').toString(),

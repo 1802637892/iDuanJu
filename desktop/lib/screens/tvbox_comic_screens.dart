@@ -117,8 +117,28 @@ class _TvBoxScreenState extends State<TvBoxScreen> {
       widget.ctrl.videoPlayer.playOrPause();
       _flashHud();
       return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.keyM && _playingChannel != null) {
+      widget.ctrl.toggleVideoMute();
+      _flashHud();
+      return KeyEventResult.handled;
+    } else if ((key == LogicalKeyboardKey.equal || key == LogicalKeyboardKey.numpadAdd) &&
+        _playingChannel != null) {
+      widget.ctrl.stepVideoVolume(0.05);
+      _flashHud();
+      return KeyEventResult.handled;
+    } else if ((key == LogicalKeyboardKey.minus || key == LogicalKeyboardKey.numpadSubtract) &&
+        _playingChannel != null) {
+      widget.ctrl.stepVideoVolume(-0.05);
+      _flashHud();
+      return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
+  }
+
+  IconData _volumeIcon(double vol, bool muted) {
+    if (muted || vol <= 0.001) return Icons.volume_off_rounded;
+    if (vol < 0.5) return Icons.volume_down_rounded;
+    return Icons.volume_up_rounded;
   }
 
   @override
@@ -361,27 +381,66 @@ class _TvBoxScreenState extends State<TvBoxScreen> {
                                 ),
                               ),
                               const SizedBox(width: 10),
-                              StreamBuilder<double>(
-                                stream: ctrl.videoPlayer.stream.volume,
-                                initialData: ctrl.videoPlayer.state.volume,
-                                builder: (_, snap) {
-                                  final muted = (snap.data ?? 100.0) <= 0.5;
-                                  return YMControlSurface(
-                                    circle: true,
-                                    width: 32,
-                                    height: 32,
-                                    onTap: () => ctrl.videoPlayer.setVolume(muted ? 100.0 : 0.0),
-                                    child: Icon(
-                                      muted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
-                                      size: 16,
-                                      color: muted ? c.accent : c.text,
-                                    ),
+                              Builder(
+                                builder: (_) {
+                                  final vol = ctrl.effectiveVideoVolume;
+                                  final muted = ctrl.videoMuted || vol <= 0.001;
+                                  final pct = (vol * 100).round();
+                                  return Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      YMControlSurface(
+                                        circle: true,
+                                        width: 32,
+                                        height: 32,
+                                        tooltip: muted ? '取消静音 (M)' : '静音 (M)',
+                                        onTap: () {
+                                          ctrl.toggleVideoMute();
+                                          _flashHud();
+                                        },
+                                        child: Icon(
+                                          _volumeIcon(vol, muted),
+                                          size: 16,
+                                          color: muted ? c.accent : c.text,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 4),
+                                      SizedBox(
+                                        width: 84,
+                                        child: SliderTheme(
+                                          data: SliderThemeData(
+                                            trackHeight: 3,
+                                            activeTrackColor: c.accent,
+                                            inactiveTrackColor: Colors.white.withValues(alpha: 0.24),
+                                            thumbColor: Colors.white,
+                                            thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5.5),
+                                            overlayShape: const RoundSliderOverlayShape(overlayRadius: 11),
+                                          ),
+                                          child: Slider(
+                                            value: vol,
+                                            onChanged: (v) {
+                                              ctrl.setVideoVolume(v);
+                                              _flashHud();
+                                            },
+                                            onChangeEnd: (v) => ctrl.setVideoVolume(v, persist: true),
+                                          ),
+                                        ),
+                                      ),
+                                      SizedBox(
+                                        width: 32,
+                                        child: Text(
+                                          '$pct%',
+                                          textAlign: TextAlign.right,
+                                          style: IdjFonts.monoStyle(color: c.secondary, fontSize: 11),
+                                        ),
+                                      ),
+                                    ],
                                   );
                                 },
                               ),
                               const SizedBox(width: 10),
                               Text(
-                                '↑↓ 换台 · C 频道 · Esc 退出',
+                                '↑↓ 换台 · M/± 音量 · C 频道 · Esc 退出',
                                 style: IdjFonts.monoStyle(color: c.secondary, fontSize: 11),
                               ),
                             ],
@@ -671,6 +730,65 @@ class _TvBoxScreenState extends State<TvBoxScreen> {
                                                     style: TextStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700)),
                                               ],
                                             ),
+                                          ),
+                                        ),
+                                        Positioned(
+                                          bottom: 14,
+                                          right: 14,
+                                          child: Builder(
+                                            builder: (_) {
+                                              final vol = ctrl.effectiveVideoVolume;
+                                              final muted = ctrl.videoMuted || vol <= 0.001;
+                                              final pct = (vol * 100).round();
+                                              return YMDockSurface(
+                                                radius: 999,
+                                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                                child: Row(
+                                                  mainAxisSize: MainAxisSize.min,
+                                                  children: [
+                                                    YMControlSurface(
+                                                      circle: true,
+                                                      width: 28,
+                                                      height: 28,
+                                                      tooltip: muted ? '取消静音 (M)' : '静音 (M)',
+                                                      onTap: ctrl.toggleVideoMute,
+                                                      child: Icon(
+                                                        _volumeIcon(vol, muted),
+                                                        size: 15,
+                                                        color: muted ? c.accent : c.text,
+                                                      ),
+                                                    ),
+                                                    const SizedBox(width: 4),
+                                                    SizedBox(
+                                                      width: 80,
+                                                      child: SliderTheme(
+                                                        data: SliderThemeData(
+                                                          trackHeight: 3,
+                                                          activeTrackColor: c.accent,
+                                                          inactiveTrackColor: Colors.white.withValues(alpha: 0.24),
+                                                          thumbColor: Colors.white,
+                                                          thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5),
+                                                          overlayShape: const RoundSliderOverlayShape(overlayRadius: 10),
+                                                        ),
+                                                        child: Slider(
+                                                          value: vol,
+                                                          onChanged: (v) => ctrl.setVideoVolume(v),
+                                                          onChangeEnd: (v) => ctrl.setVideoVolume(v, persist: true),
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    SizedBox(
+                                                      width: 32,
+                                                      child: Text(
+                                                        '$pct%',
+                                                        textAlign: TextAlign.right,
+                                                        style: IdjFonts.monoStyle(color: c.secondary, fontSize: 11),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              );
+                                            },
                                           ),
                                         ),
                                       ],

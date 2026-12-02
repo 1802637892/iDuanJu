@@ -125,6 +125,8 @@ private fun PlayerContent(seriesId: String, startEp: Int, onBack: () -> Unit, qu
     }
     // Leaving landscape closes the drawer; the panel takes over in portrait.
     LaunchedEffect(dims.landscape) { if (!dims.landscape) ui.channelDrawer = false }
+    // Live streams do not expose playback speed controls.
+    LaunchedEffect(session.live) { if (session.live && ui.panel == PlayerPanel.Speed) ui.panel = null }
 
     val padCapable = !inPip && dims.tablet && dims.landscape && metrics.widthDp >= 840 && !session.channelList && isPortraitMedia(session) && session.detail != null
     Row(Modifier.fillMaxSize().background(Color.Black)) {
