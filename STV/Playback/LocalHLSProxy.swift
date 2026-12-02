@@ -29,6 +29,10 @@ final class LocalHLSProxy: @unchecked Sendable {
         var cenc: CENCDecryptor.RangePlan?
         /// Pre-resolved HLS AES-128 key (16 bytes), served at `/<token>/k.key` when present.
         var hlsKey: Data? = nil
+        /// In-memory cache for small control resources (AES-128 key / init map) so AVPlayer never stalls on re-reads.
+        var resources: [String: (mime: String, data: Data)] = [:]
+        /// In-flight control resource fetches (deduplicates proactive key warm-up and AVPlayer's immediate /r request).
+        var inFlightResources: [String: Task<(mime: String, data: Data)?, Never>] = [:]
         /// Optional inline pre-resolved HLS playlist text for the root upstream URL.
         var inlineManifest: String? = nil
         var rootUpstream: String? = nil
@@ -54,6 +58,15 @@ final class LocalHLSProxy: @unchecked Sendable {
     private let session: URLSession = {
         let c = URLSessionConfiguration.default
         c.timeoutIntervalForRequest = 20
+        c.httpCookieStorage = .shared
+        return URLSession(configuration: c)
+    }()
+    /// Dedicated high-priority session for tiny control requests (m3u8 playlists & AES-128 keys),
+    /// isolated from bulk `.ts` prefetch traffic so keys never stall with CoreMedia -16833.
+    private let controlSession: URLSession = {
+        let c = URLSessionConfiguration.default
+        c.timeoutIntervalForRequest = 15
+        c.httpMaximumConnectionsPerHost = 6
         c.httpCookieStorage = .shared
         return URLSession(configuration: c)
     }()
@@ -376,22 +389,37 @@ final class LocalHLSProxy: @unchecked Sendable {
         if segs[1] == "s.ts", !needsPNGUnwrap, let pf = rt.prefetcher {
             let unit = PrefetchUnit(key: PrefetchStore.key(upstream), url: url, range: nil, start: 0, duration: 0)
             if let d = pf.cached(unit.key) { return reply(c, 200, "video/mp2t", d) }
-            if let feed = pf.follow(unit) { return await relay(c, feed, retry: { pf.follow(unit) }) }
+            if let feed = pf.follow(unit) {
+                return await relay(c, feed, resume: (url, headers, lan),
+                                   onHeadFail: { pf.dropFeed(for: unit.key, $0) },
+                                   retry: { pf.follow(unit) })
+            }
             do { return reply(c, 200, "video/mp2t", try await pf.data(for: unit.key, fallback: unit)) }
             catch { return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8)) }
         }
         if segs[1] == "s.ts", !rt.strip, !needsPNGUnwrap, rt.guardedNet == nil {
             let req = Self.request(url, headers)
             func open() -> SegmentFeed { SegmentFeed(session: session, request: req, keep: false, lan: lan) }
-            return await relay(c, open(), own: true, retry: open)
+            return await relay(c, open(), own: true, resume: (url, headers, lan), retry: open)
+        }
+        if segs[1] == "r" {
+            if let cached = route(segs[0])?.resources[upstream] {
+                return reply(c, 200, cached.mime, cached.data)
+            }
+            if let pending = route(segs[0])?.inFlightResources[upstream], let got = await pending.value {
+                return reply(c, 200, got.mime, got.data)
+            }
         }
         var r = URLRequest(url: url)
         for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
         if r.value(forHTTPHeaderField: "User-Agent") == nil { r.setValue(SiteHTTP.userAgent, forHTTPHeaderField: "User-Agent") }
+        let isControl = segs[1] == "p.m3u8" || segs[1] == "r"
         do {
             let d: Data, resp: URLResponse
             if rt.guardedNet == nil {
-                let got = try await SegmentFeed.fetch(r, session: session, limit: segs[1] == "p.m3u8" ? Self.maxPlaylist : SegmentFeed.limit, lan: lan)
+                let got = try await fetchWithRetry(r, session: isControl ? controlSession : session,
+                                                   limit: segs[1] == "p.m3u8" ? Self.maxPlaylist : SegmentFeed.limit,
+                                                   lan: lan, attempts: isControl ? 3 : 2)
                 (d, resp) = (got.data, got.response)
             } else { (d, resp) = try await data(for:r,route:rt) }
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -407,16 +435,38 @@ final class LocalHLSProxy: @unchecked Sendable {
                     payload = d
                 }
                 let original = rt.guardedNet != nil ? String(decoding: payload, as: UTF8.self) : HLSAdFilter.apply(String(decoding: payload, as: UTF8.self), base: final)
-                if !Self.isPNG(d), let pf = rt.prefetcher, let units = HLSMedia.parse(original, base: final), units.allSatisfy({ $0.range == nil }), await permitted(units, lan) {
-                    pf.setUnits(units)   // the variant AVPlayer actually chose
-                }
                 let text = try rewrite(original, base: final, token: segs[0], guarded: rt.guardedNet != nil, hasStaticKey: rt.hlsKey != nil)
                 reply(c, 200, "application/vnd.apple.mpegurl", Data(text.utf8))
+                let keyURL = (rt.guardedNet == nil && rt.hlsKey == nil) ? Self.firstKeyURL(in: original, base: final) : nil
+                let shouldPrefetch = !Self.isPNG(d) && rt.prefetcher != nil
+                if keyURL != nil || shouldPrefetch {
+                    let token = segs[0]
+                    Task(priority: .userInitiated) { [weak self] in
+                        guard let self else { return }
+                        if let keyURL {
+                            await self.warmControlResource(keyURL, token: token, headers: headers, lan: lan)
+                        }
+                        if shouldPrefetch, let pf = self.route(token)?.prefetcher,
+                           let units = HLSMedia.parse(original, base: final), units.allSatisfy({ $0.range == nil }),
+                           await self.permitted(units, lan) {
+                            pf.setUnits(units)   // start bulk .ts prefetch AFTER key warm-up so key.key is never starved
+                        }
+                    }
+                }
             case "s.ts":
                 let unwrapped = Self.isPNG(d) ? Self.unwrapRoUdPNG(d) : d
                 reply(c, 200, "video/mp2t", rt.strip ? Self.stripFakeHeader(unwrapped) : unwrapped)
             default:
-                reply(c, 200, (resp as? HTTPURLResponse)?.mimeType ?? "application/octet-stream", d)
+                let mime = (resp as? HTTPURLResponse)?.mimeType ?? "application/octet-stream"
+                if segs[1] == "r", d.count <= (256 << 10) {
+                    lock.lock()
+                    if var cur = routes[segs[0]], cur.resources.count < 16 {
+                        cur.resources[upstream] = (mime, d)
+                        routes[segs[0]] = cur
+                    }
+                    lock.unlock()
+                }
+                reply(c, 200, mime, d)
             }
         } catch {
             reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8))
@@ -622,16 +672,97 @@ final class LocalHLSProxy: @unchecked Sendable {
         }
     }
 
-    /// Passes a segment through while it downloads. One retry if the upstream fails before its first byte.
+    /// Fetches playlist / AES-128 key with bounded retries on transient TLS/network drops.
+    private func fetchWithRetry(_ request: URLRequest, session: URLSession, limit: Int, lan: Bool?, attempts: Int) async throws -> (data: Data, response: HTTPURLResponse) {
+        var last: Error = URLError(.unknown)
+        for attempt in 0..<max(1, attempts) {
+            do {
+                return try await SegmentFeed.fetch(request, session: session, limit: limit, lan: lan)
+            } catch {
+                last = error
+                if let st = error as? SegmentFeed.Status, st.code < 500 { throw error }
+                if attempt + 1 < attempts {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 250_000_000)
+                }
+            }
+        }
+        throw last
+    }
+
+    private func warmControlResource(_ url: URL, token: String, headers: [String: String], lan: Bool?) async {
+        let key = url.absoluteString
+        let existingTask: Task<(mime: String, data: Data)?, Never>?
+        lock.lock()
+        if routes[token]?.resources[key] != nil {
+            lock.unlock()
+            return
+        }
+        if let t = routes[token]?.inFlightResources[key] {
+            existingTask = t
+            lock.unlock()
+            _ = await t.value
+            return
+        }
+        let task = Task<(mime: String, data: Data)?, Never>(priority: .userInitiated) { [weak self] in
+            guard let self else { return nil }
+            guard (try? await LanPolicy.check(key, lan: lan)) != nil else { return nil }
+            let req = Self.request(url, headers)
+            guard let got = try? await self.fetchWithRetry(req, session: self.controlSession, limit: 256 << 10, lan: lan, attempts: 3),
+                  got.data.count <= (256 << 10) else { return nil }
+            let mime = got.response.mimeType ?? "application/octet-stream"
+            let entry = (mime: mime, data: got.data)
+            self.lock.lock()
+            if var cur = self.routes[token] {
+                if cur.resources.count < 16 { cur.resources[key] = entry }
+                cur.inFlightResources.removeValue(forKey: key)
+                self.routes[token] = cur
+            }
+            self.lock.unlock()
+            return entry
+        }
+        routes[token]?.inFlightResources[key] = task
+        existingTask = task
+        lock.unlock()
+        if let existingTask, await existingTask.value == nil {
+            lock.lock()
+            routes[token]?.inFlightResources.removeValue(forKey: key)
+            lock.unlock()
+        }
+    }
+
+    private static func firstKeyURL(in playlist: String, base: URL) -> URL? {
+        for raw in playlist.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.uppercased().hasPrefix("#EXT-X-KEY"),
+               !line.uppercased().contains("METHOD=NONE"),
+               let m = HTML.groups("URI\\s*=\\s*\"([^\"]+)\"", line),
+               let u = URL(string: m[1], relativeTo: base)?.absoluteURL,
+               u.scheme == "https" || u.scheme == "http" {
+                return u
+            }
+        }
+        return nil
+    }
+
+    /// Passes a segment through while it downloads. Retries transient TLS/network drops before the first byte
+    /// and resumes truncated mid-body transfers via HTTP Range so AVPlayer never receives a cut AES-128 `.ts`.
     /// `own`: nobody else reads this download, it ends with the player's request.
-    private func relay(_ c: NWConnection, _ first: SegmentFeed, slice: Slice? = nil, type: String = "video/mp2t", own: Bool = false, retry: () -> SegmentFeed?) async {
+    private func relay(_ c: NWConnection, _ first: SegmentFeed, slice: Slice? = nil, type: String = "video/mp2t",
+                       own: Bool = false, resume: (url: URL, headers: [String: String], lan: Bool?)? = nil,
+                       onHeadFail: ((SegmentFeed) -> Void)? = nil, retry: () -> SegmentFeed?) async {
         var feed = first
         var resp: HTTPURLResponse?
-        for attempt in 0..<2 {
+        for attempt in 0..<3 {
             feed.beginRead()
             do { resp = try await feed.head(); break } catch {
                 feed.endRead()
-                guard attempt == 0, !(error is SegmentFeed.Status), let again = retry(), again !== feed else {
+                onHeadFail?(feed)
+                let retriable = !(error is SegmentFeed.Status) || ((error as? SegmentFeed.Status)?.code ?? 0) >= 500
+                guard attempt < 2, retriable else {
+                    return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8))
+                }
+                try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 200_000_000)
+                guard let again = retry(), again !== feed else {
                     return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8))
                 }
                 feed = again
@@ -662,17 +793,36 @@ final class LocalHLSProxy: @unchecked Sendable {
         head += "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
         guard await send(c, Data(head.utf8)) else { return c.cancel() }
         var offset = 0
-        while left > 0, var chunk = try? await feed.bytes(from: offset), !chunk.isEmpty {
-            offset += chunk.count
-            if skip > 0 {
-                let n = min(skip, chunk.count)
-                skip -= n
-                chunk = Data(chunk.dropFirst(n))
-                if chunk.isEmpty { continue }
+        var dropped = false
+        while left > 0 {
+            let chunk: Data
+            do {
+                chunk = try await feed.bytes(from: offset)
+            } catch {
+                dropped = true
+                break
             }
-            if chunk.count > left { chunk = Data(chunk.prefix(left)) }
-            left -= chunk.count
-            guard await send(c, chunk) else { break }   // player hung up (seek)
+            if chunk.isEmpty { break }
+            offset += chunk.count
+            var out = chunk
+            if skip > 0 {
+                let n = min(skip, out.count)
+                skip -= n
+                out = Data(out.dropFirst(n))
+                if out.isEmpty { continue }
+            }
+            if out.count > left { out = Data(out.prefix(left)) }
+            left -= out.count
+            guard await send(c, out) else { return c.cancel() }   // player hung up (seek)
+        }
+        // Recover mid-body upstream TLS/network drops for whole HLS segments via HTTP Range continuation.
+        if dropped, slice == nil, let resume, known > 0, offset < known {
+            for attempt in 0..<2 where offset < known {
+                try? await Task.sleep(nanoseconds: UInt64(attempt + 1) * 250_000_000)
+                guard let tail = try? await fetchRange(resume.url, offset...(known - 1), resume.headers), !tail.isEmpty else { continue }
+                guard await send(c, tail) else { break }
+                offset += tail.count
+            }
         }
         c.cancel()
     }

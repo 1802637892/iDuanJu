@@ -307,6 +307,7 @@ final class MPVMetalView: UIView {
         setOpt("demuxer-max-back-bytes", "16MiB")
         // Start as soon as there is something to show: short probe, no initial cache pause, small refill after a stall.
         setOpt("demuxer-lavf-analyzeduration", "2")
+        setOpt("demuxer-lavf-o", "allowed_extensions=ALL")
         setOpt("cache-pause-initial", "no")
         setOpt("cache-pause-wait", "1.5")
         setOpt("demuxer-readahead-secs", "30")

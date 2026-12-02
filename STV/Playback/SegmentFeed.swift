@@ -54,6 +54,7 @@ final class SegmentFeed: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     func beginRead() { lock.lock(); readers += 1; lock.unlock() }
     func endRead() { lock.lock(); readers -= 1; lock.unlock() }
+    var hasFailed: Bool { snapshot { failure != nil } }
 
     /// Seek moved away: stop unless the player is reading this very segment.
     func cancelIfUnread() {

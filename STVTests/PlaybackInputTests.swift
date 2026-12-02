@@ -130,4 +130,34 @@ final class PlaybackInputTests: XCTestCase {
         XCTAssertEqual(ok.data.count, 300_000)
         do { _ = try await SegmentFeed.fetch(URLRequest(url: URL(string: up)!), limit: 100_000); XCTFail("no limit") } catch { XCTAssertEqual((error as? URLError)?.code, .dataLengthExceedsMaximum) }
     }
+
+    func testPrefetcherFollowDoesNotReuseFailedFeed() async throws {
+        let deadURL = URL(string: "http://127.0.0.1:9/seg0.ts")!
+        let unit = PrefetchUnit(key: "dead-seg0", url: deadURL, range: nil, start: 0, duration: 3)
+        let pf = Prefetcher(token: "t-fail", budget: 1_048_576, headers: [:], open: { u, _ in
+            SegmentFeed(session: .shared, request: URLRequest(url: u.url))
+        }, fetch: { _, _ in Data() })
+        defer { pf.stop() }
+        let first = try XCTUnwrap(pf.follow(unit))
+        do { _ = try await first.head(); XCTFail("dead port should fail") } catch {}
+        XCTAssertTrue(first.hasFailed)
+        pf.dropFeed(for: unit.key, first)
+        let second = try XCTUnwrap(pf.follow(unit))
+        XCTAssertFalse(first === second, "retry must open a fresh SegmentFeed instead of returning the failed one")
+    }
+
+    func testControlResourceKeyIsCachedInMemoryAfterFirstFetch() async throws {
+        let keyBytes = Data((0..<16).map { UInt8($0 + 1) })
+        let up = try upstream(keyBytes), proxy = LocalHLSProxy()
+        let keyProxyURL = try XCTUnwrap(proxy.playlistURL(up, headers: [:], strip: false))
+            .replacingOccurrences(of: "/p.m3u8?", with: "/r?")
+        let (h1, d1) = try await get(keyProxyURL)
+        XCTAssertEqual(h1.statusCode, 200)
+        XCTAssertEqual(d1, keyBytes)
+        // Release upstream server route; second fetch of /r must still succeed from LocalHLSProxy's RAM cache.
+        if let upTok = LocalHLSProxy.token(of: up) { upstreamProxy.release(upTok) }
+        let (h2, d2) = try await get(keyProxyURL)
+        XCTAssertEqual(h2.statusCode, 200)
+        XCTAssertEqual(d2, keyBytes)
+    }
 }
