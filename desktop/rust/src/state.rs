@@ -1,11 +1,11 @@
 use crate::crypto_host::decode_bytes;
-use crate::library::{read_file_bytes, webdav_sync_pull, webdav_sync_push, LibraryStore};
+use crate::library::{read_file_bytes, LibraryStore};
 use crate::maccms_tvbox::{
     maccms_category, maccms_detail, maccms_home, maccms_search, normalize_maccms_api, parse_m3u,
     parse_tvbox_json, probe_stream_latency,
 };
 use crate::models::{
-    ActorProfileResult, ActorRankPage, AppSettings, CategoryDef, CelebrityItem, ComicChapter,
+    ActorProfileResult, ActorRankPage, CategoryDef, CelebrityItem, ComicChapter,
     ComicImageItem, ComicPagesResult, CoreLogEntry, DanmakuItem, DetailBlock, EpisodeItem,
     FavoriteMedia, FilterOption, FilterPanelResult, FilterRow, HomeResult, InstalledPlugin,
     LivePlaylistSource, LyricsResult, MacCmsSite, MediaDetail, MediaItem, MusicChart,
@@ -24,6 +24,9 @@ use crate::plugin_runtime::{
 };
 use crate::proxy::{ProxyServer, ProxyTicket};
 use crate::security::{is_blocked_private_host, is_safe_playback_url, validate_manifest, DomainPolicy};
+use crate::settings_patch::apply_settings_patch;
+use crate::sync::base::delete_base;
+use crate::sync::flow::run_webdav_sync;
 use futures_util::future::join_all;
 use parking_lot::RwLock;
 use regex::Regex;
@@ -184,11 +187,15 @@ impl CoreEngine {
             // -------- Settings & Library --------
             "settings.get" => Ok(json!(self.store.read().state.settings)),
             "settings.update" => {
-                let next: AppSettings = serde_json::from_value(p)
-                    .map_err(|e| ("E_PARSE".into(), format!("设置参数无效：{}", e)))?;
+                // 按字段更新：只覆盖传来的键，避免同步期间被界面手里的旧整份设置覆盖
                 let mut s = self.store.write();
+                let next = apply_settings_patch(&s.state.settings, &p).map_err(|e| ("E_PARSE".into(), e))?;
+                let webdav_cleared = s.state.settings.webdav.is_some() && next.webdav.is_none();
                 s.state.settings = next.clone();
                 s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                if webdav_cleared {
+                    delete_base(&s.data_dir).map_err(|e| ("E_IO".into(), e))?;
+                }
                 Ok(json!(next))
             }
             "library.snapshot" => {
@@ -1060,34 +1067,18 @@ impl CoreEngine {
                         .clone()
                         .ok_or(("E_CONFIG".into(), "请先配置 WebDAV 地址与凭据".into()))?,
                 };
-                let mut pulled = Value::Null;
-                if let Some(remote_bytes) = webdav_sync_pull(&cfg)
+                let pulled = run_webdav_sync(&self.store, &cfg)
                     .await
-                    .map_err(|e| ("E_NETWORK".into(), e))?
-                {
-                    pulled = self
-                        .store
-                        .write()
-                        .import_idjbackup(&remote_bytes)
-                        .map_err(|e| ("E_PARSE".into(), e))?;
-                }
-                let out_bytes = self
-                    .store
-                    .read()
-                    .export_idjbackup()
-                    .map_err(|e| ("E_INTERNAL".into(), e))?;
-                webdav_sync_push(&cfg, out_bytes)
-                    .await
-                    .map_err(|e| ("E_NETWORK".into(), e))?;
+                    .map_err(|e| (e.code().to_string(), e.to_string()))?;
                 let now = chrono::Utc::now().timestamp_millis();
                 {
                     let mut s = self.store.write();
                     let mut updated_cfg = cfg;
                     updated_cfg.last_sync_ms = Some(now);
                     s.state.settings.webdav = Some(updated_cfg);
-                    let _ = s.save();
+                    s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
                 }
-                self.push_log("sync", "OK", "WebDAV 双向合并同步完成（已保留移动端独立快照）");
+                self.push_log("sync", "OK", "WebDAV 三方合并同步完成");
                 Ok(json!({ "syncedAtMs": now, "pulled": pulled }))
             }
             _ => Err(("E_UNSUPPORTED".into(), format!("未知接口：{}", method))),

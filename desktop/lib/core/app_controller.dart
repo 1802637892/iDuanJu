@@ -1487,6 +1487,7 @@ class AppController extends ChangeNotifier {
     final eqChanged = next.musicEqPreset != settings.musicEqPreset;
     final speedChanged = (next.defaultPlaybackSpeed - settings.defaultPlaybackSpeed).abs() > 0.01;
     final volChanged = (next.videoVolume - settings.videoVolume).abs() > 0.005;
+    final patch = next.changedFieldsSince(settings);
     settings = next;
     if (speedChanged) {
       playbackSpeed = next.defaultPlaybackSpeed.clamp(0.5, 3.0);
@@ -1508,7 +1509,7 @@ class AppController extends ChangeNotifier {
     }
     if (core == null) return;
     try {
-      await core!.invoke('settings.update', next.toJson());
+      await core!.invoke('settings.update', patch);
       if (adultChanged) {
         if (!next.showAdult &&
             activeSourceId != null &&

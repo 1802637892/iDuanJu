@@ -1,9 +1,11 @@
 use crate::models::{
     AppSettings, FavoriteMedia, InstalledPlugin, LivePlaylistSource, MacCmsSite, MusicPluginConfig,
     MusicTrack, NasMusicConfig, NovelShelfEntry, PluginAccountProfile, PluginSubscription, WatchProgress,
-    WebDavConfig, APP_VERSION,
+    APP_VERSION,
 };
-use crate::plugin_runtime::{load_plugin_cookies, save_plugin_cookies, StoredCookie};
+use crate::sync::doc::{SyncDoc, Tombstones};
+use crate::sync::music::{export_favorites, overlay_by_id, portable_track_id, track_from_portable};
+use crate::sync::view::write_portable;
 use base64::{
     engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64_URL},
     Engine as _,
@@ -47,10 +49,6 @@ pub struct PersistedState {
     pub novel_shelf: Vec<NovelShelfEntry>,
     #[serde(default)]
     pub settings: AppSettings,
-    /// Untouched peer-platform fields carried over during two-way `.idjbackup` WebDAV sync
-    /// so PC (which has no novel module) never wipes iOS/Android native blobs or novel shelves.
-    #[serde(default)]
-    pub remote_carryover: Value,
 }
 
 pub struct LibraryStore {
@@ -138,61 +136,15 @@ impl LibraryStore {
     }
 
     /// Exports a cross-platform `.idjbackup` archive compatible with iOS/Android `AppBackup`.
+    /// 手动导出拿不到同一轮同步的云端归档，所以不带手机原生段，只带桌面数据和 iOS 必需的空字典。
     pub fn export_idjbackup(&self) -> Result<Vec<u8>, String> {
-        let mut plugin_bundles = Vec::new();
-        for p in &self.state.plugins {
-            let dir = self.plugin_dir(&p.id);
-            if let Ok(bundle_text) = std::fs::read_to_string(dir.join("bundle.idjplugin")) {
-                let storage_json = std::fs::read_to_string(dir.join("storage.json")).ok();
-                let secret_keys: std::collections::HashSet<&str> = p
-                    .manifest
-                    .settings
-                    .as_deref()
-                    .unwrap_or(&[])
-                    .iter()
-                    .filter(|s| s.kind.eq_ignore_ascii_case("secret"))
-                    .map(|s| s.key.as_str())
-                    .collect();
-                let safe_settings: HashMap<String, String> = p
-                    .settings
-                    .iter()
-                    .filter(|(k, _)| !secret_keys.contains(k.as_str()))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                let cookies: Vec<Value> = load_plugin_cookies(&dir)
-                    .into_iter()
-                    .map(|c| {
-                        json!({
-                            "name": c.name,
-                            "value": c.value,
-                            "domain": c.domain,
-                            "path": c.path,
-                            "secure": c.secure,
-                            "expiresEpoch": c.expires_ms.map(|ms| (ms as f64) / 1000.0)
-                        })
-                    })
-                    .collect();
-                let mut item = json!({
-                    "id": p.id,
-                    "enabled": p.enabled,
-                    "origin": p.origin_url,
-                    "bundleText": bundle_text,
-                    "storageJson": storage_json
-                });
-                if let Some(m) = item.as_object_mut() {
-                    if !safe_settings.is_empty() {
-                        m.insert("settings".into(), json!(safe_settings));
-                    }
-                    if !p.extra_domains.is_empty() {
-                        m.insert("extraDomains".into(), json!(p.extra_domains));
-                    }
-                    if !cookies.is_empty() {
-                        m.insert("cookies".into(), json!(cookies));
-                    }
-                }
-                plugin_bundles.push(item);
-            }
-        }
+        let fragment = crate::sync::fragment::desktop_fragment(self);
+        encode_idjbackup(&self.build_archive(None, &fragment, &Tombstones::new()))
+    }
+
+    /// 生成归档。`remote` 是同一轮同步 GET 到的云端归档：以它为底，手机原生段、桌面不认识的键和条目原样保留；
+    /// `fragment` 是桌面配置片段，`tombstones` 写入 `portable.configTombstones`。
+    pub fn build_archive(&self, remote: Option<&Value>, fragment: &Value, tombstones: &Tombstones) -> Value {
         let portable_accounts: HashMap<String, Value> = self
             .state
             .account_profiles
@@ -297,27 +249,6 @@ impl LibraryStore {
                 })
             })
             .collect();
-        let portable_cms: Vec<Value> = self
-            .state
-            .maccms_sites
-            .iter()
-            .map(|s| {
-                json!({
-                    "key": s.key,
-                    "name": s.name,
-                    "api": s.api,
-                    "adult": s.adult,
-                    "enabled": s.enabled,
-                    "origin": s.origin
-                })
-            })
-            .collect();
-        let portable_subs: Vec<Value> = self
-            .state
-            .subscriptions
-            .iter()
-            .map(|s| json!({ "url": s.url, "name": s.name }))
-            .collect();
         // PC novel shelf (idj1 `type: "novel"`); phones ignore the key, PC merges it on import.
         let portable_novels: Vec<Value> = self
             .state
@@ -340,12 +271,8 @@ impl LibraryStore {
             })
             .collect();
 
-        // Preserve any peer-platform carryover fields (iOS plist, Android prefs, novelFiles, etc.)
-        let mut archive = if self.state.remote_carryover.is_object() {
-            self.state.remote_carryover.clone()
-        } else {
-            json!({})
-        };
+        // 只用同一轮同步拿到的云端归档；不再持久化旧副本，避免把过期的手机原生段推回云端
+        let mut archive = remote.filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
         if let Some(obj) = archive.as_object_mut() {
             // iOS `AppBackup.Archive` declares these sections as non-optional dictionaries. Swift's
             // synthesized Codable ignores property defaults, so a missing key throws `keyNotFound`
@@ -370,31 +297,10 @@ impl LibraryStore {
             if let Some(pobj) = portable.as_object_mut() {
                 pobj.insert("progress".into(), json!(portable_progress));
                 pobj.insert("favorites".into(), json!(portable_favs));
-                pobj.insert("cmsSites".into(), json!(portable_cms));
-                pobj.insert("pluginSubscriptions".into(), json!(portable_subs));
-                pobj.insert("pluginSubs".into(), json!(portable_subs));
                 pobj.insert("novelShelf".into(), json!(portable_novels));
-                pobj.insert("pluginBundles".into(), json!(plugin_bundles));
+                write_portable(pobj, fragment, tombstones);
                 if !portable_accounts.is_empty() {
                     pobj.insert("pluginAccounts".into(), json!(portable_accounts));
-                }
-                pobj.insert(
-                    "homePrefs".into(),
-                    json!({
-                        "showTVBoxTab": self.state.settings.enable_tvbox,
-                        "enableCMS": self.state.settings.enable_maccms,
-                        "adultChannels": self.state.settings.show_adult,
-                        "adultManga": self.state.settings.show_adult,
-                        "homeOrder": self.state.settings.home_source_order,
-                        "homeHidden": self.state.settings.hidden_home_sources,
-                        "hiddenHomeSources": self.state.settings.hidden_home_sources,
-                        "homeFolders": self.state.settings.home_folders,
-                        "homeAliases": self.state.settings.home_aliases,
-                        "pinnedSearchSources": self.state.settings.pinned_search_sources
-                    }),
-                );
-                if self.state.settings.show_adult {
-                    pobj.insert("adultUnlocked".into(), json!(true));
                 }
                 let mut music_obj = pobj
                     .get("music")
@@ -402,17 +308,21 @@ impl LibraryStore {
                     .filter(|v| v.is_object())
                     .unwrap_or_else(|| json!({}));
                 if let Some(mobj) = music_obj.as_object_mut() {
-                    if !portable_mf_plugins.is_empty() {
-                        mobj.insert("musicFreePlugins".into(), json!(portable_mf_plugins));
+                    let sources = [
+                        ("musicFreePlugins", portable_mf_plugins),
+                        ("lxSources", portable_lx_sources),
+                        ("nasConfigs", portable_nas_configs),
+                    ];
+                    for (key, local) in sources {
+                        let merged = overlay_by_id(mobj.get(key).and_then(|v| v.as_array()), local, "id");
+                        if !merged.is_empty() {
+                            mobj.insert(key.into(), json!(merged));
+                        }
                     }
-                    if !portable_lx_sources.is_empty() {
-                        mobj.insert("lxSources".into(), json!(portable_lx_sources));
-                    }
-                    if !portable_nas_configs.is_empty() {
-                        mobj.insert("nasConfigs".into(), json!(portable_nas_configs));
-                    }
-                    if !self.state.music_favorites.is_empty() {
-                        mobj.insert("favorites".into(), json!(self.state.music_favorites));
+                    let remote_favs = mobj.get("favorites").and_then(|v| v.as_array());
+                    let favorites = export_favorites(remote_favs, &self.state.music_favorites);
+                    if !favorites.is_empty() {
+                        mobj.insert("favorites".into(), json!(favorites));
                     }
                 }
                 pobj.insert("music".into(), music_obj);
@@ -421,188 +331,35 @@ impl LibraryStore {
             }
             obj.insert("portable".into(), portable);
         }
-
-        let json_bytes = serde_json::to_vec(&archive).map_err(|e| e.to_string())?;
-        // RFC 1951 raw deflate — byte-for-byte compatible with iOS `NSData.compressed(using: .zlib)` & Android `Deflater(nowrap = true)`
-        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(&json_bytes).map_err(|e| e.to_string())?;
-        let compressed = encoder.finish().map_err(|e| e.to_string())?;
-        let mut out = Vec::with_capacity(IDJB_HEADER.len() + compressed.len());
-        out.extend_from_slice(IDJB_HEADER);
-        out.extend_from_slice(&compressed);
-        Ok(out)
+        archive
     }
 
-    /// Smart-merges an `.idjbackup` binary (iOS/Android raw-deflate or legacy PC zlib) or plain JSON payload
-    /// while preserving peer-platform carryover blobs (iOS plist, Android prefs, novel shelves, etc.).
+    /// Smart-merges an `.idjbackup` binary (iOS/Android raw-deflate or legacy PC zlib) or plain JSON payload.
+    /// 手动导入没有基线：配置按「云端优先、本机独有保留、删除记录生效」合并。
     pub fn import_idjbackup(&mut self, raw: &[u8]) -> Result<Value, String> {
-        let json_bytes = if raw.starts_with(IDJB_HEADER) {
-            let payload = &raw[IDJB_HEADER.len()..];
-            // 1) Try RFC 1951 raw deflate first (iOS AppBackup.swift + Android AppBackup.kt + PC v1.0.4+)
-            let mut buf = Vec::new();
-            let raw_ok = DeflateDecoder::new(payload).read_to_end(&mut buf).is_ok() && !buf.is_empty();
-            if raw_ok {
-                buf
-            } else {
-                // 2) Fallback: zlib-wrapped deflate (PC v1.0.3 legacy backups)
-                let mut zbuf = Vec::new();
-                if ZlibDecoder::new(payload).read_to_end(&mut zbuf).is_ok() && !zbuf.is_empty() {
-                    zbuf
-                } else {
-                    // 3) Fallback: gzip
-                    let mut gbuf = Vec::new();
-                    GzDecoder::new(payload)
-                        .read_to_end(&mut gbuf)
-                        .map_err(|e| format!("备份文件解压失败（已尝试 raw-deflate / zlib / gzip）：{}", e))?;
-                    gbuf
-                }
-            }
-        } else if raw.starts_with(&[0x1f, 0x8b]) {
-            let mut gbuf = Vec::new();
-            GzDecoder::new(raw)
-                .read_to_end(&mut gbuf)
-                .map_err(|e| format!("Gzip 备份解压失败：{}", e))?;
-            gbuf
-        } else {
-            // Strip optional UTF-8 BOM from plain JSON backups
-            raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw).to_vec()
-        };
-        let archive: Value =
-            serde_json::from_slice(&json_bytes).map_err(|e| format!("备份 JSON 解析失败：{}", e))?;
-        if archive.get("magic").and_then(|v| v.as_str()) != Some("idjbackup-v1") {
-            return Err("不是有效的 .idjbackup 备份文件".to_string());
-        }
+        let archive = decode_idjbackup(raw)?;
+        let local = crate::sync::fragment::local_view(self);
+        self.restore_archive(&archive, &local, None).map(|(summary, _)| summary)
+    }
 
-        // Preserve peer-platform blobs intact
-        self.state.remote_carryover = archive.clone();
+    /// 恢复归档：配置（`portable` 里的首页设置、开关、采集站、订阅、插件）走三方合并，
+    /// 观看进度、收藏、音乐、小说等按时间戳并集合并。返回导入统计和配置的合并结果。
+    pub fn restore_archive(
+        &mut self,
+        archive: &Value,
+        local: &SyncDoc,
+        base: Option<&SyncDoc>,
+    ) -> Result<(Value, SyncDoc), String> {
+        let empty_portable = json!({});
+        let portable_root = archive.get("portable").unwrap_or(&empty_portable);
+        let (merged_config, applied) = crate::sync::apply::restore_config(self, portable_root, local, base);
 
-        let mut merged_plugins = 0usize;
-        let mut merged_subs = 0usize;
         let mut merged_history = 0usize;
         let mut merged_favs = 0usize;
-        let mut merged_cms = 0usize;
         let mut merged_music = 0usize;
         let mut merged_novels = 0usize;
 
         if let Some(portable) = archive.get("portable") {
-            if let Some(arr) = portable.get("pluginBundles").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if let Some(bundle_text) = item.get("bundleText").and_then(|v| v.as_str()) {
-                        if let Ok(parsed) = serde_json::from_str::<crate::models::PluginArchive>(bundle_text) {
-                            let id = parsed.manifest.id.clone();
-                            let enabled = item.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-                            let origin = item.get("origin").and_then(|v| v.as_str()).map(|s| s.to_string());
-                            let _ = self.write_plugin_files(&id, bundle_text, &parsed.files);
-                            let dir = self.plugin_dir(&id);
-                            if let Some(st) = item.get("storageJson").and_then(|v| v.as_str()) {
-                                let _ = std::fs::write(dir.join("storage.json"), st);
-                            }
-                            // Merge portable cookies (supports both Apple `expiresEpoch` sec and `expiresMs`)
-                            if let Some(ck_arr) = item.get("cookies").and_then(|v| v.as_array()) {
-                                let mut cookies = load_plugin_cookies(&dir);
-                                for ck in ck_arr {
-                                    let name = ck.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                    let value = ck.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                    let domain = ck.get("domain").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                    if name.is_empty() || domain.is_empty() {
-                                        continue;
-                                    }
-                                    let path = ck.get("path").and_then(|v| v.as_str()).unwrap_or("/").to_string();
-                                    let secure = ck.get("secure").and_then(|v| v.as_bool()).unwrap_or(false);
-                                    let expires_ms = ck
-                                        .get("expiresMs")
-                                        .and_then(|v| v.as_i64())
-                                        .or_else(|| {
-                                            ck.get("expiresEpoch")
-                                                .and_then(|v| v.as_f64())
-                                                .map(|sec| (sec * 1000.0) as i64)
-                                        });
-                                    cookies.retain(|c| !(c.name == name && c.domain == domain && c.path == path));
-                                    cookies.push(StoredCookie {
-                                        name,
-                                        value,
-                                        domain,
-                                        path,
-                                        secure,
-                                        expires_ms,
-                                    });
-                                }
-                                save_plugin_cookies(&dir, &cookies, true);
-                            }
-                            let incoming_settings: HashMap<String, String> = item
-                                .get("settings")
-                                .and_then(|v| v.as_object())
-                                .map(|m| {
-                                    m.iter()
-                                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let incoming_domains: Vec<String> = item
-                                .get("extraDomains")
-                                .and_then(|v| v.as_array())
-                                .map(|a| {
-                                    a.iter()
-                                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            if let Some(existing) = self.state.plugins.iter_mut().find(|p| p.id == id) {
-                                existing.manifest = parsed.manifest;
-                                existing.enabled = enabled;
-                                if existing.origin_url.is_none() {
-                                    existing.origin_url = origin;
-                                }
-                                for (k, v) in incoming_settings {
-                                    existing.settings.entry(k).or_insert(v);
-                                }
-                                for d in incoming_domains {
-                                    if !existing.extra_domains.iter().any(|x| x.eq_ignore_ascii_case(&d)) {
-                                        existing.extra_domains.push(d);
-                                    }
-                                }
-                                existing.cached_categories.clear();
-                            } else {
-                                self.state.plugins.push(InstalledPlugin {
-                                    id,
-                                    manifest: parsed.manifest,
-                                    enabled,
-                                    origin_url: origin,
-                                    settings: incoming_settings,
-                                    extra_domains: incoming_domains,
-                                    cached_categories: Vec::new(),
-                                    installed_at_ms: chrono::Utc::now().timestamp_millis(),
-                                    last_latency_ms: None,
-                                    last_error: None,
-                                });
-                            }
-                            merged_plugins += 1;
-                        }
-                    }
-                }
-            }
-            // Support BOTH canonical mobile key `pluginSubscriptions` AND legacy PC key `pluginSubs`
-            for sub_key in ["pluginSubscriptions", "pluginSubs"] {
-                if let Some(arr) = portable.get(sub_key).and_then(|v| v.as_array()) {
-                    for item in arr {
-                        let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-                        if url.is_empty() {
-                            continue;
-                        }
-                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or(&url).to_string();
-                        if !self.state.subscriptions.iter().any(|s| s.url == url) {
-                            self.state.subscriptions.push(PluginSubscription {
-                                url,
-                                name,
-                                updated_at_ms: chrono::Utc::now().timestamp_millis(),
-                                plugin_count: 0,
-                                cms_count: 0,
-                            });
-                            merged_subs += 1;
-                        }
-                    }
-                }
-            }
             if let Some(acc_map) = portable.get("pluginAccounts").and_then(|v| v.as_object()) {
                 for (pid, val) in acc_map {
                     let nickname = val.get("nickname").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -671,16 +428,6 @@ impl LibraryStore {
                             updated_at_ms: item.get("updatedAtMs").and_then(|v| v.as_i64()).unwrap_or(0),
                         });
                         merged_favs += 1;
-                    }
-                }
-            }
-            if let Some(arr) = portable.get("cmsSites").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if let Ok(site) = serde_json::from_value::<MacCmsSite>(item.clone()) {
-                        if !self.state.maccms_sites.iter().any(|s| s.api == site.api) {
-                            self.state.maccms_sites.push(site);
-                            merged_cms += 1;
-                        }
                     }
                 }
             }
@@ -825,78 +572,11 @@ impl LibraryStore {
                     }
                 }
                 if let Some(fav_arr) = music.get("favorites").and_then(|v| v.as_array()) {
-                    for item in fav_arr {
-                        let parsed_track = serde_json::from_value::<MusicTrack>(item.clone()).ok().or_else(|| {
-                            // Mobile `MusicTrackItem` schema compatibility (`sourceId`, `source`, `coverURL`, `durationSec`)
-                            let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                            let id = item
-                                .get("sourceId")
-                                .or_else(|| item.get("id"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            if id.is_empty() || title.is_empty() {
-                                return None;
-                            }
-                            let platform = item
-                                .get("source")
-                                .or_else(|| item.get("platform"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("music")
-                                .to_string();
-                            let plugin_id = item
-                                .get("pluginId")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or(&platform)
-                                .to_string();
-                            let cover = item
-                                .get("coverURL")
-                                .or_else(|| item.get("cover"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let dur_ms = item
-                                .get("durationMs")
-                                .and_then(|v| v.as_i64())
-                                .or_else(|| {
-                                    item.get("durationSec")
-                                        .and_then(|v| v.as_f64())
-                                        .map(|sec| (sec * 1000.0) as i64)
-                                })
-                                .unwrap_or(0);
-                            Some(MusicTrack {
-                                id,
-                                plugin_id,
-                                platform,
-                                title,
-                                artist: item.get("artist").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                                album: item.get("album").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                                cover,
-                                duration_ms: dur_ms,
-                                quality_label: item
-                                    .get("qualityLabel")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string(),
-                                entitlement: item
-                                    .get("entitlement")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("full")
-                                    .to_string(),
-                                extra_hash: item.get("extraHash").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                                ..Default::default()
-                            })
-                        });
-                        if let Some(tr) = parsed_track {
-                            if !tr.id.is_empty()
-                                && !self
-                                    .state
-                                    .music_favorites
-                                    .iter()
-                                    .any(|f| f.id == tr.id && f.platform == tr.platform)
-                            {
-                                self.state.music_favorites.push(tr);
-                            }
+                    // 兼容旧版桌面直接序列化的 `MusicTrack` 和手机端便携格式（`MusicTrackItem`）
+                    for tr in fav_arr.iter().filter_map(track_from_portable) {
+                        let tid = portable_track_id(&tr);
+                        if !tr.id.is_empty() && !self.state.music_favorites.iter().any(|f| portable_track_id(f) == tid) {
+                            self.state.music_favorites.push(tr);
                         }
                     }
                 }
@@ -917,95 +597,6 @@ impl LibraryStore {
                         if !self.state.live_sources.iter().any(|l| l.url == src.url) {
                             self.state.live_sources.push(src);
                         }
-                    }
-                }
-            }
-            if portable.get("adultUnlocked").and_then(|v| v.as_bool()) == Some(true) {
-                self.state.settings.show_adult = true;
-            }
-            if let Some(hp) = portable.get("homePrefs").and_then(|v| v.as_object()) {
-                if hp.get("enableCMS").and_then(|v| v.as_bool()) == Some(true) {
-                    self.state.settings.enable_maccms = true;
-                }
-                if hp.get("showTVBoxTab").and_then(|v| v.as_bool()) == Some(true) {
-                    self.state.settings.enable_tvbox = true;
-                }
-                if let Some(arr) = hp.get("homeOrder").and_then(|v| v.as_array()) {
-                    let order: Vec<String> = arr
-                        .iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect();
-                    if !order.is_empty() {
-                        self.state.settings.home_source_order = order;
-                    }
-                }
-                if let Some(arr) = hp
-                    .get("homeHidden")
-                    .or_else(|| hp.get("hiddenHomeSources"))
-                    .and_then(|v| v.as_array())
-                {
-                    let hidden: Vec<String> = arr
-                        .iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect();
-                    if !hidden.is_empty() {
-                        self.state.settings.hidden_home_sources = hidden;
-                    }
-                }
-                if let Some(folders_val) = hp.get("homeFolders") {
-                    if let Ok(mut folders) = serde_json::from_value::<Vec<crate::models::HomeFolderConfig>>(folders_val.clone()) {
-                        for f in &mut folders {
-                            f.source_keys = f
-                                .source_keys
-                                .iter()
-                                .map(|k| {
-                                    k.trim()
-                                        .trim_start_matches("site:")
-                                        .trim_start_matches("plugin:")
-                                        .trim_start_matches("cms:")
-                                        .to_string()
-                                })
-                                .filter(|k| !k.is_empty())
-                                .collect();
-                            if let Some(last) = &f.last_active_key {
-                                f.last_active_key = Some(
-                                    last.trim()
-                                        .trim_start_matches("site:")
-                                        .trim_start_matches("plugin:")
-                                        .trim_start_matches("cms:")
-                                        .to_string(),
-                                );
-                            }
-                        }
-                        folders.retain(|f| !f.source_keys.is_empty());
-                        if !folders.is_empty() {
-                            self.state.settings.home_folders = folders;
-                        }
-                    }
-                }
-                if let Some(aliases_obj) = hp.get("homeAliases").and_then(|v| v.as_object()) {
-                    for (k, v) in aliases_obj {
-                        if let Some(s) = v.as_str() {
-                            let nk = k
-                                .trim()
-                                .trim_start_matches("site:")
-                                .trim_start_matches("plugin:")
-                                .trim_start_matches("cms:")
-                                .to_string();
-                            if !nk.is_empty() && !s.trim().is_empty() {
-                                self.state.settings.home_aliases.insert(nk, s.trim().to_string());
-                            }
-                        }
-                    }
-                }
-                if let Some(arr) = hp.get("pinnedSearchSources").and_then(|v| v.as_array()) {
-                    let pinned: Vec<String> = arr
-                        .iter()
-                        .filter_map(|v| v.as_str().map(|s| s.trim_start_matches("plugin:").trim_start_matches("cms:").to_string()))
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if !pinned.is_empty() {
-                        self.state.settings.pinned_search_sources = pinned;
                     }
                 }
             }
@@ -1056,69 +647,72 @@ impl LibraryStore {
             }
         }
         self.save()?;
-        Ok(json!({
-            "plugins": merged_plugins,
-            "subscriptions": merged_subs,
+        let summary = json!({
+            "plugins": applied.get("pluginBundles").copied().unwrap_or(0),
+            "subscriptions": applied.get("pluginSubscriptions").copied().unwrap_or(0),
             "history": merged_history,
             "favorites": merged_favs,
-            "cmsSites": merged_cms,
+            "cmsSites": applied.get("cmsSites").copied().unwrap_or(0),
             "musicPlugins": merged_music,
             "novelShelf": merged_novels
-        }))
+        });
+        Ok((summary, merged_config))
     }
 }
 
-pub async fn webdav_sync_push(cfg: &WebDavConfig, payload: Vec<u8>) -> Result<(), String> {
-    let target = format!(
-        "{}/{}",
-        cfg.url.trim_end_matches('/'),
-        cfg.remote_path.trim_start_matches('/')
-    );
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(25))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let auth = B64.encode(format!("{}:{}", cfg.username, cfg.password));
-    let resp = client
-        .put(&target)
-        .header("Authorization", format!("Basic {}", auth))
-        .header("Content-Type", "application/octet-stream")
-        .body(payload)
-        .send()
-        .await
-        .map_err(|e| format!("WebDAV 上传失败：{}", e))?;
-    if !resp.status().is_success() {
-        return Err(format!("WebDAV 上传返回 HTTP {}", resp.status()));
+/// 解出 `.idjbackup` 归档 JSON：iOS / Android 的 raw deflate、旧版 PC 的 zlib、gzip 或纯 JSON。
+pub fn decode_idjbackup(raw: &[u8]) -> Result<Value, String> {
+    let json_bytes = if let Some(payload) = raw.strip_prefix(IDJB_HEADER) {
+        inflate_payload(payload)?
+    } else if raw.starts_with(&[0x1f, 0x8b]) {
+        let mut gbuf = Vec::new();
+        GzDecoder::new(raw)
+            .read_to_end(&mut gbuf)
+            .map_err(|e| format!("Gzip 备份解压失败：{}", e))?;
+        gbuf
+    } else {
+        // Strip optional UTF-8 BOM from plain JSON backups
+        raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw).to_vec()
+    };
+    let archive: Value =
+        serde_json::from_slice(&json_bytes).map_err(|e| format!("备份 JSON 解析失败：{}", e))?;
+    if archive.get("magic").and_then(|v| v.as_str()) != Some("idjbackup-v1") {
+        return Err("不是有效的 .idjbackup 备份文件".to_string());
     }
-    Ok(())
+    Ok(archive)
 }
 
-pub async fn webdav_sync_pull(cfg: &WebDavConfig) -> Result<Option<Vec<u8>>, String> {
-    let target = format!(
-        "{}/{}",
-        cfg.url.trim_end_matches('/'),
-        cfg.remote_path.trim_start_matches('/')
-    );
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(25))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let auth = B64.encode(format!("{}:{}", cfg.username, cfg.password));
-    let resp = client
-        .get(&target)
-        .header("Authorization", format!("Basic {}", auth))
-        .send()
-        .await
-        .map_err(|e| format!("WebDAV 拉取失败：{}", e))?;
-    if resp.status().as_u16() == 404 {
-        return Ok(None);
+fn inflate_payload(payload: &[u8]) -> Result<Vec<u8>, String> {
+    // 1) Try RFC 1951 raw deflate first (iOS AppBackup.swift + Android AppBackup.kt + PC v1.0.4+)
+    let mut buf = Vec::new();
+    if DeflateDecoder::new(payload).read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+        return Ok(buf);
     }
-    if !resp.status().is_success() {
-        return Err(format!("WebDAV 拉取返回 HTTP {}", resp.status()));
+    // 2) Fallback: zlib-wrapped deflate (PC v1.0.3 legacy backups)
+    let mut zbuf = Vec::new();
+    if ZlibDecoder::new(payload).read_to_end(&mut zbuf).is_ok() && !zbuf.is_empty() {
+        return Ok(zbuf);
     }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    Ok(Some(bytes.to_vec()))
+    // 3) Fallback: gzip
+    let mut gbuf = Vec::new();
+    GzDecoder::new(payload)
+        .read_to_end(&mut gbuf)
+        .map_err(|e| format!("备份文件解压失败（已尝试 raw-deflate / zlib / gzip）：{}", e))?;
+    Ok(gbuf)
 }
+
+/// 编码归档：`IDJB\x01` + RFC 1951 raw deflate，与 iOS `NSData.compressed(using: .zlib)`、Android `Deflater(nowrap = true)` 一致。
+pub fn encode_idjbackup(archive: &Value) -> Result<Vec<u8>, String> {
+    let json_bytes = serde_json::to_vec(archive).map_err(|e| e.to_string())?;
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&json_bytes).map_err(|e| e.to_string())?;
+    let compressed = encoder.finish().map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(IDJB_HEADER.len() + compressed.len());
+    out.extend_from_slice(IDJB_HEADER);
+    out.extend_from_slice(&compressed);
+    Ok(out)
+}
+
 
 pub fn read_file_bytes(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("读取文件失败：{}", e))

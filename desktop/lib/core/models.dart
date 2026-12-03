@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 class PluginSettingSpec {
   final String key;
   final String name;
@@ -1348,6 +1350,16 @@ class AppSettings {
         'musicResumePolicy': musicResumePolicy,
         'webdav': webdav,
       };
+
+  /// 与 [previous] 相比改动过的字段，供 `settings.update` 按字段更新，
+  /// 避免 WebDAV 同步期间用界面手里的旧整份设置覆盖同步结果。
+  Map<String, dynamic> changedFieldsSince(AppSettings previous) {
+    final before = previous.toJson();
+    return {
+      for (final entry in toJson().entries)
+        if (jsonEncode(before[entry.key]) != jsonEncode(entry.value)) entry.key: entry.value,
+    };
+  }
 
   factory AppSettings.fromJson(Map<String, dynamic> j) => AppSettings(
         darkMode: j['darkMode'] != false,

@@ -113,6 +113,8 @@ final class LXMusicSourceStore: ObservableObject {
     }
 
     private static let preferKey = "stv.music.lx.prefer"
+    /// 串行写盘：多次 `persist()` 按顺序落盘，`reloadFromDisk()` 先等待未完成的写入。
+    private nonisolated static let writeQueue = DispatchQueue(label: "stv.music.lx.write", qos: .utility)
     private nonisolated static var fileURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("MusicLXSources.json")
@@ -124,6 +126,7 @@ final class LXMusicSourceStore: ObservableObject {
     }
 
     func reloadFromDisk() {
+        Self.writeQueue.sync {}
         preferLXSource = UserDefaults.standard.object(forKey: Self.preferKey) as? Bool ?? false
         sources = Self.loadFromDisk()
     }
@@ -164,7 +167,7 @@ final class LXMusicSourceStore: ObservableObject {
     private func persist() {
         let snapshot = sources
         let target = Self.fileURL
-        DispatchQueue.global(qos: .utility).async {
+        Self.writeQueue.async {
             try? FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             if let data = try? JSONEncoder().encode(snapshot) {
                 try? data.write(to: target, options: .atomic)

@@ -186,6 +186,12 @@ final class LegadoSourceStore: ObservableObject {
     nonisolated static var file: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("NovelSources.json")
     }
+    /// 串行写盘：多次 `save()` 按顺序落盘；读文件前用 `waitForPendingWrites()` 等待未完成的写入。
+    private nonisolated static let writeQueue = DispatchQueue(label: "stv.legado.sources.write", qos: .utility)
+
+    nonisolated static func waitForPendingWrites() {
+        writeQueue.sync {}
+    }
 
     private init() {
         sources = Self.warm ?? Self.read()
@@ -321,13 +327,14 @@ final class LegadoSourceStore: ObservableObject {
     }
 
     func reloadFromDisk() {
+        Self.waitForPendingWrites()
         sources = Self.read()
     }
 
     private func save() {
         let snapshot = sources
         let target = Self.file
-        DispatchQueue.global(qos: .utility).async {
+        Self.writeQueue.async {
             try? FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             if let data = try? JSONEncoder().encode(snapshot) {
                 try? data.write(to: target, options: .atomic)
