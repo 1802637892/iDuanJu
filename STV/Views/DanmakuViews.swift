@@ -75,16 +75,16 @@ final class DanmakuSettings: ObservableObject {
 
     static let baseFontPoints: CGFloat = 16
 
-    @Published var enabled: Bool { didSet { save() } }
-    @Published var area: Area { didSet { save() } }
-    @Published var avoidSubtitle: Bool { didSet { save() } }
-    @Published var merge: Bool { didSet { save() } }
-    @Published var likesPriority: Bool { didSet { save() } }
-    @Published var blockColor: Bool { didSet { save() } }
-    @Published var opacity: Double { didSet { save() } }
-    @Published var fontScale: Double { didSet { save() } }
-    @Published var speed: Speed { didSet { save() } }
-    @Published var blockWords: [String] { didSet { save() } }
+    @Published var enabled = true { didSet { save() } }
+    @Published var area: Area = .third { didSet { save() } }
+    @Published var avoidSubtitle = true { didSet { save() } }
+    @Published var merge = true { didSet { save() } }
+    @Published var likesPriority = true { didSet { save() } }
+    @Published var blockColor = false { didSet { save() } }
+    @Published var opacity = 0.85 { didSet { save() } }
+    @Published var fontScale = 1.0 { didSet { save() } }
+    @Published var speed: Speed = .medium { didSet { save() } }
+    @Published var blockWords: [String] = [] { didSet { save() } }
     /// Live status of the current episode (not persisted).
     @Published var status = ""
 
@@ -95,6 +95,13 @@ final class DanmakuSettings: ObservableObject {
     private let d = UserDefaults.standard
 
     private init() {
+        reloadFromDefaults()
+    }
+
+    /// 重新读取已保存的设置（备份恢复 / WebDAV 同步之后调用），期间不回写，避免内存旧值整组覆盖新值。
+    func reloadFromDefaults() {
+        suppressSave = true
+        defer { suppressSave = false }
         enabled = d.object(forKey: "stv.dm.enabled") as? Bool ?? true
         area = Area(rawValue: d.string(forKey: "stv.dm.area") ?? "") ?? .third
         avoidSubtitle = d.object(forKey: "stv.dm.avoidSubtitle") as? Bool ?? true
