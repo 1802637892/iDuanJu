@@ -129,5 +129,45 @@ async fn gives_up_after_max_attempts() {
     let err = run_webdav_sync(&store, &cfg).await.unwrap_err();
     assert!(matches!(err, SyncError::Conflict(n) if n == MAX_SYNC_ATTEMPTS));
     assert_eq!(dav.lock().put_headers.len(), MAX_SYNC_ATTEMPTS);
-    assert!(!t.store.data_dir.join(BASE_FILE_NAME).exists(), "没上传成功就不写基线");
+    assert!(t.store.data_dir.join(BASE_FILE_NAME).exists(), "已恢复云端内容时先写过渡基线，防止下次同步误覆盖");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conflict_failure_saves_interim_base_so_next_sync_adopts_newer_remote() {
+    let _serial = SERIAL.lock().await;
+    let t = temp_store("flow_interim");
+    let dav: Shared = Arc::default();
+    dav.lock().body = Some(encode_idjbackup(&phone_archive(json!({
+        "adultUnlocked": false,
+        "homePrefs": { "enableCMS": true }
+    }))).unwrap());
+    let cfg = config(&start_server(dav.clone()).await);
+    let store = RwLock::new(LibraryStore::open(t.store.data_dir.clone()).unwrap());
+    // 第一次同步建立基线：adultUnlocked=false, enableCMS=true
+    run_webdav_sync(&store, &cfg).await.unwrap();
+
+    // 本机只改 adultUnlocked=true；云端 R1 把 enableCMS 改成了 false；且本轮 PUT 全部 412 失败
+    store.write().state.settings.show_adult = true;
+    dav.lock().body = Some(encode_idjbackup(&phone_archive(json!({
+        "adultUnlocked": false,
+        "homePrefs": { "enableCMS": false }
+    }))).unwrap());
+    dav.lock().version += 1;
+    dav.lock().foreign_writes = MAX_SYNC_ATTEMPTS;
+    let err = run_webdav_sync(&store, &cfg).await.unwrap_err();
+    assert!(matches!(err, SyncError::Conflict(_)));
+
+    // 另一台设备随后上传了更新的 R2（把 enableCMS 重新改回 true）
+    dav.lock().body = Some(encode_idjbackup(&phone_archive(json!({
+        "adultUnlocked": false,
+        "homePrefs": { "enableCMS": true }
+    }))).unwrap());
+    dav.lock().version += 1;
+    dav.lock().foreign_writes = 0;
+
+    // 再次同步：因已落盘过渡基线，应保留本机的 adultUnlocked=true，同时采用 R2 的 enableCMS=true（不能被旧 R1 的 false 覆盖）
+    run_webdav_sync(&store, &cfg).await.unwrap();
+    let s = &store.read().state.settings;
+    assert!(s.show_adult, "本机改动仍保留");
+    assert!(s.enable_maccms, "过渡基线生效，R2 最新值不应被旧 R1 覆盖");
 }

@@ -37,7 +37,7 @@ fn sync_storage(dir: &Path, next: Option<&Value>, current: Option<&Value>) -> Re
         return Ok(());
     }
     let path = dir.join(STORAGE_FILE);
-    match next.and_then(Value::as_str) {
+    match next.and_then(Value::as_str).filter(|s| !s.is_empty()) {
         Some(text) => std::fs::write(&path, text).map_err(|e| format!("写入插件存储失败：{}", e)),
         None if path.exists() => std::fs::remove_file(&path).map_err(|e| format!("删除插件存储失败：{}", e)),
         None => Ok(()),

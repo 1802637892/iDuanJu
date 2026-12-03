@@ -3,7 +3,7 @@
 //! GET（记 ETag）→ 本机 / 基线 / 云端三方合并 → 写回本机 → 导出并 PUT（带前置条件）
 //! → 412 整轮重来 → 成功后写基线。
 
-use super::base::{load_base, save_base, sync_target};
+use super::base::{delete_base, load_base, save_base, sync_target};
 use super::doc::{hash_doc, SyncDoc};
 use super::fragment::{desktop_fragment, local_view};
 use super::merge::merge;
@@ -51,6 +51,8 @@ impl SyncError {
 struct Round {
     payload: Vec<u8>,
     precondition: WritePrecondition,
+    /// 恢复完成、上传之前先落盘的过渡基线（云端 R + 合并后的删除记录）；无云端文件时为 None。
+    interim_base: Option<SyncDoc>,
     /// 上传成功后写入的哈希化基线。
     base: SyncDoc,
     pulled: Value,
@@ -68,6 +70,12 @@ pub async fn run_webdav_sync(store: &RwLock<LibraryStore>, cfg: &WebDavConfig) -
     for _ in 0..MAX_SYNC_ATTEMPTS {
         let remote = remote_store.fetch().await.map_err(SyncError::Network)?;
         let round = prepare_round(&mut store.write(), remote.as_ref(), base.as_ref(), &mut local_snapshot)?;
+        // 已经修改本机状态，若后续 PUT 遭遇网络失败或 412 耗尽，先落盘过渡基线避免下次同步把 R 误判为本机改动
+        if let Some(interim) = &round.interim_base {
+            if save_base(&data_dir, &target, interim).is_err() {
+                let _ = delete_base(&data_dir);
+            }
+        }
         let outcome = remote_store.store(round.payload, &round.precondition).await.map_err(SyncError::Network)?;
         if outcome == PutOutcome::Stored {
             save_base(&data_dir, &target, &round.base).map_err(SyncError::Internal)?;
@@ -88,13 +96,21 @@ fn prepare_round(
     let archive = remote.map(|f| decode_idjbackup(&f.bytes)).transpose().map_err(SyncError::Parse)?;
     let merged = merge_round(store, archive.as_ref(), base, &local).map_err(SyncError::Internal)?;
     let payload = encode_idjbackup(&merged.upload).map_err(SyncError::Internal)?;
-    Ok(Round { payload, precondition: precondition_for(remote), base: merged.base, pulled: merged.pulled })
+    Ok(Round {
+        payload,
+        precondition: precondition_for(remote),
+        interim_base: merged.interim_base,
+        base: merged.base,
+        pulled: merged.pulled,
+    })
 }
 
 /// 一轮合并的产物。
 pub(crate) struct MergedRound {
     /// 待上传的归档。
     pub upload: Value,
+    /// 恢复完成、上传之前的过渡基线（云端 R + 合并后的删除记录）。
+    pub interim_base: Option<SyncDoc>,
     /// 上传成功后写入的哈希化基线：上传内容的桌面视图 + 删除记录。
     pub base: SyncDoc,
     pub pulled: Value,
@@ -107,16 +123,18 @@ pub(crate) fn merge_round(
     base: Option<&SyncDoc>,
     local: &SyncDoc,
 ) -> Result<MergedRound, String> {
-    let (merged, pulled) = match remote {
+    let (merged, pulled, interim_base) = match remote {
         Some(archive) => {
+            let mut interim = archive.get("portable").map(project_portable).unwrap_or_default();
             let (pulled, merged) = store.restore_archive(archive, local, base)?;
-            (merged, pulled)
+            interim.tombstones = merged.tombstones.clone();
+            (merged, pulled, Some(hash_doc(&interim)))
         }
-        None => (merge(local, base, local, chrono::Utc::now().timestamp_millis()), Value::Null),
+        None => (merge(local, base, local, chrono::Utc::now().timestamp_millis()), Value::Null, None),
     };
     let fragment = desktop_fragment(store);
     let upload = store.build_archive(remote, &fragment, &merged.tombstones);
     let mut uploaded_view = project_portable(&fragment);
     uploaded_view.tombstones = merged.tombstones;
-    Ok(MergedRound { upload, base: hash_doc(&uploaded_view), pulled })
+    Ok(MergedRound { upload, interim_base, base: hash_doc(&uploaded_view), pulled })
 }

@@ -78,7 +78,7 @@ extension SyncArchiveDoc {
         portable.pluginSubscriptions = typedList(CollectionName.pluginSubscriptions, sides,
                                                  orders: [remote?.pluginSubscriptions?.map(\.url), local?.pluginSubscriptions?.map(\.url)])
         portable.tgChannels = typedList(CollectionName.tgChannels, sides,
-                                        orders: [remote?.tgChannels?.map(\.username), local?.tgChannels?.map(\.username)])
+                                        orders: [remote?.tgChannels?.map { $0.username.lowercased() }, local?.tgChannels?.map { $0.username.lowercased() }])
         portable.pluginBundles = mergedBundles(sides)
         portable.homePrefs = mergedHomePrefs(sides) ?? portable.homePrefs
         applyScalars(sides.merged.groups[GroupName.portable]?.values ?? [:], to: &portable)

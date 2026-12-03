@@ -35,6 +35,9 @@ internal object ConfigSyncNames {
     const val PLUGIN_FILES = "pluginFiles"
     const val HOME_PREFS = "homePrefs"
     const val HOME_FOLDERS = "homeFolders"
+    const val MUSIC = "music"
+    const val PREFER_LX_SOURCE = "preferLXSource"
+    const val PORTABLE_PREFER_LX = "music.preferLXSource"
     const val GROUP_PORTABLE = "portable"
     const val GROUP_TVBOX = "tvbox"
     const val TVBOX_REPOS_FIELD = "repos"
@@ -117,7 +120,11 @@ internal object ConfigDocExtractor {
                 collections[ConfigSyncNames.HOME_FOLDER_ITEMS.name] = itemsOf(it, ConfigSyncNames.HOME_FOLDER_ITEMS)
             }
         }
-        groups[ConfigSyncNames.GROUP_PORTABLE] = SyncGroup(isComplete = false, values = selectedValues(portable, ConfigSyncNames.PORTABLE_SCALARS))
+        val scalars = LinkedHashMap(selectedValues(portable, ConfigSyncNames.PORTABLE_SCALARS))
+        portable.optJSONObject(ConfigSyncNames.MUSIC)?.let { music ->
+            CanonicalJson.field(music, ConfigSyncNames.PREFER_LX_SOURCE)?.let { scalars[ConfigSyncNames.PORTABLE_PREFER_LX] = it }
+        }
+        groups[ConfigSyncNames.GROUP_PORTABLE] = SyncGroup(isComplete = false, values = scalars)
     }
 
     private fun addTvbox(state: JSONObject, groups: MutableMap<String, SyncGroup>, collections: MutableMap<String, Map<String, SyncItem>>) {

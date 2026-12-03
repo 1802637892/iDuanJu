@@ -94,6 +94,29 @@ final class SyncArchiveAdapterTests: XCTestCase {
         XCTAssertEqual(merged.cookies?.first?.name, "c", "cookies 不参与比较，原样带上云端的")
     }
 
+    func testPluginBundleClearedSettingsAndDomainsPropagate() throws {
+        let baseItem = Portable.PluginBundleItem(id: "p1", enabled: true, bundleText: "v1", storageJson: "{\"k\":1}", settings: ["q": "1080"], extraDomains: ["a.example"])
+        let remoteItem = Portable.PluginBundleItem(id: "p1", enabled: true, bundleText: "v1", storageJson: "", settings: [:], extraDomains: [])
+        let (restored, _) = try plan(local: archive(bundles: [baseItem]), base: archive(bundles: [baseItem]), remote: archive(bundles: [remoteItem]))
+        let merged = try XCTUnwrap(restored.portable?.pluginBundles?.first)
+        XCTAssertEqual(merged.settings, [:], "对端清空非 secret 设置要同步为显式空字典")
+        XCTAssertEqual(merged.extraDomains, [], "对端清空 extraDomains 要同步为空数组")
+        XCTAssertEqual(merged.storageJson, "", "对端清空 storageJson 要同步为空字符串")
+    }
+
+    func testMixedCaseTGChannelOrderAndRemovalIDs() throws {
+        let zChan = Portable.TGChannelItem(username: "ZebraChan", title: "Z", isAdult: false)
+        let aChan = Portable.TGChannelItem(username: "AlphaChan", title: "A", isAdult: false)
+        let dropChan = Portable.TGChannelItem(username: "DropMeChan", title: "D", isAdult: false)
+        var base = AppBackup.Archive(appVersion: "test")
+        base.portable = Portable(tgChannels: [zChan, aChan, dropChan])
+        var remote = AppBackup.Archive(appVersion: "test")
+        remote.portable = Portable(tgChannels: [zChan, aChan], configTombstones: ["tgChannels": ["dropmechan": Self.olderTombstoneMs]])
+        let (restored, removals) = try plan(local: base, base: base, remote: remote)
+        XCTAssertEqual(restored.portable?.tgChannels?.map(\.username), ["ZebraChan", "AlphaChan"], "混合大小写频道要保持原有顺序")
+        XCTAssertEqual(removals.ids(in: SyncArchiveDoc.CollectionName.tgChannels), ["dropmechan"])
+    }
+
     func testTVBoxStateMergesReposAndKeepsLocalLatency() throws {
         let repos: [[String: Any]] = [["id": "r1", "name": "R1", "url": "https://r1"], ["id": "r2", "name": "R2", "url": "https://r2"]]
         let base = archive(tvbox: ["repos": repos, "active": "r1", "latency": [String: Int]()])

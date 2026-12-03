@@ -24,7 +24,7 @@ extension AppBackup {
         for key in removals.defaultsKeys { UserDefaults.standard.removeObject(forKey: key) }
         filterStored(key: "stv.cms.sites", removing: removals.ids(in: SyncArchiveDoc.CollectionName.cmsSites), id: \CMSSite.key)
         filterStored(key: PluginStore.subsKey, removing: removals.ids(in: SyncArchiveDoc.CollectionName.pluginSubscriptions), id: \PluginSubscription.url)
-        filterStored(key: "stv.tg.channels", removing: removals.ids(in: SyncArchiveDoc.CollectionName.tgChannels), id: \TGChannel.username)
+        filterStored(key: "stv.tg.channels", removing: removals.ids(in: SyncArchiveDoc.CollectionName.tgChannels), id: \TGChannel.id)
         filterStored(key: "stv.home.folders", removing: removals.ids(in: SyncArchiveDoc.CollectionName.homeFolders), id: \HomeFolder.id)
         let legadoIDs = removals.ids(in: SyncArchiveDoc.CollectionName.legadoSources)
         if !legadoIDs.isEmpty { LegadoSourceStore.shared.remove(legadoIDs) }

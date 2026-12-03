@@ -64,6 +64,23 @@ fn write_canonical(value: &Value, out: &mut String) {
             }
             out.push(']');
         }
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                out.push_str(&i.to_string());
+            } else if let Some(u) = n.as_u64() {
+                out.push_str(&u.to_string());
+            } else if let Some(f) = n.as_f64() {
+                if !f.is_finite() {
+                    out.push_str("null");
+                } else if f.fract() == 0.0 && f.abs() < 1e15 {
+                    out.push_str(&(f as i64).to_string());
+                } else {
+                    out.push_str(&n.to_string());
+                }
+            } else {
+                out.push_str(&n.to_string());
+            }
+        }
         scalar => out.push_str(&scalar.to_string()),
     }
 }

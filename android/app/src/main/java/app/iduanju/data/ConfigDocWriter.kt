@@ -22,7 +22,9 @@ internal object ConfigDocWriter {
         val bundledPluginIds = bundledPluginIds(portable, merged)
         writePortableArrays(portable, merged)
         writeHomePrefs(portable, merged)
-        writeScalars(portable, merged.groups[ConfigSyncNames.GROUP_PORTABLE]?.values.orEmpty(), ConfigSyncNames.PORTABLE_SCALARS)
+        val portableValues = merged.groups[ConfigSyncNames.GROUP_PORTABLE]?.values.orEmpty()
+        writeScalars(portable, portableValues, ConfigSyncNames.PORTABLE_SCALARS)
+        writeMusicScalars(portable, portableValues)
         writeNative(remoteRoot, merged, bundledPluginIds)
         writeTvbox(remoteRoot, merged)
         writeLegado(remoteRoot, merged)
@@ -83,6 +85,16 @@ internal object ConfigDocWriter {
 
     private fun writeScalars(target: JSONObject, values: Map<String, String>, keys: List<String>) {
         keys.forEach { key -> values[key]?.let { CanonicalJson.putInto(target, key, it) } ?: target.remove(key) }
+    }
+
+    private fun writeMusicScalars(portable: JSONObject, values: Map<String, String>) {
+        val preferLx = values[ConfigSyncNames.PORTABLE_PREFER_LX]
+        if (preferLx != null) {
+            val music = portable.optJSONObject(ConfigSyncNames.MUSIC) ?: JSONObject().also { portable.put(ConfigSyncNames.MUSIC, it) }
+            CanonicalJson.putInto(music, ConfigSyncNames.PREFER_LX_SOURCE, preferLx)
+        } else {
+            portable.optJSONObject(ConfigSyncNames.MUSIC)?.remove(ConfigSyncNames.PREFER_LX_SOURCE)
+        }
     }
 
     /** 原生段：时间戳键原样保留，三方合并的键取 M，其余（portable 承载、设备本地）删去。 */

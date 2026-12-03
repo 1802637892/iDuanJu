@@ -1068,9 +1068,9 @@ enum AppBackup {
                     enabled: p.enabled,
                     origin: p.origin,
                     bundleText: bundleText,
-                    storageJson: storageText,
-                    settings: safeSettings.isEmpty ? nil : safeSettings,
-                    extraDomains: p.extraDomains.isEmpty ? nil : p.extraDomains,
+                    storageJson: storageText ?? "",
+                    settings: safeSettings,
+                    extraDomains: p.extraDomains,
                     cookies: cookieItems?.isEmpty == false ? cookieItems : nil
                 ))
             }
@@ -1628,8 +1628,13 @@ enum AppBackup {
                 if let mData = try? JSONEncoder().encode(bundle.manifest) {
                     try? mData.write(to: dir.appendingPathComponent("manifest.json"), options: .atomic)
                 }
-                if let st = item.storageJson, !st.isEmpty {
-                    try? Data(st.utf8).write(to: dir.appendingPathComponent("storage.json"), options: .atomic)
+                let storageURL = dir.appendingPathComponent("storage.json")
+                if let st = item.storageJson {
+                    if st.isEmpty {
+                        try? fm.removeItem(at: storageURL)
+                    } else {
+                        try? Data(st.utf8).write(to: storageURL, options: .atomic)
+                    }
                 }
                 if let incCookies = item.cookies, !incCookies.isEmpty,
                    let cData = try? JSONEncoder().encode(incCookies) {

@@ -132,12 +132,9 @@ fn plugin_bundle(store: &LibraryStore, p: &InstalledPlugin) -> Option<Value> {
         item.insert("storageJson".into(), json!(storage));
     }
     let settings = shareable_settings(p);
-    if !settings.is_empty() {
-        item.insert("settings".into(), json!(settings));
-    }
-    if !p.extra_domains.is_empty() {
-        item.insert("extraDomains".into(), json!(p.extra_domains));
-    }
+    // 始终导出 settings 与 extraDomains（为空时为 {} / []），使清空操作能通过三方合并传到其他端
+    item.insert("settings".into(), json!(settings));
+    item.insert("extraDomains".into(), json!(p.extra_domains));
     let cookies = portable_cookies(&dir);
     if !cookies.is_empty() {
         item.insert("cookies".into(), json!(cookies));

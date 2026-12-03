@@ -7,11 +7,13 @@ final class WebDAVSyncFlowTests: XCTestCase {
     private static let localKey = "stv.synctest.local"
     private static let remoteKey = "stv.synctest.remote"
     private static let cmsKey = "stv.cms.sites"
+    private static let tgKey = "stv.tg.channels"
 
     private var savedTransport: (any WebDAVTransport)?
     private var savedBaseStore: SyncBaseStore?
     private var savedConfig: (url: String, user: String, password: String, folder: String, auto: Bool)?
     private var savedCMS: Data?
+    private var savedTG: Data?
 
     override func setUp() async throws {
         let sync = WebDAVSync.shared
@@ -19,6 +21,7 @@ final class WebDAVSyncFlowTests: XCTestCase {
         savedBaseStore = sync.baseStore
         savedConfig = (sync.serverURL, sync.username, sync.password, sync.remoteFolder, sync.autoSync)
         savedCMS = UserDefaults.standard.data(forKey: Self.cmsKey)
+        savedTG = UserDefaults.standard.data(forKey: Self.tgKey)
         sync.serverURL = "https://dav.example.invalid/dav"
         sync.username = "tester"
         sync.password = "secret"
@@ -39,6 +42,8 @@ final class WebDAVSyncFlowTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: Self.remoteKey)
         UserDefaults.standard.set(savedCMS, forKey: Self.cmsKey)
         CMSStore.shared.reloadFromDefaults()
+        UserDefaults.standard.set(savedTG, forKey: Self.tgKey)
+        TGStore.shared.reloadFromDefaults()
     }
 
     func testSingleDeviceLocalChangeIsNotRevertedAndRemoteChangeIsPulled() async throws {
@@ -82,6 +87,24 @@ final class WebDAVSyncFlowTests: XCTestCase {
         XCTAssertEqual(CMSStore.shared.sites.map(\.key), ["ut-sync-a"], "删除记录删掉对应的采集站")
         let uploaded = try await server.archive()
         XCTAssertNotNil(uploaded.portable?.configTombstones?["cmsSites"]?["ut-sync-b"], "删除记录继续带上")
+    }
+
+    func testRemoteTombstoneRemovesMixedCaseTGChannel() async throws {
+        let server = InMemoryWebDAV()
+        WebDAVSync.shared.transport = server
+        let channels = [TGChannel(username: "KeepChan", title: "Keep"), TGChannel(username: "MixedCaseChan", title: "Drop")]
+        UserDefaults.standard.set(try JSONEncoder().encode(channels), forKey: Self.tgKey)
+        TGStore.shared.reloadFromDefaults()
+        _ = try await WebDAVSync.shared.syncNow()
+
+        try await server.editArchive { archive in
+            archive.portable?.tgChannels?.removeAll { $0.username.lowercased() == "mixedcasechan" }
+            archive.portable?.configTombstones = ["tgChannels": ["mixedcasechan": Int64(Date().timeIntervalSince1970 * 1000)]]
+        }
+        _ = try await WebDAVSync.shared.syncNow()
+        XCTAssertEqual(TGStore.shared.channels.map(\.username), ["KeepChan"], "含大写字母的 TG 频道应按小写 id 正确删除")
+        let uploaded = try await server.archive()
+        XCTAssertEqual(uploaded.portable?.tgChannels?.map(\.username), ["KeepChan"], "已删频道不能在随后上传中复活")
     }
 
     func testPreconditionFailureRetriesWholeRound() async throws {

@@ -91,6 +91,41 @@ class ConfigSyncAdapterTest {
         assertEquals(1, remote.getJSONObject("portable").getJSONArray("cmsSites").length())
     }
 
+    @Test
+    fun preferLXSourceSurvivesStaleRemoteAndAdoptsRemoteChange() {
+        val baseArchive = archive(nativePrefs(), portable().put("music", JSONObject().put("preferLXSource", true)))
+        val base = SyncBaseline.hash(ConfigDocExtractor.extract(baseArchive))
+        val localOff = ConfigDocExtractor.extract(archive(nativePrefs(), portable().put("music", JSONObject().put("preferLXSource", false))))
+        val staleRemote = archive(nativePrefs(), portable().put("music", JSONObject().put("preferLXSource", true)))
+        val mergedLocal = merger.merge(localOff, base, ConfigDocExtractor.extract(staleRemote), NOW)
+        ConfigDocWriter.apply(staleRemote, mergedLocal)
+        assertFalse("本机关掉 preferLXSource 不能被云端旧值打开", staleRemote.getJSONObject("portable").getJSONObject("music").getBoolean("preferLXSource"))
+
+        val localUnchanged = ConfigDocExtractor.extract(baseArchive)
+        val remoteOff = archive(nativePrefs(), portable().put("music", JSONObject().put("preferLXSource", false)))
+        val mergedRemote = merger.merge(localUnchanged, base, ConfigDocExtractor.extract(remoteOff), NOW)
+        ConfigDocWriter.apply(remoteOff, mergedRemote)
+        assertFalse("云端关掉 preferLXSource 应同步到本机", remoteOff.getJSONObject("portable").getJSONObject("music").getBoolean("preferLXSource"))
+    }
+
+    @Test
+    fun interimBasePreventsStaleR1FromOverwritingNewerR2OnRetry() {
+        val baseArchive = archive(nativePrefs(), portable().put("adStripEnabled", true).put("adultUnlocked", false))
+        val base = SyncBaseline.hash(ConfigDocExtractor.extract(baseArchive))
+        // 本机只改了 adultUnlocked=true，adStripEnabled 未动；R1 把 adStripEnabled 改成了 false
+        val local1 = ConfigDocExtractor.extract(archive(nativePrefs(), portable().put("adStripEnabled", true).put("adultUnlocked", true)))
+        val r1Archive = archive(nativePrefs(), portable().put("adStripEnabled", false).put("adultUnlocked", false))
+        val r1Doc = ConfigDocExtractor.extract(r1Archive)
+        val merged1 = merger.merge(local1, base, r1Doc, NOW)
+        // 第一轮 restore 后本机状态变成 merged1，且先落盘 interimBase = hash(R1 + merged1.tombstones)
+        val interimBase = SyncBaseline.hash(r1Doc.copy(tombstones = merged1.tombstones))
+        // PUT 412：设备 C 已把 R2 的 adStripEnabled 重新改回 true；第二轮重来时应保留本机 adultUnlocked=true 且采用 R2 的 adStripEnabled=true
+        val r2Archive = archive(nativePrefs(), portable().put("adStripEnabled", true).put("adultUnlocked", false))
+        val merged2 = merger.merge(merged1, interimBase, ConfigDocExtractor.extract(r2Archive), NOW + 1)
+        assertEquals("true", merged2.groups["portable"]?.values?.get("adultUnlocked"))
+        assertEquals("true", merged2.groups["portable"]?.values?.get("adStripEnabled"))
+    }
+
     private fun nativePrefs(): JSONObject = JSONObject()
         .put("idj", JSONObject()
             .put("stv.cms.sites", stringEntry(JSONArray().put(site("a")).toString()))

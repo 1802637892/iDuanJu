@@ -58,3 +58,11 @@ fn tombstones_are_capped_per_collection() {
     assert!(kept.contains_key("id0"), "最新的删除记录必须保留");
     assert!(!kept.contains_key(&format!("id{}", TOMBSTONE_LIMIT as i64 + 19)));
 }
+
+#[test]
+fn canonical_json_normalizes_integral_floats() {
+    assert_eq!(canonical_json(&json!(2.0)), "2");
+    assert_eq!(canonical_json(&json!(2)), "2");
+    assert_eq!(canonical_json(&json!({ "b": 2.0, "a": 1.5 })), r#"{"a":1.5,"b":2}"#);
+    assert_eq!(crate::sync::doc::value_hash(&json!(2.0)), crate::sync::doc::value_hash(&json!(2)));
+}

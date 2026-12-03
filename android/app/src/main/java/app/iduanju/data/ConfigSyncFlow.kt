@@ -83,7 +83,7 @@ internal class ConfigSyncFlow(
         val remoteDoc = extract(remoteRoot)
         val local = extract(AppBackup.createBackupJson(ctx))
         val summary = restoreMerged(remoteRoot, local, merge(local, null, remoteDoc))
-        withContext(Dispatchers.IO) { baseStore.save(remoteDoc, target) }
+        saveBaseOrClear(remoteDoc)
         return summary
     }
 
@@ -92,9 +92,13 @@ internal class ConfigSyncFlow(
         if (remote == null || !AppBackup.isBackupData(remote.bytes)) return uploadInitial(remote)
         val remoteRoot = withContext(Dispatchers.IO) { AppBackup.parseArchive(remote.bytes) }
         val carryover = withContext(Dispatchers.IO) { AppBackup.extractCarryover(remote.bytes) }
+        val remoteDoc = extract(remoteRoot)
         val local = extract(AppBackup.createBackupJson(ctx))
-        val merged = merge(local, loadBase(), extract(remoteRoot))
+        val merged = merge(local, loadBase(), remoteDoc)
         val summary = restoreMerged(remoteRoot, local, merged)
+        // 恢复已完成但尚未上传：先写入过渡基线（云端内容 R + 合并后的删除记录），
+        // 防止 PUT 412 重试或网络超时后下次同步把 R 的改动误判为本机改动。
+        saveBaseOrClear(remoteDoc.copy(tombstones = merged.tombstones))
         val precondition = remote.etag?.let { UploadPrecondition.IfMatch(it) } ?: UploadPrecondition.None
         upload(AppBackup.createBackupJson(ctx, carryover), merged.tombstones, precondition) ?: return null
         return SyncOutcome(hasMergedRemote = true, books = summary.books, pulled = summary.pulled)
@@ -127,8 +131,15 @@ internal class ConfigSyncFlow(
         ConfigDocWriter.putTombstones(root, kept)
         val bytes = withContext(Dispatchers.IO) { AppBackup.encodeArchive(root.toString().toByteArray(Charsets.UTF_8)) }
         if (!withContext(Dispatchers.IO) { transport.put(bytes, precondition) }) return null
-        withContext(Dispatchers.IO) { baseStore.save(doc.copy(tombstones = kept), target) }
+        saveBaseOrClear(doc.copy(tombstones = kept))
         return bytes.size
+    }
+
+    /** 写基线失败时清掉旧基线，避免下次拿过期基线比较。 */
+    private suspend fun saveBaseOrClear(doc: SyncDocument) {
+        withContext(Dispatchers.IO) {
+            runCatching { baseStore.save(doc, target) }.onFailure { baseStore.clear() }
+        }
     }
 
     private suspend fun extract(root: JSONObject): SyncDocument = withContext(Dispatchers.IO) { ConfigDocExtractor.extract(root) }

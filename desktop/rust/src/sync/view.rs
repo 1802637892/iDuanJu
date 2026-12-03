@@ -7,7 +7,7 @@
 use super::doc::{Fields, Group, Items, SyncDoc, Tombstones};
 use crate::models::PluginArchive;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const HOME_GROUP: &str = "homePrefs";
 pub const TOP_GROUP: &str = "portable";
@@ -107,6 +107,11 @@ pub fn strip_home_prefix(key: &str) -> String {
         .to_string()
 }
 
+/// 搜索置顶源 key 去掉移动端前缀（`plugin:` / `cms:`）。
+pub fn strip_search_prefix(key: &str) -> String {
+    key.trim().trim_start_matches("plugin:").trim_start_matches("cms:").to_string()
+}
+
 /// 读取集合数组；主键缺失时退回旧键。
 pub fn items_at<'a>(portable: &'a Value, spec: &CollectionSpec) -> Option<&'a Vec<Value>> {
     portable.as_object().and_then(|m| items_in(m, spec))
@@ -124,11 +129,31 @@ fn items_in<'a>(portable: &'a Map<String, Value>, spec: &CollectionSpec) -> Opti
 /// 条目投影到桌面认识的字段；`null` 视为缺失。桌面无法表示的条目返回 `None`。
 pub fn project_item(item: &Value, spec: &CollectionSpec) -> Option<(String, Fields)> {
     let obj = item.as_object()?;
-    let fields: Fields = spec
+    let mut fields: Fields = spec
         .fields
         .iter()
         .filter_map(|k| obj.get(*k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v.clone())))
         .collect();
+    if spec.name == HOME_FOLDERS.name {
+        if let Some(arr) = fields.get("sourceKeys").and_then(Value::as_array) {
+            let norm: Vec<Value> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(strip_home_prefix)
+                .filter(|s| !s.is_empty())
+                .map(Value::String)
+                .collect();
+            fields.insert("sourceKeys".into(), Value::Array(norm));
+        }
+        if let Some(last) = fields.get("lastActiveKey").and_then(Value::as_str) {
+            let norm = strip_home_prefix(last);
+            if norm.is_empty() {
+                fields.remove("lastActiveKey");
+            } else {
+                fields.insert("lastActiveKey".into(), Value::String(norm));
+            }
+        }
+    }
     let id = str_field(&fields, spec.id_field)?.to_string();
     (spec.accepts)(&fields).then_some((id, fields))
 }
@@ -149,6 +174,28 @@ fn home_values(portable: &Value) -> BTreeMap<String, Value> {
         if let Some(v) = home.and_then(|h| h.get(LEGACY_HIDDEN_KEY)).filter(|v| !v.is_null()) {
             values.insert("homeHidden".into(), v.clone());
         }
+    }
+    // 归一化移动端前缀，保证三方比较时桌面裸 key 与移动端前缀 key 一致、不产生伪 diff
+    if let Some(aliases) = values.get("homeAliases").and_then(Value::as_object) {
+        let norm: Map<String, Value> = aliases
+            .iter()
+            .filter_map(|(k, v)| {
+                let nk = strip_home_prefix(k);
+                let nv = v.as_str()?.trim();
+                (!nk.is_empty() && !nv.is_empty()).then(|| (nk, Value::String(nv.to_string())))
+            })
+            .collect();
+        values.insert("homeAliases".into(), Value::Object(norm));
+    }
+    if let Some(pinned) = values.get("pinnedSearchSources").and_then(Value::as_array) {
+        let norm: Vec<Value> = pinned
+            .iter()
+            .filter_map(Value::as_str)
+            .map(strip_search_prefix)
+            .filter(|s| !s.is_empty())
+            .map(Value::String)
+            .collect();
+        values.insert("pinnedSearchSources".into(), Value::Array(norm));
     }
     values
 }
@@ -259,8 +306,129 @@ fn write_tombstones(portable: &mut Map<String, Value>, tombstones: &Tombstones) 
     }
 }
 
+/// 记录云端原本携带移动端前缀的源 key，写回时还原前缀，避免破坏移动端的 `site:cms:` / `plugin:` 区分。
+struct PrefixMap {
+    home: HashMap<String, String>,
+    search: HashMap<String, String>,
+    cms_keys: HashSet<String>,
+}
+
+impl PrefixMap {
+    fn from_remote(portable: &Map<String, Value>, fragment: &Value) -> Self {
+        let mut home = HashMap::new();
+        let mut search = HashMap::new();
+        let record_home = |map: &mut HashMap<String, String>, raw: &str| {
+            let bare = strip_home_prefix(raw);
+            if !bare.is_empty() && bare != raw {
+                map.entry(bare).or_insert_with(|| raw.to_string());
+            }
+        };
+        if let Some(hp) = portable.get(HOME_PREFS_KEY).and_then(Value::as_object) {
+            if let Some(aliases) = hp.get("homeAliases").and_then(Value::as_object) {
+                for k in aliases.keys() {
+                    record_home(&mut home, k);
+                }
+            }
+            if let Some(folders) = hp.get("homeFolders").and_then(Value::as_array) {
+                for f in folders {
+                    if let Some(keys) = f.get("sourceKeys").and_then(Value::as_array) {
+                        for k in keys.iter().filter_map(Value::as_str) {
+                            record_home(&mut home, k);
+                        }
+                    }
+                    if let Some(last) = f.get("lastActiveKey").and_then(Value::as_str) {
+                        record_home(&mut home, last);
+                    }
+                }
+            }
+            if let Some(pinned) = hp.get("pinnedSearchSources").and_then(Value::as_array) {
+                for raw in pinned.iter().filter_map(Value::as_str) {
+                    let bare = strip_search_prefix(raw);
+                    if !bare.is_empty() && bare != raw {
+                        search.entry(bare).or_insert_with(|| raw.to_string());
+                    }
+                }
+            }
+        }
+        let mut cms_keys = HashSet::new();
+        for src in [items_in(portable, &CMS_SITES), items_at(fragment, &CMS_SITES)] {
+            if let Some(arr) = src {
+                for s in arr {
+                    if let Some(k) = s.get("key").and_then(Value::as_str) {
+                        cms_keys.insert(k.to_string());
+                    }
+                }
+            }
+        }
+        Self { home, search, cms_keys }
+    }
+
+    fn restore_home(&self, raw: &str) -> String {
+        let bare = strip_home_prefix(raw);
+        if let Some(orig) = self.home.get(&bare) {
+            return orig.clone();
+        }
+        if !self.home.is_empty() && bare == raw && self.cms_keys.contains(&bare) {
+            return format!("site:cms:{bare}");
+        }
+        raw.to_string()
+    }
+
+    fn restore_search(&self, raw: &str) -> String {
+        let bare = strip_search_prefix(raw);
+        if let Some(orig) = self.search.get(&bare) {
+            return orig.clone();
+        }
+        if !self.search.is_empty() && bare == raw && self.cms_keys.contains(&bare) {
+            return format!("cms:{bare}");
+        }
+        raw.to_string()
+    }
+
+    fn restore_in_home_prefs(&self, home: &mut Map<String, Value>) {
+        if self.home.is_empty() && self.search.is_empty() {
+            return;
+        }
+        if let Some(aliases) = home.get("homeAliases").and_then(Value::as_object).cloned() {
+            let mapped: Map<String, Value> =
+                aliases.into_iter().map(|(k, v)| (self.restore_home(&k), v)).collect();
+            home.insert("homeAliases".into(), Value::Object(mapped));
+        }
+        if let Some(pinned) = home.get("pinnedSearchSources").and_then(Value::as_array).cloned() {
+            let mapped: Vec<Value> = pinned
+                .into_iter()
+                .map(|v| match v.as_str() {
+                    Some(s) => Value::String(self.restore_search(s)),
+                    None => v,
+                })
+                .collect();
+            home.insert("pinnedSearchSources".into(), Value::Array(mapped));
+        }
+        if let Some(folders) = home.get_mut("homeFolders").and_then(Value::as_array_mut) {
+            for f in folders {
+                if let Some(obj) = f.as_object_mut() {
+                    if let Some(keys) = obj.get("sourceKeys").and_then(Value::as_array).cloned() {
+                        let mapped: Vec<Value> = keys
+                            .into_iter()
+                            .map(|v| match v.as_str() {
+                                Some(s) => Value::String(self.restore_home(s)),
+                                None => v,
+                            })
+                            .collect();
+                        obj.insert("sourceKeys".into(), Value::Array(mapped));
+                    }
+                    if let Some(last) = obj.get("lastActiveKey").and_then(Value::as_str).map(str::to_string) {
+                        obj.insert("lastActiveKey".into(), Value::String(self.restore_home(&last)));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 把桌面导出（`fragment`，形状同 `portable`）写进归档的 `portable` 段。
 pub fn write_portable(portable: &mut Map<String, Value>, fragment: &Value, tombstones: &Tombstones) {
+    let prefixes = PrefixMap::from_remote(portable, fragment);
     let mut home = portable.get(HOME_PREFS_KEY).and_then(Value::as_object).cloned().unwrap_or_default();
     home.remove(LEGACY_HIDDEN_KEY);
     write_scalars(&mut home, fragment.get(HOME_PREFS_KEY), &HOME_KEYS);
@@ -268,6 +436,9 @@ pub fn write_portable(portable: &mut Map<String, Value>, fragment: &Value, tombs
     write_scalars(portable, Some(fragment), &TOP_KEYS);
     for spec in COLLECTIONS {
         write_collection(portable, fragment, spec);
+    }
+    if let Some(hp) = portable.get_mut(HOME_PREFS_KEY).and_then(Value::as_object_mut) {
+        prefixes.restore_in_home_prefs(hp);
     }
     write_tombstones(portable, tombstones);
 }

@@ -164,3 +164,35 @@ fn manual_import_replaces_folders_and_aliases() {
     assert!(!s.home_aliases.contains_key("old"), "别名表整体是一个值，没有基线时取云端");
     assert_eq!(s.home_folders[0].source_keys, vec!["p1", "c1"]);
 }
+
+#[test]
+fn desktop_preserves_mobile_home_prefixes_on_round_trip() {
+    let mut t = temp_store("prefix");
+    let remote = phone_archive(json!({
+        "cmsSites": [{ "key": "ffzy", "name": "非凡", "api": "https://ffzy.example/api", "enabled": true }],
+        "homePrefs": {
+            "homeAliases": { "site:cms:ffzy": "非凡资源", "site:plugin:p1": "红果" },
+            "pinnedSearchSources": ["cms:ffzy", "plugin:p1"],
+            "homeFolders": [{
+                "id": "f1",
+                "name": "短剧",
+                "sourceKeys": ["site:cms:ffzy", "site:plugin:p1"],
+                "lastActiveKey": "site:cms:ffzy"
+            }]
+        }
+    }));
+    let first = sync_round(&mut t.store, Some(&remote), None);
+    let hp = &first.upload["portable"]["homePrefs"];
+    assert_eq!(hp["homeAliases"]["site:cms:ffzy"], json!("非凡资源"));
+    assert_eq!(hp["homeAliases"]["site:plugin:p1"], json!("红果"));
+    assert_eq!(hp["pinnedSearchSources"], json!(["cms:ffzy", "plugin:p1"]));
+    assert_eq!(hp["homeFolders"][0]["sourceKeys"], json!(["site:cms:ffzy", "site:plugin:p1"]));
+    assert_eq!(hp["homeFolders"][0]["lastActiveKey"], json!("site:cms:ffzy"));
+
+    // 桌面修改该采集站别名后再次同步，仍保留 site:cms:ffzy 前缀，不破坏移动端分类
+    t.store.state.settings.home_aliases.insert("ffzy".into(), "非凡新名".into());
+    let second = sync_round(&mut t.store, Some(&first.upload), Some(&first.base));
+    let hp2 = &second.upload["portable"]["homePrefs"];
+    assert_eq!(hp2["homeAliases"]["site:cms:ffzy"], json!("非凡新名"));
+    assert!(hp2["homeAliases"].get("ffzy").is_none());
+}
