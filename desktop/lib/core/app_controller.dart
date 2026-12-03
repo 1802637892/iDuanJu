@@ -1252,6 +1252,9 @@ class AppController extends ChangeNotifier {
 
   Future<void> restoreFromTray() async {
     try {
+      if (await windowManager.isMinimized()) {
+        await windowManager.restore();
+      }
       await windowManager.show();
       await windowManager.focus();
     } catch (_) {}
@@ -1365,6 +1368,8 @@ class AppController extends ChangeNotifier {
     loadingActorRank = false;
     hotSearchItems = [];
     musicHubLoaded = false;
+    _episodePlayCache.clear();
+    prebufferedEpisodeKeys.clear();
   }
 
   // ==================== Shell & UI State ====================
@@ -2247,7 +2252,9 @@ class AppController extends ChangeNotifier {
         activeHomeGroup = groups.first;
       }
       if (homeCategories.isNotEmpty) {
-        activeCategoryId = visibleHomeSubCategories.firstOrNull?.id ?? homeCategories.first.id;
+        activeCategoryId = homeCategories.where((c) => c.isHome).firstOrNull?.id ??
+            visibleHomeSubCategories.firstOrNull?.id ??
+            homeCategories.first.id;
         homeHasMore = true;
       }
       if (homeItems.isEmpty && activeCategoryId != null) {
@@ -4108,9 +4115,9 @@ class AppController extends ChangeNotifier {
         }
         importingStatusText = '正在刷新片库快照…';
         notifyListeners();
+        invalidateDiscoverCaches();
         await refreshSnapshot();
         await refreshLogs();
-        musicHubLoaded = false;
         if (activeSourceId == null && videoSources.isNotEmpty) {
           await selectHomeSource(videoSources.first.$1);
         }
@@ -4127,9 +4134,9 @@ class AppController extends ChangeNotifier {
     await _runImportTask('正在刷新订阅源…', () async {
       try {
         final res = await core!.invoke('plugin.install_url', {'url': url.trim()}) as Map<String, dynamic>;
+        invalidateDiscoverCaches();
         await refreshSnapshot();
         await refreshLogs();
-        musicHubLoaded = false;
         final cnt = (res['installed'] as List?)?.length ?? 0;
         showToast('订阅已刷新，已同步 $cnt 个插件');
       } catch (e) {
@@ -4154,9 +4161,9 @@ class AppController extends ChangeNotifier {
     await _runImportTask('正在刷新订阅并检查插件更新…', () async {
       try {
         final res = await core!.invoke('plugin.refresh_subscriptions') as Map<String, dynamic>;
+        invalidateDiscoverCaches();
         await refreshSnapshot();
         await refreshLogs();
-        musicHubLoaded = false;
         showToast('订阅已刷新，已更新 ${res['refreshed'] ?? 0} 个插件');
         if (activeSourceId != null) {
           await selectHomeSource(activeSourceId!);
@@ -4236,9 +4243,9 @@ class AppController extends ChangeNotifier {
           showToast(_formatBackupSummary(res));
         } else if (lower.endsWith('.idjplugin')) {
           await core!.invoke('plugin.install_file', {'path': filePath});
+          invalidateDiscoverCaches();
           await refreshSnapshot();
           await refreshLogs();
-          musicHubLoaded = false;
           showToast('已安装插件包');
           if (activeSourceId == null && videoSources.isNotEmpty) {
             await selectHomeSource(videoSources.first.$1);
@@ -4265,8 +4272,8 @@ class AppController extends ChangeNotifier {
             showToast('已导入 TVBox 配置');
           } else {
             await core!.invoke('plugin.install_text', {'text': content, 'originUrl': filePath});
+            invalidateDiscoverCaches();
             await refreshSnapshot();
-            musicHubLoaded = false;
             if (activeSourceId == null && videoSources.isNotEmpty) {
               await selectHomeSource(videoSources.first.$1);
             }
@@ -4382,6 +4389,7 @@ class AppController extends ChangeNotifier {
     if (core == null) return;
     try {
       await core!.invoke('plugin.update_settings', {'id': id, 'settings': values});
+      invalidateDiscoverCaches();
       await refreshSnapshot();
       showToast('插件参数已保存');
     } catch (e) {

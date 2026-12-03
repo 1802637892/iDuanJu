@@ -658,7 +658,7 @@ struct HomeView: View {
                         }
                         .foregroundStyle(STVTheme.text)
                         .padding(.horizontal, 14).frame(height: 38).contentShape(Capsule())
-                        .background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
+                        .ymControlSurface(Capsule(style: .continuous), floating: true)
                     }
                     .buttonStyle(GlassPress()).accessibilityLabel("筛选与全部频道").accessibilityIdentifier("home.filter")
                     .padding(.trailing, layout.pagePadding)
@@ -674,21 +674,21 @@ struct HomeView: View {
                         Button { novelSearching = true } label: {
                             DSSearchBarLabel(placeholder: "搜索书名或作者")
                                 .padding(.horizontal, 14).frame(height: 42).contentShape(Capsule())
-                                .background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
+                                .ymControlSurface(Capsule(style: .continuous), floating: true)
                         }
                         .buttonStyle(GlassPress()).accessibilityLabel("搜书").accessibilityIdentifier("home.search")
                     } else if let activeFolderEntry {
                         NavigationLink(value: Route.searchInFolder(activeFolderEntry.folder.id)) {
                             DSSearchBarLabel(placeholder: "在「\(activeFolderEntry.folder.name)」\(activeFolderEntry.members.count) 个片源中搜索")
                                 .padding(.horizontal, 14).frame(height: 42).contentShape(Capsule())
-                                .background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
+                                .ymControlSurface(Capsule(style: .continuous), floating: true)
                         }
                         .buttonStyle(GlassPress()).accessibilityLabel("搜索当前文件夹").accessibilityIdentifier("home.search")
                     } else {
                         NavigationLink(value: Route.searchFromSource(activeSearchSource)) {
                             DSSearchBarLabel()
                                 .padding(.horizontal, 14).frame(height: 42).contentShape(Capsule())
-                                .background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
+                                .ymControlSurface(Capsule(style: .continuous), floating: true)
                         }
                         .buttonStyle(GlassPress()).accessibilityLabel("搜索").accessibilityIdentifier("home.search")
                     }
@@ -700,7 +700,7 @@ struct HomeView: View {
                         }
                         .foregroundStyle(STVTheme.text)
                         .padding(.horizontal, 14).frame(height: 42).contentShape(Capsule())
-                        .background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
+                        .ymControlSurface(Capsule(style: .continuous), floating: true)
                     }
                     .buttonStyle(GlassPress()).accessibilityLabel("筛选与全部频道").accessibilityIdentifier("home.filter")
                     .contextMenu {
@@ -814,7 +814,7 @@ struct HomeView: View {
                         }
                         .foregroundStyle(STVTheme.secondary)
                         .padding(.horizontal, 10).frame(height: 29)
-                        .background(YMControlSurface(shape: Capsule(style: .continuous), floating: false))
+                        .ymControlSurface(Capsule(style: .continuous), floating: false)
                     }
                     .buttonStyle(PressScale())
                 }
@@ -3190,7 +3190,7 @@ private struct PosterHero: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 18)
                             .frame(height: 44)
-                            .background(YMControlSurface(shape: Capsule(style: .continuous), onMedia: true, floating: true))
+                            .ymControlSurface(Capsule(style: .continuous), onMedia: true, floating: true)
                     }
                     .buttonStyle(PressScale(scale: 0.96))
 
@@ -3199,7 +3199,7 @@ private struct PosterHero: View {
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(fav ? STVTheme.favorite : .white)
                             .frame(width: 44, height: 44)
-                            .background(YMControlSurface(shape: Circle(), onMedia: true, floating: true))
+                            .ymControlSurface(Circle(), onMedia: true, floating: true)
                     }
                     .buttonStyle(PressScale(scale: 0.92))
                     .accessibilityLabel(fav ? "取消收藏" : "收藏")
@@ -3448,10 +3448,11 @@ struct HomeContinueRow: View {
     }
 
     private var playButton: some View {
-        Image(systemName: "play.fill").font(.system(size: 13, weight: .bold)).foregroundStyle(STVTheme.bg)
+        Image(systemName: "play.fill").font(.system(size: 13, weight: .bold)).foregroundStyle(STVTheme.accent)
             .offset(x: 1)
             .frame(width: 38, height: 38)
-            .background(Circle().fill(STVTheme.text))
+            .background(Circle().fill(STVTheme.accentSoft))
+            .overlay(Circle().strokeBorder(STVTheme.accentLine, lineWidth: 0.9))
             .contentShape(Circle())
     }
 

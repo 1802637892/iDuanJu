@@ -1,11 +1,110 @@
 import SwiftUI
 import UIKit
 
-/// App palette, light + dark (follows the system). Dark is the PlutoFish mini-app palette; light is its
-/// counterpart (white surfaces on a soft grey ground). Brand blue marks focus and playback progress.
+// MARK: - App Visual Theme & Appearance Store
+
+/// User-selectable control/bar surface material for iOS (preserves the full Obsidian/Paper + Doodle visual identity in both modes):
+/// - `doodle`: Signature Obsidian / Warm Paper frosted controls with hand-drawn sketch rims.
+/// - `liquidGlass`: Native iOS 26+ transparent Liquid Glass (`.glassEffect`) on floating docks, pills, nav buttons & sheets, keeping all Doodle icons, titles, sparkles & Acid Lime/Olive palette intact.
+enum AppVisualTheme: String, CaseIterable, Identifiable, Hashable {
+    case doodle = "doodle"
+    case liquidGlass = "liquid_glass"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .doodle: return "曜石手绘"
+        case .liquidGlass: return "液态玻璃"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .doodle: return "磨砂手账 · 虚线描边"
+        case .liquidGlass: return "原生通透玻璃 · 保留涂鸦"
+        }
+    }
+}
+
+enum AppAppearanceMode: String, CaseIterable, Identifiable, Hashable {
+    case system = "system"
+    case light = "light"
+    case dark = "dark"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
+@MainActor
+final class AppThemeStore: ObservableObject {
+    static let shared = AppThemeStore()
+    static let visualKey = "stv.theme.visual"
+    static let appearanceKey = "stv.theme.appearance"
+
+    nonisolated(unsafe) static var currentVisualTheme: AppVisualTheme = .doodle
+
+    @Published var visualTheme: AppVisualTheme {
+        didSet {
+            Self.currentVisualTheme = visualTheme
+            UserDefaults.standard.set(visualTheme.rawValue, forKey: Self.visualKey)
+        }
+    }
+
+    @Published var appearance: AppAppearanceMode {
+        didSet {
+            UserDefaults.standard.set(appearance.rawValue, forKey: Self.appearanceKey)
+        }
+    }
+
+    private init() {
+        let d = UserDefaults.standard
+        let savedVisual = d.string(forKey: Self.visualKey).flatMap(AppVisualTheme.init(rawValue:)) ?? .doodle
+        let savedAppearance = d.string(forKey: Self.appearanceKey).flatMap(AppAppearanceMode.init(rawValue:)) ?? .system
+        self.visualTheme = savedVisual
+        self.appearance = savedAppearance
+        Self.currentVisualTheme = savedVisual
+    }
+
+    func reloadFromDefaults() {
+        let d = UserDefaults.standard
+        let v = d.string(forKey: Self.visualKey).flatMap(AppVisualTheme.init(rawValue:)) ?? .doodle
+        let a = d.string(forKey: Self.appearanceKey).flatMap(AppAppearanceMode.init(rawValue:)) ?? .system
+        if visualTheme != v { visualTheme = v }
+        if appearance != a { appearance = a }
+    }
+}
+
+private struct AppVisualThemeKey: EnvironmentKey { static let defaultValue: AppVisualTheme = .doodle }
+extension EnvironmentValues {
+    var appVisualTheme: AppVisualTheme {
+        get { self[AppVisualThemeKey.self] }
+        set { self[AppVisualThemeKey.self] = newValue }
+    }
+}
+
+/// Unified app palette (Obsidian / Warm Paper + Acid Lime / Olive + Heart Pink), shared across both
+/// Obsidian Doodle and Liquid Glass surface modes so switching glass never strips the Doodle brand identity.
 /// Screens that must stay dark (player, image viewer, manga reader) scope `.stvLocalColorScheme(.dark)` to their
 /// own subtree + leaf hosting controller, so underlying NavigationStack pages stay in the user's light/dark theme.
 enum STVTheme {
+    static var isLiquidGlass: Bool { AppThemeStore.currentVisualTheme == .liquidGlass }
+
     static let bg = adaptive(light: (0.965, 0.961, 0.945), dark: (0.039, 0.039, 0.047))
     static let surface = adaptive(light: (1, 1, 1), dark: (0.078, 0.078, 0.094))
     static let elevated = adaptive(light: (0.922, 0.918, 0.902), dark: (0.149, 0.153, 0.176))

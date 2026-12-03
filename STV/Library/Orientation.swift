@@ -50,8 +50,8 @@ final class OrientationGate: NSObject, UIApplicationDelegate {
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
         }
     }
-    /// 退出横屏 button.
-    @MainActor static func exitLandscape() {
+    /// 退出横屏 button. When `reunlockAfter` is false (portrait videos on phone), keep auto-rotation locked to portrait.
+    @MainActor static func exitLandscape(reunlockAfter: Bool = true) {
         rotationGeneration += 1
         let generation = rotationGeneration
         if isPad {
@@ -60,12 +60,13 @@ final class OrientationGate: NSObject, UIApplicationDelegate {
             return
         }
         // UIKit may ignore a portrait geometry request made while the supported mask remains unrestricted.
-        // Constrain during the rotation, then restore sensor rotation after the transition completes.
+        // Constrain during the rotation, then optionally restore sensor rotation after the transition completes.
         mask = .portrait
         refresh()
         if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first(where: { $0.activationState == .foregroundActive }) {
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
         }
+        guard reunlockAfter else { return }
         // `requestGeometryUpdate`'s closure is an errorHandler (never called on success).
         // Restore sensor rotation after the portrait transition settles.
         Task { @MainActor in

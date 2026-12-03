@@ -114,7 +114,7 @@ private struct DSCardGround: ViewModifier {
             if !onGlass || contrast == .increased {
                 shape.strokeBorder(
                     contrast == .increased ? STVTheme.secondary.opacity(0.5) : STVTheme.cardBorder,
-                    style: StrokeStyle(lineWidth: 1.15, lineCap: .round, dash: [6, 4])
+                    style: StrokeStyle(lineWidth: 1.05, lineCap: .round, dash: [6, 4])
                 )
             }
         }
@@ -318,6 +318,7 @@ struct SegmentedTabs<T: Hashable>: View {
     @Environment(\.onGlass) private var onGlass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.appVisualTheme) private var visualTheme
     @State private var capsuleStretching = false
     @State private var stretchToken = 0
 
@@ -335,7 +336,7 @@ struct SegmentedTabs<T: Hashable>: View {
                 } label: {
                     Text(label(it))
                         .font(.system(size: 13.5, weight: on ? .bold : .medium))
-                        .foregroundStyle(on ? STVTheme.bg : STVTheme.secondary)
+                        .foregroundStyle(on ? STVTheme.text : STVTheme.secondary)
                         .lineLimit(1).minimumScaleFactor(0.75)
                         .padding(.horizontal, 6)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -350,12 +351,14 @@ struct SegmentedTabs<T: Hashable>: View {
         .padding(3.5)
         .frame(height: 40)
         .background(STVTheme.glass, in: Capsule())
-        .overlay(
-            Capsule().strokeBorder(
-                contrast == .increased ? STVTheme.secondary.opacity(0.5) : STVTheme.glassBorder,
-                style: StrokeStyle(lineWidth: 1.0, lineCap: .round, dash: [5, 3.5])
-            )
-        )
+        .overlay {
+            let rim = contrast == .increased ? STVTheme.secondary.opacity(0.5) : STVTheme.glassBorder
+            if visualTheme == .liquidGlass {
+                Capsule().strokeBorder(rim, lineWidth: 0.8)
+            } else {
+                Capsule().strokeBorder(rim, style: StrokeStyle(lineWidth: 0.95, lineCap: .round, dash: [5, 3.5]))
+            }
+        }
     }
 
     private func triggerCapsuleStretch() {
@@ -373,8 +376,14 @@ struct SegmentedTabs<T: Hashable>: View {
         GeometryReader { g in
             let w = g.size.width / CGFloat(max(items.count, 1))
             Capsule()
-                .fill(STVTheme.text)
-                .shadow(color: STVTheme.shadowThumb, radius: 3, y: 1.5)
+                .fill(STVTheme.thumb)
+                .overlay(
+                    Capsule().strokeBorder(
+                        visualTheme == .liquidGlass ? Color.white.opacity(0.28) : STVTheme.hairline,
+                        lineWidth: 0.7
+                    )
+                )
+                .shadow(color: STVTheme.shadowThumb, radius: 4, y: 1.5)
                 .scaleEffect(
                     x: (capsuleStretching && !reduceMotion) ? 1.12 : 1.0,
                     y: (capsuleStretching && !reduceMotion) ? 0.85 : 1.0
@@ -412,23 +421,29 @@ private struct ToneChipBody<L: View>: View {
     @Environment(\.onGlass) private var onGlass
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.appVisualTheme) private var visualTheme
 
     private var fill: Color {
-        on ? STVTheme.text : (pressed ? STVTheme.glassBorder : STVTheme.glass)
+        if on { return neutral ? STVTheme.thumb : STVTheme.accentSoft }
+        return pressed ? STVTheme.glassBorder : STVTheme.glass
+    }
+    private var fg: Color {
+        if on { return neutral ? STVTheme.text : STVTheme.accent }
+        return pressed ? STVTheme.text : STVTheme.secondary
     }
     private var rim: Color {
-        if on { return neutral ? .clear : STVTheme.accent.opacity(0.55) }
+        if on { return neutral ? STVTheme.cardBorder : STVTheme.accentLine }
         return contrast == .increased ? STVTheme.secondary.opacity(0.5) : STVTheme.hairline
     }
 
     var body: some View {
         label
             .dsFont(small ? 12.5 : 13.5, on ? .bold : .medium, relativeTo: .subheadline)
-            .foregroundStyle(on ? STVTheme.bg : (pressed ? STVTheme.text : STVTheme.secondary))
+            .foregroundStyle(fg)
             .lineLimit(1)
             .padding(.horizontal, small ? 12 : 14)
             .frame(minHeight: small ? 28 : 32)
-            .modifier(Ground(glass: floating && !onGlass && !on, on: on, neutral: neutral, fill: fill, rim: rim))
+            .modifier(Ground(glass: floating && !onGlass && (!on || visualTheme == .liquidGlass), on: on, neutral: neutral, doodle: visualTheme == .doodle, fill: fill, rim: rim))
             .contentShape(Capsule())
             .scaleEffect((pressed && !reduceMotion) ? 0.96 : 1)
             .opacity(enabled ? 1 : 0.38)
@@ -436,7 +451,7 @@ private struct ToneChipBody<L: View>: View {
     }
 
     private struct Ground: ViewModifier {
-        let glass: Bool, on: Bool, neutral: Bool
+        let glass: Bool, on: Bool, neutral: Bool, doodle: Bool
         let fill: Color, rim: Color
         func body(content: Content) -> some View {
             if glass {
@@ -444,10 +459,10 @@ private struct ToneChipBody<L: View>: View {
             } else {
                 content.background {
                     Capsule().fill(on && neutral ? AnyShapeStyle(fill.shadow(.drop(color: STVTheme.shadowThumb, radius: 3, y: 1.5))) : AnyShapeStyle(fill))
-                    if on {
-                        Capsule().strokeBorder(rim, lineWidth: 1.0)
+                    if on || !doodle {
+                        Capsule().strokeBorder(rim, lineWidth: on ? 1.0 : 0.8)
                     } else {
-                        Capsule().strokeBorder(rim, style: StrokeStyle(lineWidth: 1.0, lineCap: .round, dash: [4.5, 3.5]))
+                        Capsule().strokeBorder(rim, style: StrokeStyle(lineWidth: 0.9, lineCap: .round, dash: [4.5, 3.5]))
                     }
                 }
             }
@@ -542,6 +557,7 @@ struct CapsuleLabel: View {
     var icon: String? = nil
     var trailingIcon: String? = nil
     @Environment(\.onGlass) private var onGlass
+    @Environment(\.appVisualTheme) private var visualTheme
     var body: some View {
         let label = HStack(spacing: 6) {
             if let icon { Image(systemName: icon).font(.system(size: 13, weight: .semibold)).foregroundStyle(STVTheme.secondary) }
@@ -555,7 +571,7 @@ struct CapsuleLabel: View {
                 .background(Capsule().fill(STVTheme.glass))
                 .overlay(Capsule().strokeBorder(STVTheme.hairline, style: StrokeStyle(lineWidth: 0.9, lineCap: .round, dash: [5, 3.5])))
         } else {
-            label.background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
+            label.ymControlSurface(Capsule(style: .continuous), floating: true)
         }
     }
 }
@@ -733,6 +749,7 @@ struct DSBarLabel: View {
     var systemName: String? = nil
     var tint: Color? = nil
     @Environment(\.onGlass) private var onGlass
+    @Environment(\.appVisualTheme) private var visualTheme
     var body: some View {
         let label = Group {
             if let systemName { Image(systemName: systemName).font(.system(size: 16, weight: .semibold)) }
@@ -745,9 +762,15 @@ struct DSBarLabel: View {
         if onGlass {
             label
                 .background(Capsule().fill(STVTheme.glass))
-                .overlay(Capsule().strokeBorder(STVTheme.hairline, style: StrokeStyle(lineWidth: 0.9, lineCap: .round, dash: [5, 3.5])))
+                .overlay {
+                    if systemName != nil {
+                        Capsule().strokeBorder(STVTheme.hairline, lineWidth: 0.8)
+                    } else {
+                        Capsule().strokeBorder(STVTheme.hairline, style: StrokeStyle(lineWidth: 0.9, lineCap: .round, dash: [5, 3.5]))
+                    }
+                }
         } else {
-            label.background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
+            label.ymControlSurface(Capsule(style: .continuous), floating: true)
         }
     }
 }

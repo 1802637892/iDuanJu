@@ -822,6 +822,19 @@ final class PluginAccountManager: ObservableObject {
         persistProfiles()
     }
 
+    func setFallbackProfile(_ pluginID: String, nickname: String, avatarUrl: String = "", subtitle: String = "已登录") {
+        let cleanNick = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanNick.isEmpty else { return }
+        let existing = profiles[pluginID]
+        profiles[pluginID] = PluginAccountProfile(
+            id: existing?.id ?? "",
+            nickname: cleanNick,
+            avatarUrl: avatarUrl.isEmpty ? (existing?.avatarUrl ?? "") : avatarUrl,
+            subtitle: subtitle
+        )
+        persistProfiles()
+    }
+
     func startQrLogin(_ pluginID: String) async throws -> PluginQrSession {
         let o = try await PluginRuntime.call(pluginID, "authQrStart", [:], timeout: 15, countWatchdog: false) as? [String: Any] ?? [:]
         let token = PluginOut.s(o["token"], max: 500)

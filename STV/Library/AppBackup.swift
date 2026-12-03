@@ -607,6 +607,7 @@ enum AppBackup {
             LegadoSourceState.reloadFromDefaults()
             LegadoCookies.reloadFromDefaults()
             LegadoVars.reloadFromDefaults()
+            AppThemeStore.shared.reloadFromDefaults()
             BoardCache.shared.clearAll()
             ActorRankStore.shared.invalidate()
             if !decoded.legadoSources.isEmpty {

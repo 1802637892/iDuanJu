@@ -97,10 +97,8 @@ struct MusicMiniPlayerBar: View {
             .padding(.leading, 8)
             .padding(.trailing, 12)
             .frame(height: 54)
-            .background(
-                YMDockSurface(shape: Capsule(style: .continuous))
-                    .musicContinuityMatch("music.container", in: playerNS)
-            )
+            .ymDockSurface(Capsule(style: .continuous))
+            .musicContinuityMatch("music.container", in: playerNS)
             .offset(x: reduceMotion ? 0 : dragX)
             .gesture(
                 DragGesture(minimumDistance: 16)

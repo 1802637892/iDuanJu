@@ -491,16 +491,17 @@ struct SearchField: View {
 
     private struct SearchGround: ViewModifier {
         let glass: Bool
+        @ViewBuilder
         func body(content: Content) -> some View {
             if glass {
-                content.background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
+                content.ymControlSurface(Capsule(style: .continuous), floating: true)
             } else {
                 content
                     .background(STVTheme.glass, in: Capsule())
                     .overlay {
                         Capsule().strokeBorder(
                             STVTheme.glassBorder,
-                            style: StrokeStyle(lineWidth: 1.0, lineCap: .round, dash: [5.5, 3.8])
+                            style: StrokeStyle(lineWidth: 0.95, lineCap: .round, dash: [5.5, 3.8])
                         )
                     }
             }

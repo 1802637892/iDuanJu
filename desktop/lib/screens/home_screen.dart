@@ -509,6 +509,8 @@ class _HomeScreenState extends State<HomeScreen> {
                       final catId = activeCat?.id ?? ctrl.activeCategoryId;
                       if (catId != null && catId.isNotEmpty) {
                         ctrl.selectHomeCategory(catId);
+                      } else if (ctrl.activeSourceId != null) {
+                        ctrl.selectHomeSource(ctrl.activeSourceId!);
                       }
                     },
                     child: Center(

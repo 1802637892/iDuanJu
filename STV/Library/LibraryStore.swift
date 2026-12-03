@@ -512,12 +512,32 @@ final class LibraryStore: ObservableObject {
             if v > (deleted[nk] ?? 0) { deleted[nk] = v }
         }
 
-        // Combine local + incoming by canonical sid, keeping newest updatedAt.
+        // Combine local + incoming by canonical sid, keeping newest updatedAt while preserving rich
+        // local title/cover metadata whenever a cloud/backup entry only carries an ID fallback or blank cover.
+        func mergeProgressMetadata(_ winner: WatchProgress, fallback other: WatchProgress) -> WatchProgress {
+            var out = winner
+            let winTitle = out.series.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let othTitle = other.series.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let winIsPlaceholder = winTitle.isEmpty || winTitle == out.series.seriesId
+            let othIsPlaceholder = othTitle.isEmpty || othTitle == other.series.seriesId
+            if winIsPlaceholder && !othIsPlaceholder { out.series.title = other.series.title }
+            if out.series.cover.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !other.series.cover.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                out.series.cover = other.series.cover
+            }
+            if out.series.episodeCount == 0 && other.series.episodeCount > 0 {
+                out.series.episodeCount = other.series.episodeCount
+            }
+            return out
+        }
+
         var combinedByCanonical: [String: WatchProgress] = [:]
         for item in localItems.values {
             let ck = portableSid(for: item.series)
             if let prev = combinedByCanonical[ck] {
-                if item.updatedAt > prev.updatedAt { combinedByCanonical[ck] = item }
+                combinedByCanonical[ck] = item.updatedAt > prev.updatedAt
+                    ? mergeProgressMetadata(item, fallback: prev)
+                    : mergeProgressMetadata(prev, fallback: item)
             } else {
                 combinedByCanonical[ck] = item
             }
@@ -525,7 +545,9 @@ final class LibraryStore: ObservableObject {
         for item in incomingItems.values {
             let ck = portableSid(for: item.series)
             if let prev = combinedByCanonical[ck] {
-                if item.updatedAt >= prev.updatedAt { combinedByCanonical[ck] = item }
+                combinedByCanonical[ck] = item.updatedAt >= prev.updatedAt
+                    ? mergeProgressMetadata(item, fallback: prev)
+                    : mergeProgressMetadata(prev, fallback: item)
             } else {
                 combinedByCanonical[ck] = item
             }

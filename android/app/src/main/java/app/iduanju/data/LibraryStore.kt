@@ -623,18 +623,40 @@ class LibraryStore(ctx: Context) {
                 if (v > (deleted[nk] ?: 0L)) deleted[nk] = v
             }
 
+            fun isPlaceholderTitle(title: String, sid: String): Boolean {
+                val t = title.trim()
+                if (t.isEmpty()) return true
+                if (t == sid) return true
+                val rawId = app.iduanju.core.plugin.PluginVideo.parseSid(sid)?.second
+                return rawId != null && t == rawId
+            }
+
+            fun mergeMetadata(winner: WatchProgress, fallback: WatchProgress): WatchProgress {
+                val keepTitle = if (isPlaceholderTitle(winner.title, winner.seriesId) && !isPlaceholderTitle(fallback.title, fallback.seriesId)) fallback.title else winner.title
+                val keepCover = if (winner.cover.isBlank() && fallback.cover.isNotBlank()) fallback.cover else winner.cover
+                return if (keepTitle == winner.title && keepCover == winner.cover) winner else winner.copy(title = keepTitle, cover = keepCover)
+            }
+
             val bySid = LinkedHashMap<String, WatchProgress>()
             for (p in localItems) {
                 val nk = normalizePortableSid(p.seriesId)
                 val norm = if (nk == p.seriesId) p else p.copy(seriesId = nk)
                 val prev = bySid[nk]
-                if (prev == null || norm.updatedAt > prev.updatedAt) bySid[nk] = norm
+                bySid[nk] = when {
+                    prev == null -> norm
+                    norm.updatedAt > prev.updatedAt -> mergeMetadata(norm, prev)
+                    else -> mergeMetadata(prev, norm)
+                }
             }
             for (p in incomingItems) {
                 val nk = normalizePortableSid(p.seriesId)
                 val norm = if (nk == p.seriesId) p else p.copy(seriesId = nk)
                 val prev = bySid[nk]
-                if (prev == null || norm.updatedAt >= prev.updatedAt) bySid[nk] = norm
+                bySid[nk] = when {
+                    prev == null -> norm
+                    norm.updatedAt >= prev.updatedAt -> mergeMetadata(norm, prev)
+                    else -> mergeMetadata(prev, norm)
+                }
             }
 
             val alive = ArrayList<WatchProgress>()

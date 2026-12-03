@@ -775,4 +775,108 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(tmp);
     }
+
+    #[test]
+    fn account_sync_with_cover_url_does_not_deadlock_and_preserves_metadata() {
+        let tmp = std::env::temp_dir().join(format!(
+            "idj_core_sync_test_{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(2)
+        ));
+        let eng = CoreEngine::init(tmp.clone()).expect("init core");
+        let archive = json!({
+            "manifest": {
+                "schema": 1,
+                "id": "com.test.syncdeadlock",
+                "name": "SyncTest",
+                "version": "1.0.0",
+                "author": { "name": "QA" },
+                "type": "shortdrama",
+                "adult": false,
+                "minAppVersion": "1.0.0",
+                "entry": "main.js",
+                "permissions": {
+                    "http": ["example.com"],
+                    "media": ["img.example.com"],
+                    "login": true
+                },
+                "capabilities": ["home", "category", "detail", "play", "accountHistory", "accountFavorites"]
+            },
+            "files": {
+                "main.js": r#"
+                    export default {
+                        async home() { return { categories: [], items: [] }; },
+                        async category() { return { items: [], hasMore: false }; },
+                        async detail() { return { title: "x", lines: [] }; },
+                        async play() { return { streams: [] }; },
+                        async accountHistory() {
+                            return {
+                                items: [
+                                    {
+                                        seriesId: "745001",
+                                        title: "745001",
+                                        cover: "",
+                                        episodeNumber: 5,
+                                        positionMs: 12000,
+                                        durationMs: 60000,
+                                        updatedAtMs: 2000000
+                                    },
+                                    {
+                                        seriesId: "745002",
+                                        title: "有封面的剧",
+                                        cover: "https://img.example.com/poster.jpg",
+                                        episodeNumber: 2,
+                                        positionMs: 5000,
+                                        durationMs: 60000,
+                                        updatedAtMs: 2000001
+                                    }
+                                ]
+                            };
+                        },
+                        async accountFavorites() {
+                            return {
+                                items: [
+                                    {
+                                        id: "745002",
+                                        title: "有封面的剧",
+                                        cover: "https://img.example.com/fav.jpg",
+                                        updatedAtMs: 2000002
+                                    }
+                                ]
+                            };
+                        }
+                    };
+                "#
+            }
+        });
+        let inst = eng.invoke("plugin.install_text", json!({ "text": archive.to_string() }));
+        assert!(inst.ok, "install failed: {:?}", inst.error);
+        // Seed local history for 745001 with real title + cover at an older timestamp.
+        assert!(eng.invoke("history.upsert", json!({
+            "sid": "com.test.syncdeadlock:745001",
+            "pluginId": "com.test.syncdeadlock",
+            "title": "本地已解析的真实剧名",
+            "cover": "https://img.example.com/local.jpg",
+            "epIndex": 1,
+            "ep": 2,
+            "sec": 3.0,
+            "dur": 60.0,
+            "updatedAtMs": 1000000
+        })).ok);
+
+        // Must return cleanly without RwLock deadlock even when cover URLs are valid HTTP(S).
+        let sync = eng.invoke("plugin.account_sync", json!({ "pluginId": "com.test.syncdeadlock" }));
+        assert!(sync.ok, "account_sync failed: {:?}", sync.error);
+
+        let snap = eng.invoke("library.snapshot", json!({})).data.unwrap();
+        let hist = snap["history"].as_array().unwrap();
+        let h1 = hist.iter().find(|h| h["sid"] == "com.test.syncdeadlock:745001").expect("745001 present");
+        assert_eq!(h1["ep"], 5, "newer episode progress must be adopted");
+        assert_eq!(h1["title"], "本地已解析的真实剧名", "placeholder numeric title must not overwrite real local title");
+        assert_eq!(h1["cover"], "https://img.example.com/local.jpg", "empty cloud cover must not wipe local cover");
+        let h2 = hist.iter().find(|h| h["sid"] == "com.test.syncdeadlock:745002").expect("745002 present");
+        assert_eq!(h2["title"], "有封面的剧");
+        assert!(!h2["cover"].as_str().unwrap_or("").is_empty());
+
+        let _ = std::fs::remove_dir_all(tmp);
+    }
 }

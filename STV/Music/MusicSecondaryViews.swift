@@ -122,7 +122,7 @@ struct MusicSettingsView: View {
                                                     .background(Capsule().fill(YMTheme.accent(scheme)))
                                             }
                                         }
-                                        Text(prof?.nickname ?? (rec.manifest.description ?? "v\(rec.manifest.version)"))
+                                        Text(prof?.nickname ?? (MusicSourceKind.fromPluginID(rec.id).map { sourceLoginSubtitle($0) } ?? (rec.manifest.description ?? "v\(rec.manifest.version)")))
                                             .font(.system(size: 12))
                                             .foregroundStyle(YMTheme.secondary(scheme))
                                             .lineLimit(1)
@@ -760,9 +760,15 @@ struct MusicSettingsView: View {
         .dsToast($toast, icon: "checkmark.circle.fill", bottom: player.shouldShowGlobalMiniBar ? 78 : 18)
         .sheet(isPresented: Binding(get: { loginPluginID != nil }, set: { if !$0 { loginPluginID = nil } })) {
             if let pid = loginPluginID {
-                PluginLoginSheet(pluginID: pid) {
-                    showToast("登录成功")
-                    Task { _ = await store.syncCloudPlaylists() }
+                if let kind = MusicSourceKind.fromPluginID(pid) {
+                    MusicSourceLoginSheet(pluginID: pid, kind: kind) { msg in
+                        showToast(msg)
+                    }
+                } else {
+                    PluginLoginSheet(pluginID: pid) {
+                        showToast("登录成功")
+                        Task { _ = await store.syncCloudPlaylists() }
+                    }
                 }
             }
         }
@@ -803,11 +809,11 @@ struct MusicSettingsView: View {
 
     private func sourceLoginSubtitle(_ kind: MusicSourceKind) -> String {
         switch kind {
-        case .netease: return "手机号 / 邮箱 / 扫码 / 桌面网页"
-        case .qq: return "QQ与微信扫码 / 手机号 / 桌面网页"
-        case .kugou: return "手机号 / 酷狗与微信扫码 / 桌面网页"
-        case .qishui: return "抖音扫码 / 桌面网页（免登录也可播）"
-        default: return "支持内置网页登录获取凭证"
+        case .netease: return "手机号 / 邮箱 / 扫码 / 桌面网页 / Cookie"
+        case .qq: return "QQ与微信扫码 / 手机号 / 桌面网页 / Cookie"
+        case .kugou: return "手机号 / 酷狗与微信扫码 / 桌面网页 / Cookie"
+        case .qishui: return "抖音扫码 / 桌面网页 / Cookie（免登录也可播）"
+        default: return "支持内置网页登录与 Cookie 导入"
         }
     }
 
@@ -1256,6 +1262,7 @@ struct MusicSourceLoginSheet: View {
     }
 
     let sourcePref: MusicSourcePref
+    let targetPluginID: String?
     var onLoggedIn: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -1298,8 +1305,9 @@ struct MusicSourceLoginSheet: View {
 
     @State private var manualCookie: String = ""
 
-    init(sourcePref: MusicSourcePref, onLoggedIn: @escaping (String) -> Void) {
+    init(sourcePref: MusicSourcePref, targetPluginID: String? = nil, onLoggedIn: @escaping (String) -> Void) {
         self.sourcePref = sourcePref
+        self.targetPluginID = targetPluginID
         self.onLoggedIn = onLoggedIn
         let initial: Mode
         switch sourcePref.kind {
@@ -1309,6 +1317,12 @@ struct MusicSourceLoginSheet: View {
         }
         _mode = State(initialValue: initial)
         _manualCookie = State(initialValue: sourcePref.customCookie ?? "")
+    }
+
+    init(pluginID: String, kind: MusicSourceKind, onLoggedIn: @escaping (String) -> Void) {
+        let pref = MusicStore.shared.sourcePrefs.first(where: { $0.kind == kind })
+            ?? MusicSourcePref(id: kind.rawValue, kind: kind, enabled: true)
+        self.init(sourcePref: pref, targetPluginID: pluginID, onLoggedIn: onLoggedIn)
     }
 
     private var availableModes: [Mode] {
@@ -2202,6 +2216,17 @@ struct MusicSourceLoginSheet: View {
             if let acc = await MusicProviderHub.shared.fetchQishuiAccount(cookie: trimmed) {
                 nickname = acc.nickname
                 avatar = acc.avatarURL
+            }
+        }
+        if let pid = targetPluginID {
+            PluginStore.shared.importManualCookies(pid, rawCookie: trimmed)
+            let prof = await PluginAccountManager.shared.refreshProfile(pid, pullAfter: true)
+            if let prof {
+                if nickname == nil || nickname?.isEmpty == true { nickname = prof.nickname }
+                if avatar == nil || avatar?.isEmpty == true { avatar = prof.avatarUrl }
+            } else {
+                let fallbackNick = (nickname?.isEmpty == false) ? nickname! : "\(sourcePref.kind.fullName)账号"
+                PluginAccountManager.shared.setFallbackProfile(pid, nickname: fallbackNick, avatarUrl: avatar ?? "", subtitle: "已登录 · 本机凭证")
             }
         }
         store.setSourceAccount(sourcePref.id, cookie: trimmed, nickname: nickname, avatarURL: avatar)

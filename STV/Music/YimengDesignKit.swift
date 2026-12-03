@@ -282,40 +282,60 @@ struct YMTabIcon: View {
     }
 }
 
-/// Crystal-clear Yimeng floating dock surface: deep obsidian glass in dark mode (zero muddy grey fog!), warm translucent cream in light mode.
+/// Frosted obsidian / warm-paper dock backdrop (used in `.doodle` mode).
+/// Never wraps `Color.clear.glassEffect(...)` inside `.background` (which breaks iOS 26/27 lensing & foreground compositing).
 struct YMDockSurface<S: InsettableShape>: View {
     let shape: S
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         ZStack {
-            #if compiler(>=6.2)
-            if #available(iOS 26.0, *) {
-                Color.clear
-                    .glassEffect(.clear, in: shape)
-                    .overlay(
-                        shape.fill(scheme == .dark ? Color(red: 0.055, green: 0.055, blue: 0.068).opacity(0.76) : Color(red: 0.98, green: 0.975, blue: 0.96).opacity(0.92))
-                    )
-            } else {
+            if !reduceTransparency {
                 shape.fill(.ultraThinMaterial)
-                    .overlay(shape.fill(scheme == .dark ? Color(red: 0.05, green: 0.05, blue: 0.06).opacity(0.74) : Color(red: 0.98, green: 0.975, blue: 0.96).opacity(0.90)))
+                    .environment(\.colorScheme, scheme)
             }
-            #else
-            shape.fill(.ultraThinMaterial)
-                .overlay(shape.fill(scheme == .dark ? Color(red: 0.05, green: 0.05, blue: 0.06).opacity(0.74) : Color(red: 0.98, green: 0.975, blue: 0.96).opacity(0.90)))
-            #endif
-            shape.strokeBorder(
-                scheme == .dark ? Color.white.opacity(0.13) : Color.black.opacity(0.09),
-                style: StrokeStyle(lineWidth: 1.0, lineCap: .round, dash: [6, 4])
+            shape.fill(
+                scheme == .dark
+                    ? Color(red: 0.055, green: 0.055, blue: 0.068).opacity(reduceTransparency ? 0.94 : 0.74)
+                    : Color(red: 0.985, green: 0.980, blue: 0.968).opacity(reduceTransparency ? 0.96 : 0.84)
             )
+            if S.self == Circle.self {
+                shape.strokeBorder(
+                    scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.09),
+                    lineWidth: 0.9
+                )
+            } else {
+                shape.strokeBorder(
+                    scheme == .dark ? Color.white.opacity(0.13) : Color.black.opacity(0.09),
+                    style: StrokeStyle(lineWidth: 1.0, lineCap: .round, dash: [6, 4])
+                )
+            }
         }
-        .shadow(color: .black.opacity(scheme == .dark ? 0.45 : 0.12), radius: 16, y: 6)
+        .shadow(color: .black.opacity(scheme == .dark ? 0.42 : 0.10), radius: 14, y: 6)
+        .allowsHitTesting(false)
     }
 }
 
-/// Unified Yimeng obsidian/paper control surface for search pills, nav circles, toolbar capsules and heart buttons.
-/// Replaces stock iOS 26 `.glassEffect(.regular/.clear)` muddy grey fog & glaring white lens rings with crisp
-/// deep-ink translucency + signature hand-drawn dashed sketch rim.
+/// Applies floating dock chrome directly onto the content view:
+/// - `.liquidGlass`: native iOS 26+ `.glassEffect` applied DIRECTLY to `content` so foreground icons/labels remain crystal-clear inside the glass lens.
+/// - `.doodle`: crisp obsidian / warm-paper frosted `YMDockSurface` behind `content`.
+private struct YMDockSurfaceModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let interactive: Bool
+    @Environment(\.appVisualTheme) private var visualTheme
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if visualTheme == .liquidGlass {
+            content.liquidGlass(shape, tone: .regular, interactive: interactive)
+        } else {
+            content.background(YMDockSurface(shape: shape))
+        }
+    }
+}
+
+/// Frosted obsidian/paper control backdrop for search pills, nav circles, toolbar capsules and heart buttons (`.doodle` mode).
 struct YMControlSurface<S: InsettableShape>: View {
     let shape: S
     var onMedia: Bool = false
@@ -324,6 +344,7 @@ struct YMControlSurface<S: InsettableShape>: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var isDark: Bool { onMedia || scheme == .dark }
+    private var isCircle: Bool { S.self == Circle.self }
 
     var body: some View {
         ZStack {
@@ -332,7 +353,7 @@ struct YMControlSurface<S: InsettableShape>: View {
                     shape.fill(.ultraThinMaterial)
                         .environment(\.colorScheme, .dark)
                 }
-                shape.fill(Color(red: 0.045, green: 0.045, blue: 0.058).opacity(reduceTransparency ? 0.86 : 0.56))
+                shape.fill(Color(red: 0.045, green: 0.045, blue: 0.058).opacity(reduceTransparency ? 0.84 : 0.44))
             } else if floating {
                 if !reduceTransparency {
                     shape.fill(.ultraThinMaterial)
@@ -340,27 +361,62 @@ struct YMControlSurface<S: InsettableShape>: View {
                 }
                 shape.fill(
                     isDark
-                        ? Color(red: 0.072, green: 0.072, blue: 0.088).opacity(reduceTransparency ? 0.96 : 0.84)
-                        : Color(red: 0.992, green: 0.988, blue: 0.980).opacity(reduceTransparency ? 0.98 : 0.90)
+                        ? Color(red: 0.072, green: 0.072, blue: 0.088).opacity(reduceTransparency ? 0.94 : 0.80)
+                        : Color(red: 0.996, green: 0.993, blue: 0.986).opacity(reduceTransparency ? 0.96 : 0.86)
                 )
             } else {
                 shape.fill(STVTheme.card)
             }
-            shape.strokeBorder(
-                onMedia
-                    ? Color.white.opacity(0.22)
-                    : (isDark ? Color.white.opacity(floating ? 0.13 : 0.15) : Color.black.opacity(floating ? 0.10 : 0.11)),
-                style: StrokeStyle(lineWidth: 1.0, lineCap: .round, dash: [5.5, 3.8])
-            )
+            let rimColor = onMedia
+                ? Color.white.opacity(0.22)
+                : (isDark ? Color.white.opacity(floating ? 0.13 : 0.14) : Color.black.opacity(floating ? 0.09 : 0.10))
+            if isCircle || onMedia {
+                // Continuous refined rim on small circular/overlay buttons prevents serrated sawtooth edges.
+                shape.strokeBorder(rimColor, lineWidth: 0.9)
+            } else {
+                shape.strokeBorder(
+                    rimColor,
+                    style: StrokeStyle(lineWidth: 0.95, lineCap: .round, dash: [5.5, 3.8])
+                )
+            }
         }
         .shadow(
             color: onMedia
-                ? Color.black.opacity(0.24)
-                : (floating ? Color.black.opacity(isDark ? 0.28 : 0.07) : STVTheme.shadowSoft),
-            radius: onMedia ? 8 : (floating ? 9 : 6),
-            y: onMedia ? 3 : (floating ? 4 : 3)
+                ? Color.black.opacity(0.20)
+                : (floating ? Color.black.opacity(isDark ? 0.26 : 0.06) : STVTheme.shadowSoft),
+            radius: onMedia ? 7 : (floating ? 8 : 5),
+            y: onMedia ? 3 : (floating ? 3 : 2)
         )
         .allowsHitTesting(false)
+    }
+}
+
+/// Applies control surface chrome directly onto the content view:
+/// - `.liquidGlass` (when `floating`): native iOS 26+ interactive `.glassEffect` applied DIRECTLY to `content`.
+/// - `.doodle` or inline (`!floating`): `YMControlSurface` behind `content`.
+private struct YMControlSurfaceModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let onMedia: Bool
+    let floating: Bool
+    @Environment(\.appVisualTheme) private var visualTheme
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if visualTheme == .liquidGlass && floating {
+            content.liquidGlass(shape, tone: onMedia ? .clear : .regular, interactive: true, onMedia: onMedia)
+        } else {
+            content.background(YMControlSurface(shape: shape, onMedia: onMedia, floating: floating))
+        }
+    }
+}
+
+extension View {
+    func ymDockSurface<S: InsettableShape>(_ shape: S, interactive: Bool = true) -> some View {
+        modifier(YMDockSurfaceModifier(shape: shape, interactive: interactive))
+    }
+
+    func ymControlSurface<S: InsettableShape>(_ shape: S, onMedia: Bool = false, floating: Bool = true) -> some View {
+        modifier(YMControlSurfaceModifier(shape: shape, onMedia: onMedia, floating: floating))
     }
 }
 
@@ -413,14 +469,13 @@ struct YMCardModifier: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     var radius: CGFloat = 20
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         content
             .background(
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .fill(YMTheme.fill(scheme))
+                shape.fill(scheme == .light ? Color.white.opacity(0.92) : YMTheme.fill(scheme))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(YMTheme.dashBorder(scheme), style: StrokeStyle(lineWidth: 1, dash: [6, 4]))
+                shape.strokeBorder(YMTheme.dashBorder(scheme), style: StrokeStyle(lineWidth: 1, dash: [6, 4]))
             )
     }
 }

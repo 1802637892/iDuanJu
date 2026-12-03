@@ -34,6 +34,17 @@ enum class MusicSourceKind(
 
     companion object {
         fun fromId(raw: String?): MusicSourceKind = entries.firstOrNull { it.id == raw } ?: NETEASE
+
+        fun fromPluginId(pluginId: String): MusicSourceKind? {
+            val lower = pluginId.lowercase(Locale.ROOT)
+            return when {
+                lower == "com.iduanju.music.netease" || lower.contains("netease") || lower.contains("163") -> NETEASE
+                lower == "com.iduanju.music.qq" || lower.endsWith(".qq") || lower.contains("qqmusic") -> QQ
+                lower == "com.iduanju.music.kugou" || lower.contains("kugou") -> KUGOU
+                lower == "com.iduanju.music.qishui" || lower.contains("qishui") || lower.contains("luna") -> QISHUI
+                else -> null
+            }
+        }
     }
 }
 

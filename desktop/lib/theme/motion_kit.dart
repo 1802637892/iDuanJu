@@ -481,7 +481,7 @@ class _IdjTopAnchoredOverlayState extends State<IdjTopAnchoredOverlay>
             ),
           );
         },
-        child: content,
+        child: content != null ? RepaintBoundary(child: content) : null,
       ),
     );
   }

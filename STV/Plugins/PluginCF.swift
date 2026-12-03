@@ -248,6 +248,7 @@ struct PluginWebView: UIViewRepresentable {
                 return scheme == "about" ? .allow : .cancel
             }
             guard let host = u.host else { return .allow }
+            if allowOAuthRedirects && MusicWebLoginGuard.shouldBlock(url: u) { return .cancel }
             if action.targetFrame?.isMainFrame == false { return .allow }
             if policy.allows(host) { return .allow }
             if allowOAuthRedirects && isOAuthHost(host) { return .allow }

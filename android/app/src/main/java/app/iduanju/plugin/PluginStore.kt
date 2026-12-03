@@ -119,6 +119,12 @@ class PluginStore(private val ctx: Context,
         synchronized(logs) { val q = logs.getOrPut(id) { ArrayDeque() }; q.addLast(m); while (q.size > 200) q.removeFirst() }
     }
 
+    fun logLines(id: String): List<String> = synchronized(logs) { logs[id]?.toList().orEmpty() }
+
+    fun clearLogs(id: String) {
+        synchronized(logs) { logs.remove(id) }
+    }
+
     /** Validates + test-loads in a fresh engine before saving (a broken plugin never gets installed). */
     fun install(text: String, origin: String = "manual"): Installed {
         val b = PluginBundle.parse(text)
@@ -142,6 +148,7 @@ class PluginStore(private val ctx: Context,
             val i = plugins.indexOfFirst { it.id == m.id }
             if (i >= 0) plugins[i] = r else plugins.add(r)
             save()
+            app.iduanju.data.Catalog.invalidatePlugin(m.id)
             app.iduanju.ui.home.PluginEditorialCache.invalidate(m.id)
             app.iduanju.ui.home.BoardCache.invalidate(m.id)
             app.iduanju.ui.search.clearSearchHotCache()
@@ -161,6 +168,7 @@ class PluginStore(private val ctx: Context,
         onMainSync {
             plugins.removeAll { it.id == id }
             save()
+            app.iduanju.data.Catalog.invalidatePlugin(id)
             app.iduanju.ui.home.PluginEditorialCache.invalidate(id)
             app.iduanju.ui.home.BoardCache.invalidate(id)
             app.iduanju.ui.search.clearSearchHotCache()
@@ -175,6 +183,7 @@ class PluginStore(private val ctx: Context,
         runCatching { File(dir, "cookies.json").delete() }
         runCatching { File(dir, "storage.json").delete() }
         onMainSync {
+            app.iduanju.data.Catalog.invalidatePlugin(id)
             app.iduanju.ui.home.PluginEditorialCache.invalidate(id)
             app.iduanju.ui.home.BoardCache.invalidate(id)
             app.iduanju.ui.search.clearSearchHotCache()
@@ -196,12 +205,82 @@ class PluginStore(private val ctx: Context,
         log(id, "已从登录/验证页同步 Cookie")
     }
 
+    /**
+     * Parses raw `k1=v1; k2=v2` header text or Cookie-Editor JSON array and writes cookies into the
+     * plugin's isolated cookie jar across all authorized HTTP domains.
+     */
+    fun importManualCookies(id: String, rawCookie: String): Int {
+        val trimmed = rawCookie.trim()
+        if (trimmed.isEmpty()) return 0
+        val v = runCatching { video(id) }.getOrNull() ?: return 0
+        val m = v.m
+        val hosts = linkedSetOf<String>()
+        m.loginUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { lu ->
+            runCatching { java.net.URI(lu).host?.lowercase() }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { hosts += it }
+        }
+        for (d in m.httpDomains) {
+            val clean = d.trim().lowercase().removePrefix("*.").trimStart('.')
+            if (clean.isNotEmpty()) hosts += clean
+        }
+        for (rule in m.cookieShare) {
+            val from = rule.from.trim().lowercase().removePrefix("*.").trimStart('.')
+            if (from.isNotEmpty()) hosts += from
+            for (t in rule.to) {
+                val tc = t.trim().lowercase().removePrefix("*.").trimStart('.')
+                if (tc.isNotEmpty()) hosts += tc
+            }
+        }
+        if (hosts.isEmpty()) return 0
+
+        if (trimmed.startsWith("[")) {
+            val arr = runCatching { org.json.JSONArray(trimmed) }.getOrNull()
+            if (arr != null && arr.length() > 0) {
+                v.inst.host.importCookiesJson(arr)
+                val pairs = buildString {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val k = o.optString("name").trim()
+                        val vl = o.optString("value").trim()
+                        if (k.isNotEmpty()) {
+                            if (isNotEmpty()) append("; ")
+                            append("$k=$vl")
+                        }
+                    }
+                }
+                if (pairs.isNotEmpty()) {
+                    for (h in hosts) v.inst.host.importCookies("https://$h/", pairs)
+                }
+                log(id, "已手动导入 ${arr.length()} 条登录 Cookie")
+                return arr.length()
+            }
+        }
+
+        val normalized = trimmed.replace("\r\n", ";").replace("\n", ";")
+        val skipKeys = setOf("path", "domain", "expires", "max-age", "samesite", "secure", "httponly")
+        val pairs = normalized.split(';').mapNotNull { seg ->
+            val s = seg.trim()
+            val eq = s.indexOf('=')
+            if (eq <= 0) return@mapNotNull null
+            val k = s.substring(0, eq).trim()
+            val vl = s.substring(eq + 1).trim()
+            if (k.isEmpty() || k.lowercase() in skipKeys) null else "$k=$vl"
+        }
+        if (pairs.isEmpty()) return 0
+        val header = pairs.joinToString("; ")
+        for (h in hosts) {
+            v.inst.host.importCookies("https://$h/", header)
+        }
+        log(id, "已导入 ${pairs.size} 条登录 Cookie（覆盖 ${hosts.size} 个授权域）")
+        return pairs.size
+    }
+
     fun setEnabled(id: String, on: Boolean) {
         onMainSync {
             val i = plugins.indexOfFirst { it.id == id }
             if (i >= 0) {
                 plugins[i] = plugins[i].copy(enabled = on)
                 save()
+                app.iduanju.data.Catalog.invalidatePlugin(id)
                 app.iduanju.ui.profile.invalidateActorRanking()
             }
         }
@@ -215,6 +294,7 @@ class PluginStore(private val ctx: Context,
                 val p = plugins[i]
                 if (p.id in ids && p.enabled != on) {
                     plugins[i] = p.copy(enabled = on)
+                    app.iduanju.data.Catalog.invalidatePlugin(p.id)
                     changed++
                 }
             }
@@ -245,6 +325,7 @@ class PluginStore(private val ctx: Context,
             if (removed > 0) {
                 save()
                 for (id in ids) {
+                    app.iduanju.data.Catalog.invalidatePlugin(id)
                     app.iduanju.ui.home.PluginEditorialCache.invalidate(id)
                     app.iduanju.ui.home.BoardCache.invalidate(id)
                 }

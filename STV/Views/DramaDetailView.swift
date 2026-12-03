@@ -97,6 +97,8 @@ struct DramaDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.layoutMetrics) private var layout
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.appVisualTheme) private var visualTheme
 
     /// Scroll bookkeeping that must not invalidate the page.
     private final class ScrollTrack { var turn: CGFloat = 0 }
@@ -338,7 +340,7 @@ struct DramaDetailView: View {
                         .font(.system(size: 15.5, weight: .semibold))
                         .foregroundStyle(overArt ? .white : STVTheme.text)
                         .frame(width: 40, height: 40)
-                        .background(YMControlSurface(shape: Circle(), onMedia: overArt, floating: true))
+                        .ymControlSurface(Circle(), onMedia: overArt, floating: true)
                         .contentShape(Circle().inset(by: -2))
                 }
                 .buttonStyle(GlassPress())
@@ -352,8 +354,9 @@ struct DramaDetailView: View {
         .animation(DS.motion(.easeOut(duration: 0.2), reduce: reduceMotion), value: pinned)
     }
 
-    /// Bars sit on the artwork (phone layout, before it scrolls away).
-    private var overArt: Bool { !pinned && !isTabletLayout }
+    /// Bars sit over dark imagery (Dark Mode, or 16:9 widescreen hero). In Light Mode portrait detail pages,
+    /// the top artwork dissolves into bright cream behind dark status-bar text, so light frosted buttons blend cleanly.
+    private var overArt: Bool { !pinned && !isTabletLayout && (colorScheme == .dark || series.isLandscapeCover) }
 
     private var shareText: String {
         let page = series.page.flatMap { $0.hasPrefix("http") ? "\n" + $0 : nil } ?? ""
@@ -397,7 +400,13 @@ struct DramaDetailView: View {
                 .modifier(StretchyTop(height: 312))
                 .overlay(
                     LinearGradient(
-                        stops: [
+                        stops: colorScheme == .light ? [
+                            .init(color: STVTheme.bg.opacity(0.28), location: 0),
+                            .init(color: STVTheme.bg.opacity(0.10), location: 0.26),
+                            .init(color: STVTheme.bg.opacity(0.68), location: 0.70),
+                            .init(color: STVTheme.bg.opacity(0.95), location: 0.90),
+                            .init(color: STVTheme.bg, location: 1),
+                        ] : [
                             .init(color: .black.opacity(0.48), location: 0),
                             .init(color: .black.opacity(0.14), location: 0.30),
                             .init(color: STVTheme.bg.opacity(0.68), location: 0.72),
@@ -1032,7 +1041,7 @@ struct DramaDetailView: View {
             detail = d
             error = nil
             settle()
-            if series.source == .hongguo {
+            if Catalog.effectiveSource(for: series.source) == .hongguo {
                 let i = LibraryStore.shared.progress(for: series)?.episodeIndex ?? 0
                 if d.episodes.indices.contains(i) { HongguoClient.shared.prefetch(vids: [d.episodes[i].vid]) }
                 if let e = await Catalog.enriched(series, d), detail?.seriesId == e.seriesId { detail = e }
@@ -1267,7 +1276,10 @@ private struct RichBlockLightboxView: View {
     }
 }
 
-/// High-contrast cinema primary CTA (deep ink in Light Mode, luminous white in Dark Mode) with embedded progress bar.
+/// Cinema primary CTA with embedded progress bar:
+/// - Light Mode (both themes): harmonious brand accent fill (botanical olive in Doodle, Apple Blue in Liquid Glass)
+///   with crisp white text so it never sits like a heavy black brick on light surfaces.
+/// - Dark Mode: luminous white ink pill in Doodle, brand accent glass pill in Liquid Glass.
 private struct DetailPlayButton: View {
     let series: HGSeries
     let multi: Bool
@@ -1277,6 +1289,8 @@ private struct DetailPlayButton: View {
     var id: String? = nil
     var enabled = true
     @ObservedObject private var library = LibraryStore.shared
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.appVisualTheme) private var visualTheme
 
     private var resume: WatchProgress? { library.progress(for: series) }
 
@@ -1295,8 +1309,14 @@ private struct DetailPlayButton: View {
 
     var body: some View {
         let frac = resume?.fraction ?? 0
+        let useAccentFill = scheme == .light
+        let bgFill: Color = useAccentFill ? STVTheme.accent : STVTheme.text
+        let fgColor: Color = useAccentFill ? STVTheme.onAccent : STVTheme.bg
+        let progTrack: Color = useAccentFill ? Color.white.opacity(0.24) : STVTheme.accent.opacity(0.24)
+        let progFill: Color = scheme == .light ? YMTheme.lime : STVTheme.accent
+
         NavigationLink(value: Route.play(series, resume?.episodeIndex)) {
-            HStack(spacing: 8) {
+            let label = HStack(spacing: 8) {
                 Image(systemName: "play.fill")
                     .font(.system(size: 13, weight: .bold))
                 Text(title)
@@ -1306,20 +1326,19 @@ private struct DetailPlayButton: View {
                 if let sub = subLabel {
                     Text(sub)
                         .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                        .opacity(0.62)
+                        .opacity(0.76)
                 }
             }
-            .foregroundStyle(STVTheme.bg)
+            .foregroundStyle(fgColor)
             .padding(.horizontal, 22)
             .frame(maxWidth: expand ? .infinity : nil)
             .frame(height: height)
-            .background(STVTheme.text)
             .overlay(alignment: .bottomLeading) {
                 if frac > 0.02 {
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
-                            STVTheme.accent.opacity(0.24)
-                            STVTheme.accent
+                            progTrack
+                            progFill
                                 .frame(width: geo.size.width * min(1, max(0.06, frac)))
                         }
                     }
@@ -1328,8 +1347,21 @@ private struct DetailPlayButton: View {
                 }
             }
             .clipShape(Capsule())
-            .shadow(color: STVTheme.barShadow, radius: floating ? 12 : 6, y: floating ? 5 : 3)
             .contentShape(Capsule())
+
+            if visualTheme == .liquidGlass && floating {
+                label
+                    .liquidGlassCapsule(tone: .tinted(bgFill), interactive: true)
+                    .shadow(color: useAccentFill ? bgFill.opacity(0.24) : STVTheme.barShadow, radius: 10, y: 4)
+            } else {
+                label
+                    .background(Capsule().fill(bgFill))
+                    .shadow(
+                        color: useAccentFill ? bgFill.opacity(0.24) : STVTheme.barShadow,
+                        radius: floating ? 12 : 7,
+                        y: floating ? 5 : 3
+                    )
+            }
         }
         .buttonStyle(PressScale(scale: 0.97))
         .disabled(!enabled)
@@ -1353,25 +1385,22 @@ private struct DetailHeart: View {
             DS.tick()
             withAnimation(DS.motion(DS.press, reduce: reduceMotion)) { library.toggleFavorite(series) }
         } label: {
-            Image(systemName: on ? "heart.fill" : "heart")
+            let icon = Image(systemName: on ? "heart.fill" : "heart")
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(on ? STVTheme.favorite : STVTheme.text)
                 .compatSymbolReplace()
                 .frame(width: size, height: size)
-                .background {
-                    if on {
-                        Circle().fill(STVTheme.favoriteSoft)
-                            .overlay(
-                                Circle().strokeBorder(
-                                    STVTheme.favoriteLine,
-                                    style: StrokeStyle(lineWidth: 1.1, lineCap: .round, dash: [5.5, 3.8])
-                                )
-                            )
-                    } else {
-                        YMControlSurface(shape: Circle(), floating: floating)
-                    }
-                }
                 .contentShape(Circle())
+            if on {
+                icon.background {
+                    Circle().fill(STVTheme.favoriteSoft)
+                        .overlay(
+                            Circle().strokeBorder(STVTheme.favoriteLine, lineWidth: 1.0)
+                        )
+                }
+            } else {
+                icon.ymControlSurface(Circle(), floating: floating)
+            }
         }
         .buttonStyle(GlassPress())
         .accessibilityLabel(on ? "取消收藏" : "收藏")

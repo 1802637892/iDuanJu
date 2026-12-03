@@ -1001,7 +1001,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 if !series.source.isDynamic { armWatchdog(i, src: src, token: token) }
                 if pipActive, engine.pipIdentity == pipIdentity { continuePiP = false }
                 scheduleShortDramaPrefetch(after: i, token: token)
-                if series.source == .hongguo {
+                if Catalog.effectiveSource(for: series.source) == .hongguo {
                     // Warm play URLs for the next few episodes (180 s cache) so swipes resolve instantly.
                     let next = episodes.indices.filter { $0 > i && $0 <= i + 3 }.map { episodes[$0].vid }
                     Task { await HongguoClient.shared.prefetch(vids: next) }
@@ -1348,7 +1348,15 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             }
             var stream = want
             if stream == nil {
-                let r = try await Catalog.resolve(series, ep)
+                let r: HGResolvedVideo
+                do {
+                    r = try await Catalog.resolve(series, ep)
+                } catch {
+                    if ep.vid.hasPrefix("v1_") {
+                        await MainActor.run { Catalog.invalidate(seriesID: series.id) }
+                    }
+                    throw error
+                }
                 if let e = r.err, r.streams.isEmpty { throw ProviderError.upstream(e) }
                 guard let best = r.streams.first(where: { $0.id == wantedId }) ?? r.streams.first(where: { $0.id == preferredId }) ?? r.streams.first else { throw ProviderError.upstream("没有可用的视频流") }
                 try Task.checkCancellation()
@@ -1378,7 +1386,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 // Downloaded (offline) Telegram video.
                 guard let u = URL(string: s.url) else { throw ProviderError.upstream("文件地址无效") }
                 return .file(u)
-            case .mp4Clear where bypass || series.source.pluginID != nil:
+            case .mp4Clear where bypass || Catalog.effectiveSource(for: series.source).pluginID != nil:
                 // Plugin progressive MP4s play directly (single connection) so rate-limited CDNs
                 // aren't hit by LocalHLSProxy's bytes=0-1 probe + 3-way concurrent prefetcher.
                 guard let u = URL(string: s.url) else { throw ProviderError.invalid(s.url) }
@@ -1742,7 +1750,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             if rec.episodeCount == 0 { rec.episodeCount = max(d.totalEps, d.episodes.count) }
         }
         LibraryStore.shared.record(rec, index: i, ep: episodes[i].ep, seconds: seconds, duration: duration)
-        if let pid = series.source.pluginID {
+        let effSource = Catalog.effectiveSource(for: series.source)
+        if let pid = effSource.pluginID {
             let posMs = Int64((seconds * 1000).rounded())
             let durMs = Int64((max(0, duration) * 1000).rounded())
             PluginAccountManager.shared.reportProgressAsync(
@@ -1755,7 +1764,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 accumulatedMs: max(1500, posMs),
                 force: force
             )
-        } else if series.source == .hongguo {
+        } else if effSource == .hongguo {
             let posMs = Int64((seconds * 1000).rounded())
             HongguoWebAccount.shared.reportProgressAsync(
                 seriesId: series.seriesId,

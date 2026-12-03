@@ -2101,6 +2101,7 @@ struct PluginLogView: View {
     let id: String
     @State private var lines: [String] = []
     @State private var message: String?
+    @State private var confirmClear = false
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 6) {
@@ -2112,7 +2113,17 @@ struct PluginLogView: View {
             .padding(.horizontal, 16).padding(.bottom, 32)
         }
         .dsNavigation("运行日志") {
-            DSBarButton(systemName: "doc.on.doc") { UIPasteboard.general.string = lines.joined(separator: "\n"); message = "已复制" }.accessibilityLabel("复制")
+            HStack(spacing: 4) {
+                if !lines.isEmpty {
+                    DSBarButton(systemName: "trash") { confirmClear = true }.accessibilityLabel("清空日志")
+                }
+                DSBarButton(systemName: "doc.on.doc") { UIPasteboard.general.string = lines.joined(separator: "\n"); message = "已复制" }.accessibilityLabel("复制")
+            }
+        }
+        .dsConfirm("清空运行日志？", isPresented: $confirmClear, message: "仅删除该插件已保存的运行日志记录，不影响插件配置与数据。", confirm: "清空日志") {
+            PluginLog.clear(id)
+            lines = []
+            message = "已清空日志"
         }
         .dsToast($message, icon: "checkmark.circle.fill")
         .task { lines = PluginLog.lines(id) }
@@ -2136,16 +2147,29 @@ struct PluginLoginSheet: View {
     @State private var loading = false
     @State private var errorText: String?
     @State private var useWebView = false
+    @State private var useManualCookie = false
+    @State private var manualCookie = ""
+    @State private var savingCookie = false
     @State private var toast: String?
     @State private var generation = 0
 
     private var pluginName: String { PluginStore.snapshot(pluginID)?.manifest.name ?? "插件" }
+    private var musicKind: MusicSourceKind? {
+        guard PluginStore.snapshot(pluginID)?.manifest.type == .music else { return nil }
+        return MusicSourceKind.fromPluginID(pluginID)
+    }
     private var supportsQr: Bool { accounts.supportsQrLogin(pluginID) }
     private var webURL: URL? { accounts.loginURL(for: pluginID) }
 
     var body: some View {
         Group {
-            if useWebView || !supportsQr, let url = webURL {
+            if let kind = musicKind {
+                MusicSourceLoginSheet(pluginID: pluginID, kind: kind) { _ in
+                    onLoggedIn()
+                }
+            } else if useManualCookie {
+                manualCookieBody
+            } else if useWebView || !supportsQr, let url = webURL {
                 PluginVerifySheet(pluginID: pluginID, url: url, allowOAuthRedirects: true) {
                     Task {
                         await PluginStore.shared.importWebCookies(pluginID)
@@ -2167,6 +2191,62 @@ struct PluginLoginSheet: View {
             }
         }
         .dsToast($toast, icon: "checkmark.circle.fill")
+    }
+
+    private var manualCookieBody: some View {
+        DSSheet("\(pluginName) Cookie 登录", subtitle: "粘贴浏览器登录后复制的 Cookie（支持 k=v; 文本或 JSON）", onClose: { dismiss() }) {
+            VStack(alignment: .leading, spacing: 14) {
+                TextEditor(text: $manualCookie)
+                    .font(.system(size: 13, design: .monospaced))
+                    .frame(height: 150)
+                    .padding(8)
+                    .background(STVTheme.glass, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(STVTheme.hairline, lineWidth: 0.6))
+                Button {
+                    Task { await submitManualCookie() }
+                } label: {
+                    ZStack {
+                        PillButtonLabel(title: savingCookie ? "" : "保存并验证 Cookie", tone: .accent, expand: true)
+                        if savingCookie { DSSpinner(size: 18, tint: STVTheme.onAccent) }
+                    }
+                }
+                .buttonStyle(PressScale(scale: 0.98))
+                .disabled(savingCookie || manualCookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                HStack(spacing: 16) {
+                    if supportsQr {
+                        Button("改用扫码登录") { useManualCookie = false; useWebView = false }
+                            .dsFont(13, .medium, relativeTo: .footnote)
+                            .foregroundStyle(STVTheme.accent)
+                            .buttonStyle(.plain)
+                    }
+                    if webURL != nil {
+                        Button("改用网页登录") { useManualCookie = false; useWebView = true }
+                            .dsFont(13, .medium, relativeTo: .footnote)
+                            .foregroundStyle(STVTheme.secondary)
+                            .buttonStyle(.plain)
+                    }
+                }
+                Spacer()
+            }
+            .padding(20)
+        }
+        .dsSheetChrome([.medium, .large])
+    }
+
+    private func submitManualCookie() async {
+        savingCookie = true
+        defer { savingCookie = false }
+        let count = PluginStore.shared.importManualCookies(pluginID, rawCookie: manualCookie)
+        guard count > 0 else {
+            toast = "未解析出有效 Cookie，请检查格式"
+            return
+        }
+        let prof = await accounts.refreshProfile(pluginID, pullAfter: true)
+        if prof == nil {
+            accounts.setFallbackProfile(pluginID, nickname: "\(pluginName)（已导入会话）", subtitle: "已导入 \(count) 条 Cookie")
+        }
+        onLoggedIn()
+        dismiss()
     }
 
     private var qrBody: some View {
@@ -2222,11 +2302,20 @@ struct PluginLoginSheet: View {
                         .disabled(loading)
                     }
 
-                    if webURL != nil {
-                        Button { useWebView = true } label: {
-                            Text("改用网页登录")
+                    HStack(spacing: 16) {
+                        if webURL != nil {
+                            Button { useWebView = true } label: {
+                                Text("改用网页登录")
+                                    .dsFont(13, .medium, relativeTo: .footnote)
+                                    .foregroundStyle(STVTheme.accent)
+                                    .padding(.vertical, 6)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Button { useManualCookie = true } label: {
+                            Text("手动导入 Cookie")
                                 .dsFont(13, .medium, relativeTo: .footnote)
-                                .foregroundStyle(STVTheme.accent)
+                                .foregroundStyle(STVTheme.secondary)
                                 .padding(.vertical, 6)
                         }
                         .buttonStyle(.plain)

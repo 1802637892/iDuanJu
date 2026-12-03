@@ -197,6 +197,7 @@ final class PluginStore: ObservableObject {
         save()
         PluginRuntime.unload(rec.id)
         BoardCache.shared.invalidate(pluginID: rec.id)
+        Catalog.invalidate(pluginID: rec.id)
         ActorRankStore.shared.invalidate()
         PluginLog.add(rec.id, p.existing == nil ? "安装 \(p.manifest.version)（来源 \(p.origin)）" : "更新到 \(p.manifest.version)")
     }
@@ -210,6 +211,7 @@ final class PluginStore: ObservableObject {
         plugins.removeAll { $0.id == id }
         save()
         BoardCache.shared.invalidate(pluginID: id)
+        Catalog.invalidate(pluginID: id)
         ActorRankStore.shared.invalidate()
         PluginAccountManager.shared.onPluginRemoved(id)
     }
@@ -217,6 +219,7 @@ final class PluginStore: ObservableObject {
     func setEnabled(_ id: String, _ on: Bool) {
         mutate(id) { $0.enabled = on; if on { $0.failures = 0; $0.disabledReason = nil } }
         PluginRuntime.unload(id)
+        Catalog.invalidate(pluginID: id)
         ActorRankStore.shared.invalidate()
     }
 
@@ -229,6 +232,7 @@ final class PluginStore: ObservableObject {
                 if on { plugins[i].failures = 0; plugins[i].disabledReason = nil }
                 PluginRuntime.unload(plugins[i].id)
                 BoardCache.shared.invalidate(pluginID: plugins[i].id)
+                Catalog.invalidate(pluginID: plugins[i].id)
                 changed = true
             }
         }
@@ -247,6 +251,7 @@ final class PluginStore: ObservableObject {
             try? FileManager.default.removeItem(at: PluginPaths.dir(rec.id))
             Task { await PluginCF.removeStore(rec.id) }
             BoardCache.shared.invalidate(pluginID: rec.id)
+            Catalog.invalidate(pluginID: rec.id)
             PluginAccountManager.shared.onPluginRemoved(rec.id)
         }
         plugins.removeAll { ids.contains($0.id) }
@@ -280,6 +285,7 @@ final class PluginStore: ObservableObject {
         for f in ["cookies.plist", "storage.json"] { try? FileManager.default.removeItem(at: dir.appendingPathComponent(f)) }
         mutate(id) { $0.learnedUA = nil; $0.cachedCategories = [] }
         BoardCache.shared.invalidate(pluginID: id)
+        Catalog.invalidate(pluginID: id)
         ActorRankStore.shared.invalidate()
         Task { await PluginCF.removeStore(id) }
         PluginAccountManager.shared.onPluginDataCleared(id)
@@ -326,6 +332,86 @@ final class PluginStore: ObservableObject {
         }
         PluginRuntime.jar(id).add(cookies)
         PluginLog.add(id, "从验证页同步 \(cookies.count) 个 cookie")
+    }
+
+    /// Parses raw `k1=v1; k2=v2` header text or Cookie-Editor JSON array and injects into the plugin's
+    /// isolated cookie jar across all authorized HTTP domains so native phone/QR/manual logins work seamlessly.
+    @discardableResult
+    func importManualCookies(_ id: String, rawCookie: String) -> Int {
+        guard let rec = plugin(id) else { return 0 }
+        let trimmed = rawCookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return 0 }
+        let expires = Date().addingTimeInterval(365 * 24 * 3600)
+        var targetDomains: [String] = []
+        var seenDomains = Set<String>()
+        func addDomain(_ raw: String) {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                .replacingOccurrences(of: "*.", with: "")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !clean.isEmpty else { return }
+            if seenDomains.insert(clean).inserted { targetDomains.append(clean) }
+            let parts = clean.split(separator: ".").map(String.init)
+            if parts.count >= 3 {
+                let last2 = "\(parts[parts.count - 2]).\(parts[parts.count - 1])"
+                let parent = (["com.cn", "net.cn", "org.cn", "co.jp", "co.kr", "co.uk"].contains(last2) && parts.count >= 4)
+                    ? "\(parts[parts.count - 3]).\(last2)"
+                    : last2
+                let dotParent = ".\(parent)"
+                if seenDomains.insert(dotParent).inserted { targetDomains.append(dotParent) }
+            }
+        }
+        if let lu = rec.manifest.loginUrl, let host = URL(string: lu)?.host { addDomain(host) }
+        for d in rec.manifest.httpDomains + rec.extraDomains { addDomain(d) }
+        for rule in rec.manifest.cookieShareRules {
+            addDomain(rule.from)
+            for t in rule.to { addDomain(t) }
+        }
+        guard !targetDomains.isEmpty else { return 0 }
+
+        var built: [HTTPCookie] = []
+        if trimmed.hasPrefix("["),
+           let data = trimmed.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            for item in arr {
+                let name = (item["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let value = (item["value"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { continue }
+                let itemDomain = (item["domain"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let domainsToWrite = itemDomain.isEmpty ? targetDomains : [itemDomain] + targetDomains
+                let path = (item["path"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "/"
+                for dom in Set(domainsToWrite) {
+                    if let c = HTTPCookie(properties: [
+                        .name: name, .value: value, .domain: dom, .path: path, .expires: expires,
+                    ]) { built.append(c) }
+                }
+            }
+        } else {
+            let normalized = trimmed
+                .replacingOccurrences(of: "\r\n", with: ";")
+                .replacingOccurrences(of: "\n", with: ";")
+            var pairs: [(String, String)] = []
+            for seg in normalized.split(separator: ";") {
+                let s = seg.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let eq = s.firstIndex(of: "=") else { continue }
+                let k = String(s[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let v = String(s[s.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !k.isEmpty else { continue }
+                let lk = k.lowercased()
+                if ["path", "domain", "expires", "max-age", "samesite", "secure", "httponly"].contains(lk) { continue }
+                pairs.append((k, v))
+            }
+            for (k, v) in pairs {
+                for dom in targetDomains {
+                    if let c = HTTPCookie(properties: [
+                        .name: k, .value: v, .domain: dom, .path: "/", .expires: expires,
+                    ]) { built.append(c) }
+                }
+            }
+        }
+        guard !built.isEmpty else { return 0 }
+        PluginRuntime.jar(id).add(built)
+        PluginLog.add(id, "已导入 \(built.count) 条登录 Cookie（覆盖 \(targetDomains.count) 个授权域）")
+        return built.count
     }
 
     private func mutate(_ id: String, _ f: (inout InstalledPlugin) -> Void) {

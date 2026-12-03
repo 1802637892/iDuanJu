@@ -49,6 +49,16 @@ enum MusicSourceKind: String, Codable, CaseIterable, Identifiable, Hashable {
     var isOnlineDefault: Bool {
         self == .netease || self == .qq || self == .kugou || self == .qishui
     }
+
+    /// Maps an installed external music plugin ID to its native login/provider kind.
+    static func fromPluginID(_ pluginID: String) -> MusicSourceKind? {
+        let lower = pluginID.lowercased()
+        if lower == "com.iduanju.music.netease" || lower.contains("netease") || lower.contains("163") { return .netease }
+        if lower == "com.iduanju.music.qq" || lower.hasSuffix(".qq") || lower.contains("qqmusic") { return .qq }
+        if lower == "com.iduanju.music.kugou" || lower.contains("kugou") { return .kugou }
+        if lower == "com.iduanju.music.qishui" || lower.contains("qishui") || lower.contains("luna") { return .qishui }
+        return nil
+    }
 }
 
 enum MusicEntitlement: String, Codable, Hashable {

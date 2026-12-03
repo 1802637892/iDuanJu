@@ -298,36 +298,71 @@ struct ErrorStateView: View {
 
 enum Catalog {
     @MainActor private static var details: [String: HGSeriesDetail] = [:]
+
+    /// Legacy watch-history / cloud-sync items may carry `.hongguo` even after the user installed and updated
+    /// the external `com.iduanju.hongguo` plugin. Route them transparently to the active plugin so plugin updates
+    /// immediately apply to existing history records too (instead of hitting the stale built-in HongguoClient).
+    nonisolated static func effectiveSource(for source: DramaSource) -> DramaSource {
+        guard source == .hongguo else { return source }
+        if let rec = PluginStore.snapshot("com.iduanju.hongguo"), rec.enabled {
+            return .plugin(rec.id)
+        }
+        return source
+    }
+
+    /// Invalidates cached series details for a plugin (called on install / update / uninstall / toggle / clearData).
+    @MainActor static func invalidate(pluginID: String) {
+        let prefix = "p.\(pluginID):"
+        details = details.filter { key, _ in
+            if key.hasPrefix(prefix) { return false }
+            if pluginID == "com.iduanju.hongguo", key.hasPrefix("hongguo:") { return false }
+            return true
+        }
+        if pluginID == "com.iduanju.hongguo" {
+            Task { await HongguoClient.shared.clearResolveCache() }
+        }
+    }
+
+    @MainActor static func invalidate(seriesID: String) {
+        details.removeValue(forKey: seriesID)
+    }
+
     @MainActor static func detail(_ s: HGSeries) async throws -> HGSeriesDetail {
         if let d = details[s.id] { return d }
+        let eff = effectiveSource(for: s.source)
         let d: HGSeriesDetail
-        switch s.source {
+        switch eff {
         case .hongguo: d = try await HongguoClient.shared.detail(seriesId: s.seriesId, web: false)
         case .huangguo: d = try await HuangguoClient.shared.detail(s)
         default:
-            guard let p = Sites.provider(s.source) else { throw ProviderError.unsupported(s.source.label) }
-            d = try await p.detail(s)
+            guard let p = Sites.provider(eff) else { throw ProviderError.unsupported(eff.label) }
+            var routed = s
+            routed.source = eff
+            d = try await p.detail(routed)
         }
         // live lists are cached (and refreshed) by the TVBox engine; their groups depend on what the user unlocked
-        if s.source.tvboxLiveUID == nil { details[s.id] = d }
+        if eff.tvboxLiveUID == nil { details[s.id] = d }
         return d
     }
 
     /// 红果 second pass: cast / tags / rating from the official site, merged into the cached detail.
     @MainActor static func enriched(_ s: HGSeries, _ d: HGSeriesDetail) async -> HGSeriesDetail? {
-        guard s.source == .hongguo, d.cast.isEmpty, d.tags.isEmpty,
+        guard effectiveSource(for: s.source) == .hongguo, d.cast.isEmpty, d.tags.isEmpty,
               let w = try? await HongguoClient.shared.webDetail(seriesId: s.seriesId) else { return nil }
         let out = HongguoClient.enrich(details[s.id] ?? d, with: w)
         details[s.id] = out
         return out
     }
     static func resolve(_ s: HGSeries, _ ep: HGEpisode) async throws -> HGResolvedVideo {
-        switch s.source {
+        let eff = effectiveSource(for: s.source)
+        switch eff {
         case .hongguo: return try await HongguoClient.shared.resolve(seriesId: s.seriesId, vid: ep.vid)
         case .huangguo: return try await HuangguoClient.shared.resolve(seriesId: s.seriesId, episode: ep)
         default:
-            guard let p = Sites.provider(s.source) else { throw ProviderError.unsupported(s.source.label) }
-            return try await p.resolve(s, ep)
+            guard let p = Sites.provider(eff) else { throw ProviderError.unsupported(eff.label) }
+            var routed = s
+            routed.source = eff
+            return try await p.resolve(routed, ep)
         }
     }
 }

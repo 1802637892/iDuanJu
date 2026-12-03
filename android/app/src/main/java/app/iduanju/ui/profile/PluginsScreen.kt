@@ -136,6 +136,7 @@ fun PluginsScreen(onBack: () -> Unit) {
     var removing by remember { mutableStateOf<Pair<String, String>?>(null) }
     var confirmBatchDelete by remember { mutableStateOf(false) }
     var loginPluginId by remember { mutableStateOf<String?>(null) }
+    var viewingLogPlugin by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     var search by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf("all") }
@@ -391,6 +392,7 @@ fun PluginsScreen(onBack: () -> Unit) {
                     },
                     onOpenDialog = { dialog = it },
                     onOpenLogin = { loginPluginId = it },
+                    onOpenLogs = { id, name -> viewingLogPlugin = id to name },
                     onRemove = { key, name -> removing = key to name },
                     report = ::report,
                     runTask = ::run,
@@ -447,6 +449,15 @@ fun PluginsScreen(onBack: () -> Unit) {
             pluginId = pid,
             onDismiss = { loginPluginId = null },
             onLoggedIn = { name -> report("已登录：$name", null) },
+        )
+    }
+    viewingLogPlugin?.let { (pid, pname) ->
+        PluginLogDialog(
+            pluginId = pid,
+            pluginName = pname,
+            store = store,
+            onDismiss = { viewingLogPlugin = null },
+            onToast = { msg -> report(msg, null) },
         )
     }
     removing?.let { (key, name) ->
@@ -580,6 +591,7 @@ private fun PluginsMainList(
     onOpenSubDetail: (PluginSubscription, Int) -> Unit,
     onOpenDialog: (String) -> Unit,
     onOpenLogin: (String) -> Unit,
+    onOpenLogs: (String, String) -> Unit,
     onRemove: (String, String) -> Unit,
     report: (String?, String?) -> Unit,
     runTask: (suspend () -> String) -> Unit,
@@ -679,6 +691,7 @@ private fun PluginsMainList(
                 collapsedBuckets = collapsedBuckets,
                 onOpenDialog = onOpenDialog,
                 onOpenLogin = onOpenLogin,
+                onOpenLogs = onOpenLogs,
                 onRemove = onRemove,
                 report = report,
                 runTask = runTask,
@@ -738,6 +751,7 @@ private fun LazyListScope.channelWorkbenchItems(
     collapsedBuckets: MutableList<String>,
     onOpenDialog: (String) -> Unit,
     onOpenLogin: (String) -> Unit,
+    onOpenLogs: (String, String) -> Unit,
     onRemove: (String, String) -> Unit,
     report: (String?, String?) -> Unit,
     runTask: (suspend () -> String) -> Unit,
@@ -891,6 +905,7 @@ private fun LazyListScope.channelWorkbenchItems(
                                         })
                                     }
                                 }
+                                add("查看运行日志" to { onOpenLogs(p.id, p.name) })
                                 add("清除 Cookie 与存储" to {
                                     store.clearData(p.id)
                                     report("已清除「${p.name}」的数据", null)
@@ -1816,6 +1831,81 @@ private fun EntryRow(title: String, tags: List<String>, action: String?, sub: St
             }
         }
         if (action != null) TextAction(action, onClick = onAction) else Text("已安装", color = c.ok, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 12.dp))
+    }
+}
+
+@Composable
+private fun PluginLogDialog(
+    pluginId: String,
+    pluginName: String,
+    store: PluginStore,
+    onDismiss: () -> Unit,
+    onToast: (String) -> Unit,
+) {
+    val c = IdjThemeColors
+    val clip = LocalClipboardManager.current
+    var lines by remember(pluginId) { mutableStateOf(store.logLines(pluginId)) }
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            Modifier
+                .padding(horizontal = 20.dp)
+                .widthIn(max = 520.dp)
+                .fillMaxWidth()
+                .heightIn(min = 240.dp, max = 560.dp)
+                .glassSurface(RoundedCornerShape(24.dp), shadowRadius = 24.dp, fallbackAlpha = 2.4f)
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("$pluginName 运行日志", color = c.text, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("共 ${lines.size} 条记录", color = c.secondary, fontSize = 12.sp)
+                }
+                TextAction("刷新") { lines = store.logLines(pluginId) }
+                if (lines.isNotEmpty()) {
+                    TextAction("复制") {
+                        clip.setText(androidx.compose.ui.text.AnnotatedString(lines.joinToString("\n")))
+                        onToast("已复制运行日志")
+                    }
+                    app.iduanju.ui.components.GlassTextButton("清空", color = c.danger, fontSize = 13.sp) {
+                        store.clearLogs(pluginId)
+                        lines = emptyList()
+                        onToast("已清空「$pluginName」运行日志")
+                    }
+                }
+            }
+            if (lines.isEmpty()) {
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Text("暂无运行日志", color = c.tertiary, fontSize = 13.sp)
+                }
+            } else {
+                LazyColumn(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(c.bg.copy(alpha = 0.55f))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(lines.asReversed()) { line ->
+                        Text(
+                            line,
+                            color = c.text,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextAction("关闭", onClick = onDismiss)
+            }
+        }
     }
 }
 

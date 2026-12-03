@@ -6,6 +6,7 @@ import 'package:iduanju_desktop/core/models.dart';
 import 'package:iduanju_desktop/core/novel_models.dart';
 import 'package:iduanju_desktop/theme/doodle_kit.dart';
 import 'package:iduanju_desktop/theme/idj_theme.dart';
+import 'package:iduanju_desktop/theme/motion_kit.dart';
 import 'package:iduanju_desktop/theme/skeleton_kit.dart';
 import 'package:iduanju_desktop/widgets/desktop_chrome.dart';
 
@@ -190,6 +191,80 @@ void main() {
     });
     expect(row.progressLabel, '第 2 / 3 章');
     expect(NovelShelfEntry.fromJson({'pluginId': 'p', 'bookId': 'b', 'title': 't'}).progressLabel, '未开始');
+  });
+
+  testWidgets('Command palette overlay + YMTextField preserves typed and pasted text cleanly',
+      (tester) async {
+    tester.view.physicalSize = const Size(1360, 860);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final textCtrl = TextEditingController();
+    final focusNode = FocusNode();
+    String lastSyncedQuery = '';
+    String externalQuery = '';
+    String? latestChanged;
+
+    Widget buildHarness(StateSetter? refresh) {
+      if (externalQuery != lastSyncedQuery) {
+        lastSyncedQuery = externalQuery;
+        if (textCtrl.text != externalQuery) {
+          textCtrl.value = TextEditingValue(
+            text: externalQuery,
+            selection: TextSelection.collapsed(offset: externalQuery.length),
+          );
+        }
+      }
+      return MaterialApp(
+        home: IdjThemeScope(
+          colors: IdjColors.darkPalette,
+          child: Scaffold(
+            body: IdjTopAnchoredOverlay(
+              visible: true,
+              initialFocusNode: focusNode,
+              onDismiss: () {},
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 640),
+                child: YMDockSurface(
+                  radius: 20,
+                  padding: const EdgeInsets.all(16),
+                  child: YMTextField(
+                    controller: textCtrl,
+                    focusNode: focusNode,
+                    placeholder: '搜索短剧、影视、音乐…',
+                    leadingIcon: Icons.search_rounded,
+                    onChanged: (q) {
+                      latestChanged = q;
+                      refresh?.call(() {});
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    await tester.pumpWidget(StatefulBuilder(builder: (_, setState) => buildHarness(setState)));
+    await tester.pumpAndSettle();
+
+    final field = find.byType(TextField);
+    await tester.enterText(field, '怒火觉醒');
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(textCtrl.text, '怒火觉醒');
+    expect(latestChanged, '怒火觉醒');
+
+    await tester.enterText(field, '万妖图录传第十五季');
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(textCtrl.text, '万妖图录传第十五季');
+    expect(tester.takeException(), isNull);
+
+    textCtrl.dispose();
+    focusNode.dispose();
   });
 
 }

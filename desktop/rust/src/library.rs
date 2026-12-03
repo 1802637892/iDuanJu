@@ -4,7 +4,10 @@ use crate::models::{
     WebDavConfig, APP_VERSION,
 };
 use crate::plugin_runtime::{load_plugin_cookies, save_plugin_cookies, StoredCookie};
-use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64_URL},
+    Engine as _,
+};
 use flate2::{
     read::{DeflateDecoder, GzDecoder, ZlibDecoder},
     write::DeflateEncoder,
@@ -63,7 +66,7 @@ impl LibraryStore {
         let plugins_dir = data_dir.join("plugins");
         std::fs::create_dir_all(&plugins_dir).map_err(|e| e.to_string())?;
         let state_path = data_dir.join("state.json");
-        let state: PersistedState = if state_path.exists() {
+        let mut state: PersistedState = if state_path.exists() {
             std::fs::read(&state_path)
                 .ok()
                 .and_then(|b| serde_json::from_slice(&b).ok())
@@ -71,6 +74,18 @@ impl LibraryStore {
         } else {
             PersistedState::default()
         };
+        // Repair any legacy/portable SIDs (e.g. `plugin:<pid>:<b64>` or bare numeric Hongguo IDs)
+        // imported from iOS/Android backups so clicking watch history always routes to the active plugin.
+        for h in &mut state.history {
+            let (norm_sid, norm_pid) = normalize_desktop_sid(&h.sid, &h.plugin_id);
+            h.sid = norm_sid;
+            h.plugin_id = norm_pid;
+        }
+        for f in &mut state.favorites {
+            let (norm_sid, norm_pid) = normalize_desktop_sid(&f.sid, &f.plugin_id);
+            f.sid = norm_sid;
+            f.plugin_id = norm_pid;
+        }
         Ok(Self {
             data_dir,
             state_path,
@@ -611,14 +626,15 @@ impl LibraryStore {
             }
             if let Some(arr) = portable.get("progress").and_then(|v| v.as_array()) {
                 for item in arr {
-                    let sid = item.get("sid").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    if sid.is_empty() {
+                    let raw_sid = item.get("sid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if raw_sid.is_empty() {
                         continue;
                     }
+                    let (sid, plugin_id) = normalize_desktop_sid(&raw_sid, "");
                     let updated = item.get("updatedAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
                     let entry = WatchProgress {
                         sid: sid.clone(),
-                        plugin_id: sid.split(':').next().unwrap_or("").to_string(),
+                        plugin_id,
                         title: item.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                         cover: item.get("cover").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                         ep_index: item.get("epIndex").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
@@ -641,14 +657,15 @@ impl LibraryStore {
             }
             if let Some(arr) = portable.get("favorites").and_then(|v| v.as_array()) {
                 for item in arr {
-                    let sid = item.get("sid").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    if sid.is_empty() {
+                    let raw_sid = item.get("sid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if raw_sid.is_empty() {
                         continue;
                     }
+                    let (sid, plugin_id) = normalize_desktop_sid(&raw_sid, "");
                     if !self.state.favorites.iter().any(|f| f.sid == sid) {
                         self.state.favorites.push(FavoriteMedia {
                             sid: sid.clone(),
-                            plugin_id: sid.split(':').next().unwrap_or("").to_string(),
+                            plugin_id,
                             title: item.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                             cover: item.get("cover").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                             updated_at_ms: item.get("updatedAtMs").and_then(|v| v.as_i64()).unwrap_or(0),
@@ -1105,4 +1122,66 @@ pub async fn webdav_sync_pull(cfg: &WebDavConfig) -> Result<Option<Vec<u8>>, Str
 
 pub fn read_file_bytes(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("读取文件失败：{}", e))
+}
+
+/// Normalizes cross-platform portable watch-history/favorite SIDs into Desktop's `<pluginId>:<rawId>` form.
+/// Handles:
+/// - iOS/Android portable plugin SID: `plugin:<pluginId>:<base64url(rawId)>`
+/// - Legacy bare numeric Hongguo SID: `7451234567890` -> `com.iduanju.hongguo:7451234567890`
+/// - Already-normalized Desktop SID: `<pluginId>:<rawId>`
+pub fn normalize_desktop_sid(raw_sid: &str, existing_plugin_id: &str) -> (String, String) {
+    let trimmed = raw_sid.trim();
+    if let Some(rest) = trimmed.strip_prefix("plugin:") {
+        let mut parts = rest.splitn(2, ':');
+        if let (Some(pid), Some(b64_id)) = (parts.next(), parts.next()) {
+            if !pid.is_empty() && !b64_id.is_empty() {
+                if let Ok(bytes) = B64_URL.decode(b64_id).or_else(|_| B64.decode(b64_id)) {
+                    if let Ok(decoded) = String::from_utf8(bytes) {
+                        if !decoded.is_empty() {
+                            return (format!("{}:{}", pid, decoded), pid.to_string());
+                        }
+                    }
+                }
+                return (format!("{}:{}", pid, b64_id), pid.to_string());
+            }
+        }
+    }
+    if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+        let pid = "com.iduanju.hongguo".to_string();
+        return (format!("{}:{}", pid, trimmed), pid);
+    }
+    if let Some(rest) = trimmed.strip_prefix("cms:") {
+        if let Some((key, _)) = rest.split_once(':') {
+            return (trimmed.to_string(), format!("cms:{}", key));
+        }
+    }
+    let pid = if !existing_plugin_id.is_empty() && existing_plugin_id != "plugin" {
+        existing_plugin_id.to_string()
+    } else {
+        trimmed.split(':').next().unwrap_or("").to_string()
+    };
+    (trimmed.to_string(), pid)
+}
+
+#[cfg(test)]
+mod sid_tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_portable_plugin_and_legacy_hongguo_sids() {
+        let b64 = B64_URL.encode("7451234567890");
+        let portable = format!("plugin:com.iduanju.hongguo:{}", b64);
+        assert_eq!(
+            normalize_desktop_sid(&portable, "plugin"),
+            ("com.iduanju.hongguo:7451234567890".into(), "com.iduanju.hongguo".into())
+        );
+        assert_eq!(
+            normalize_desktop_sid("7451234567890", ""),
+            ("com.iduanju.hongguo:7451234567890".into(), "com.iduanju.hongguo".into())
+        );
+        assert_eq!(
+            normalize_desktop_sid("com.iduanju.hongguo:7451234567890", "com.iduanju.hongguo"),
+            ("com.iduanju.hongguo:7451234567890".into(), "com.iduanju.hongguo".into())
+        );
+    }
 }

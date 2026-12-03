@@ -83,6 +83,7 @@ struct PlayerScreen: View {
         if co.videoSize.width > 0, co.videoSize.height > 0 { return co.videoSize.width / co.videoSize.height }
         return series.orientation == "portrait" || (!series.source.isLongVideo && series.orientation != "landscape") ? 9.0 / 16 : 16.0 / 9
     }
+    private var isPortraitVideo: Bool { aspect < 1.0 }
 
     /// Immutable render viewport. Expanded/compact controls are independent overlays, never an inset.
     private func videoArea(_ full: CGSize) -> CGRect {
@@ -277,11 +278,18 @@ struct PlayerScreen: View {
             nextDramaPick = await NextDramaRecommender.shared.pickNextDrama(current: d, seasons: seasons, watched: watched)
         }
         .task {
-            // Portrait by default for everything (landscape videos play centred). Rotating the phone (when
-            // the system rotation lock is off) or the 横屏 button switches to landscape.
-            OrientationGate.unlock()
+            // Portrait videos lock auto-rotation to portrait on phones so tilting the phone never
+            // flips vertical short dramas sideways; landscape videos unlock sensor rotation.
+            if isPortraitVideo { OrientationGate.lockPortrait() } else { OrientationGate.unlock() }
             co.start()
             if co.current == nil { await load() }
+        }
+        .compatOnChange(of: isPortraitVideo) { portrait in
+            if portrait {
+                if !landscape { OrientationGate.lockPortrait() }
+            } else {
+                OrientationGate.unlock()
+            }
         }
         .task { await screenshotHooks() }
         .task(id: lastInteraction) {
@@ -887,7 +895,7 @@ struct PlayerScreen: View {
                                 .accessibilityIdentifier("player.lock")
                             PlayerClusterIcon(symbol: "ellipsis", label: "更多", tint: panel == .more ? STVTheme.accent : .white) { toggle(.more) }
                                 .accessibilityIdentifier("player.more")
-                            PlayerClusterIcon(symbol: "arrow.down.right.and.arrow.up.left", label: "退出横屏") { OrientationGate.exitLandscape(); flashChrome() }
+                            PlayerClusterIcon(symbol: "arrow.down.right.and.arrow.up.left", label: "退出横屏") { OrientationGate.exitLandscape(reunlockAfter: !isPortraitVideo); flashChrome() }
                                 .accessibilityIdentifier("player.exitFullscreen")
                         }
                     }

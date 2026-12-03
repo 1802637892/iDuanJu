@@ -507,6 +507,9 @@ enum PluginLog {
         pendingPersist.remove(id)
         lock.unlock()
         queue.async { try? "".write(to: file(id), atomically: true, encoding: .utf8) }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Self.changed, object: id)
+        }
     }
 
     private static func file(_ id: String) -> URL { PluginPaths.dir(id).appendingPathComponent("log.txt") }

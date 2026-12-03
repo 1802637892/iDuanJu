@@ -26,22 +26,26 @@ enum EpisodePlaybackLoader {
     }
     private static let inflight = Inflight()
 
-    /// Previously decrypted copy of this stream, if still on disk.
+    /// Previously decrypted copy of this stream, if still on disk and non-empty.
     static func cachedFile(vid: String, stream: HGStream) -> URL? {
         let out = fileURL(vid: vid, stream: stream)
         guard FileManager.default.fileExists(atPath: out.path) else { return nil }
+        let size = (try? FileManager.default.attributesOfItem(atPath: out.path)[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else {
+            try? FileManager.default.removeItem(at: out)
+            return nil
+        }
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: out.path)
         return out
     }
 
     static func playableFile(vid: String, stream: HGStream) async throws -> URL {
-        let out = fileURL(vid: vid, stream: stream)
-        if FileManager.default.fileExists(atPath: out.path) {
-            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: out.path)
-            return out
+        if let existing = cachedFile(vid: vid, stream: stream) {
+            return existing
         }
+        let out = fileURL(vid: vid, stream: stream)
         return try await inflight.run(key: out.lastPathComponent) {
-            if FileManager.default.fileExists(atPath: out.path) { return out }
+            if let existing = cachedFile(vid: vid, stream: stream) { return existing }
             guard let src = URL(string: stream.url) else { throw URLError(.badURL) }
 
             let tmp: URL

@@ -30,7 +30,7 @@ Future<void> main() async {
 
   final controller = AppController();
   final trayService = TrayService(controller);
-  trayService.init();
+  await trayService.init();
   controller.bootstrap();
   runApp(IDuanJuDesktopApp(controller: controller));
 }

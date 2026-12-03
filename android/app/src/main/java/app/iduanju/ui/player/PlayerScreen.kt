@@ -111,7 +111,7 @@ private fun PlayerContent(seriesId: String, startEp: Int, onBack: () -> Unit, qu
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     LaunchedEffect(inPip) { if (!inPip) session.syncPlayingState() }
-    PlayerWindowEffects(session, ui, enhance, activity, ctx, dims.landscape)
+    PlayerWindowEffects(session, ui, enhance, activity, ctx, dims.landscape, dims.tablet)
     PlayerMediaSessionEffects(session, ctx, label)
     pip.Effects(inPip)
     nextDrama.Effects(paused = ui.panel != null)
@@ -193,7 +193,7 @@ private fun PlayerStage(
                 session, ui, dims, label, chromeOn, seekPreview, backdrop, alpha,
                 // A tablet held in landscape has nothing to exit; only offer the toggle where it can act.
                 canToggleOrientation = !(dims.tablet && dims.landscape && ui.manualLandscape != true),
-                onOrientation = { setLandscape(activity, ui, !dims.landscape) },
+                onOrientation = { setLandscape(activity, ui, !dims.landscape, !dims.tablet && isPortraitMedia(session)) },
                 modifier = Modifier.align(Alignment.BottomCenter),
             )
         }

@@ -153,6 +153,19 @@ class PluginAccountManager(ctx: Context) {
         saveProfiles()
     }
 
+    fun setFallbackProfile(pluginId: String, nickname: String, avatarUrl: String = "", subtitle: String = "已登录") {
+        val clean = nickname.trim()
+        if (clean.isEmpty()) return
+        val existing = profiles[pluginId]
+        profiles[pluginId] = PluginAccountProfile(
+            id = existing?.id.orEmpty(),
+            nickname = clean,
+            avatarUrl = avatarUrl.ifEmpty { existing?.avatarUrl.orEmpty() },
+            subtitle = subtitle,
+        )
+        saveProfiles()
+    }
+
     suspend fun startQrLogin(pluginId: String): PluginQrSession = withContext(Dispatchers.IO) {
         val v = IdjApp.instance.plugins.video(pluginId)
         val o = v.callRaw("authQrStart", JSONObject(), 15.0)

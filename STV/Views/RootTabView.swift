@@ -21,6 +21,7 @@ struct RootTabView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var musicPlayer = MusicPlayerEngine.shared
     @ObservedObject private var gate = SourceGate.shared
+    @ObservedObject private var theme = AppThemeStore.shared
     @State private var tab: Int
     @State private var previousTab: Int
     @State private var outgoingTab: Int = -1
@@ -264,9 +265,11 @@ struct GlassTabBar: View {
     var onReselect: (Int) -> Void = { _ in }
     @Namespace private var ns
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.appVisualTheme) private var visualTheme
     @State private var capsuleStretching = false
     @State private var stretchToken = 0
-    var body: some View {
+
+    private var barContent: some View {
         HStack(spacing: 10) {
             HStack(spacing: 2) {
                 ForEach(items) { item in
@@ -285,11 +288,21 @@ struct GlassTabBar: View {
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 5)
-            .background(YMDockSurface(shape: Capsule(style: .continuous)))
+            .ymDockSurface(Capsule(style: .continuous))
             .animation(DS.geometryMotion(DS.continuityCapsule, reduce: reduceMotion), value: selection)
 
             if let searchTag {
                 NavSearchButton(on: selection == searchTag, size: 60) { pick(searchTag) }
+            }
+        }
+    }
+
+    var body: some View {
+        Group {
+            if visualTheme == .liquidGlass {
+                LiquidGlassGroup(spacing: 10) { barContent }
+            } else {
+                barContent
             }
         }
         .frame(maxWidth: 440)
@@ -333,6 +346,7 @@ private struct NavBarItem: View {
     let action: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.appVisualTheme) private var visualTheme
 
     var body: some View {
         Button(action: action) {
@@ -340,18 +354,24 @@ private struct NavBarItem: View {
                 if let glyph = YMTabGlyph(rawValue: id) {
                     YMTabIcon(glyph: glyph, size: 21, active: on)
                 } else {
-                    Image(systemName: symbol).font(.system(size: 17, weight: on ? .semibold : .regular)).frame(height: 21)
+                    Image(systemName: symbol)
+                        .font(.system(size: 17, weight: on ? .semibold : .regular))
+                        .frame(height: 21)
                 }
                 Text(title).font(.system(size: 10, weight: on ? .bold : .medium))
             }
-            .foregroundStyle(on ? YMTheme.accent(scheme) : YMTheme.fg(scheme).opacity(0.68))
+            .foregroundStyle(on ? YMTheme.accent(scheme) : YMTheme.fg(scheme).opacity(0.72))
             .frame(maxWidth: .infinity).frame(height: height)
             .background {
                 if on {
                     let stretchX: CGFloat = (stretching && !reduceMotion) ? (vertical ? 0.85 : 1.15) : 1.0
                     let stretchY: CGFloat = (stretching && !reduceMotion) ? (vertical ? 1.15 : 0.85) : 1.0
                     let pill = Capsule(style: .continuous)
-                        .fill(scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.08))
+                        .fill(
+                            visualTheme == .liquidGlass
+                                ? (scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08))
+                                : (scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.07))
+                        )
                     if reduceMotion {
                         pill.transaction { $0.animation = nil }
                     } else {
@@ -378,7 +398,7 @@ private struct NavSearchButton: View {
         Button(action: action) {
             YMTabIcon(glyph: .search, size: 20, active: on)
                 .frame(width: size, height: size)
-                .background(YMDockSurface(shape: Circle()))
+                .ymDockSurface(Circle())
                 .contentShape(Circle())
         }
         .buttonStyle(PressScale(scale: 0.94))
@@ -396,9 +416,11 @@ struct GlassNavigationRail: View {
     var onReselect: (Int) -> Void = { _ in }
     @Namespace private var ns
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.appVisualTheme) private var visualTheme
     @State private var capsuleStretching = false
     @State private var stretchToken = 0
-    var body: some View {
+
+    private var railContent: some View {
         VStack(spacing: 12) {
             if let searchTag {
                 NavSearchButton(on: selection == searchTag, size: 48, accessibilityID: "home.search") { pick(searchTag) }
@@ -422,11 +444,21 @@ struct GlassNavigationRail: View {
             .frame(width: 56)
             .padding(.vertical, 6)
             .padding(.horizontal, 4)
-            .background(YMDockSurface(shape: RoundedRectangle(cornerRadius: 30, style: .continuous)))
+            .ymDockSurface(RoundedRectangle(cornerRadius: 30, style: .continuous))
             .animation(DS.geometryMotion(DS.continuityCapsule, reduce: reduceMotion), value: selection)
             Spacer(minLength: 8)
             if searchTag != nil {
                 Color.clear.frame(height: 48)
+            }
+        }
+    }
+
+    var body: some View {
+        Group {
+            if visualTheme == .liquidGlass {
+                LiquidGlassGroup(spacing: 12) { railContent }
+            } else {
+                railContent
             }
         }
         .padding(.leading, 12)

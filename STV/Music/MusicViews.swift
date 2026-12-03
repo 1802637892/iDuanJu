@@ -86,7 +86,7 @@ struct MusicHomeView: View {
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(YMTheme.fg(scheme))
                                 .frame(width: 38, height: 38)
-                                .background(YMControlSurface(shape: Circle(), floating: true))
+                                .ymControlSurface(Circle(), floating: true)
                         }
                         .buttonStyle(GlassPress())
                         Text("音乐")

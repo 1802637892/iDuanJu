@@ -62,6 +62,32 @@ object Catalog {
     fun isHongguo(sid: String) = !isDirectVideo(sid) && !TVBoxId.isTVBox(sid) && !isCMS(sid) && !PluginVideo.isPlugin(sid) &&
         !app.iduanju.core.huangguo.HuangguoClient.isHuangguo(sid) && !TGVideo.isTG(sid)
 
+    /**
+     * When the external Hongguo plugin (`com.iduanju.hongguo`) is installed and enabled, route legacy
+     * bare-numeric Hongguo history/favorite SIDs through it so plugin updates immediately apply to existing
+     * watch history records too.
+     */
+    private fun activeHongguoPlugin(): PluginVideo? {
+        val store = IdjApp.instance.plugins
+        val rec = store.plugins.firstOrNull { it.id == "com.iduanju.hongguo" && it.enabled } ?: return null
+        return runCatching { store.video(rec.id) }.getOrNull()
+    }
+
+    /** Clears cached details for a plugin (and legacy Hongguo keys when the Hongguo plugin changes). */
+    fun invalidatePlugin(pluginId: String) {
+        val it = detailCache.entries.iterator()
+        while (it.hasNext()) {
+            val key = it.next().key
+            if (PluginVideo.pluginId(key) == pluginId || (pluginId == "com.iduanju.hongguo" && isHongguo(key))) {
+                it.remove()
+            }
+        }
+    }
+
+    fun invalidateAll() {
+        detailCache.clear()
+    }
+
     private val directVideos = java.util.concurrent.ConcurrentHashMap<String, Pair<HGSeriesDetail, HGStream>>()
 
     fun registerDirectVideo(title: String, cover: String, source: String, stream: HGStream): String {
@@ -115,7 +141,14 @@ object Catalog {
                 PluginVideo.isPlugin(sid) -> friendly { plugin(sid).detail(sid) }
                 app.iduanju.core.huangguo.HuangguoClient.isHuangguo(sid) -> IdjApp.instance.huangguo.detail(sid)
                 TGVideo.isTG(sid) -> IdjApp.instance.tg.let { TGVideo.detail(it.client, sid, it.channel(sid.removePrefix("tg:").substringBefore(':'))) }
-                else -> IdjApp.instance.hongguo.detail(sid, web)
+                else -> {
+                    val hgPlugin = activeHongguoPlugin()
+                    if (hgPlugin != null) {
+                        friendly { hgPlugin.detail(PluginVideo.sid("com.iduanju.hongguo", sid)) }
+                    } else {
+                        IdjApp.instance.hongguo.detail(sid, web)
+                    }
+                }
             }
             if (loaded.episodes.isNotEmpty() && !isLive(sid)) detailCache[sid] = loaded to System.currentTimeMillis()
             rememberPreview(sid, loaded.title, loaded.cover)
@@ -132,7 +165,7 @@ object Catalog {
 
     /** Second-pass official web enrichment for Hongguo (cast / tags / rating), mirroring iOS Catalog.enriched. */
     fun enrich(sid: String, base: HGSeriesDetail): HGSeriesDetail? {
-        if (!isHongguo(sid) || (base.cast.isNotEmpty() && base.tags.isNotEmpty())) return null
+        if (!isHongguo(sid) || activeHongguoPlugin() != null || (base.cast.isNotEmpty() && base.tags.isNotEmpty())) return null
         val w = try { app.iduanju.core.hongguo.HGDetailExtras.webDetail(sid) } catch (_: Exception) { return null }
         val cur = cachedDetail(sid) ?: base
         val out = app.iduanju.core.hongguo.HGDetailExtras.enrich(cur, w)
@@ -151,6 +184,13 @@ object Catalog {
         PluginVideo.isPlugin(ep.vid) -> friendly { plugin(ep.vid).resolve(ep) }
         app.iduanju.core.huangguo.HuangguoClient.isHuangguo(ep.vid) -> IdjApp.instance.huangguo.resolve(ep)
         TGVideo.isTG(ep.vid) -> TGVideo.resolve(IdjApp.instance.tg.client, ep)
-        else -> IdjApp.instance.hongguo.resolve(ep.vid, force)
+        else -> {
+            val hgPlugin = activeHongguoPlugin()
+            if (hgPlugin != null) {
+                friendly { hgPlugin.resolve(ep.copy(vid = PluginVideo.epVid("com.iduanju.hongguo", "", ep.vid))) }
+            } else {
+                IdjApp.instance.hongguo.resolve(ep.vid, force)
+            }
+        }
     }
 }

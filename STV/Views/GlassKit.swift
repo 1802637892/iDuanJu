@@ -66,11 +66,11 @@ extension View {
         #endif
     }
 
-    /// Sheet chrome: on iOS 26 partial-height sheets are Liquid Glass as long as nothing paints their background;
-    /// earlier systems get the app's sheet colour.
+    /// Sheet chrome: on iOS 26 in Liquid Glass theme, partial-height sheets use native Liquid Glass;
+    /// in Doodle theme or earlier systems, sheets get the app's sheet colour.
     @ViewBuilder
     func liquidSheetBackground() -> some View {
-        self.compatPresentationBackground(STVTheme.sheet)
+        self.modifier(LiquidSheetBackgroundModifier())
     }
 
     /// Soft system edge effect where scrolling content passes under floating glass.
@@ -299,11 +299,30 @@ struct LiquidGlassButtonStyle: ButtonStyle {
     }
 }
 
-/// Ground of round icon buttons: crisp Yimeng obsidian/paper ink surface (zero muddy iOS 26 grey fog).
+private struct LiquidSheetBackgroundModifier: ViewModifier {
+    @Environment(\.appVisualTheme) private var visualTheme
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), visualTheme == .liquidGlass {
+            content
+        } else {
+            content.compatPresentationBackground(STVTheme.sheet)
+        }
+        #else
+        content.compatPresentationBackground(STVTheme.sheet)
+        #endif
+    }
+}
+
+/// Ground of round icon buttons: native Liquid Glass in `.liquidGlass` theme,
+/// refined smooth-rim translucent surface in `.doodle` theme (avoiding jagged dashes on small circles).
 struct LiquidCircleGround: ViewModifier {
     var onGlass: Bool
     var onMedia = false
     var tone: LiquidGlassTone? = nil
+    @Environment(\.appVisualTheme) private var visualTheme
+
     func body(content: Content) -> some View {
         if onGlass {
             content
@@ -311,9 +330,11 @@ struct LiquidCircleGround: ViewModifier {
                 .overlay(
                     Circle().strokeBorder(
                         STVTheme.hairline,
-                        style: StrokeStyle(lineWidth: 0.9, lineCap: .round, dash: [4.5, 3.5])
+                        lineWidth: 0.8
                     )
                 )
+        } else if visualTheme == .liquidGlass {
+            content.liquidGlass(Circle(), tone: tone ?? (onMedia ? .clear : .regular), interactive: true, onMedia: onMedia)
         } else {
             content.background(YMControlSurface(shape: Circle(), onMedia: onMedia, floating: true))
         }

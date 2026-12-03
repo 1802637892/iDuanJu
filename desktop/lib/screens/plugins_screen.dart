@@ -2038,6 +2038,7 @@ class _PluginsScreenState extends State<PluginsScreen> {
                 onPressed: () async {
                   await ctrl.core?.invoke('logs.clear');
                   await ctrl.refreshLogs();
+                  ctrl.showToast('已清空运行日志');
                 },
               ),
               if (selectedId != null) ...[
@@ -2388,8 +2389,10 @@ class _PluginsScreenState extends State<PluginsScreen> {
                 ),
               ),
               _SettingSwitchRow(
-                title: '点击关闭按钮时最小化到系统托盘',
-                subtitle: '开启后点右上角 × 将隐藏到托盘后台运行；关闭时点 × 直接彻底退出',
+                title: Platform.isMacOS ? '点击关闭按钮时隐藏到顶部菜单栏' : '点击关闭按钮时最小化到系统托盘',
+                subtitle: Platform.isMacOS
+                    ? '开启后点左上角关闭将隐藏到菜单栏后台运行（点程序坞图标或菜单栏可恢复）；关闭时直接退出'
+                    : '开启后点右上角 × 将隐藏到托盘后台运行；关闭时点 × 直接彻底退出',
                 value: ctrl.settings.closeToTray,
                 onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(closeToTray: v)),
               ),

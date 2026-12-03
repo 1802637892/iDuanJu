@@ -40,14 +40,16 @@ class SketchRimPainter extends CustomPainter {
       path.addRRect(RRect.fromRectAndRadius(rect, Radius.circular(r)));
     }
 
+    final Path dashed = Path();
     for (final metric in path.computeMetrics()) {
       double dist = 0;
       while (dist < metric.length) {
         final end = math.min(dist + dash, metric.length);
-        canvas.drawPath(metric.extractPath(dist, end), paint);
+        dashed.addPath(metric.extractPath(dist, end), Offset.zero);
         dist += dash + gap;
       }
     }
+    canvas.drawPath(dashed, paint);
   }
 
   @override
@@ -79,32 +81,34 @@ class YMDockSurface extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.idj;
     final br = circle ? BorderRadius.circular(999) : BorderRadius.circular(radius);
-    return Container(
-      decoration: BoxDecoration(
-        borderRadius: br,
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: c.dark ? 0.46 : 0.11),
-            blurRadius: 24,
-            offset: const Offset(0, 8),
-          ),
-        ],
-      ),
-      child: ClipRRect(
-        borderRadius: br,
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
-          child: CustomPaint(
-            foregroundPainter: SketchRimPainter(
-              color: c.sketchRim,
-              radius: radius,
-              dash: 6.0,
-              gap: 4.0,
-              circle: circle,
+    return RepaintBoundary(
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: br,
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: c.dark ? 0.46 : 0.11),
+              blurRadius: 24,
+              offset: const Offset(0, 8),
             ),
-            child: Material(
-              color: c.dockBg,
-              child: padding != null ? Padding(padding: padding!, child: child) : child,
+          ],
+        ),
+        child: ClipRRect(
+          borderRadius: br,
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+            child: CustomPaint(
+              foregroundPainter: SketchRimPainter(
+                color: c.sketchRim,
+                radius: radius,
+                dash: 6.0,
+                gap: 4.0,
+                circle: circle,
+              ),
+              child: Material(
+                color: c.dockBg,
+                child: padding != null ? Padding(padding: padding!, child: child) : child,
+              ),
             ),
           ),
         ),
@@ -158,38 +162,49 @@ class _YMControlSurfaceState extends State<YMControlSurface> {
             : (widget.onMedia ? c.sketchRimOnMedia : c.sketchRim);
     final bgColor = widget.onMedia ? c.controlBgOnMedia : c.controlBg;
 
+    Widget surface = CustomPaint(
+      foregroundPainter: SketchRimPainter(
+        color: rimColor,
+        radius: widget.radius,
+        strokeWidth: widget.focused ? 1.2 : 1.0,
+        dash: 5.5,
+        gap: 3.8,
+        circle: widget.circle,
+      ),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        width: widget.width,
+        height: widget.height,
+        padding: widget.padding,
+        color: bgColor,
+        child: widget.child,
+      ),
+    );
+    // Only apply GPU BackdropFilter when directly floating over media artwork.
+    // Applying per-pill BackdropFilter across dozens of chips / nested inside YMDockSurface
+    // causes severe frame drops on Windows D3D/Skia during typing and scrolling.
+    if (widget.onMedia) {
+      surface = BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+        child: surface,
+      );
+    }
+    Widget clipped = ClipRRect(
+      borderRadius: br,
+      child: surface,
+    );
+    if (widget.onTap != null) {
+      clipped = GestureDetector(
+        onTap: widget.onTap,
+        behavior: HitTestBehavior.opaque,
+        child: clipped,
+      );
+    }
     Widget content = MouseRegion(
       cursor: widget.onTap != null ? SystemMouseCursors.click : SystemMouseCursors.basic,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        onTap: widget.onTap,
-        behavior: HitTestBehavior.opaque,
-        child: ClipRRect(
-          borderRadius: br,
-          child: BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-            child: CustomPaint(
-              foregroundPainter: SketchRimPainter(
-                color: rimColor,
-                radius: widget.radius,
-                strokeWidth: widget.focused ? 1.2 : 1.0,
-                dash: 5.5,
-                gap: 3.8,
-                circle: widget.circle,
-              ),
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 140),
-                width: widget.width,
-                height: widget.height,
-                padding: widget.padding,
-                color: bgColor,
-                child: widget.child,
-              ),
-            ),
-          ),
-        ),
-      ),
+      child: clipped,
     );
     if (widget.tooltip != null) {
       content = Tooltip(message: widget.tooltip!, child: content);
@@ -233,7 +248,20 @@ class _YMTextFieldState extends State<YMTextField> {
   void initState() {
     super.initState();
     _node = widget.focusNode ?? FocusNode();
+    _focused = _node.hasFocus;
     _node.addListener(_onFocus);
+  }
+
+  @override
+  void didUpdateWidget(covariant YMTextField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.focusNode != widget.focusNode) {
+      _node.removeListener(_onFocus);
+      if (oldWidget.focusNode == null) _node.dispose();
+      _node = widget.focusNode ?? FocusNode();
+      _focused = _node.hasFocus;
+      _node.addListener(_onFocus);
+    }
   }
 
   void _onFocus() {

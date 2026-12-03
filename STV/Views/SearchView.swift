@@ -332,7 +332,7 @@ struct SearchView: View {
                     .padding(.leading, 14)
                     .padding(.trailing, 8)
                     .frame(height: 44)
-                    .background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
+                    .ymControlSurface(Capsule(style: .continuous), floating: true)
 
                     if searchActive {
                         Button("取消") {
@@ -651,7 +651,7 @@ struct SearchView: View {
                         .foregroundStyle(STVTheme.secondary)
                 }
                 .padding(.horizontal, 11).frame(height: 31)
-                .background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
+                .ymControlSurface(Capsule(style: .continuous), floating: true)
             }
             .buttonStyle(PressScale())
             .padding(.trailing, 16)

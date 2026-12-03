@@ -4,10 +4,11 @@ import SwiftUI
 struct STVApp: App {
     @UIApplicationDelegateAdaptor(OrientationGate.self) private var orientation
     @ObservedObject private var statusBar = StatusBarGate.shared
+    @ObservedObject private var theme = AppThemeStore.shared
     init() {
         CFSolver.install()
-        // Load plugin / 采集站 indexes before anything reads `Sites.all` or `SourceGate`.
-        MainActor.assumeIsolated { _ = CMSStore.shared; _ = PluginStore.shared }
+        // Load plugin / 采集站 indexes & theme before anything reads `Sites.all`, `SourceGate`, or `STVTheme`.
+        MainActor.assumeIsolated { _ = AppThemeStore.shared; _ = CMSStore.shared; _ = PluginStore.shared }
     }
     private var shotMode: Bool {
         ProcessInfo.processInfo.environment["STV_SHOTS"] == "1"
@@ -47,6 +48,8 @@ struct STVApp: App {
                 }
             }
             .tint(STVTheme.accent)
+            .environment(\.appVisualTheme, theme.visualTheme)
+            .preferredColorScheme(theme.appearance.colorScheme)
             .statusBarHidden(statusBar.hidden)
             .task {
                 await CFCookies.restoreFromWebKit()

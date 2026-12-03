@@ -1390,8 +1390,10 @@ class _DesktopShellState extends State<DesktopShell> {
     if (ctrl.searchQuery != _lastSyncedSearchQuery) {
       _lastSyncedSearchQuery = ctrl.searchQuery;
       if (_cmdSearchCtrl.text != ctrl.searchQuery) {
-        _cmdSearchCtrl.text = ctrl.searchQuery;
-        _cmdSearchCtrl.selection = TextSelection.collapsed(offset: _cmdSearchCtrl.text.length);
+        _cmdSearchCtrl.value = TextEditingValue(
+          text: ctrl.searchQuery,
+          selection: TextSelection.collapsed(offset: ctrl.searchQuery.length),
+        );
       }
     }
     final allSearchable = ctrl.allVideoSources;
@@ -1410,14 +1412,6 @@ class _DesktopShellState extends State<DesktopShell> {
       if (quickSources.length >= 4) break;
       if (!quickSources.any((x) => x.$1 == s.$1)) quickSources.add(s);
     }
-    final rawQ = _cmdSearchCtrl.text.trimLeft();
-    final atCandidates = (rawQ.startsWith('@') && !rawQ.contains(' '))
-        ? allSearchable.where((s) {
-            final kw = rawQ.substring(1).toLowerCase();
-            final disp = ctrl.displaySourceName(s.$1, s.$2).toLowerCase();
-            return kw.isEmpty || disp.contains(kw) || s.$1.toLowerCase().contains(kw);
-          }).take(6).toList()
-        : const <(String, String, String)>[];
 
     return ConstrainedBox(
       key: const ValueKey('cmd_palette'),
@@ -1433,49 +1427,66 @@ class _DesktopShellState extends State<DesktopShell> {
               controller: _cmdSearchCtrl,
               focusNode: _cmdSearchFocus,
               placeholder: '搜索短剧、影视、音乐（输入 @片源名 可直接锁定片源）…',
-                      leadingIcon: Icons.search_rounded,
-                      onChanged: (q) {
-                        setState(() {
-                          _lastSyncedSearchQuery = q;
-                        });
-                        if (!q.trimLeft().startsWith('@')) {
-                          _suggestTimer?.cancel();
-                          _suggestTimer = Timer(const Duration(milliseconds: 280), () {
-                            ctrl.fetchSuggestions(q);
-                          });
-                        }
-                      },
-                      onSubmitted: (q) {
-                        _lastSyncedSearchQuery = q.trim();
-                        ctrl.searchAllMedia(q);
-                        ctrl.searchMusic(q);
-                      },
-                    ),
-                    if (atCandidates.isNotEmpty) ...[
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.only(top: 4),
-                            child: Text('@锁定片源:', style: TextStyle(color: c.secondary, fontSize: 11.5)),
-                          ),
-                          ...atCandidates.map((s) => YMControlSurface(
-                                radius: 999,
-                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                                onTap: () {
-                                  setState(() {
-                                    _cmdSearchCtrl.clear();
-                                    _lastSyncedSearchQuery = '';
-                                  });
-                                  ctrl.setSearchPluginFilter(s.$1);
-                                },
-                                child: Text(ctrl.displaySourceName(s.$1, s.$2), style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700)),
-                              )),
-                        ],
+              leadingIcon: Icons.search_rounded,
+              onChanged: (q) {
+                final trimmed = q.trimLeft();
+                _suggestTimer?.cancel();
+                if (!trimmed.startsWith('@')) {
+                  if (trimmed.isEmpty) {
+                    if (ctrl.searchSuggestions.isNotEmpty) {
+                      ctrl.fetchSuggestions('');
+                    }
+                  } else {
+                    _suggestTimer = Timer(const Duration(milliseconds: 280), () {
+                      ctrl.fetchSuggestions(q);
+                    });
+                  }
+                }
+              },
+              onSubmitted: (q) {
+                _suggestTimer?.cancel();
+                _lastSyncedSearchQuery = q.trim();
+                ctrl.searchAllMedia(q);
+                ctrl.searchMusic(q);
+              },
+            ),
+            ValueListenableBuilder<TextEditingValue>(
+              valueListenable: _cmdSearchCtrl,
+              builder: (_, val, _) {
+                final rawQ = val.text.trimLeft();
+                final atCandidates = (rawQ.startsWith('@') && !rawQ.contains(' '))
+                    ? allSearchable.where((s) {
+                        final kw = rawQ.substring(1).toLowerCase();
+                        final disp = ctrl.displaySourceName(s.$1, s.$2).toLowerCase();
+                        return kw.isEmpty || disp.contains(kw) || s.$1.toLowerCase().contains(kw);
+                      }).take(6).toList()
+                    : const <(String, String, String)>[];
+                if (atCandidates.isEmpty) return const SizedBox.shrink();
+                return Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text('@锁定片源:', style: TextStyle(color: c.secondary, fontSize: 11.5)),
                       ),
+                      ...atCandidates.map((s) => YMControlSurface(
+                            radius: 999,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                            onTap: () {
+                              _cmdSearchCtrl.clear();
+                              ctrl.setSearchPluginFilter(s.$1);
+                              _cmdSearchFocus.requestFocus();
+                            },
+                            child: Text(ctrl.displaySourceName(s.$1, s.$2), style: TextStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700)),
+                          )),
                     ],
+                  ),
+                );
+              },
+            ),
                     if (allSearchable.isNotEmpty) ...[
                       const SizedBox(height: 10),
                       Row(
@@ -1586,13 +1597,14 @@ class _DesktopShellState extends State<DesktopShell> {
                               controller: _cmdPickerFilterCtrl,
                               placeholder: '输入片源名称或 ID 秒筛 · 点右侧 ★ 钉在搜索栏前排…',
                               leadingIcon: Icons.filter_alt_outlined,
-                              onChanged: (_) => setState(() {}),
                             ),
                             const SizedBox(height: 8),
                             ConstrainedBox(
                               constraints: const BoxConstraints(maxHeight: 168),
-                              child: Builder(builder: (_) {
-                                final fq = _cmdPickerFilterCtrl.text.trim().toLowerCase();
+                              child: ValueListenableBuilder<TextEditingValue>(
+                                valueListenable: _cmdPickerFilterCtrl,
+                                builder: (_, val, _) {
+                                final fq = val.text.trim().toLowerCase();
                                 final filtered = fq.isEmpty
                                     ? allSearchable
                                     : allSearchable.where((s) {
