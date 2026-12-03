@@ -9,7 +9,9 @@ pub mod novel;
 pub mod plugin_runtime;
 pub mod proxy;
 pub mod security;
+pub mod settings_patch;
 pub mod state;
+pub mod sync;
 
 use crate::models::RpcResponse;
 use crate::state::CoreEngine;
@@ -639,7 +641,8 @@ mod tests {
         flate2::read::DeflateDecoder::new(&exported[5..]).read_to_end(&mut dec_buf).unwrap();
         let exported_json: serde_json::Value = serde_json::from_slice(&dec_buf).unwrap();
         assert!(exported_json["createdAt"].is_f64(), "createdAt must be Apple reference Double");
-        assert_eq!(exported_json["defaultsPlistBase64"], "YnBsaXN0MDA=");
+        // 手动导出拿不到同一轮同步的云端归档，不能把导入时的旧 iOS 原生段带出去
+        assert!(exported_json.get("defaultsPlistBase64").is_none());
         assert_eq!(exported_json["portable"]["music"]["nasConfigs"].as_array().unwrap().len(), 2);
 
         // Also verify legacy v1.0.3 Zlib-framed PC backup still imports cleanly via fallback!
