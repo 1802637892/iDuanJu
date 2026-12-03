@@ -209,10 +209,9 @@ class SettingsStore(ctx: Context) {
                 lastActiveKey = f.lastActiveKey?.let(::normalizeHomeKey)?.takeIf { it in keys } ?: keys.first(),
             )
         }
-        if (normalized.isNotEmpty()) {
-            homeFolders = normalized
-            writeFolders(normalized)
-        }
+        // 空列表也照写：同步结果里没有文件夹即表示全部删除
+        homeFolders = normalized
+        writeFolders(normalized)
     }
 
     fun moveSourceToFolder(sourceKey: String, folderId: String) {
@@ -302,7 +301,6 @@ class SettingsStore(ctx: Context) {
     }
 
     fun setPinnedSearchSourcesBulk(list: List<String>) {
-        if (list.isEmpty()) return
         pinnedSearchSources = list.distinct()
         writeStringList(KEY_PINNED_SEARCH, pinnedSearchSources)
     }
