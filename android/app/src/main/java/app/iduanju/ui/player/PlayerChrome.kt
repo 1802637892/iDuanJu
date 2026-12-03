@@ -240,10 +240,19 @@ internal fun BottomConsole(
     }
 }
 
+/** Formats the episode selector pill label shown in [PortraitDock]. */
+internal fun portraitEpisodePillText(queued: Boolean, epIndex: Int, episodeEp: Int?, total: Int, shifted: Boolean): String {
+    val epNum = if (shifted) epIndex + 1 else (episodeEp ?: 1)
+    return when {
+        queued -> "章节 ${epIndex + 1}/$total"
+        total > 1 && episodeEp != null -> "第 $epNum/$total 集"
+        else -> "选集"
+    }
+}
+
 /** Airy 44 dp portrait dock: Play/Pause + Episode pill on left; Speed pill + Danmaku + Fullscreen on right. */
 @Composable
 private fun PortraitDock(session: PlayerSession, ui: PlayerUi, enabled: Boolean, canToggleOrientation: Boolean, onOrientation: () -> Unit) {
-    val pc = IdjDarkColors
     val activeSpeed = if (session.holdLocked) session.holdSpeed else session.speed
     val speedActive = ui.panel == PlayerPanel.Speed || activeSpeed != 1f
     val dm = session.danmakuCapable
@@ -251,68 +260,116 @@ private fun PortraitDock(session: PlayerSession, ui: PlayerUi, enabled: Boolean,
     val total = maxOf(if (session.lines.size > 1) 0 else (session.detail?.totalEps ?: 0), session.episodes.size)
     val shifted = !session.live && !session.queued && session.episodes.size > 1 &&
         (session.episodes.firstOrNull()?.ep ?: 1) > 1 && (session.episodes.lastOrNull()?.ep ?: 0) > session.episodes.size
-    val epNum = if (shifted) session.epIndex + 1 else (ep?.ep ?: 1)
-    val epPillText = when {
-        session.queued -> "章节 ${session.epIndex + 1}/$total"
-        total > 1 && ep != null -> "第 $epNum/$total 集"
-        else -> "选集"
-    }
-    Row(Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        CircleBtn(
-            icon = if (session.playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-            label = if (session.playing) "暂停" else "播放",
-            enabled = enabled,
-            size = 38.dp,
-            iconSize = 22.dp,
-        ) {
+    val epPillText = portraitEpisodePillText(session.queued, session.epIndex, ep?.ep, total, shifted)
+    PortraitDockRow(
+        playing = session.playing,
+        epPillText = epPillText,
+        episodesActive = ui.panel == PlayerPanel.Episodes,
+        speedLabel = speedText(activeSpeed),
+        speedActive = speedActive,
+        danmakuCapable = dm,
+        danmakuOn = ui.danmaku,
+        enabled = enabled,
+        canToggleOrientation = canToggleOrientation,
+        onTogglePlay = {
             session.togglePlay()
             ui.showChrome = true
-        }
+        },
+        onEpisodes = { ui.toggle(PlayerPanel.Episodes) },
+        onSpeed = { ui.toggle(PlayerPanel.Speed) },
+        onDanmaku = {
+            if (dm) {
+                ui.applyDanmaku(!ui.danmaku)
+                session.hint = if (ui.danmaku) "弹幕：开启" else "弹幕：关闭"
+            }
+        },
+        onOrientation = onOrientation,
+    )
+}
+
+/** Measures the right cluster first so Speed / Danmaku / Fullscreen never clip off narrow screens or large font scales. */
+@Composable
+internal fun PortraitDockRow(
+    playing: Boolean,
+    epPillText: String,
+    episodesActive: Boolean,
+    speedLabel: String,
+    speedActive: Boolean,
+    danmakuCapable: Boolean,
+    danmakuOn: Boolean,
+    enabled: Boolean,
+    canToggleOrientation: Boolean,
+    onTogglePlay: () -> Unit,
+    onEpisodes: () -> Unit,
+    onSpeed: () -> Unit,
+    onDanmaku: () -> Unit,
+    onOrientation: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val pc = IdjDarkColors
+    Row(modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
-            Modifier.height(36.dp)
-                .clip(CircleShape)
-                .background(if (ui.panel == PlayerPanel.Episodes) pc.accentSoft else Color.Black.copy(0.32f))
-                .border(0.7.dp, if (ui.panel == PlayerPanel.Episodes) pc.accentLine else Color.White.copy(0.14f), CircleShape)
-                .pressClick(0.95f, enabled = enabled, label = epPillText) { ui.toggle(PlayerPanel.Episodes) }
-                .padding(horizontal = 12.dp),
+            Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(Icons.Filled.GridView, null, tint = if (ui.panel == PlayerPanel.Episodes) pc.accent else Color.White.copy(0.9f), modifier = Modifier.size(15.dp))
-            Text(epPillText, color = if (ui.panel == PlayerPanel.Episodes) pc.accent else Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            CircleBtn(
+                icon = if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                label = if (playing) "暂停" else "播放",
+                enabled = enabled,
+                size = 38.dp,
+                iconSize = 22.dp,
+                onClick = onTogglePlay,
+            )
+            Row(
+                Modifier.weight(1f, fill = false).height(36.dp)
+                    .clip(CircleShape)
+                    .background(if (episodesActive) pc.accentSoft else Color.Black.copy(0.32f))
+                    .border(0.7.dp, if (episodesActive) pc.accentLine else Color.White.copy(0.14f), CircleShape)
+                    .pressClick(0.95f, enabled = enabled, label = epPillText, onClick = onEpisodes)
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(Icons.Filled.GridView, null, tint = if (episodesActive) pc.accent else Color.White.copy(0.9f), modifier = Modifier.size(15.dp))
+                Text(
+                    epPillText,
+                    color = if (episodesActive) pc.accent else Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
-        Spacer(Modifier.weight(1f))
         Row(
             Modifier.height(36.dp)
                 .clip(CircleShape)
                 .background(if (speedActive) pc.accentSoft else Color.Black.copy(0.32f))
                 .border(0.7.dp, if (speedActive) pc.accentLine else Color.White.copy(0.14f), CircleShape)
-                .pressClick(0.95f, enabled = enabled, label = "倍速 ${speedText(activeSpeed)}") { ui.toggle(PlayerPanel.Speed) }
+                .pressClick(0.95f, enabled = enabled, label = "倍速 $speedLabel", onClick = onSpeed)
                 .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                speedText(activeSpeed),
+                speedLabel,
                 color = if (speedActive) pc.accent else Color.White,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
+                softWrap = false,
                 style = TextStyle(fontFeatureSettings = "tnum"),
             )
         }
         CircleBtn(
             icon = Icons.Filled.Subtitles,
-            label = if (ui.danmaku) "关闭弹幕" else "开启弹幕",
-            enabled = enabled && dm,
+            label = if (danmakuOn) "关闭弹幕" else "开启弹幕",
+            enabled = enabled && danmakuCapable,
             size = 38.dp,
             iconSize = 19.dp,
-            tint = if (dm && ui.danmaku) pc.accent else Color.White,
-        ) {
-            if (dm) {
-                ui.applyDanmaku(!ui.danmaku)
-                session.hint = if (ui.danmaku) "弹幕：开启" else "弹幕：关闭"
-            }
-        }
+            tint = if (danmakuCapable && danmakuOn) pc.accent else Color.White,
+            onClick = onDanmaku,
+        )
         if (canToggleOrientation) {
             CircleBtn(
                 icon = Icons.Filled.Fullscreen,

@@ -58,6 +58,10 @@ internal class PlayerDimens(val metrics: LayoutMetrics) {
     val side: Dp get() = if (tablet) 48.dp else 44.dp
 }
 
+/** A tablet already in sensor landscape has nothing to exit; phones and portrait layouts always expose the toggle. */
+internal fun canTogglePlayerOrientation(tablet: Boolean, landscape: Boolean, manualLandscape: Boolean?): Boolean =
+    !(tablet && landscape && manualLandscape != true)
+
 /** Base colour of every glass surface over video. */
 internal val PlayerGlass = Color(0xFF15171C)
 

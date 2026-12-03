@@ -192,7 +192,7 @@ private fun PlayerStage(
             if (!ui.locked && ui.panel != PlayerPanel.Danmaku) BottomConsole(
                 session, ui, dims, label, chromeOn, seekPreview, backdrop, alpha,
                 // A tablet held in landscape has nothing to exit; only offer the toggle where it can act.
-                canToggleOrientation = !(dims.tablet && dims.landscape && ui.manualLandscape != true),
+                canToggleOrientation = canTogglePlayerOrientation(dims.tablet, dims.landscape, ui.manualLandscape),
                 onOrientation = { setLandscape(activity, ui, !dims.landscape, !dims.tablet && isPortraitMedia(session)) },
                 modifier = Modifier.align(Alignment.BottomCenter),
             )
