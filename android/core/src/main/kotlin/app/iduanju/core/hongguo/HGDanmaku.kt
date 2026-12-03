@@ -1,5 +1,6 @@
 package app.iduanju.core.hongguo
 
+import app.iduanju.core.util.Base64Codec
 import app.iduanju.core.util.Bytes
 import app.iduanju.core.util.GoURL
 import app.iduanju.core.util.J
@@ -9,7 +10,6 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.Base64
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
@@ -100,7 +100,7 @@ object HGCommentSign {
             Bytes.writeU64LE(bl, data, off); Bytes.writeU64LE(br, data, off + 8)
             off += 16
         }
-        return Base64.getEncoder().encodeToString(prefix + data)
+        return Base64Codec.encode(prefix + data)
     }
 
     private val argusKey = Bytes.fromHex("ac1adaae95a7af94a5114ab3b3a97dd80050aa0a39314c40528caec95256c28c")!!
@@ -156,7 +156,7 @@ object HGCommentSign {
         val container = pad(byteArrayOf(0xA6.toByte(), 0xE7.toByte(), 0x83.toByte(), 0xEE.toByte(), 0x70, 0x01, 0x10, 0x09, 0x18) + reversed + byteArrayOf(0x56, 0x7B))
         val cipher = Cipher.getInstance("AES/CBC/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(Bytes.md5(key.copyOfRange(0, 16)), "AES"), IvParameterSpec(Bytes.md5(key.copyOfRange(16, 32))))
-        return Base64.getEncoder().encodeToString(byteArrayOf(0x3C, 0xCC.toByte()) + cipher.doFinal(container))
+        return Base64Codec.encode(byteArrayOf(0x3C, 0xCC.toByte()) + cipher.doFinal(container))
     }
 
     /** nonce: 11 bytes — [0:2] Gorgon, [2:6] Ladon, [6:11] Argus. */

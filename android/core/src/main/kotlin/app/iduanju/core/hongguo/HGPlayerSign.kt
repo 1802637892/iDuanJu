@@ -1,8 +1,8 @@
 package app.iduanju.core.hongguo
 
+import app.iduanju.core.util.Base64Codec
 import app.iduanju.core.util.Bytes
 import app.iduanju.core.util.u
-import java.util.Base64
 
 /**
  * Kotlin port of STV/Providers/Hongguo/HGPlayerSign.swift
@@ -59,8 +59,8 @@ object HGPlayerSign {
             "passport-sdk-version" to "50561",
             "x-vc-bdturing-sdk-version" to "3.7.2.cn",
             "x-khronos" to khronos.toString(),
-            "x-ladon" to Base64.getEncoder().encodeToString(be32(khronos)),
-            "x-argus" to Base64.getEncoder().encodeToString(le32(khronos)),
+            "x-ladon" to Base64Codec.encode(be32(khronos)),
+            "x-argus" to Base64Codec.encode(le32(khronos)),
             "x-gorgon" to xGorgon(query, body, khronos, ent.gorgonRandom),
             "x-helios" to helios(khronos, ent.heliosRandom),
             "x-medusa" to medusa(rawURL, body, khronos, deviceID, versionName, ent),
@@ -139,7 +139,7 @@ object HGPlayerSign {
     const val channelID = "1588093228"
     const val gorgonSDKVersion: UInt = 67503104u
 
-    private val sbox: ByteArray by lazy { Base64.getDecoder().decode(HGPlayerSignTables.SBOX_B64) }
+    private val sbox: ByteArray by lazy { Base64Codec.decode(HGPlayerSignTables.SBOX_B64) }
     private val branch2Orders: ByteArray by lazy { hexBytes(HGPlayerSignTables.BRANCH2_ORDERS_HEX) }
     private val medusaSignKey = hexBytes("8ebdfa3806ecc5cee79423e6029ed82540bc2218bb7eaef71cb691f7aa8aa2f5")
     private val medusaAESKey = hexBytes("f1593376766ea98d34f31b057a9d5be4")
@@ -204,7 +204,7 @@ object HGPlayerSign {
             output.addAll(wrLE64(a).toList()); output.addAll(wrLE64(b).toList())
             off += 16
         }
-        return Base64.getEncoder().encodeToString(le32(random) + output.toByteArray())
+        return Base64Codec.encode(le32(random) + output.toByteArray())
     }
 
     // f13
@@ -529,6 +529,6 @@ object HGPlayerSign {
         for (i in 0 until 5) out.addAll(le32(rdLE32(version, i * 4) xor khronos).toList())
         out.add((ent.random and 255u).toByte()); out.add(((ent.random shr 8) and 255u).toByte()); out.add(0); out.add(1)
         out.addAll(encrypted.toList())
-        return Base64.getEncoder().encodeToString(out.toByteArray())
+        return Base64Codec.encode(out.toByteArray())
     }
 }

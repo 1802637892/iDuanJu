@@ -92,7 +92,8 @@ class JarRuntime(
     val sandboxContext: Context = SandboxedJarContext(ctx, sandboxRoot)
     private val loaded = ConcurrentHashMap<String, Loaded>()
     private val locks = ConcurrentHashMap<String, Any>()
-    private val stale = ConcurrentHashMap.newKeySet<String>()
+    // newKeySet() 是 API 24 才有的；newSetFromMap 在 API 1 就可用，语义相同
+    private val stale: MutableSet<String> = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
 
     data class PurgeReport(val deletedFiles: Int, val freedBytes: Long)
 

@@ -2,7 +2,6 @@ package app.iduanju.ui.player
 
 import android.app.Activity
 import android.content.Context
-import android.content.pm.ActivityInfo
 import android.graphics.*
 import android.opengl.GLES20
 import android.os.*
@@ -237,8 +236,7 @@ private fun colorFallbackEffect(level: Int, hdr: Boolean): RenderEffect {
 fun syncWindowAndFallback(activity: Activity?, textureView: TextureView?, effect: VideoEnhanceEffect, isNativeHdr: Boolean) {
     effect.sourceIsNativeHdr = isNativeHdr
     val hdr = effect.sdrToHdr && !isNativeHdr
-    activity?.window?.colorMode =
-        if (hdr || isNativeHdr) ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT else ActivityInfo.COLOR_MODE_DEFAULT
+    applyWindowColorMode(activity?.window, hdr || isNativeHdr)
     if (Build.VERSION.SDK_INT >= 31) {
         val level = effect.level
         val active = textureView != null && !isNativeHdr && effect.framesProcessed == 0L &&

@@ -1,6 +1,7 @@
 package app.iduanju.core.huangguo
 
 import app.iduanju.core.hongguo.*
+import app.iduanju.core.util.Base64Codec
 import app.iduanju.core.util.ContentFilter
 import app.iduanju.core.util.ProviderException
 import okhttp3.MediaType.Companion.toMediaType
@@ -16,7 +17,6 @@ import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
-import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -153,7 +153,7 @@ class HuangguoClient(private val dir: File? = null, private val prefs: MutableMa
             Cipher.getInstance("AES/CBC/PKCS5Padding").apply { init(if (encrypt) Cipher.ENCRYPT_MODE else Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv)) }.doFinal(input)
         private fun sha(b: ByteArray) = MessageDigest.getInstance("SHA-256").digest(b)
         fun decryptResponse(s: String, interfaceKey: ByteArray): ByteArray {
-            val raw = Base64.getMimeDecoder().decode(s.trim()); if (raw.size < 12) throw ProviderException.invalid("encrypted payload too short")
+            val raw = Base64Codec.decodeMime(s.trim()); if (raw.size < 12) throw ProviderException.invalid("encrypted payload too short")
             val r = interfaceKey + raw.copyOfRange(0, 12); val l = r.size shr 1
             val sh = sha(r).copyOfRange(8, 24)
             val d = sha(sh + r.copyOfRange(0, l)); val f = sha(r.copyOfRange(l, r.size) + sh)
@@ -603,7 +603,7 @@ class HuangguoClient(private val dir: File? = null, private val prefs: MutableMa
         val base = apiBase()
         var full = path; var body: String? = null
         if (params != null) {
-            val enc = Base64.getEncoder().encodeToString(aesCBC(true, encodeSorted(params).toByteArray(), a.paramKey.toByteArray(), a.paramIV.toByteArray()))
+            val enc = Base64Codec.encode(aesCBC(true, encodeSorted(params).toByteArray(), a.paramKey.toByteArray(), a.paramIV.toByteArray()))
             if (method == "GET") full += (if (full.contains("?")) "&" else "?") + "data=" + queryEscape(enc) else body = encodeSorted(mapOf("data" to enc))
         }
         val b = Request.Builder().url(base + full).header("Accept", "application/json").header("temp", "test").header("X-User-Agent", legacyUA(a))

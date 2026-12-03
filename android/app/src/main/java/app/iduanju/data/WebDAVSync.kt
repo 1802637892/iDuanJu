@@ -1,6 +1,7 @@
 package app.iduanju.data
 
 import android.content.Context
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -45,6 +46,9 @@ class WebDAVSync(private val ctx: Context) {
     var lastStatus by mutableStateOf(sp.getString(KEY_LAST_STATUS, null))
         private set
     var busy by mutableStateOf<String?>(null)
+        private set
+    /** 最近一次从云端合并下来的进度，电视端同步页据此「接着看」（§4 第 13 条）。 */
+    var lastPulled by mutableStateOf<List<app.iduanju.data.WatchProgress>>(emptyList())
         private set
 
     val isConfigured: Boolean
@@ -128,6 +132,7 @@ class WebDAVSync(private val ctx: Context) {
                 val summary = AppBackup.restore(ctx, remoteData)
                 booksCount = summary.books
                 mergedRemote = true
+                lastPulled = summary.pulled
             }
 
             val localData = AppBackup.createBackupData(ctx, preserving = carryover)
@@ -177,6 +182,7 @@ class WebDAVSync(private val ctx: Context) {
             val data = withContext(Dispatchers.IO) { getFile(target) }
                 ?: throw SyncException("云端尚无同步文件，请先点击「立即双向同步」或「仅上传」")
             val summary = AppBackup.restore(ctx, data)
+            lastPulled = summary.pulled
             val msg = "云端拉取成功 · ${summary.toastText}"
             recordStatus(msg, stampDate = true)
             msg
@@ -211,19 +217,23 @@ class WebDAVSync(private val ctx: Context) {
 
     // ── Password storage (Android Keystore AES-GCM, fallback Base64) ────────────────────────────────────
 
-    private fun getOrCreateKey(): SecretKey? = runCatching {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey) ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
-            init(
-                KeyGenParameterSpec.Builder(KEYSTORE_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setKeySize(256)
-                    .build(),
-            )
-            generateKey()
-        }
-    }.getOrNull()
+    /** API 23 以下没有 KeyGenParameterSpec，返回 null 让调用方走明文 Base64 回落（KEY_PASS_FALLBACK）。 */
+    private fun getOrCreateKey(): SecretKey? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+        return runCatching {
+            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            (ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey) ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
+                init(
+                    KeyGenParameterSpec.Builder(KEYSTORE_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256)
+                        .build(),
+                )
+                generateKey()
+            }
+        }.getOrNull()
+    }
 
     private fun savePassword(raw: String) {
         if (raw.isEmpty()) {

@@ -411,7 +411,8 @@ internal object PlayerFactory {
 
     /** First frame after ~0.8 s of media, 2 s after a rebuffer; the buffer is sized by the app's memory class. */
     fun loadControl(context: Context): DefaultLoadControl {
-        val am = context.getSystemService(ActivityManager::class.java)
+        // 泛型 getSystemService(Class) 是 API 23 才有的，Android 5 上要用字符串版本
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val mb = if (am.isLowRamDevice) 128 else am.memoryClass
         val target = when { mb < 192 -> 48 shl 20; mb < 384 -> 96 shl 20; else -> 144 shl 20 }
         return DefaultLoadControl.Builder()

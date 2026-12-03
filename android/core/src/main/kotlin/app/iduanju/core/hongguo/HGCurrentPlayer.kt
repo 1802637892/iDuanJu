@@ -1,7 +1,7 @@
 @file:OptIn(ExperimentalUnsignedTypes::class)
 package app.iduanju.core.hongguo
 
-import java.util.Base64
+import app.iduanju.core.util.Base64Codec
 import java.security.SecureRandom
 
 /** Current player dialect, ported from gateway 0613b49 playersign/current*.go.
@@ -19,14 +19,13 @@ object HGCurrentPlayer {
     private val factorIV = UIntArray(8) { le(profile, 3136 + it * 4) }
     private val factorTable = UIntArray(64) { le(profile, 3168 + it * 4) }
     private val padding = profile.copyOfRange(3424, 3428)
-    private val defaultProcessNonce: String = Base64.getUrlEncoder().withoutPadding()
-        .encodeToString(ByteArray(18).also { SecureRandom().nextBytes(it) })
+    private val defaultProcessNonce: String = Base64Codec.encodeUrlNoPadding(ByteArray(18).also { SecureRandom().nextBytes(it) })
     private val defaultProcessStarted: Long = System.currentTimeMillis()
     private fun u(b: ByteArray, i: Int) = b[i].toInt() and 255
     private fun le(b: ByteArray, i: Int) = (0..3).fold(0u) { v, j -> v or (u(b, i+j).toUInt() shl (j*8)) }
     private fun be(b: ByteArray, i: Int) = (0..3).fold(0u) { v, j -> (v shl 8) or u(b,i+j).toUInt() }
     private fun rr(v: UInt, n: Int): UInt = v.rotateRight(n)
-    private fun b64(b: ByteArray) = Base64.getEncoder().encodeToString(b)
+    private fun b64(b: ByteArray) = Base64Codec.encode(b)
 
     fun encodeV5Query(pairs: List<Pair<String, String>>): String =
         pairs.joinToString("&") { encV5(it.first) + "=" + encV5(it.second) }

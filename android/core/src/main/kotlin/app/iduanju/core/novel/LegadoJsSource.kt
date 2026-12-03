@@ -1,5 +1,6 @@
 package app.iduanju.core.novel
 
+import app.iduanju.core.util.Base64Codec
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -242,7 +243,7 @@ object LegadoJsSource {
         val out = NovelScript(source, imageUrl).eval(code, signed)
         return when (out) {
             is JSONArray -> ByteArray(out.length()) { out.optInt(it).toByte() }
-            is String -> runCatching { java.util.Base64.getDecoder().decode(out.trim()) }.getOrDefault(bytes)
+            is String -> runCatching { Base64Codec.decode(out.trim()) }.getOrDefault(bytes)
             else -> bytes
         }
     }

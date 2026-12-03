@@ -1,5 +1,6 @@
 package app.iduanju.core.novel
 
+import app.iduanju.core.util.Base64Codec
 import app.iduanju.core.util.NetGuard
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -296,7 +297,7 @@ object NovelSources {
         var address = absolute(urlPart, effectiveOrigin)
         if (address.startsWith("data:")) {
             val data = address.substringAfter(',')
-            val bytes = if (address.substringBefore(',').endsWith(";base64")) java.util.Base64.getDecoder().decode(data)
+            val bytes = if (address.substringBefore(',').endsWith(";base64")) Base64Codec.decode(data)
             else java.net.URLDecoder.decode(data.replace("+", "%2B"), "UTF-8").toByteArray()
             val text = if (!opt.type.isNullOrBlank()) bytes.joinToString("") { "%02x".format(it) } else String(bytes)
             return applyBodyJs(PageResponse(text, address, emptyMap(), 200, bytes), opt, source, key, page)

@@ -88,7 +88,8 @@ private fun WindowGlass(radius: Dp, dim: Float? = null) {
 private fun rememberWindowBlur(): Boolean {
     val ctx = LocalContext.current
     return remember(ctx) {
-        runCatching { windowBlurSupported(ctx.getSystemService(WindowManager::class.java)) }.getOrDefault(false)
+        // 泛型 getSystemService(Class) 是 API 23 才有的，Android 5 上要用字符串版本
+        runCatching { windowBlurSupported(ctx.getSystemService(android.content.Context.WINDOW_SERVICE) as WindowManager) }.getOrDefault(false)
     }
 }
 

@@ -1,11 +1,11 @@
 package app.iduanju.core.plugin
 
+import app.iduanju.core.util.Base64Codec
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
 import java.net.URLDecoder
 import java.security.MessageDigest
-import java.util.Base64
 
 /**
  * In-app port of scripts/source-compat/m3u_to_idj.py: a reviewed, legal extended-M3U channel list becomes a static,
@@ -176,7 +176,7 @@ object M3UImport {
         if (!pluginId.matches(id)) reject("bad_plugin_id")
         val domains = channels.flatMap { listOfNotNull(it.url, it.cover) }.map { publicUrl(it, null).second }.toSortedSet().toList()
         val source = mainJs(channels)
-        val hash = "sha256-" + Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(source.toByteArray()))
+        val hash = "sha256-" + Base64Codec.encode(MessageDigest.getInstance("SHA-256").digest(source.toByteArray()))
         val manifest = JSONObject().put("schema", 1).put("id", id).put("name", name).put("version", "1.0.0")
             .put("author", JSONObject().put("name", author)).put("type", "video").put("adult", false).put("minAppVersion", "1.5")
             .put("entry", "main.js").put("permissions", JSONObject().put("http", JSONArray(domains)).put("media", JSONArray(domains)))

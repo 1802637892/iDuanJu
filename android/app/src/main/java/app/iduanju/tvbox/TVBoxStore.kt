@@ -1,6 +1,7 @@
 package app.iduanju.tvbox
 
 import android.content.Context
+import android.os.Build
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -550,10 +551,13 @@ private class PrefsStorage(ctx: Context) : ScriptStorage {
     override fun delete(ns: String, k: String) { sp.edit().remove("$ns\u0001$k").apply() }
 }
 
-/** Simplified / traditional conversion from the system ICU (API 29+; older systems leave the text as it is). */
+/**
+ * 简繁转换来自系统 ICU（API 29+）。低版本不安装转换器，[ScriptHost] 保持默认的原样返回（不转换）。
+ * s2t / t2s 是局部惰性属性，只在版本判断之后创建，低版本不会触碰 android.icu 类。
+ */
 private object ChineseText {
     fun install() {
-        if (android.os.Build.VERSION.SDK_INT < 29) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         val s2t by lazy { android.icu.text.Transliterator.getInstance("Simplified-Traditional") }
         val t2s by lazy { android.icu.text.Transliterator.getInstance("Traditional-Simplified") }
         ScriptHost.s2t = { synchronized(this) { s2t.transliterate(it) } }

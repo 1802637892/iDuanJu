@@ -11,10 +11,13 @@ import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
+import android.os.Build
 import android.util.Rational
 import android.view.OrientationEventListener
+import android.view.Window
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -87,7 +90,7 @@ internal fun PlayerWindowEffects(session: PlayerSession, ui: PlayerUi, enhance: 
             keepScreenOn(activity, false)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             activity?.window?.let { w ->
-                w.colorMode = ActivityInfo.COLOR_MODE_DEFAULT
+                applyWindowColorMode(w, false)
                 w.attributes = w.attributes.apply { screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE }
                 val ic = WindowCompat.getInsetsController(w, w.decorView)
                 ic.show(WindowInsetsCompat.Type.systemBars())
@@ -117,7 +120,7 @@ internal fun PlayerWindowEffects(session: PlayerSession, ui: PlayerUi, enhance: 
     // the user's system brightness, clamped to 0.45..1.0) so the shader's inverse tone mapping reads as a real gain.
     LaunchedEffect(enhance.sdrToHdr, session.nativeHdr, enhance.failed) {
         val w = activity?.window ?: return@LaunchedEffect
-        w.colorMode = if ((enhance.sdrToHdr && !enhance.failed) || session.nativeHdr) ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT else ActivityInfo.COLOR_MODE_DEFAULT
+        applyWindowColorMode(w, (enhance.sdrToHdr && !enhance.failed) || session.nativeHdr)
         val boost = enhance.hdrOn
         w.attributes = w.attributes.apply {
             screenBrightness = if (boost) (systemBrightness(ctx) + 0.22f).coerceIn(0.45f, 1.0f) else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
@@ -135,22 +138,32 @@ internal fun PlayerWindowEffects(session: PlayerSession, ui: PlayerUi, enhance: 
     DisposableEffect(enhance) { onDispose { clearWindowAndFallback(enhance.effect) } }
 }
 
+/** 宽色域窗口（`Window#setColorMode`）是 API 26 的能力，更低版本保持系统默认色域，不影响播放。 */
+internal fun applyWindowColorMode(window: Window?, wideGamut: Boolean) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    window?.colorMode = if (wideGamut) ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT else ActivityInfo.COLOR_MODE_DEFAULT
+}
+
 // ── picture in picture ──────────────────────────────────────────────────────────────────────────────────
 
 private const val ACTION_PIP_PLAY_PAUSE = "app.iduanju.action.PIP_PLAY_PAUSE"
 private const val ACTION_PIP_NEXT = "app.iduanju.action.PIP_NEXT"
+private const val HINT_PIP_UNSUPPORTED = "当前设备不支持画中画"
 
 internal class PlayerPip(private val ctx: Context, private val activity: Activity?, private val session: PlayerSession, private val ui: PlayerUi) {
 
     fun enter() {
         val act = activity ?: return
-        if (!ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) { session.hint = "当前设备不支持画中画"; return }
+        // 画中画是 API 26 的能力，更低版本直接视为不支持
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) { session.hint = HINT_PIP_UNSUPPORTED; return }
+        if (!ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) { session.hint = HINT_PIP_UNSUPPORTED; return }
         ui.panel = null
         ui.channelDrawer = false
         ui.showChrome = false
         runCatching { act.enterPictureInPictureMode(params()) }.onFailure { session.hint = "无法开启画中画" }
     }
 
+    @RequiresApi(Build.VERSION_CODES.O)
     private fun params(): PictureInPictureParams {
         val vs = session.player.videoSize
         val portrait = isPortraitMedia(session)
@@ -190,7 +203,7 @@ internal class PlayerPip(private val ctx: Context, private val activity: Activit
             }
         }
         LaunchedEffect(inPip, session.playing, session.epIndex, session.detail) {
-            if (inPip) runCatching { activity?.setPictureInPictureParams(params()) }
+            if (inPip && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) runCatching { activity?.setPictureInPictureParams(params()) }
         }
     }
 }

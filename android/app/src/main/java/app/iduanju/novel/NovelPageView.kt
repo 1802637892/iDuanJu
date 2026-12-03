@@ -3,13 +3,18 @@ package app.iduanju.novel
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.*
+import android.os.Build
 import android.text.*
 import android.text.style.*
 import android.view.MotionEvent
 import android.view.View
+import androidx.annotation.RequiresApi
 import app.iduanju.ui.components.Motion
 import org.json.JSONObject
 import kotlin.math.*
+
+/** setLineSpacing 的附加值（spacingAdd），Builder 与旧构造函数共用。 */
+private const val LINE_SPACING_ADD=1f
 
 internal data class ReaderSettings(
     val font:Float=18f,val spacing:Float=.5f,val margin:Float=.3f,val indent:Boolean=true,
@@ -91,16 +96,30 @@ internal class NovelPageView(context:Context):View(context) {
         if(width<=0||height<=0)return
         ink.textSize=settings.font*scale;ink.typeface=ReaderText.typeface(context,settings.fontID);ink.color=palette.ink
         val text=ReaderText.content(body,chapter,settings,scale)
-        val l=StaticLayout.Builder.obtain(text,0,text.length,ink,(width-2*margin).roundToInt().coerceAtLeast(1))
-            .setIncludePad(false).setAlignment(Layout.Alignment.ALIGN_NORMAL).setLineSpacing(settings.font*scale*(.25f+.75f*settings.spacing),1f)
-            .setBreakStrategy(Layout.BREAK_STRATEGY_HIGH_QUALITY).setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
-            .setJustificationMode(Layout.JUSTIFICATION_MODE_INTER_WORD).build()
+        val l=buildLayout(text,(width-2*margin).roundToInt().coerceAtLeast(1))
         layout=l;val starts=mutableListOf(0);var line=0
         while(line<l.lineCount){var end=line+1;while(end<l.lineCount && l.getLineBottom(end)-l.getLineTop(line)<=bodyHeight)end++;line=end;if(line<l.lineCount)starts+=line}
         firstLines=starts
         val wanted=if(pendingOffset==Int.MAX_VALUE)text.length else pendingOffset+(if(chapter.isBlank())0 else chapter.length+2)
         page=starts.indexOfLast{l.getLineStart(it)<=wanted}.coerceAtLeast(0)
         notifyPosition();invalidate()
+    }
+    /** API 23+ 走 StaticLayout.Builder；API 21–22 没有 Builder，回落到 API 1 的旧构造函数，对齐、行距、includePad 与 Builder 一一对应。 */
+    private fun buildLayout(text:CharSequence,layoutWidth:Int):StaticLayout{
+        val spacingMult=settings.font*scale*(.25f+.75f*settings.spacing)
+        if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.M)return buildLayoutModern(text,layoutWidth,spacingMult)
+        return buildLayoutLegacy(text,layoutWidth,spacingMult)
+    }
+    /** 旧构造函数已弃用，但是 API 21–22 唯一可用的入口；断行策略 / 连字符频率在低版本没有等价物，直接省略。 */
+    @Suppress("DEPRECATION")
+    private fun buildLayoutLegacy(text:CharSequence,layoutWidth:Int,spacingMult:Float):StaticLayout=StaticLayout(text,ink,layoutWidth,Layout.Alignment.ALIGN_NORMAL,spacingMult,LINE_SPACING_ADD,false)
+    /** 两端对齐（setJustificationMode）是 API 26 才有的，23–25 不设置，保持 ALIGN_NORMAL 左对齐。 */
+    @RequiresApi(Build.VERSION_CODES.M)
+    private fun buildLayoutModern(text:CharSequence,layoutWidth:Int,spacingMult:Float):StaticLayout{
+        val builder=StaticLayout.Builder.obtain(text,0,text.length,ink,layoutWidth).setIncludePad(false).setAlignment(Layout.Alignment.ALIGN_NORMAL)
+            .setLineSpacing(spacingMult,LINE_SPACING_ADD).setBreakStrategy(Layout.BREAK_STRATEGY_HIGH_QUALITY).setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
+        if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.O)builder.setJustificationMode(Layout.JUSTIFICATION_MODE_INTER_WORD)
+        return builder.build()
     }
     private fun notifyPosition(){onPosition(currentOffset(),page+1,firstLines.size)}
     private fun drawPage(c:Canvas,index:Int,dx:Float=0f){

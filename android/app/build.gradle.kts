@@ -6,6 +6,8 @@ plugins {
 // TVBox Python sites need the embedded interpreter (wheels are fetched at build time): opt in with -Pidj.python=true.
 val withPython = providers.gradleProperty("idj.python").orNull == "true"
 if (withPython) apply(plugin = "com.chaquo.python")
+// Android 5.0 (API 21): every bundled library and native .so declares minSdk 21 or lower.
+val MIN_SDK_VERSION = 21
 
 android {
     // Local color-bar fixture is Debug-only; no sample media is added to a Release artifact.
@@ -18,7 +20,7 @@ android {
     compileSdk = 35
     defaultConfig {
         applicationId = "app.iduanju"
-        minSdk = 26
+        minSdk = MIN_SDK_VERSION
         targetSdk = 35
         versionCode = 111
         versionName = "1.0.11-android"
@@ -58,12 +60,20 @@ android {
             }
         }
     }
-    compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+        // Android 5.x lacks java.time / java.nio.file / collection default methods; D8 rewrites them (see desugar_jdk_libs_nio).
+        isCoreLibraryDesugaringEnabled = true
+    }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { buildConfig = true; compose = true }
     lint {
         // lifecycle 2.9.x lint detector crashes under AGP 8.7.3 Kotlin Analysis API
         disable += "NullSafeMutableLiveData"
+        // minSdk 21 起 lintVital 对工程自带的 org.json 报 DuplicatePlatformClasses（APK 内的类优先于平台，运行时无影响），
+        // 连同两条已在版本判断之后的常量内联警告一起记入基线；新增的问题仍会报出
+        baseline = file("lint-baseline.xml")
     }
     packaging { resources.excludes += "/META-INF/{AL2.0,LGPL2.1}" }
     // 推荐插件: the same .idjplugin bundles the iOS app ships (STV/Resources/Plugins), copied at build time
@@ -83,9 +93,16 @@ val copyTVBoxPython by tasks.registering(Sync::class) {
 if (withPython) {
     extensions.configure<com.chaquo.python.ChaquopyExtension> {
         defaultConfig {
-            // newest Python with wheels for both 32- and 64-bit ARM
-            version = "3.11"
-            pip { listOf("requests", "lxml", "pycryptodome", "pyquery", "beautifulsoup4").forEach { install(it) } }
+            // Python 3.8: the only interpreter for which Chaquopy 15.0.x still ships android_21 wheels (minSdk 21) of
+            // lxml / pycryptodome; 3.9+ wheels are android_24 only and fall back to source builds that cannot compile.
+            version = "3.8"
+            pip {
+                // Chaquopy 的仓库放主索引：PyPI 上 lxml / pycryptodome 的更新版本只有源码包，Android 上编译不过；
+                // pypi-13.1 是 Chaquopy 15.0.x 对应的仓库地址，升级 Chaquopy 时同步修改。PyPI 与 Chaquo 在慢网络下常超时，放宽 pip 超时与重试。
+                options("--index-url", "https://chaquo.com/pypi-13.1", "--extra-index-url", "https://pypi.org/simple", "--timeout", "120", "--retries", "10")
+                // lxml / pycryptodome 锁定在 Chaquopy 仓库提供 android_21 wheel 的版本：更新的版本只有源码包，Android 上编译不过
+                listOf("requests", "lxml==4.6.3", "pycryptodome==3.9.4", "pyquery==1.4.3", "beautifulsoup4").forEach { install(it) }
+            }
         }
         sourceSets.getByName("main") { setSrcDirs(listOf(layout.buildDirectory.dir("generated/tvbox-py").get().asFile)) }
     }
@@ -111,6 +128,7 @@ val copySharedLicenses by tasks.registering(Sync::class) {
 }
 tasks.named("preBuild") { dependsOn(copyBundledPlugins, copySharedLicenses, copyTVBoxScripts, copyTVBoxPython) }
 dependencies {
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
     implementation(project(":core"))
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.compose.ui:ui:1.9.4")
@@ -144,6 +162,8 @@ dependencies {
     implementation("wang.harlon.quickjs:wrapper-android:3.2.3")
     // Host API of TVBox jars (com.github.catvod.utils.Json and jars compiled against the host's gson)
     implementation("com.google.code.gson:gson:2.11.0")
+    // Android TV 正式端（app.iduanju.ui.tv）：tv-material 1.0.x 与 Compose BOM 2024.12.01（Compose 1.7.6）兼容
+    implementation("androidx.tv:tv-material:1.0.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
     testImplementation("junit:junit:4.13.2")
@@ -151,6 +171,8 @@ dependencies {
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
+    // 电视端同步流程测试在插桩进程内模拟 WebDAV 服务器，版本与工程里的 OkHttp 一致
+    androidTestImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }
 
 // Same self-owned Legado port fixtures used by core JVM and iOS tests.

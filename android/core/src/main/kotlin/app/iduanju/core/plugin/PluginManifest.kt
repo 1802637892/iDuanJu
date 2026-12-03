@@ -1,9 +1,9 @@
 package app.iduanju.core.plugin
 
+import app.iduanju.core.util.Base64Codec
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
-import java.util.Base64
 
 /** idj1 plugin manifest (docs/plugins/SPEC_ZH.md) — 1:1 with iOS PluginManifest. Only idj1 is accepted. */
 enum class PluginType(val label: String, val required: List<String>) {
@@ -165,7 +165,7 @@ data class PluginManifest(
             for (i in 0 until maxOf(x.size, y.size)) { val l = x.getOrElse(i) { 0 }; val r = y.getOrElse(i) { 0 }; if (l != r) return if (l < r) -1 else 1 }
             return 0
         }
-        fun fileHash(d: ByteArray) = "sha256-" + Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(d))
+        fun fileHash(d: ByteArray) = "sha256-" + Base64Codec.encode(MessageDigest.getInstance("SHA-256").digest(d))
     }
 }
 

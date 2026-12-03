@@ -13,8 +13,10 @@ import android.graphics.drawable.Icon
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.toBitmap
 import coil.imageLoader
@@ -30,6 +32,8 @@ import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 private const val CHANNEL = "iduanju_playback"
+private const val CHANNEL_NAME = "Playback"
+private const val SYSTEM_ICON_PACKAGE = "android"
 private const val NOTIFICATION_ID = 0x1D0A
 
 class PlayerMediaSession(
@@ -76,12 +80,16 @@ class PlayerMediaSession(
         session.isActive = true
         val filter = IntentFilter(playPauseAction).apply { addAction(prevAction); addAction(nextAction) }
         ContextCompat.registerReceiver(appContext, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
-        runCatching {
-            notifications.createNotificationChannel(NotificationChannel(CHANNEL, "Playback", NotificationManager.IMPORTANCE_LOW).apply {
-                setSound(null, null)
-                enableVibration(false)
-            })
-        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) runCatching { createNotificationChannel() }
+    }
+
+    /** 通知渠道是 API 26 的概念，更低版本的系统没有渠道，直接跳过。 */
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun createNotificationChannel() {
+        notifications.createNotificationChannel(NotificationChannel(CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW).apply {
+            setSound(null, null)
+            enableVibration(false)
+        })
     }
 
     fun updateMetadata(title: String, subtitle: String, coverUrl: String?, durationMs: Long) {
@@ -133,7 +141,7 @@ class PlayerMediaSession(
 
     private fun updateNotification() = runCatching {
         if (actions == 0L || owner !== this) return@runCatching
-        val builder = Notification.Builder(appContext, CHANNEL).setSmallIcon(android.R.drawable.ic_media_play)
+        val builder = newNotificationBuilder().setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle(metadata.getString(MediaMetadata.METADATA_KEY_TITLE))
             .setContentText(metadata.getString(MediaMetadata.METADATA_KEY_ARTIST))
             .setCategory(Notification.CATEGORY_TRANSPORT).setOngoing(isPlaying).setOnlyAlertOnce(true).setShowWhen(false)
@@ -142,7 +150,7 @@ class PlayerMediaSession(
         fun add(icon: Int, label: String, action: String) {
             val intent = Intent(action).setPackage(appContext.packageName)
             val pending = PendingIntent.getBroadcast(appContext, 0, intent, PendingIntent.FLAG_IMMUTABLE)
-            builder.addAction(Notification.Action.Builder(Icon.createWithResource("android", icon), label, pending).build())
+            builder.addAction(buildAction(icon, label, pending))
             count++
         }
         if (actions and PlaybackState.ACTION_SKIP_TO_PREVIOUS != 0L) add(android.R.drawable.ic_media_previous, "Previous", prevAction)
@@ -151,6 +159,18 @@ class PlayerMediaSession(
         if (actions and PlaybackState.ACTION_SKIP_TO_NEXT != 0L) add(android.R.drawable.ic_media_next, "Next", nextAction)
         builder.setStyle(Notification.MediaStyle().setMediaSession(session.sessionToken).setShowActionsInCompactView(*IntArray(count) { it }))
         notifications.notify(NOTIFICATION_ID, builder.build())
+    }
+
+    /** API 26 起通知必须绑定渠道 id，更低版本没有渠道，用无参构造（API 26 起废弃，但在 21–25 上是唯一可用的重载）。 */
+    @Suppress("DEPRECATION")
+    private fun newNotificationBuilder(): Notification.Builder =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Notification.Builder(appContext, CHANNEL) else Notification.Builder(appContext)
+
+    /** `Notification.Action.Builder(Icon, …)` 是 API 23 才有的，更低版本用 int 图标的旧构造（API 23 起废弃，但在 21–22 上是唯一可用的重载）。 */
+    @Suppress("DEPRECATION")
+    private fun buildAction(iconRes: Int, label: String, pending: PendingIntent): Notification.Action {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return Notification.Action.Builder(iconRes, label, pending).build()
+        return Notification.Action.Builder(Icon.createWithResource(SYSTEM_ICON_PACKAGE, iconRes), label, pending).build()
     }
 
     fun release() {

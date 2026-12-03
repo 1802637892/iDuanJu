@@ -76,7 +76,7 @@ class PlayerSession internal constructor(
     private val scope: CoroutineScope,
 ) {
     private val lib = IdjApp.instance.library
-    val fixture = BuildConfig.DEBUG && seriesId == "ui-color-bars"
+    val fixture = BuildConfig.DEBUG && PlayerFixture.isFixture(seriesId)
     /** Chapters of a video book: the owner loads them and keeps the player. */
     val queued = queue != null
     private var queue: VideoQueueSession? = queue
@@ -315,9 +315,9 @@ class PlayerSession internal constructor(
         loadJob?.cancel()
         loadJob = scope.launch {
             if (fixture) {
-                detail = HGSeriesDetail(seriesId = seriesId, title = "本地彩条测试 · 非真实片源", totalEps = 48, source = "本地测试",
+                detail = PlayerFixture.detailProvider?.invoke(seriesId) ?: HGSeriesDetail(seriesId = seriesId, title = "本地彩条测试 · 非真实片源", totalEps = 48, source = "本地测试",
                     episodes = (1..48).map { HGEpisode(it, "fixture-$it", 60, "彩条第 $it 段") })
-                moveTo(startEp.coerceIn(0, 47))
+                moveTo(fixtureStartIndex(startEp))
                 return@launch
             }
             try {
@@ -366,6 +366,10 @@ class PlayerSession internal constructor(
 
     fun next() { neighbour(1)?.let { select(it) } }
     fun prev() { neighbour(-1)?.let { select(it) } }
+
+    /** 彩条夹具沿用「startEp 即下标」的旧约定；电视端夹具按集号定位。 */
+    private fun fixtureStartIndex(startEp: Int): Int =
+        if (seriesId.startsWith(PlayerFixture.TV_PREFIX)) episodes.indexOfFirst { it.ep == startEp }.coerceAtLeast(0) else startEp.coerceIn(0, 47)
 
     private fun moveTo(index: Int) {
         if (epIndex >= 0 && epIndex != index) centerSuppressed = true
@@ -563,10 +567,13 @@ class PlayerSession internal constructor(
     }
 
     private suspend fun playFixture() {
-        val local = java.io.File(ctx.cacheDir, "ui-color-bars.mp4")
-        if (!local.exists()) withContext(Dispatchers.IO) { ctx.assets.open("player_landscape.mp4").use { input -> local.outputStream().use { input.copyTo(it) } } }
+        // 缓存文件名跟随资产名，换夹具视频后不会复用旧文件
+        val local = java.io.File(ctx.cacheDir, PlayerFixture.videoAsset)
+        if (!local.exists()) withContext(Dispatchers.IO) { ctx.assets.open(PlayerFixture.videoAsset).use { input -> local.outputStream().use { input.copyTo(it) } } }
         playable = Playable(local.absolutePath, null, "", false)
-        player.setMediaSource(PlayerSources.create(ctx, playable!!))
+        // 电视端夹具从记录的位置续播（startedAt 由 load 按续播规则算出）
+        val source = PlayerSources.create(ctx, playable!!)
+        if (startedAt > 0L) player.setMediaSource(source, startedAt) else player.setMediaSource(source)
         seekExtractor.setSource(local.absolutePath)
         mediaReady = true
         beforePrepare()
@@ -1025,7 +1032,7 @@ class PlayerSession internal constructor(
     }
 
     private fun recordProgress(force: Boolean) {
-        if (queued || fixture) return
+        if (queued || seriesId == PlayerFixture.COLOR_BARS) return
         val d = detail ?: return
         val ep = episode ?: return
         val now = System.currentTimeMillis()

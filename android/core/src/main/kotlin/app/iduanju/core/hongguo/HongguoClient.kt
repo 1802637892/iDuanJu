@@ -16,6 +16,7 @@ import java.io.File
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.security.MessageDigest
+import java.util.concurrent.Callable
 import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPOutputStream
 import java.io.ByteArrayOutputStream
@@ -512,10 +513,10 @@ class HongguoClient(
             "dr_scene" to "preload", "series_id" to seriesId,
         )
         // Dedicated IO pool (never starves ForkJoinPool.commonPool on low-core mobile devices)
-        val detailF = java.util.concurrent.CompletableFuture.supplyAsync({ try { postJSON(URL_DETAIL, detailQuery(nowMs()), J.encodeSorted(body), retries = 0) } catch (_: Exception) { null } }, detailPool)
-        val dirF = java.util.concurrent.CompletableFuture.supplyAsync({ try { bookDirectory(seriesId) } catch (_: Exception) { null } }, detailPool)
-        val landedF = java.util.concurrent.CompletableFuture.supplyAsync({ try { HGDetailExtras.seriesLanding(this, seriesId, maxPages = 2) } catch (_: Exception) { null } }, detailPool)
-        val webF = if (web) java.util.concurrent.CompletableFuture.supplyAsync({ try { HGDetailExtras.webDetail(seriesId) } catch (_: Exception) { null } }, detailPool) else null
+        val detailF = detailPool.submit(Callable { try { postJSON(URL_DETAIL, detailQuery(nowMs()), J.encodeSorted(body), retries = 0) } catch (_: Exception) { null } })
+        val dirF = detailPool.submit(Callable { try { bookDirectory(seriesId) } catch (_: Exception) { null } })
+        val landedF = detailPool.submit(Callable { try { HGDetailExtras.seriesLanding(this, seriesId, maxPages = 2) } catch (_: Exception) { null } })
+        val webF = if (web) detailPool.submit(Callable { try { HGDetailExtras.webDetail(seriesId) } catch (_: Exception) { null } }) else null
         val detailJ = runCatching { detailF.get(12, TimeUnit.SECONDS) }.getOrNull()
         val dirJ = runCatching { dirF.get(15, TimeUnit.SECONDS) }.getOrNull()
         val landed = runCatching { landedF.get(8, TimeUnit.SECONDS) }.getOrNull()

@@ -1,5 +1,6 @@
 package app.iduanju.core.novel
 
+import app.iduanju.core.util.Base64Codec
 import org.json.JSONArray
 import org.json.JSONObject
 import org.mozilla.javascript.*
@@ -9,7 +10,6 @@ import java.security.MessageDigest
 import java.security.Signature
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
-import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.locks.ReentrantLock
@@ -429,12 +429,12 @@ internal class NovelScript(
             "uuid" -> return java.util.UUID.randomUUID().toString()
             "ua" -> return NovelSources.userAgent
             "androidId" -> return MessageDigest.getInstance("SHA-256").digest(source.id.toByteArray()).take(8).joinToString("") { "%02x".format(it) }
-            "b64e" -> return Base64.getEncoder().encodeToString(str("s").toByteArray())
-            "b64.enc" -> return Base64.getEncoder().encodeToString(bytes(a.opt("b")))
+            "b64e" -> return Base64Codec.encode(str("s").toByteArray())
+            "b64.enc" -> return Base64Codec.encode(bytes(a.opt("b")))
             "b64d", "b64.dec" -> {
                 val rawB64 = str("s").replace('-', '+').replace('_', '/').filterNot { it.isWhitespace() }
                 val padded = rawB64 + "=".repeat((4 - rawB64.length % 4) % 4)
-                val b = Base64.getDecoder().decode(padded)
+                val b = Base64Codec.decode(padded)
                 return if (name == "b64d") String(b, Charset.forName(str("cs").ifBlank { "UTF-8" })) else jsonBytes(b)
             }
             "bytes.enc" -> return jsonBytes(str("s").toByteArray(Charset.forName(str("cs").ifBlank { "UTF-8" })))
@@ -679,7 +679,7 @@ internal class NovelScript(
     private fun loadTtfBytes(a: JSONObject, b64: String, srcArg: String): ByteArray {
         if (b64.isNotEmpty()) {
             val cleaned = b64.substringAfter("base64,", b64).filterNot { it.isWhitespace() }
-            return Base64.getDecoder().decode(cleaned)
+            return Base64Codec.decode(cleaned)
         }
         val rawArr = a.optJSONArray("b")
         if (rawArr != null) return bytes(rawArr)
@@ -688,6 +688,6 @@ internal class NovelScript(
         }
         // Fallback: might be raw base64 passed directly to queryTTF(b64)
         val cleaned = srcArg.substringAfter("base64,", srcArg).filterNot { it.isWhitespace() }
-        return Base64.getDecoder().decode(cleaned)
+        return Base64Codec.decode(cleaned)
     }
 }

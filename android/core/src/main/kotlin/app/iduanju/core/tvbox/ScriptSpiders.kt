@@ -9,6 +9,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
@@ -17,7 +18,7 @@ import java.util.concurrent.locks.ReentrantLock
 
 /** Background refreshes of downloads that are already in use: one at a time per address. */
 object Refresher {
-    private val running = ConcurrentHashMap.newKeySet<String>()
+    private val running: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private val pool = ThreadPoolExecutor(2, 2, 20, TimeUnit.SECONDS, LinkedBlockingQueue()) { r -> Thread(r, "tvbox-refresh").apply { isDaemon = true; priority = Thread.MIN_PRIORITY } }
         .apply { allowCoreThreadTimeOut(true) }
 

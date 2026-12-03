@@ -2,7 +2,6 @@ package app.iduanju.core.util
 
 import java.security.MessageDigest
 import java.security.SecureRandom
-import java.util.Base64
 
 /** Byte helpers. Byte buffers are IntArray-free: we use ByteArray and read bytes as 0..255 via [u]. */
 object Bytes {
@@ -27,12 +26,12 @@ object Bytes {
     fun u32BE(v: UInt): ByteArray = byteArrayOf((v shr 24).toByte(), (v shr 16).toByte(), (v shr 8).toByte(), v.toByte())
     fun readU64LE(b: ByteArray, o: Int): ULong { var v = 0UL; for (i in 0 until 8) v = v or ((b[o + i].toULong() and 0xffUL) shl (8 * i)); return v }
     fun writeU64LE(v: ULong, b: ByteArray, o: Int) { for (i in 0 until 8) b[o + i] = (v shr (8 * i)).toByte() }
-    fun b64(b: ByteArray): String = Base64.getEncoder().encodeToString(b)
+    fun b64(b: ByteArray): String = Base64Codec.encode(b)
     /** Tolerant base64 (url-safe, missing padding). */
     fun b64decode(s: String): ByteArray? {
         var t = s.trim().replace('-', '+').replace('_', '/')
         while (t.length % 4 != 0) t += "="
-        return try { Base64.getDecoder().decode(t) } catch (_: Exception) { null }
+        return try { Base64Codec.decode(t) } catch (_: Exception) { null }
     }
 }
 

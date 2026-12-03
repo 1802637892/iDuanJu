@@ -1296,7 +1296,8 @@ private fun Modifier.copyOnLongPress(text: String): Modifier {
     val ctx = LocalContext.current
     val haptics = rememberHaptics()
     return combinedClickable(remember { MutableInteractionSource() }, null, onLongClickLabel = "复制剧名", onLongClick = {
-        ctx.getSystemService(android.content.ClipboardManager::class.java)?.setPrimaryClip(android.content.ClipData.newPlainText("title", text))
+        // 泛型 getSystemService(Class) 是 API 23 才有的，Android 5 上要用字符串版本
+        (ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager)?.setPrimaryClip(android.content.ClipData.newPlainText("title", text))
         haptics.longPress()
         GlassToast.show("已复制剧名")
     }, onClick = {})

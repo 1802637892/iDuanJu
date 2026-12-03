@@ -1,6 +1,7 @@
-﻿package app.iduanju.ui.player
+package app.iduanju.ui.player
 
 import android.app.Activity
+import android.os.Build
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -77,7 +78,7 @@ private fun PlayerContent(seriesId: String, startEp: Int, onBack: () -> Unit, qu
         session.onFinalEnded = { nextDrama.onFinalEnded() }
         session.hasSurface = { enhance.textureView?.isAvailable == true }
         session.inForeground = {
-            val pipNow = PipHost.isInPip.value || (activity?.isInPictureInPictureMode == true)
+            val pipNow = PipHost.isInPip.value || activity.isInPipMode()
             pipNow || lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
         }
         nextDrama.onSwitchSeries = { switchSeries(it) }
@@ -96,7 +97,7 @@ private fun PlayerContent(seriesId: String, startEp: Int, onBack: () -> Unit, qu
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             when (event) {
                 androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
-                    val pipNow = PipHost.isInPip.value || (activity?.isInPictureInPictureMode == true)
+                    val pipNow = PipHost.isInPip.value || activity.isInPipMode()
                     if (!pipNow && !session.queued) {
                         session.player.playWhenReady = false
                         session.player.pause()
@@ -131,13 +132,20 @@ private fun PlayerContent(seriesId: String, startEp: Int, onBack: () -> Unit, qu
         PlayerStage(session, ui, enhance, nextDrama, hud, seekPreview, dims, inPip, label, activity, padCapable, onBack, { pip.enter() }, onSwitchSeries, {
             val text = if (session.channelList) session.episode?.title.orEmpty() else session.detail?.title.orEmpty()
             if (text.isNotEmpty()) {
-                val cm = ctx.getSystemService(android.content.ClipboardManager::class.java)
+                // 泛型 getSystemService(Class) 是 API 23 才有的，Android 5 上要用字符串版本
+                val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
                 cm?.setPrimaryClip(android.content.ClipData.newPlainText("title", text))
                 session.hint = if (session.channelList) "已复制频道名" else "已复制剧名"
             }
         }, Modifier.weight(1f).fillMaxHeight())
         if (padCapable && ui.padDrawerOpen) PadDrawer(session, ui, onSwitchSeries)
     }
+}
+
+/** `isInPictureInPictureMode` 是 API 24 的查询；更低版本没有画中画，一律视为未进入。 */
+private fun Activity?.isInPipMode(): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+    return this?.isInPictureInPictureMode == true
 }
 
 @Composable

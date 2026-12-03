@@ -68,6 +68,8 @@ object AppBackup {
         val history: Int = 0,
         val bookSources: Int = 0,
         val books: Int = 0,
+        /** 本次真正从云端拉下来的观看进度（远端比本地新或本地没有），电视端「最近一次从云端合并」用它接着看。 */
+        val pulled: List<WatchProgress> = emptyList(),
     ) {
         val toastText: String
             get() {
@@ -626,6 +628,7 @@ object AppBackup {
         withContext(Dispatchers.Main.immediate) { app.library.flush() }
         app.tvbox.flushForBackup()
 
+        val pulled = ArrayList<WatchProgress>()
         val root = withContext(Dispatchers.IO) {
             val jsonBytes = decodeArchive(rawData)
             val obj = runCatching { JSONObject(String(jsonBytes, Charsets.UTF_8)) }.getOrNull()
@@ -816,7 +819,7 @@ object AppBackup {
             app.lxMusicStore.reloadFromDisk()
             app.musicFreeStore.reloadFromDisk()
             app.contentFilter.reloadFromPrefs()
-            root.optJSONObject("portable")?.let { mergePortable(ctx, app, it) }
+            root.optJSONObject("portable")?.let { pulled.addAll(mergePortable(ctx, app, it)) }
             BoardCache.clearAll()
             PluginEditorialCache.categories.clear()
             PluginEditorialCache.selectedTab.clear()
@@ -842,6 +845,7 @@ object AppBackup {
                 history = app.library.history.size,
                 bookSources = bookSourcesCount,
                 books = booksCount,
+                pulled = pulled.toList(),
             )
         }
     }
@@ -893,7 +897,8 @@ object AppBackup {
         sp.edit().putString(PluginStore.KEY, JSONArray(list.map { it.toJSON() }).toString()).commit()
     }
 
-    private fun mergePortable(ctx: Context, app: IdjApp, portable: JSONObject) {
+    /** 合并便携数据；返回这次从云端真正拉下来的进度（合并后仍在资料库里的远端更新记录）。 */
+    private fun mergePortable(ctx: Context, app: IdjApp, portable: JSONObject): List<WatchProgress> {
         // Watch progress + LWW deletion tombstones
         val progList = ArrayList<WatchProgress>()
         portable.optJSONArray("progress")?.let { arr ->
@@ -935,12 +940,15 @@ object AppBackup {
             for (i in 0 until arr.length()) arr.optString(i).takeIf { it.isNotBlank() }?.let { searchList += it }
         }
         val searchMeta = SearchHistoryMeta.fromJSON(portable.optJSONObject("searchHistoryMeta"))
+        val localBefore = app.library.history.associate { it.seriesId to it.updatedAt }
+        val pulledIds = progList.filter { r -> r.updatedAt > (localBefore[r.seriesId] ?: Long.MIN_VALUE) }.map { it.seriesId }.toHashSet()
         if (progList.isNotEmpty() || progMeta.clearedAt > 0L || progMeta.deleted.isNotEmpty() ||
             favList.isNotEmpty() || favMeta.clearedAt > 0L || favMeta.deleted.isNotEmpty() ||
             searchList.isNotEmpty() || searchMeta.clearedAt > 0L || searchMeta.deleted.isNotEmpty()
         ) {
             app.library.mergePortable(progList, favList, searchList, searchMeta, progMeta, favMeta)
         }
+        val pulled = app.library.history.filter { it.seriesId in pulledIds }
 
         // MacCMS sites
         portable.optJSONArray("cmsSites")?.let { arr ->
@@ -1291,6 +1299,7 @@ object AppBackup {
             app.settings.adStripEnabled = ad
             HLSAdFilter.enabled = ad
         }
+        return pulled
     }
 
     private fun mergePortableNovels(

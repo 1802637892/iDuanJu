@@ -78,6 +78,7 @@ import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.PauseCircle
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.runtime.*
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.Alignment
@@ -233,35 +234,9 @@ object HomeFmt {
 
 fun formatCount(n: Long) = HomeFmt.count(n)
 
-private enum class HomePageKind(val label: String) {
-    BUILTIN("内置"), CMS("采集站"), PLUGIN("插件"), FEATURE("功能");
-    val isImported: Boolean get() = this == CMS || this == PLUGIN
-}
-
 /** Cross-screen handoff when user picks "仅搜此文件夹" from a Home folder long-press menu. */
 object SearchFolderJump {
     var folderId: String? = null
-}
-
-/** One home page: a built-in source, a 采集站 or a plugin. [key] is stable across label / order changes. */
-private data class HomePageRef(
-    val key: String,
-    val rawLabel: String,
-    val target: Any,
-    val kind: HomePageKind,
-) {
-    val label: String get() = IdjApp.instance.settings.displayLabel(key, rawLabel)
-    val canHideFromHome: Boolean get() = key != "empty-plugins"
-}
-
-private sealed interface HomeTopEntry {
-    val token: String
-    data class Source(val page: HomePageRef) : HomeTopEntry {
-        override val token: String get() = page.key
-    }
-    data class Folder(val folder: app.iduanju.data.HomeFolder, val members: List<HomePageRef>) : HomeTopEntry {
-        override val token: String get() = "folder:" + folder.id
-    }
 }
 
 private fun folderIconVector(icon: String, locked: Boolean): ImageVector = when {
@@ -270,94 +245,6 @@ private fun folderIconVector(icon: String, locked: Boolean): ImageVector = when 
     icon == "film" -> Icons.Outlined.Movie
     icon == "server" -> Icons.Outlined.Dns
     else -> Icons.Outlined.Folder
-}
-
-private fun homeTopBarEntries(allManageable: List<HomePageRef> = allManageableHomePages()): List<HomeTopEntry> {
-    val settings = IdjApp.instance.settings
-    val byKey = allManageable.associateBy { it.key }
-    val claimed = HashSet<String>()
-    val validFolders = LinkedHashMap<String, Pair<app.iduanju.data.HomeFolder, List<HomePageRef>>>()
-
-    for (f in settings.homeFolders) {
-        val members = f.sourceKeys.mapNotNull { k ->
-            val p = byKey[k]
-            if (p != null && claimed.add(k)) p else null
-        }
-        if (members.isNotEmpty()) {
-            validFolders[f.id] = f to members
-        }
-    }
-
-    val rawTokens = ArrayList<String>()
-    val seen = HashSet<String>()
-    for (f in settings.homeFolders) {
-        if (f.id in validFolders) {
-            val tok = "folder:${f.id}"
-            if (seen.add(tok)) rawTokens += tok
-        }
-    }
-    for (p in allManageable) {
-        if (p.key !in claimed && !settings.isHiddenOnHome(p.key)) {
-            if (seen.add(p.key)) rawTokens += p.key
-        }
-    }
-
-    val ordered = settings.orderedKeys(rawTokens)
-    val out = ArrayList<HomeTopEntry>(ordered.size)
-    for (tok in ordered) {
-        if (tok.startsWith("folder:")) {
-            val fid = tok.removePrefix("folder:")
-            validFolders[fid]?.let { (f, m) -> out += HomeTopEntry.Folder(f, m) }
-        } else {
-            byKey[tok]?.let { out += HomeTopEntry.Source(it) }
-        }
-    }
-    if (out.isEmpty() && allManageable.isNotEmpty()) {
-        out += HomeTopEntry.Source(allManageable.first())
-    }
-    return out
-}
-
-/** All enabled sources/features eligible for Home, including folded ones, in user's persisted custom order. */
-private fun allManageableHomePages(): List<HomePageRef> {
-    val app = IdjApp.instance
-    val adult = app.cms.adultUnlocked
-    fun built(s: HomeSource, kind: HomePageKind = HomePageKind.FEATURE) = HomePageRef(s.name, s.label, s, kind)
-    val dynamicSources = buildList {
-        app.plugins.visible(adult).filter { it.type == "video" || it.type == "shortdrama" }
-            .forEach { add(HomePageRef("plugin:" + it.id, it.name, it, HomePageKind.PLUGIN)) }
-        if (app.settings.enableCMS) {
-            app.cms.visibleSites.filterNot { it.origin.equals("TVBox", ignoreCase = true) || it.origin.startsWith("TVBox") }
-                .forEach { add(HomePageRef("cms:" + it.key, it.name, it, HomePageKind.CMS)) }
-        }
-    }
-    val raw = buildList {
-        if (dynamicSources.isEmpty()) add(HomePageRef("empty-plugins", "发现", "empty-plugins", HomePageKind.FEATURE))
-        else addAll(dynamicSources)
-        if (app.settings.showChannelsTab) add(built(HomeSource.channels, HomePageKind.FEATURE))
-        if (app.settings.showMangaTab) add(built(HomeSource.manga, HomePageKind.FEATURE))
-    }
-    val byKey = raw.associateBy { it.key }
-    return app.settings.orderedKeys(raw.map { it.key }).mapNotNull { byKey[it] }
-}
-
-private fun homePages(): List<HomePageRef> {
-    val settings = IdjApp.instance.settings
-    val all = allManageableHomePages()
-    val entries = homeTopBarEntries(all)
-    val flat = buildList {
-        for (e in entries) {
-            when (e) {
-                is HomeTopEntry.Source -> add(e.page)
-                is HomeTopEntry.Folder -> {
-                    if (!e.folder.locked || e.folder.id in settings.unlockedFolderIds) {
-                        addAll(e.members)
-                    }
-                }
-            }
-        }
-    }
-    return flat.ifEmpty { all.take(1) }
 }
 
 /** A feed tells the home header whether it is scrolled; the header then pins (iOS `onScrolled`). */
@@ -2205,70 +2092,10 @@ private fun FeedPage(source: HomeSource, onOpen: (String) -> Unit) {
     }
 }
 
-private sealed interface PluginSubTab {
-    val id: String
-    val label: String
-    data class Group(override val id: String, override val label: String, val boards: List<BoardSpec.Plugin>) : PluginSubTab
-    data class ActorRank(val pluginId: String) : PluginSubTab {
-        override val id get() = "actor:$pluginId"
-        override val label get() = "剧星榜"
-    }
-}
-
-internal object PluginEditorialCache {
-    val categories = mutableStateMapOf<String, List<app.iduanju.core.cms.CMSCategory>>()
-    val selectedTab = mutableStateMapOf<String, Int>()
-    fun invalidate(pluginId: String) {
-        categories.remove(pluginId)
-        selectedTab.remove(pluginId)
-    }
-}
-
-private fun buildPluginSubTabs(p: PluginStore.Installed, cats: List<app.iduanju.core.cms.CMSCategory>): List<PluginSubTab> {
-    if (cats.isEmpty()) return emptyList()
-    val groups = LinkedHashMap<String, Pair<String, MutableList<BoardSpec.Plugin>>>()
-    fun addBoard(key: String, label: String, b: BoardSpec.Plugin) {
-        groups.getOrPut(key) { label to mutableListOf() }.second.add(b)
-    }
-
-    val hasExplicitGroup = cats.any { !it.group.isNullOrBlank() }
-    val dottedCount = cats.count { it.name.contains('·') }
-    val rankCount = cats.count { it.isRank }
-
-    when {
-        hasExplicitGroup -> cats.forEach { c ->
-            val g = c.group?.trim().orEmpty().ifEmpty { "推荐" }
-            val tabLabel = if (g == "全部") "全部榜单" else g
-            val raw = c.name.trim()
-            val title = if (c.isRank && !raw.endsWith("榜")) "${raw}榜" else raw
-            addBoard(g, tabLabel, BoardSpec.Plugin(p.id, c.id, title, c.isRank))
-        }
-        dottedCount >= 2 -> cats.forEach { c ->
-            val parts = c.name.split('·', limit = 2).map { it.trim() }
-            val g = if (parts.size == 2 && parts[0].isNotEmpty()) parts[0] else "全部"
-            val suffix = if (parts.size == 2 && parts[1].isNotEmpty()) parts[1] else c.name.trim()
-            val tabLabel = if (g == "全部") "全部榜单" else g
-            val prefix = if (g == "全部") "" else g
-            val rankSuffix = if (c.isRank && !suffix.endsWith("榜")) "${suffix}榜" else suffix
-            addBoard(g, tabLabel, BoardSpec.Plugin(p.id, c.id, prefix + rankSuffix, c.isRank))
-        }
-        rankCount >= 2 -> cats.filter { it.isRank }.forEach { c ->
-            val title = if (c.name.endsWith("榜")) c.name else "${c.name}榜"
-            addBoard("榜单", "全部榜单", BoardSpec.Plugin(p.id, c.id, title, true))
-        }
-    }
-    if (groups.isEmpty()) return emptyList()
-    val out = mutableListOf<PluginSubTab>()
-    groups.forEach { (k, pair) -> out += PluginSubTab.Group(k, pair.first, pair.second) }
-    if (IdjApp.instance.plugins.hasCapability(p.id, "peopleRank")) {
-        out += PluginSubTab.ActorRank(p.id)
-    }
-    return out
-}
-
 /** Native editorial home layout for plugins: SegmentedTabs + PosterHero + ContinueRow + BoardShelf + optional 剧星榜. */
 @Composable
 private fun PluginEditorialPage(p: PluginStore.Installed, isPrimary: Boolean, onOpen: (String) -> Unit) {
+    val feed: HomeFeedState = viewModel()
     val cats = PluginEditorialCache.categories[p.id]
     var bootstrapped by remember(p.id) { mutableStateOf(cats != null) }
     var bootErr by remember(p.id) { mutableStateOf<String?>(null) }
@@ -2280,22 +2107,7 @@ private fun PluginEditorialPage(p: PluginStore.Installed, isPrimary: Boolean, on
             return
         }
         bootErr = null
-        try {
-            val (loadedCats, homePage) = withContext(Dispatchers.IO) {
-                val v = IdjApp.instance.plugins.video(p.id)
-                val first = v.list("", 1)
-                v.categories to first
-            }
-            PluginEditorialCache.categories[p.id] = loadedCats
-            val built = buildPluginSubTabs(p, loadedCats)
-            val firstBoard = (built.firstOrNull() as? PluginSubTab.Group)?.boards?.firstOrNull()
-            if (firstBoard != null && homePage.items.isNotEmpty()) {
-                BoardCache.seed(firstBoard.id, homePage.items)
-            }
-        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-        catch (e: Exception) {
-            if (PluginEditorialCache.categories[p.id] == null) bootErr = (e as? app.iduanju.core.plugin.PluginException)?.friendly ?: (e.message ?: "加载失败")
-        }
+        bootErr = feed.bootstrap(p, force)
         bootstrapped = true
     }
 

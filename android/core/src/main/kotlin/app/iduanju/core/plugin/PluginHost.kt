@@ -1,5 +1,6 @@
 package app.iduanju.core.plugin
 
+import app.iduanju.core.util.Base64Codec
 import app.iduanju.core.util.NetGuard
 import okhttp3.Cookie
 import okhttp3.CookieJar
@@ -22,7 +23,6 @@ import java.security.KeyFactory
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.spec.X509EncodedKeySpec
-import java.util.Base64
 import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
 import javax.crypto.Cipher
@@ -507,7 +507,7 @@ class PluginHost(
             }
             val o = JSONObject().put("status", status).put("url", url.toString()).put("headers", JSONObject(hdrs))
             o.put("body", when {
-                text == null -> Base64.getEncoder().encodeToString(data)
+                text == null -> Base64Codec.encode(data)
                 respType == "json" -> try { JSONTokener(text).nextValue() } catch (_: Exception) { JSONObject.NULL }
                 else -> text
             })
@@ -565,13 +565,13 @@ class PluginHost(
         fun dec(s: String, e: String?): ByteArray = when ((e ?: "utf8").lowercase()) {
             "utf8", "text" -> s.toByteArray(Charsets.UTF_8)
             "hex" -> { val h = s.lowercase(); if (h.length % 2 != 0 || h.any { it !in "0123456789abcdef" }) throw fail("hex 不合法"); ByteArray(h.length / 2) { h.substring(it * 2, it * 2 + 2).toInt(16).toByte() } }
-            "base64" -> try { Base64.getDecoder().decode(s.trim().replace('-', '+').replace('_', '/').let { it + "=".repeat((4 - it.length % 4) % 4) }) } catch (_: Exception) { throw fail("base64 不合法") }
+            "base64" -> try { Base64Codec.decode(s.trim().replace('-', '+').replace('_', '/').let { it + "=".repeat((4 - it.length % 4) % 4) }) } catch (_: Exception) { throw fail("base64 不合法") }
             "latin1" -> s.toByteArray(Charsets.ISO_8859_1)
             else -> throw fail("不支持的编码 $e")
         }
         fun enc(d: ByteArray, e: String?): String = when ((e ?: "utf8").lowercase()) {
             "hex" -> d.joinToString("") { "%02x".format(it) }
-            "base64" -> Base64.getEncoder().encodeToString(d)
+            "base64" -> Base64Codec.encode(d)
             "utf8", "text" -> String(d, Charsets.UTF_8)
             "latin1" -> String(d, Charsets.ISO_8859_1)
             else -> throw fail("不支持的编码 $e")
@@ -604,7 +604,7 @@ class PluginHost(
             } catch (e: PluginException) { throw e } catch (e: javax.crypto.IllegalBlockSizeException) { throw fail("数据长度不是 16 的倍数（检查 padding）") }
             catch (e: Exception) { throw fail("AES 失败 ${e.message}") }
         }
-        fun pemBytes(pem: String): ByteArray = Base64.getDecoder().decode(pem.lines().filter { !it.startsWith("-----") }.joinToString("").trim())
+        fun pemBytes(pem: String): ByteArray = Base64Codec.decode(pem.lines().filter { !it.startsWith("-----") }.joinToString("").trim())
 
         fun decodeText(d: ByteArray, contentType: String?): String {
             val ct = (contentType ?: "").lowercase()

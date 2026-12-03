@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -49,6 +50,8 @@ class QaSnapshotInit : ContentProvider() {
 
 class QaSnapshotReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
+        // PixelCopy 需要 API 26，低版本跳过截屏：与「没有前台 Activity」一样只记日志并返回
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) { Log.w("IDJ-QA", "snapshot: PixelCopy requires API 26+"); return }
         val activity = QaSnapshot.resumed?.get()
         if (activity == null) { Log.w("IDJ-QA", "snapshot: no resumed activity"); return }
         val out = File(ctx.getExternalFilesDir(null), intent.getStringExtra("name") ?: "qa-snapshot.png")

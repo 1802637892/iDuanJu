@@ -1,5 +1,6 @@
 package app.iduanju.ui.search
 
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.background
@@ -86,12 +87,20 @@ import kotlinx.coroutines.withContext
 private object AndroidPinyinMatcher {
     private val cache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
     private val transliterator by lazy {
+        // ICU Transliterator 需要 API 29；低版本返回 null，由 tokens() 回落到原文字符串匹配
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@lazy null
         runCatching { android.icu.text.Transliterator.getInstance("Han-Latin; Latin-ASCII") }.getOrNull()
+    }
+
+    /** ICU Transliterator 需要 API 29；低版本直接返回 null，由 tokens() 回落到原文字符串匹配。 */
+    private fun transliterateLatin(text: String): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        return runCatching { transliterator?.transliterate(text) }.getOrNull()
     }
 
     private fun tokens(text: String): Pair<String, String> {
         cache[text]?.let { return it }
-        val latin = runCatching { transliterator?.transliterate(text)?.lowercase() }.getOrNull() ?: text.lowercase()
+        val latin = transliterateLatin(text)?.lowercase() ?: text.lowercase()
         val parts = latin.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
         val res = parts.joinToString("") to parts.mapNotNull { it.firstOrNull() }.joinToString("")
         if (cache.size > 512) cache.clear()

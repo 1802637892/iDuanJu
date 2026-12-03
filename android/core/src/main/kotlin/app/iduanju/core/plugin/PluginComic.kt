@@ -3,8 +3,8 @@ package app.iduanju.core.plugin
 import app.iduanju.core.manga.*
 import app.iduanju.core.util.ContentFilter
 import app.iduanju.core.util.ProviderException
+import app.iduanju.core.util.Base64Codec
 import org.json.JSONObject
-import java.util.Base64
 
 /**
  * iOS PluginMedia refs: plugin images are `idjimg://<plugin>/<b64url({"u","h","t"})>` so each fetch is checked against that
@@ -18,12 +18,12 @@ object PluginMedia {
         val o = JSONObject().put("u", url)
         headers.filterKeys { it.lowercase() in PluginOut.allowedHeaders }.takeIf { it.isNotEmpty() }?.let { o.put("h", JSONObject(it)) }
         if (transform != null && transform.length() > 0) o.put("t", transform)
-        return scheme + plugin + "/" + Base64.getUrlEncoder().withoutPadding().encodeToString(o.toString().toByteArray())
+        return scheme + plugin + "/" + Base64Codec.encodeUrlNoPadding(o.toString().toByteArray())
     }
     fun parse(ref: String): Ref? {
         if (!ref.startsWith(scheme)) return null
         val rest = ref.removePrefix(scheme); val i = rest.lastIndexOf('/'); if (i <= 0) return null
-        val o = runCatching { JSONObject(String(Base64.getUrlDecoder().decode(rest.substring(i + 1)))) }.getOrNull() ?: return null
+        val o = runCatching { JSONObject(String(Base64Codec.decodeUrl(rest.substring(i + 1)))) }.getOrNull() ?: return null
         val u = o.optString("u").ifEmpty { return null }
         val h = o.optJSONObject("h")?.let { x -> x.keys().asSequence().associateWith { x.optString(it) } } ?: emptyMap()
         return Ref(rest.substring(0, i), u, h, o.optJSONObject("t"))

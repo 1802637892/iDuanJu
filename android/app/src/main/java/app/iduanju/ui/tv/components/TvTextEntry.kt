@@ -1,0 +1,155 @@
+package app.iduanju.ui.tv.components
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import app.iduanju.ui.theme.IdjThemeColors
+import app.iduanju.ui.tv.focus.tvFocus
+import app.iduanju.ui.tv.theme.TvDimens
+import kotlinx.coroutines.delay
+
+private val CHARACTER_ROWS = listOf("1234567890", "qwertyuiop", "asdfghjkl@", "zxcvbnm.-_")
+private const val ACTION_ROW_SYMBOLS = ":/"
+private const val KEY_PREFIX = "text:key:"
+private const val AUTOFOCUS_CHARACTER = 'a'
+private const val SECRET_DOT = "•"
+private const val REVEAL_LAST_MS = 1_200L
+private const val HINT = "方向键选字、OK 输入；返回键取消"
+private val KeyShape = RoundedCornerShape(TvDimens.cellRadius)
+
+/** 屏幕文字输入弹层的参数。 */
+data class TvTextEntrySpec(
+    val title: String,
+    val value: String = "",
+    val placeholder: String = "",
+    val isSecret: Boolean = false,
+    val snippets: List<String> = emptyList(),
+    val onSubmit: (String) -> Unit,
+)
+
+/** 一次输入会话：值、大写状态与密码的末字符短暂明文。 */
+class TvTextEntrySession(val spec: TvTextEntrySpec, initial: String) {
+    var value by mutableStateOf(initial)
+    var isShifted by mutableStateOf(false)
+    var isRevealing by mutableStateOf(false)
+}
+
+/** 打开文字输入弹层：「完成」先关闭弹层再回调 onSubmit，返回键取消时不回调。可在按键回调里直接调用。 */
+fun openTextEntry(host: TvOverlayHost, spec: TvTextEntrySpec) {
+    val session = TvTextEntrySession(spec, spec.value)
+    host.open(TvOverlaySpec(spec.title, HINT, TvOverlayVariant.Center, autofocusKey = KEY_PREFIX + AUTOFOCUS_CHARACTER) { TvTextEntryBody(session, host) })
+}
+
+@Composable
+private fun TvTextEntryBody(session: TvTextEntrySession, host: TvOverlayHost) {
+    Column(verticalArrangement = Arrangement.spacedBy(TvDimens.spaceMd)) {
+        EntryField(session)
+        SnippetRow(session)
+        EntryKeyboard(session, host)
+    }
+}
+
+@Composable
+private fun EntryField(session: TvTextEntrySession) {
+    val c = IdjThemeColors
+    val shown = shownText(session)
+    Box(
+        Modifier.fillMaxWidth().height(36.dp).background(Color.White.copy(alpha = 0.07f), KeyShape).border(1.dp, c.glassBorder, KeyShape).padding(horizontal = TvDimens.spaceMd),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        if (shown.isEmpty()) Text(session.spec.placeholder, color = c.secondary, fontSize = TvDimens.textBody)
+        else Text(shown, color = c.text, fontSize = TvDimens.textBody, maxLines = 1)
+    }
+    if (session.isRevealing) LaunchedEffect(session.value) { delay(REVEAL_LAST_MS); session.isRevealing = false }
+}
+
+/** 密码显示为圆点；刚输入的最后一个字符短暂明文，方便核对。 */
+private fun shownText(session: TvTextEntrySession): String {
+    if (!session.spec.isSecret) return session.value
+    val chars = session.value.toList()
+    val last = if (session.isRevealing) chars.lastOrNull()?.toString() ?: "" else SECRET_DOT
+    return SECRET_DOT.repeat((chars.size - 1).coerceAtLeast(0)) + last
+}
+
+/** 快捷片段（如 https://、.com），一次追加一整段。 */
+@Composable
+private fun SnippetRow(session: TvTextEntrySession) {
+    if (session.spec.snippets.isEmpty()) return
+    TvChipRow(Modifier.fillMaxWidth()) {
+        session.spec.snippets.forEachIndexed { index, snippet -> TvChip("text:snippet:$index", snippet, { append(session, snippet) }, zone = "text:snippets") }
+    }
+}
+
+@Composable
+private fun EntryKeyboard(session: TvTextEntrySession, host: TvOverlayHost) {
+    Column(verticalArrangement = Arrangement.spacedBy(TvDimens.spaceXs)) {
+        CHARACTER_ROWS.forEach { row -> KeyRow { row.forEach { c -> CharacterKey(session, c) } } }
+        KeyRow { ActionRow(session, host) }
+    }
+}
+
+@Composable
+private fun KeyRow(content: @Composable RowScope.() -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceXs), content = content)
+}
+
+private fun append(session: TvTextEntrySession, text: String) {
+    session.value += if (session.isShifted) text.uppercase() else text
+    session.isRevealing = session.spec.isSecret && text.isNotEmpty()
+}
+
+@Composable
+private fun RowScope.CharacterKey(session: TvTextEntrySession, character: Char) {
+    val label = if (session.isShifted && character.isLetter()) character.uppercaseChar().toString() else character.toString()
+    EntryKey(KEY_PREFIX + character, label, Modifier.weight(1f)) { append(session, character.toString()) }
+}
+
+/** 末行：⇧ 大写、网址常用的 : /、退格、清空、完成。 */
+@Composable
+private fun RowScope.ActionRow(session: TvTextEntrySession, host: TvOverlayHost) {
+    EntryKey("text:shift", "⇧ 大写", Modifier.weight(2f), isSelected = session.isShifted) { session.isShifted = !session.isShifted }
+    ACTION_ROW_SYMBOLS.forEach { c -> EntryKey(KEY_PREFIX + c, c.toString(), Modifier.weight(1f)) { append(session, c.toString()) } }
+    EntryKey("text:backspace", "退格", Modifier.weight(2f)) { session.value = session.value.dropLast(1); session.isRevealing = false }
+    EntryKey("text:clear", "清空", Modifier.weight(2f)) { session.value = ""; session.isRevealing = false }
+    EntryKey("text:done", "完成", Modifier.weight(2f), isPrimary = true) { host.closeTop(); session.spec.onSubmit(session.value) }
+}
+
+@Composable
+private fun RowScope.EntryKey(key: String, label: String, modifier: Modifier, isSelected: Boolean = false, isPrimary: Boolean = false, onClick: () -> Unit) {
+    val focus = tvFocus(key = key, onClick = onClick, shape = KeyShape, zone = "text:keyboard")
+    val c = IdjThemeColors
+    val bg = when {
+        focus.focused -> c.text
+        isPrimary -> c.accent
+        isSelected -> c.accentSoft
+        else -> Color.White.copy(alpha = 0.07f)
+    }
+    val tint = when {
+        focus.focused -> c.bg
+        isPrimary -> c.onAccent
+        isSelected -> c.accent
+        else -> c.text
+    }
+    Box(focus.modifier.then(modifier).height(34.dp).background(bg, KeyShape).border(1.dp, c.glassBorder, KeyShape), contentAlignment = Alignment.Center) {
+        Text(label, color = tint, fontSize = TvDimens.textBody, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    }
+}

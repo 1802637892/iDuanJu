@@ -1,6 +1,6 @@
 package app.iduanju.core.hongguo
 
-import java.util.Base64
+import app.iduanju.core.util.Base64Codec
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -75,11 +75,10 @@ object HGPlaybackSign {
         frame.reverse()
         val packet = pad(frame + byteArrayOf(0x61, 0x6f))
         val argus = aesCbc(packet, S.hexBytes("d31e3718288a1027baab59f146a09a9c"), S.hexBytes("ea180a0336ed352fcd24e4d50018ae54"))
-        val b64 = Base64.getEncoder()
         val h = linkedMapOf(
             "x-ss-req-ticket" to (timestamp.toULong() * 1000uL).toString(),
             "x-khronos" to timestamp.toString(),
-            "x-argus" to b64.encodeToString(byteArrayOf(0xf2.toByte(), 0x81.toByte()) + argus),
+            "x-argus" to Base64Codec.encode(byteArrayOf(0xf2.toByte(), 0x81.toByte()) + argus),
             "x-ladon" to ladon(timestamp, aid, ladonRandom ?: kotlin.random.Random.nextInt().toUInt()),
         )
         if (body.isNotEmpty()) h["x-ss-stub"] = S.hexStr(S.md5(body)).uppercase()
@@ -114,7 +113,7 @@ object HGPlaybackSign {
             }
             result += S.wrLE64(left) + S.wrLE64(right)
         }
-        return Base64.getEncoder().encodeToString(result)
+        return Base64Codec.encode(result)
     }
 
     /** AES-128-CBC, no padding (input is already padded), like CCCrypt with options 0. */

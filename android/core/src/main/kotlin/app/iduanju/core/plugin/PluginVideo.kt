@@ -2,12 +2,12 @@ package app.iduanju.core.plugin
 
 import app.iduanju.core.cms.CMSCategory
 import app.iduanju.core.hongguo.*
+import app.iduanju.core.util.Base64Codec
 import app.iduanju.core.util.ContentFilter
 import app.iduanju.core.util.NetGuard
 import app.iduanju.core.util.ProviderException
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.Base64
 
 /** iOS PluginOut — sanitising readers for plugin output. */
 object PluginOut {
@@ -320,7 +320,7 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
                         hlsObj.optJSONObject("keys")?.let { km ->
                             val firstKey = km.keys().asSequence().mapNotNull { km.optString(it).takeIf(String::isNotBlank) }.firstOrNull()
                             if (firstKey != null) {
-                                val kd = runCatching { Base64.getDecoder().decode(firstKey) }.getOrNull()
+                                val kd = runCatching { Base64Codec.decode(firstKey) }.getOrNull()
                                 if (kd != null && kd.size == 16) key = kd.joinToString("") { "%02x".format(it) }
                             }
                         }
@@ -537,8 +537,8 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
             return out
         }
         private val DANMAKU_EXPORT_RE = Regex("""(?:async\s+)?danmaku\s*(?:\(|:)""")
-        private fun b64(s: String) = Base64.getUrlEncoder().withoutPadding().encodeToString(s.toByteArray())
-        private fun unb64(s: String) = String(Base64.getUrlDecoder().decode(s))
+        private fun b64(s: String) = Base64Codec.encodeUrlNoPadding(s.toByteArray())
+        private fun unb64(s: String) = String(Base64Codec.decodeUrl(s))
         fun isPlugin(id: String) = id.startsWith("plugin:")
         fun sid(pid: String, id: String) = "plugin:$pid:${b64(id)}"
         fun parseSid(s: String): Pair<String, String>? { val p = s.split(":"); return if (p.size == 3 && p[0] == "plugin") runCatching { p[1] to unb64(p[2]) }.getOrNull() else null }

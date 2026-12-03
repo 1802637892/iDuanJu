@@ -7,6 +7,7 @@ package app.iduanju.novel
 import android.annotation.SuppressLint
 import android.content.Context
 import android.net.http.SslError
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
@@ -47,6 +48,8 @@ class AndroidBackstageWebView(context: Context) : LegadoBackstage {
     companion object {
         /** Serialize off-screen WebViews to 1 at a time so multi-source search never freezes Android's Main Looper. */
         private val webViewGate = java.util.concurrent.Semaphore(1, true)
+        /** API 21–22 拿不到 WebResourceError#getDescription，主框架加载失败用固定文案兜底。 */
+        private const val LOAD_ERROR_FALLBACK = "加载失败"
     }
 
     override fun load(request: BackstageRequest): NovelSources.PageResponse {
@@ -172,7 +175,10 @@ class AndroidBackstageWebView(context: Context) : LegadoBackstage {
                 if (r.isForMainFrame && response.statusCode >= 400) finish(Result.failure(IllegalStateException("WebView 页面 HTTP ${response.statusCode}")))
             }
             override fun onReceivedError(view: WebView, r: WebResourceRequest, error: WebResourceError) {
-                if (r.isForMainFrame) finish(Result.failure(IllegalStateException("WebView 页面加载失败：${error.description}")))
+                if (!r.isForMainFrame) return
+                // getDescription 是 API 23 新增，低版本回落到固定文案
+                val reason = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) error.description else LOAD_ERROR_FALLBACK
+                finish(Result.failure(IllegalStateException("WebView 页面加载失败：$reason")))
             }
             override fun onPageFinished(view: WebView, url: String) {
                 if (done()) return
