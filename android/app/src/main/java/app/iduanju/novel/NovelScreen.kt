@@ -141,6 +141,7 @@ fun NovelScreen(
     var currentBook by remember { mutableStateOf<NovelHit?>(null) }
     var chapterIndex by remember { mutableIntStateOf(-1) }
     var text by remember { mutableStateOf("") }
+    var localBookId by remember { mutableStateOf("") }
     var localText by remember { mutableStateOf("") }
     var localRanges by remember { mutableStateOf<List<NovelParsed.Chapter>>(emptyList()) }
     var localTitle by remember { mutableStateOf("本地小说") }
@@ -179,6 +180,7 @@ fun NovelScreen(
     var requestFilePicker by remember { mutableStateOf(false) }
     val cacheRoot = remember { File(context.filesDir,"novel-cache-v2") }
     val cache = remember { NovelCache(cacheRoot) }
+    val localLib = remember { LocalNovelLibrary(File(context.filesDir, "local-novels")) }
     var font by remember { mutableFloatStateOf(prefs.getFloat("font", 20f)) }
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
@@ -187,24 +189,62 @@ fun NovelScreen(
     val sourceState = remember { derivedStateOf { val id = if (currentBook == null) selected else bookSource; sources.firstOrNull { it.id == id } } }
     val source = sourceState.value
     val enabledCount by remember { derivedStateOf { sources.count { it.enabled } } }
-    fun loadShelf(ranges: List<NovelParsed.Chapter>): List<ShelfEntry> {
+    fun migrateLegacyLocal() {
+        val legacyFile = File(context.filesDir, "novel-local.txt")
+        if (!legacyFile.isFile) return
+        val name = prefs.getString("localName", "本地小说") ?: "本地小说"
+        val author = prefs.getString("localAuthor", "") ?: ""
+        val fallbackTs = legacyFile.lastModified().takeIf { it > 0L } ?: 1L
+        val migrated = localLib.migrateLegacy(legacyFile, name, author, nowMs = fallbackTs) ?: return
+        val progMap = NovelProgressStore.readAll(prefs)
+        val idKey = "local|${migrated.id}"
+        if (idKey !in progMap) {
+            val legacyRec = progMap["local|${migrated.title}"] ?: if (migrated.title == "本地小说") progMap["local|local"] else null
+            if (legacyRec != null) {
+                progMap[idKey] = legacyRec
+                NovelProgressStore.writeAll(prefs, progMap)
+                if (legacyRec.offset > 0) {
+                    prefs.edit().putInt("reader.offset.$idKey.${legacyRec.chapter}", legacyRec.offset).apply()
+                }
+            }
+        }
+    }
+    fun localSavedPos(progMap: Map<String, NovelProgressStore.Record>, key: String): LocalNovelLibrary.SavedPos? =
+        progMap[key]?.let { LocalNovelLibrary.SavedPos(it.chapter, it.offset, it.updatedAt) }
+    fun loadShelf(): List<ShelfEntry> {
+        migrateLegacyLocal()
         val last = runCatching { JSONObject(prefs.getString("last", "{}")!!) }.getOrDefault(JSONObject())
         val lastSrc = last.optString("source")
         val lastUrl = last.optString("url")
+        val lastName = last.optString("name")
         val lastCh = last.optInt("chapter", -1)
         val progMap = NovelProgressStore.readAll(prefs)
         val out = mutableListOf<Pair<Long, ShelfEntry>>()
-        if (File(context.filesDir, "novel-local.txt").exists()) {
-            val name = prefs.getString("localName", "本地小说") ?: "本地小说"
-            val author = prefs.getString("localAuthor", "") ?: ""
-            val localRec = progMap["local|$name"] ?: progMap["local|local"]
-            val ch = when {
-                localRec != null && localRec.chapter in ranges.indices -> localRec.chapter
-                lastSrc == "local" -> lastCh
-                else -> -1
-            }
-            val sortTs = localRec?.updatedAt ?: if (ch >= 0) 1L else 0L
-            out += sortTs to ShelfEntry("local", NovelHit(name, author, "local", kind = "TXT 文件"), ranges.size, ch, ranges.getOrNull(ch)?.title.orEmpty(), isLocal = true)
+        localLib.list().forEach { entry ->
+            val byId = localSavedPos(progMap, "local|${entry.id}")
+            val byTitle = localSavedPos(progMap, "local|${entry.title}")
+            val byLegacy = if (entry.title == "本地小说") localSavedPos(progMap, "local|local") else null
+            val isLast = lastSrc == "local" && (lastUrl == entry.id || (lastUrl == "local" && (lastName == entry.title || lastName.isEmpty())))
+            val resolved = LocalNovelLibrary.resolveProgress(
+                byBookId = byId,
+                byTitle = byTitle,
+                byLegacy = byLegacy,
+                lastChapter = if (isLast) lastCh else -1,
+                chapterCount = entry.chapters.size,
+                bookAddedAt = entry.addedAt,
+            )
+            val ch = resolved?.first ?: -1
+            val recUpdated = maxOf(byId?.updatedAt ?: 0L, byTitle?.takeIf { entry.addedAt <= 0L || it.updatedAt >= entry.addedAt }?.updatedAt ?: 0L, byLegacy?.updatedAt ?: 0L)
+            val sortTs = maxOf(recUpdated, entry.addedAt)
+            out += sortTs to ShelfEntry(
+                sourceId = "local",
+                book = NovelHit(entry.title, entry.author, entry.id, kind = "TXT 文件"),
+                totalChapters = entry.chapters.size,
+                currentChapter = ch,
+                currentChapterTitle = entry.chapters.getOrNull(ch)?.title.orEmpty(),
+                isLocal = true,
+                addedAt = entry.addedAt,
+            )
         }
         ShelfMemo.books(cache, cacheRoot).sortedByDescending { it.addedAt }.forEach { saved ->
             val rec = progMap["${saved.source}|${saved.book.url}"]
@@ -239,7 +279,7 @@ fun NovelScreen(
     }
     // Disk and JSON: the first frame only for a small shelf, every later refresh on IO while the old shelf stays up.
     val shelfHeavy = remember { ShelfMemo.heavy(cacheRoot) }
-    var shelfEntries by remember { mutableStateOf(if (shelfHeavy) emptyList() else loadShelf(localRanges)) }
+    var shelfEntries by remember { mutableStateOf(if (shelfHeavy) emptyList() else loadShelf()) }
     // 云端书架里、本机还没加入的插件书（`PluginAccountManager.cloudShelf`），点一下补目录并入架。
     var cloudShelfRows by remember { mutableStateOf<List<Pair<String, app.iduanju.core.plugin.PluginNovelShelfItem>>>(emptyList()) }
     LaunchedEffect(shelfRevision, shelf, sourcesReady) {
@@ -260,9 +300,8 @@ fun NovelScreen(
     }
     var shelfLoading by remember { mutableStateOf(shelfHeavy) }
     val shelfVisible = shelf && !searching && !sourcePage && currentBook == null && text.isEmpty()
-    LaunchedEffect(shelfVisible, shelfRevision, localRanges) {
-        val ranges = localRanges
-        shelfEntries = withContext(Dispatchers.IO) { loadShelf(ranges) }
+    LaunchedEffect(shelfVisible, shelfRevision) {
+        shelfEntries = withContext(Dispatchers.IO) { loadShelf() }
         shelfLoading = false
     }
     fun submitSearch() {
@@ -322,16 +361,46 @@ fun NovelScreen(
         sources.removeAll { it.id in replaced }; sources.addAll(parsed)
         saveSources()?.join(); selected = parsed.first().id; importResult = report.message
     }
-    suspend fun openLocal(bytes: ByteArray, fileName: String) {
-        val parsed = withContext(Dispatchers.IO) { NovelImport.parse(bytes, fileName) }
-        withContext(Dispatchers.IO) { File(context.filesDir, "novel-local.txt").writeText(parsed.text) }
-        localText = parsed.text; localRanges = parsed.chapters; localTitle = parsed.title; localAuthor = parsed.author.orEmpty()
-        prefs.edit().putString("localName", localTitle).putString("localAuthor", localAuthor).apply()
-        chapters = parsed.chapters.mapIndexed { i, c -> NovelChapter(c.title, "local:$i", i) }
-        chapterIndex = 0
-        text = parsed.text.substring(parsed.chapters.first().start, parsed.chapters.first().end).ifBlank { "${chapters.firstOrNull()?.title.orEmpty()}\n（本章暂无内容）" }
+    fun applyLoadedLocal(loaded: LocalNovelLibrary.Loaded, message: String? = null) {
+        val entry = loaded.entry
+        val progMap = NovelProgressStore.readAll(prefs)
+        val last = runCatching { JSONObject(prefs.getString("last", "{}")!!) }.getOrDefault(JSONObject())
+        val isLast = last.optString("source") == "local" && (last.optString("url") == entry.id || (last.optString("url") == "local" && (last.optString("name") == entry.title || last.optString("name").isEmpty())))
+        val resolved = LocalNovelLibrary.resolveProgress(
+            byBookId = localSavedPos(progMap, "local|${entry.id}"),
+            byTitle = localSavedPos(progMap, "local|${entry.title}"),
+            byLegacy = if (entry.title == "本地小说") localSavedPos(progMap, "local|local") else null,
+            lastChapter = if (isLast) last.optInt("chapter", -1) else -1,
+            chapterCount = entry.chapters.size,
+            bookAddedAt = entry.addedAt,
+        )
+        val startChapter = resolved?.first ?: 0
+        val startOffset = resolved?.second ?: 0
+        localBookId = entry.id
+        localText = loaded.text
+        localRanges = entry.chapters
+        localTitle = entry.title
+        localAuthor = entry.author
+        chapters = entry.chapters.mapIndexed { i, c -> NovelChapter(c.title, "local:$i", i) }
+        chapterIndex = startChapter
+        val range = entry.chapters[startChapter]
+        text = loaded.text.substring(range.start, range.end).ifBlank { "${chapters.getOrNull(startChapter)?.title.orEmpty()}\n（本章暂无内容）" }
+        if (startOffset > 0 && prefs.getInt("reader.offset.local|${entry.id}.$startChapter", 0) <= 0) {
+            prefs.edit().putInt("reader.offset.local|${entry.id}.$startChapter", startOffset).apply()
+        }
         localBook = true; currentBook = null; readerOpen = true
-        error = null; importResult = "已导入《${parsed.title}》· ${chapters.size} 章"
+        error = null
+        if (message != null) importResult = message
+        shelfRevision++
+    }
+    suspend fun openLocal(bytes: ByteArray, fileName: String) {
+        val loaded = withContext(Dispatchers.IO) {
+            migrateLegacyLocal()
+            val imported = localLib.import(bytes, fileName)
+            NovelProgressStore.clearDeletedBook(prefs, "local|${imported.entry.title}|${imported.entry.author}")
+            imported
+        }
+        applyLoadedLocal(loaded, "已导入《${loaded.entry.title}》· ${loaded.entry.chapters.size} 章")
     }
     suspend fun read(index: Int, selectedSource: NovelSource? = source, bookToSave: NovelHit? = currentBook) {
         if (localBook) {
@@ -630,13 +699,13 @@ fun NovelScreen(
     val c=IdjThemeColors
     if (!sourcePage && (readerOpen || text.isNotEmpty())) {
         val book=currentBook
-        val id=if(localBook)"local|$localTitle|${localText.length}|${localText.hashCode()}" else source?.id.orEmpty()+"|"+(book?.url?:"local")
+        val id=if(localBook)"local|$localBookId" else source?.id.orEmpty()+"|"+(book?.url?:"local")
         NovelReaderScreen(id,if(localBook)localTitle else book?.name?:"本地小说",if(localBook)localAuthor else book?.author.orEmpty(),book?.cover.orEmpty(),if (localBook) "本地文件" else source?.name.orEmpty(),chapters,chapterIndex,text,busy,error,cachedCount,
-            addedAt=remember(id,shelfEntries){shelfEntries.firstOrNull{!it.isLocal&&it.sourceId==source?.id&&it.book.url==book?.url}?.addedAt?:0},
+            addedAt=remember(id,shelfEntries){shelfEntries.firstOrNull{if(localBook) it.isLocal&&it.book.url==localBookId else !it.isLocal&&it.sourceId==source?.id&&it.book.url==book?.url}?.addedAt?:0},
             initialOffset=prefs.getInt("reader.offset.$id.${chapterIndex.coerceAtLeast(0)}", 0).let { off ->
                 if (off > 0) off else {
-                    val pKey = if (localBook) "local|$localTitle" else "${source?.id.orEmpty()}|${book?.url.orEmpty()}"
-                    val rec = NovelProgressStore.readAll(prefs)[pKey]
+                    val progMap = NovelProgressStore.readAll(prefs)
+                    val rec = if (localBook) progMap["local|$localBookId"] ?: progMap["local|$localTitle"] else progMap["${source?.id.orEmpty()}|${book?.url.orEmpty()}"]
                     if (rec != null && rec.chapter == chapterIndex.coerceAtLeast(0)) rec.offset else 0
                 }
             },
@@ -647,7 +716,8 @@ fun NovelScreen(
             onPosition={i,offset->prefs.edit().putInt("reader.offset.$id.$i",offset).apply()
                 val chTitle = chapters.getOrNull(i)?.title.orEmpty()
                 if(localBook){
-                    prefs.edit().putString("last",JSONObject().put("source","local").put("name",localTitle).put("url","local").put("chapter",i).toString()).apply()
+                    prefs.edit().putString("last",JSONObject().put("source","local").put("name",localTitle).put("url",localBookId).put("chapter",i).toString()).apply()
+                    NovelProgressStore.record(prefs, "local|$localBookId", "local|$localTitle|$localAuthor", i, offset, chTitle)
                     NovelProgressStore.record(prefs, "local|$localTitle", "local|$localTitle|$localAuthor", i, offset, chTitle)
                 }
                 else if(book!=null&&source!=null){
@@ -784,9 +854,12 @@ fun NovelScreen(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                 )
             }
-            fun openLocalFile() = work {
-                val bytes = withContext(Dispatchers.IO) { File(context.filesDir, "novel-local.txt").readBytes() }
-                openLocal(bytes, (prefs.getString("localName", "本地小说") ?: "本地小说") + ".txt")
+            fun openLocalEntry(entry: ShelfEntry) = work {
+                val loaded = withContext(Dispatchers.IO) {
+                    migrateLegacyLocal()
+                    localLib.load(entry.book.url)
+                } ?: error("本地书籍文件不存在")
+                applyLoadedLocal(loaded)
             }
             if (cloudShelfRows.isNotEmpty()) {
                 SectionHeader2("云端书架", "点一下补全目录并加入本机书架")
@@ -807,7 +880,7 @@ fun NovelScreen(
                                             app.iduanju.IdjApp.instance.pluginAccounts.adoptCloudShelfItem(pid, row)
                                         }
                                         if (ok) {
-                                            shelfEntries = withContext(Dispatchers.IO) { loadShelf(localRanges) }
+                                            shelfEntries = withContext(Dispatchers.IO) { loadShelf() }
                                             cloudShelfRows = cloudShelfRows.filterNot { it.second.id == row.id && it.first == pid }
                                             shelfRevision++
                                         } else {
@@ -834,7 +907,7 @@ fun NovelScreen(
                 loading = shelfLoading,
                 onContinue = { entry ->
                     if (entry.isLocal) {
-                        openLocalFile()
+                        openLocalEntry(entry)
                     } else {
                         openResult(entry.sourceId, entry.book)
                         if (chapters.isNotEmpty()) launchRead {
@@ -852,7 +925,7 @@ fun NovelScreen(
                         }
                     }
                 },
-                onBook = { entry -> if (entry.isLocal) openLocalFile() else openResult(entry.sourceId, entry.book) },
+                onBook = { entry -> if (entry.isLocal) openLocalEntry(entry) else openResult(entry.sourceId, entry.book) },
                 onDelete = { targets ->
                     val gone = targets.mapTo(HashSet()) { it.key }
                     shelfEntries = shelfEntries.filterNot { it.key in gone }
@@ -865,12 +938,21 @@ fun NovelScreen(
                             var clearLast = false
                             for (entry in targets) {
                                 if (entry.isLocal) {
-                                    val lName = prefs.getString("localName", "本地小说") ?: "本地小说"
-                                    val lAuthor = prefs.getString("localAuthor", "") ?: ""
-                                    File(context.filesDir, "novel-local.txt").delete()
-                                    prefs.edit().remove("localName").remove("localAuthor").apply()
-                                    NovelProgressStore.markDeleted(prefs, "local|$lName", "local|$lName|$lAuthor")
-                                    if (lastSrc == "local") clearLast = true
+                                    localLib.remove(entry.book.url)
+                                    val legacy = File(context.filesDir, "novel-local.txt")
+                                    if (legacy.isFile) legacy.delete()
+                                    val sameTitleLeft = localLib.list().any { it.title == entry.book.name }
+                                    if (!sameTitleLeft) {
+                                        if (prefs.getString("localName", null) == entry.book.name) {
+                                            prefs.edit().remove("localName").remove("localAuthor").apply()
+                                        }
+                                        NovelProgressStore.markDeleted(prefs, "local|${entry.book.name}", "local|${entry.book.name}|${entry.book.author}", entry.addedAt)
+                                    }
+                                    val progMap = NovelProgressStore.readAll(prefs)
+                                    if (progMap.remove("local|${entry.book.url}") != null) {
+                                        NovelProgressStore.writeAll(prefs, progMap)
+                                    }
+                                    if (lastSrc == "local" && (lastUrl == entry.book.url || lastUrl == "local")) clearLast = true
                                 } else {
                                     cache.removeBook(entry.sourceId, entry.book.url)
                                     NovelProgressStore.markDeleted(prefs, "${entry.sourceId}|${entry.book.url}", "web|${entry.sourceId}|${entry.book.url}", entry.addedAt)
