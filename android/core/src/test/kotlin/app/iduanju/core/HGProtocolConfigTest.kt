@@ -17,7 +17,9 @@ class HGProtocolConfigTest {
         val parsed = HGProtocolConfig.parse(repoText())
         assertNotNull("configs/hongguo-protocol.json must parse", parsed)
         assertEquals(HGProtocolConfig.builtin, parsed)
-        assertEquals(312, parsed!!.field21)
+        assertEquals(4, parsed!!.configVersion)
+        assertEquals(369, parsed.field21)
+        assertEquals(4, parsed.preloadDeviceLevel)
     }
 
     @Test fun rejectsMalformedOrUnsafeConfigs() {

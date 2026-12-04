@@ -773,18 +773,50 @@ actor HongguoClient {
         return selection
     }
 
-    // MARK: resolve (7.4.5.32 Medusa v5 preload/v1 + video_tab/v1 + web fallback)
+    // MARK: resolve (7.4.7.32 Medusa v5 video_model/v1 single + preload/v1 + video_tab/v1 + web fallback)
+
+    private static let v5UA = "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)"
+    private static let singleV5Path = "/novel/player/video_model/v1/"
+    private static let singleV5ExtraHosts = ["api5-normal-hl.fqnovel.com", "api5-normal-lf.fqnovel.com"]
 
     private static func fallbackIdentity() -> HGPlayerIdentity {
         HGProtocol.shared.current.fallbackIdentity ?? HGPlayerIdentity.fallbackVerified
     }
 
     private var preferredPreloadHost: String?
+    private var preferredSingleHost: String?
 
     private func orderedPreloadHosts() -> [String] {
         let hosts = HGProtocol.shared.current.preloadHosts
         guard let first = preferredPreloadHost, hosts.contains(first) else { return hosts }
         return [first] + hosts.filter { $0 != first }
+    }
+
+    private func orderedSingleHosts() -> [String] {
+        var hosts: [String] = []
+        for h in HGProtocol.shared.current.preloadHosts + Self.singleV5ExtraHosts where !hosts.contains(h) {
+            hosts.append(h)
+        }
+        guard let first = preferredSingleHost, hosts.contains(first) else { return hosts }
+        return [first] + hosts.filter { $0 != first }
+    }
+
+    static func streamHeight(_ s: HGStream) -> Int {
+        if let q = s.quality, let h = Int(q.lowercased().replacingOccurrences(of: "p", with: "")), h > 0 { return h }
+        if let w = s.width, let h = s.height, w > 0, h > 0 { return min(w, h) }
+        return 0
+    }
+
+    static func maxStreamHeight(_ r: HGResolvedVideo?) -> Int {
+        r?.streams.map(streamHeight).max() ?? 0
+    }
+
+    static func pickBetterResolved(_ a: HGResolvedVideo?, _ b: HGResolvedVideo?) -> HGResolvedVideo? {
+        guard let a, !a.streams.isEmpty else { return b }
+        guard let b, !b.streams.isEmpty else { return a }
+        let ha = maxStreamHeight(a), hb = maxStreamHeight(b)
+        if hb != ha { return hb > ha ? b : a }
+        return b.streams.count > a.streams.count ? b : a
     }
 
     private func v5PlayerIdentity() async throws -> HGPlayerIdentity {
@@ -807,23 +839,38 @@ actor HongguoClient {
         var lastErr: Error = ProviderError.upstream("没有可用播放流")
 
         func tryIdentity(_ identity: HGPlayerIdentity) async throws -> HGResolvedVideo? {
-            let r: HGResolvedVideo
-            do {
-                r = try await resolvePreloadV5(vid, identity: identity)
-            } catch is PlayerEmptyBody {
-                if identity.registeredAt > 0, Date().timeIntervalSince1970 - identity.registeredAt < 8 {
-                    try await Task.sleep(for: .milliseconds(1500))
-                    do {
-                        r = try await resolvePreloadV5(vid, identity: identity)
-                    } catch is PlayerEmptyBody {
-                        r = try await resolveVideoTabV5(vid, identity: identity)
+            var best: HGResolvedVideo?
+            var sawEmpty = false
+
+            func attempt(_ work: () async throws -> HGResolvedVideo) async throws {
+                do {
+                    let r = try await work()
+                    if r.err == nil, !r.streams.isEmpty {
+                        best = Self.pickBetterResolved(best, r)
+                    } else if let err = r.err {
+                        lastErr = ProviderError.upstream(err)
                     }
-                } else {
-                    r = try await resolveVideoTabV5(vid, identity: identity)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch is PlayerEmptyBody {
+                    sawEmpty = true
+                } catch {
+                    lastErr = error
                 }
             }
-            if r.err == nil, !r.streams.isEmpty { return r }
-            lastErr = ProviderError.upstream(r.err ?? "没有可用播放流")
+
+            try await attempt { try await resolveSingleV5(vid, identity: identity) }
+            if Self.maxStreamHeight(best) >= 1080 { return best }
+            if best == nil, sawEmpty, identity.registeredAt > 0, Date().timeIntervalSince1970 - identity.registeredAt < 8 {
+                try await Task.sleep(for: .milliseconds(1500))
+                try await attempt { try await resolveSingleV5(vid, identity: identity) }
+                if Self.maxStreamHeight(best) >= 1080 { return best }
+            }
+            try await attempt { try await resolvePreloadV5(vid, identity: identity) }
+            if Self.maxStreamHeight(best) >= 1080 { return best }
+            try await attempt { try await resolveVideoTabV5(vid, identity: identity) }
+            if let best, !best.streams.isEmpty { return best }
+            if sawEmpty { throw PlayerEmptyBody() }
             return nil
         }
 
@@ -881,6 +928,76 @@ actor HongguoClient {
         throw lastErr
     }
 
+    private func resolveSingleV5(_ vid: String, identity: HGPlayerIdentity) async throws -> HGResolvedVideo {
+        let cfg = HGProtocol.shared.current
+        let rawBody = J.encodeSorted([
+            "biz_param": [
+                "detail_page_version": 0, "device_level": cfg.preloadDeviceLevel,
+                "disable_digg_stat": false, "disable_video_relate_book": false,
+                "need_all_video_definition": true, "need_mp4_align": false,
+                "use_os_player": false, "use_server_dns": false,
+                "video_platform": 1024,
+            ] as [String: Any],
+            "video_id": vid,
+        ] as [String: Any])
+        let gz = Gzip.compress(rawBody)
+        let gzBytes = Array(gz)
+        let pairs = Self.v5BasePairs(identity)
+        var sawEmpty = false
+        var lastErr: Error = PlayerEmptyBody()
+        var best: HGResolvedVideo?
+        for host in orderedSingleHosts() {
+            try Task.checkCancellation()
+            let now = try await signingMillis()
+            let signed = try HGCurrentPlayer.signPlaybackV5(pairs: pairs, nowMillis: now, body: gzBytes, includeBodyHeaders: true, field21: cfg.field21)
+            guard let url = URL(string: "https://\(host)\(Self.singleV5Path)?\(signed.query)") else { continue }
+            var req = URLRequest(url: url, timeoutInterval: 15)
+            req.httpMethod = "POST"
+            req.httpBody = gz
+            req.setValue(Self.v5UA, forHTTPHeaderField: "User-Agent")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue("gzip", forHTTPHeaderField: "Content-Encoding")
+            for (k, v) in signed.headers { req.setValue(v, forHTTPHeaderField: k) }
+            do {
+                let (bytes, resp) = try await playerSession.data(for: req)
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if status == 429 || status >= 500 {
+                    lastErr = ProviderError.upstream("video_model/v1 HTTP \(status)")
+                    continue
+                }
+                guard status == 200 else { throw ProviderError.upstream("video_model/v1 HTTP \(status)") }
+                if bytes.isEmpty {
+                    sawEmpty = true
+                    NSLog("[HG] video_model/v1 HTTP 200 empty host=%@", host)
+                    continue
+                }
+                let j = try J.parse(bytes)
+                for code in [j["code"], J.dict(j["BaseResp"])["StatusCode"]] where code != nil {
+                    guard J.str(code) == "0" else {
+                        throw ProviderError.upstream("video_model/v1 code=\(J.str(code)) \(J.str(j["message"]))")
+                    }
+                }
+                let data = J.dict(j["data"])
+                guard let model = Self.videoModelJSON(data["video_model"]) ?? (Self.hasInlineList(data) ? data : nil) else {
+                    throw ProviderError.upstream("video_model/v1 缺少请求的分集")
+                }
+                let resolved = try await materialize(model, vid: vid)
+                best = Self.pickBetterResolved(best, resolved)
+                if Self.maxStreamHeight(best) >= 1080 {
+                    preferredSingleHost = host
+                    return best!
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastErr = error
+            }
+        }
+        if let best, !best.streams.isEmpty { return best }
+        if sawEmpty { throw PlayerEmptyBody() }
+        throw lastErr
+    }
+
     private func resolvePreloadV5(_ vid: String, identity: HGPlayerIdentity) async throws -> HGResolvedVideo {
         let cfg = HGProtocol.shared.current
         let rawBody = J.encodeSorted([
@@ -902,12 +1019,12 @@ actor HongguoClient {
         for host in orderedPreloadHosts() {
             try Task.checkCancellation()
             let now = try await signingMillis()
-            let signed = try HGCurrentPlayer.signPlaybackV5(pairs: pairs, nowMillis: now, body: gzBytes, includeBodyHeaders: true)
+            let signed = try HGCurrentPlayer.signPlaybackV5(pairs: pairs, nowMillis: now, body: gzBytes, includeBodyHeaders: true, field21: cfg.field21)
             guard let url = URL(string: "https://\(host)\(cfg.preloadPath)?\(signed.query)") else { continue }
             var req = URLRequest(url: url, timeoutInterval: 15)
             req.httpMethod = "POST"
             req.httpBody = gz
-            req.setValue("okhttp/4.12.0", forHTTPHeaderField: "User-Agent")
+            req.setValue(Self.v5UA, forHTTPHeaderField: "User-Agent")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
             req.setValue("gzip", forHTTPHeaderField: "Content-Encoding")
             for (k, v) in signed.headers { req.setValue(v, forHTTPHeaderField: k) }
@@ -954,17 +1071,16 @@ actor HongguoClient {
             ("need_all_video_definition", "1"), ("need_mp4_align", "0"), ("use_os_player", "0"),
             ("video_platform", "1024"), ("source", "0"), ("from_video_id", ""),
         ]
-        let videoTabUA = "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"
         var sawEmpty = false
         var lastErr: Error = PlayerEmptyBody()
         for host in cfg.tabHosts {
             try Task.checkCancellation()
             let now = try await signingMillis()
-            let signed = try HGCurrentPlayer.signPlaybackV5(pairs: pairs, nowMillis: now, body: [], includeBodyHeaders: false)
+            let signed = try HGCurrentPlayer.signPlaybackV5(pairs: pairs, nowMillis: now, body: [], includeBodyHeaders: false, field21: cfg.field21)
             guard let url = URL(string: "https://\(host)\(cfg.tabPath)?\(signed.query)") else { continue }
             var req = URLRequest(url: url, timeoutInterval: 15)
             req.httpMethod = "GET"
-            req.setValue(videoTabUA, forHTTPHeaderField: "User-Agent")
+            req.setValue(Self.v5UA, forHTTPHeaderField: "User-Agent")
             req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Accept")
             req.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
             for (k, v) in signed.headers { req.setValue(v, forHTTPHeaderField: k) }

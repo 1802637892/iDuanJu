@@ -83,6 +83,10 @@ class HongguoClient(
         private const val PURE_VC = "73932"
         private const val PURE_UA =
             "com.phoenix.read/73932 (Linux; U; Android 14; zh_CN; 23127PN0CC; Build/UKQ1.230804.001; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)"
+        private const val V5_UA =
+            "com.phoenix.read/74732 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)"
+        private const val SINGLE_V5_PATH = "/novel/player/video_model/v1/"
+        private val SINGLE_V5_EXTRA_HOSTS = listOf("api5-normal-hl.fqnovel.com", "api5-normal-lf.fqnovel.com")
         private const val BYTEVC2 = "该集仅返回 ByteVC2 编码，Android 无法解码"
         private const val RESOLVE_TTL_MS = 180_000L
         @Volatile private var preferredBatchABOff = true
@@ -704,38 +708,49 @@ class HongguoClient(
         var lastErr: Exception = ProviderException.upstream("没有可用播放流")
 
         fun tryIdentity(identity: HGOneShotDevice.Identity, routeLabel: String): HGResolvedVideo? {
-            return try {
-                val r = try {
-                    resolvePreloadV5(vid, identity)
-                } catch (_: PlayerEmptyBody) {
-                    if (identity.registeredAt > 0L && nowMs() - identity.registeredAt < 8_000L) {
-                        Thread.sleep(1_200L)
-                        try {
-                            resolvePreloadV5(vid, identity)
-                        } catch (_: PlayerEmptyBody) {
-                            resolveVideoTabV5(vid, identity)
-                        } catch (_: Exception) {
-                            resolveVideoTabV5(vid, identity)
-                        }
-                    } else {
-                        resolveVideoTabV5(vid, identity)
+            var best: HGResolvedVideo? = null
+            var sawEmpty = false
+
+            fun attempt(work: () -> HGResolvedVideo) {
+                try {
+                    val r = work()
+                    if (r.err == null && r.streams.isNotEmpty()) {
+                        best = pickBetterResolved(best, r)
+                    } else if (r.err != null) {
+                        lastErr = ProviderException.upstream(r.err)
                     }
-                } catch (preloadErr: Exception) {
-                    // preload/v1 occasionally omits one episode under burst load ("缺少请求的分集" / 429 / 5xx):
-                    // always fall back to video_tab before failing this identity.
-                    lastErr = preloadErr
-                    resolveVideoTabV5(vid, identity)
+                } catch (_: PlayerEmptyBody) {
+                    sawEmpty = true
+                } catch (e: Exception) {
+                    lastErr = e
                 }
-                if (r.err == null && r.streams.isNotEmpty()) {
-                    lastPureRoute = routeLabel
-                    return r
-                }
-                lastErr = ProviderException.upstream(r.err ?: "没有可用播放流")
-                null
-            } catch (e: PlayerEmptyBody) {
-                lastErr = e
-                throw e
             }
+
+            attempt { resolveSingleV5(vid, identity) }
+            if (maxStreamHeight(best) >= 1080) {
+                lastPureRoute = routeLabel
+                return best
+            }
+            if (best == null && sawEmpty && identity.registeredAt > 0L && nowMs() - identity.registeredAt < 8_000L) {
+                Thread.sleep(1_200L)
+                attempt { resolveSingleV5(vid, identity) }
+                if (maxStreamHeight(best) >= 1080) {
+                    lastPureRoute = routeLabel
+                    return best
+                }
+            }
+            attempt { resolvePreloadV5(vid, identity) }
+            if (maxStreamHeight(best) >= 1080) {
+                lastPureRoute = routeLabel
+                return best
+            }
+            attempt { resolveVideoTabV5(vid, identity) }
+            best?.takeIf { it.streams.isNotEmpty() }?.let {
+                lastPureRoute = routeLabel
+                return it
+            }
+            if (sawEmpty) throw PlayerEmptyBody()
+            return null
         }
 
         val primary = try { purePlayerIds() } catch (e: Exception) { lastErr = e; null }
@@ -802,11 +817,35 @@ class HongguoClient(
         HGProtocol.current.fallbackIdentity ?: HGOneShotDevice.FALLBACK_VERIFIED
 
     private val preloadHostsCursor = java.util.concurrent.atomic.AtomicReference<String?>(null)
+    private val singleHostsCursor = java.util.concurrent.atomic.AtomicReference<String?>(null)
 
     private fun orderedPreloadHosts(): List<String> {
         val hosts = HGProtocol.current.preloadHosts
         val first = preloadHostsCursor.get()?.takeIf { it in hosts } ?: return hosts
         return listOf(first) + hosts.filter { it != first }
+    }
+
+    private fun orderedSingleHosts(): List<String> {
+        val hosts = (HGProtocol.current.preloadHosts + SINGLE_V5_EXTRA_HOSTS).distinct()
+        val first = singleHostsCursor.get()?.takeIf { it in hosts } ?: return hosts
+        return listOf(first) + hosts.filter { it != first }
+    }
+
+    private fun streamHeight(s: HGStream): Int {
+        s.quality?.lowercase()?.replace("p", "")?.toIntOrNull()?.takeIf { it > 0 }?.let { return it }
+        return if (s.width > 0 && s.height > 0) minOf(s.width, s.height) else 0
+    }
+
+    private fun maxStreamHeight(r: HGResolvedVideo?): Int =
+        r?.streams?.maxOfOrNull { streamHeight(it) } ?: 0
+
+    private fun pickBetterResolved(a: HGResolvedVideo?, b: HGResolvedVideo?): HGResolvedVideo? {
+        if (a == null || a.streams.isEmpty()) return b
+        if (b == null || b.streams.isEmpty()) return a
+        val ha = maxStreamHeight(a)
+        val hb = maxStreamHeight(b)
+        if (hb != ha) return if (hb > ha) b else a
+        return if (b.streams.size > a.streams.size) b else a
     }
 
     private fun v5BasePairs(identity: HGOneShotDevice.Identity): List<Pair<String, String>> =
@@ -815,6 +854,77 @@ class HongguoClient(
             "cdid" to identity.cdid,
             "device_id" to identity.did,
         )
+
+    private fun resolveSingleV5(vid: String, identity: HGOneShotDevice.Identity): HGResolvedVideo {
+        val cfg = HGProtocol.current
+        val rawBody = J.encodeSorted(mapOf(
+            "biz_param" to mapOf(
+                "detail_page_version" to 0,
+                "device_level" to cfg.preloadDeviceLevel,
+                "disable_digg_stat" to false,
+                "disable_video_relate_book" to false,
+                "need_all_video_definition" to true,
+                "need_mp4_align" to false,
+                "use_os_player" to false,
+                "use_server_dns" to false,
+                "video_platform" to 1024,
+            ),
+            "video_id" to vid,
+        ))
+        val gz = gzip(rawBody)
+        val pairs = v5BasePairs(identity)
+        var sawEmpty = false
+        var lastErr: Exception = PlayerEmptyBody()
+        var best: HGResolvedVideo? = null
+        for (host in orderedSingleHosts()) {
+            val now = signingMillis()
+            val (q, headers) = HGCurrentPlayer.signPlaybackV5(pairs, now, gz, includeBodyHeaders = true)
+            val rb = Request.Builder()
+                .url("https://$host$SINGLE_V5_PATH?$q")
+                .post(gz.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .header("User-Agent", V5_UA)
+                .header("Accept", "application/json")
+                .header("Content-Encoding", "gzip")
+            for ((k, v) in headers) rb.header(k, v)
+            try {
+                playerHttp.newCall(rb.build()).execute().use { resp ->
+                    if (resp.code == 429 || resp.code >= 500) {
+                        lastErr = ProviderException.upstream("video_model/v1 HTTP ${resp.code}")
+                        return@use
+                    }
+                    if (resp.code != 200) throw ProviderException.upstream("video_model/v1 HTTP ${resp.code}")
+                    val bytes = resp.body?.bytes() ?: ByteArray(0)
+                    if (bytes.isEmpty()) {
+                        sawEmpty = true
+                        System.err.println("[HG] video_model/v1 HTTP 200 empty host=$host")
+                        return@use
+                    }
+                    val j = J.parse(bytes)
+                    for (code in listOf(j.opt("code"), J.dict(j.opt("BaseResp")).opt("StatusCode"))) {
+                        if (code != null && J.str(code) != "0") {
+                            throw ProviderException.upstream("video_model/v1 code=${J.str(code)} ${J.str(j.opt("message"))}")
+                        }
+                    }
+                    val data = J.dict(j.opt("data"))
+                    val model = videoModelJSON(data.opt("video_model")) ?: if (hasInlineList(data)) data else null
+                        ?: throw ProviderException.upstream("video_model/v1 缺少请求的分集")
+                    val resolved = materialize(model, vid)
+                    best = pickBetterResolved(best, resolved)
+                    if (maxStreamHeight(best) >= 1080) {
+                        singleHostsCursor.set(host)
+                        return best!!
+                    }
+                }
+            } catch (e: ProviderException) {
+                lastErr = e
+            } catch (e: Exception) {
+                lastErr = e
+            }
+        }
+        best?.takeIf { it.streams.isNotEmpty() }?.let { return it }
+        if (sawEmpty) throw PlayerEmptyBody()
+        throw lastErr
+    }
 
     private fun resolvePreloadV5(vid: String, identity: HGOneShotDevice.Identity): HGResolvedVideo {
         val cfg = HGProtocol.current
@@ -843,7 +953,7 @@ class HongguoClient(
             val rb = Request.Builder()
                 .url("https://$host${cfg.preloadPath}?$q")
                 .post(gz.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .header("User-Agent", "okhttp/4.12.0")
+                .header("User-Agent", V5_UA)
                 .header("Accept", "application/json")
                 .header("Content-Encoding", "gzip")
             for ((k, v) in headers) rb.header(k, v)
@@ -905,7 +1015,7 @@ class HongguoClient(
             val rb = Request.Builder()
                 .url("https://$host${cfg.tabPath}?$q")
                 .get()
-                .header("User-Agent", "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)")
+                .header("User-Agent", V5_UA)
                 .header("Accept", "application/json; charset=utf-8")
                 .header("Accept-Language", "zh-CN,zh;q=0.9")
             for ((k, v) in headers) rb.header(k, v)
@@ -1283,7 +1393,10 @@ class HongguoClient(
     fun materialize(vm: JSONObject, vid: String): HGResolvedVideo {
         val seed = keySeed(vm)
         val inlineResult = if (hasInlineList(vm)) parseVideoModel(vm, vid, seed) else null
-        if (inlineResult != null && inlineResult.streams.isNotEmpty()) return inlineResult
+        val inlineMaxH = maxStreamHeight(inlineResult)
+        val needFallback = inlineResult == null || inlineResult.streams.isEmpty() ||
+            (hasByteVC2(vm) && (inlineMaxH < 1080 || inlineResult.streams.size <= 1))
+        if (inlineResult != null && !needFallback) return inlineResult
 
         val fb = fallbackAPI(vm.opt("fallback_api"))
         if (fb.isEmpty()) return inlineResult ?: parseVideoModel(vm, vid, seed)
@@ -1299,7 +1412,7 @@ class HongguoClient(
         }
         candidates.add(parsed.toString())
 
-        var lastFallback: HGResolvedVideo? = inlineResult
+        var bestFallback: HGResolvedVideo? = null
         for (target in candidates) {
             val req = Request.Builder().url(target)
                 .header("Accept", "application/json")
@@ -1320,14 +1433,52 @@ class HongguoClient(
                     if (!info.has("video_duration") && vm.has("video_duration")) info.put("video_duration", vm.opt("video_duration"))
                     if (!info.has("url_expire") && vm.has("url_expire")) info.put("url_expire", vm.opt("url_expire"))
                     val r = parseVideoModel(info, vid, keySeed(info) ?: seed)
-                    lastFallback = r
                     if (r.streams.isNotEmpty()) {
-                        return r.copy(note = "fallback_api")
+                        bestFallback = pickBetterResolved(bestFallback, r)
                     }
                 }
             } catch (_: Exception) {}
+            if (maxStreamHeight(bestFallback) >= 1080) break
         }
-        return lastFallback ?: parseVideoModel(vm, vid, seed)
+        bestFallback?.takeIf { it.streams.isNotEmpty() }?.let { fbRes ->
+            if (inlineResult != null && inlineResult.streams.isNotEmpty()) {
+                return mergeResolvedStreams(inlineResult, fbRes)
+            }
+            return fbRes.copy(note = "fallback_api")
+        }
+        return inlineResult ?: parseVideoModel(vm, vid, seed)
+    }
+
+    private fun hasByteVC2(vm: JSONObject): Boolean {
+        val entries = ArrayList<JSONObject>()
+        when (val vl = vm.opt("video_list")) {
+            is JSONObject -> { val it = vl.keys(); while (it.hasNext()) { (vl.opt(it.next()) as? JSONObject)?.let { entries.add(it) } } }
+            is org.json.JSONArray -> for (i in 0 until vl.length()) (vl.opt(i) as? JSONObject)?.let { entries.add(it) }
+        }
+        for (v in entries) {
+            val meta = J.dict(v.opt("video_meta"))
+            val codec = J.firstNonEmpty(J.str(meta.opt("codec_type")), J.str(v.opt("codec_type"))).lowercase()
+            if (codec == "bytevc2" || J.str(v.opt("gear_des_key")).lowercase().contains("bytevc2")) return true
+        }
+        return false
+    }
+
+    private fun mergeResolvedStreams(a: HGResolvedVideo, b: HGResolvedVideo): HGResolvedVideo {
+        val sorted = (a.streams + b.streams).sortedWith(
+            compareByDescending<HGStream> { streamHeight(it) }
+                .thenByDescending { it.codec == "h264" || it.codec == "avc1" }
+                .thenByDescending { it.bitrate }
+        )
+        val seen = HashSet<String>()
+        val streams = ArrayList<HGStream>()
+        for (s in sorted) if (seen.add(s.id)) streams.add(s)
+        val top = streams.firstOrNull() ?: return a
+        return HGResolvedVideo(
+            vid = a.vid, url = top.url, key = top.key.ifEmpty { null },
+            duration = if (a.duration > 0.0) a.duration else b.duration,
+            expiresAt = if (a.expiresAt > 0L) a.expiresAt else b.expiresAt,
+            err = null, streams = streams, note = "fallback_api",
+        )
     }
 
     private fun fallbackAPI(v: Any?): String {

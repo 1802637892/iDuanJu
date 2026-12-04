@@ -41,19 +41,19 @@ data class HGProtocolConfig(
         private val UUID = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
         val builtin = HGProtocolConfig(
-            configVersion = 3,
+            configVersion = 4,
             field21 = 369,
             appQuery = listOf(
-                "aid" to "8662", "app_name" to "novelread", "version_code" to "74532", "version_name" to "7.4.5.32",
-                "update_version_code" to "74532", "manifest_version_code" to "74532", "os" to "android", "ssmix" to "a",
+                "aid" to "8662", "app_name" to "novelread", "version_code" to "74732", "version_name" to "7.4.7.32",
+                "update_version_code" to "74732", "manifest_version_code" to "74732", "os" to "android", "ssmix" to "a",
                 "channel" to "update_64", "device_platform" to "android", "device_type" to "25053RT47C",
                 "device_brand" to "Redmi", "os_version" to "16", "os_api" to "36", "ac" to "wifi", "language" to "zh",
                 "host_abi" to "arm64-v8a",
             ),
-            preloadHosts = listOf("api5-normal-sinfonlinea.fqnovel.com", "api5-normal-sinfonlineb.fqnovel.com", "reading.snssdk.com"),
+            preloadHosts = listOf("reading.snssdk.com", "api5-normal-sinfonlinea.fqnovel.com", "api5-normal-sinfonlineb.fqnovel.com"),
             preloadPath = "/novel/player/multi_video_model/preload/v1",
             preloadDrScene = "preload",
-            preloadDeviceLevel = 2,
+            preloadDeviceLevel = 4,
             tabHosts = listOf("api5-normal-sinfonlineb.fqnovel.com", "api5-normal-hl.fqnovel.com", "api5-normal-lf.fqnovel.com"),
             tabPath = "/reading/bookapi/video_tab/multi_video_model/v1/",
             tabDeviceLevel = 1,
