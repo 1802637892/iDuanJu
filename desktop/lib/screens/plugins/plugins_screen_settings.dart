@@ -1,0 +1,577 @@
+part of '../plugins_screen.dart';
+
+extension _PluginsScreenSettingsExt on _PluginsScreenState {
+  // ==================== 2. 运行日志 (Live Rust Sandbox Console) ====================
+
+  Widget _buildLogsConsole(IdjColors c, AppController ctrl) {
+    final selectedId = _selectedLogPluginId ?? ctrl.plugins.firstOrNull?.id;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        YMDoodleSectionHeader(
+          title: '本地沙箱与代理日志',
+          note: '127.0.0.1:${ctrl.core?.proxyPort ?? 0}',
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              YMAsyncButton(label: '刷新', loadingLabel: '刷新中…', height: 32, onPressed: () => ctrl.refreshLogs()),
+              const SizedBox(width: 8),
+              YMAsyncButton(
+                label: '清空',
+                loadingLabel: '清空中…',
+                height: 32,
+                onPressed: () async {
+                  await ctrl.core?.invoke('logs.clear');
+                  await ctrl.refreshLogs();
+                  ctrl.showToast('已清空运行日志');
+                },
+              ),
+              if (selectedId != null) ...[
+                const SizedBox(width: 8),
+                YMAsyncButton(
+                  label: '测试解析',
+                  loadingLabel: '测试中…',
+                  filled: true,
+                  height: 32,
+                  onPressed: () => ctrl.testPlugin(selectedId),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        Expanded(
+          child: YMDockSurface(
+            radius: 16,
+            padding: const EdgeInsets.all(14),
+            child: ctrl.logs.isEmpty
+                ? Center(
+                    child: Text('暂无沙箱运行日志', style: TextStyle(color: c.tertiary, fontSize: 13)),
+                  )
+                : ListView.builder(
+                    itemCount: ctrl.logs.length,
+                    itemBuilder: (_, i) {
+                      final entry = ctrl.logs[i];
+                      final lvlColor = switch (entry.level) {
+                        'OK' => c.accent,
+                        'ERR' => c.danger,
+                        'WARN' => c.accentWarm,
+                        _ => c.secondary,
+                      };
+                      final dt = DateTime.fromMillisecondsSinceEpoch(entry.tsMs);
+                      final ts =
+                          '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}:${dt.second.toString().padLeft(2, '0')}';
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 6),
+                        child: SelectableText.rich(
+                          TextSpan(
+                            style: TextStyle(
+                              color: c.text,
+                              fontSize: 12.2,
+                              fontFamily: IdjFonts.mono,
+                              fontFamilyFallback: IdjFonts.monoFallback,
+                              height: 1.45,
+                            ),
+                            children: [
+                              TextSpan(
+                                text: '$ts ',
+                                style: TextStyle(color: c.tertiary),
+                              ),
+                              TextSpan(
+                                text: '[${entry.level}] ',
+                                style: TextStyle(color: lvlColor, fontWeight: FontWeight.w700),
+                              ),
+                              TextSpan(
+                                text: '(${entry.scope}) ',
+                                style: TextStyle(color: c.secondary),
+                              ),
+                              TextSpan(text: entry.message),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ==================== 3. 设置与同步 (Adult Toggle + Modules + Kernel + WebDAV) ====================
+
+  Widget _buildSettingsAndSync(IdjColors c, AppController ctrl) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.only(right: 24, bottom: 92),
+            children: [
+              const YMDoodleSectionHeader(title: '内容与可选模块'),
+              const SizedBox(height: 10),
+              _SettingSwitchRow(
+                title: '显示成人内容（18+ 片源）',
+                subtitle: '开启后显示已安装的 adult 插件（如黄果短剧），请确认您已满 18 周岁',
+                value: ctrl.settings.showAdult,
+                onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(showAdult: v)),
+              ),
+              _SettingSwitchRow(
+                title: '启用 TVBox / 直播标签',
+                subtitle: '默认关闭，开启后在左侧导航栏显示 TVBox 直播与采集站入口',
+                value: ctrl.settings.enableTvbox,
+                onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(enableTvbox: v)),
+              ),
+              _SettingSwitchRow(
+                title: '启用 MacCMS 采集站',
+                subtitle: '支持用户手动添加公开 HTTPS 采集接口并参与全局聚合搜索',
+                value: ctrl.settings.enableMaccms,
+                onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(enableMaccms: v)),
+              ),
+              const SizedBox(height: 24),
+              const YMDoodleSectionHeader(title: '全局播放偏好与弹幕默认设置'),
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                decoration: BoxDecoration(
+                  border: Border(bottom: BorderSide(color: c.hairline)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          '默认视频播放倍速',
+                          style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600),
+                        ),
+                        Text(
+                          '${ctrl.settings.defaultPlaybackSpeed.toStringAsFixed(ctrl.settings.defaultPlaybackSpeed % 1 == 0 ? 1 : 2)}×',
+                          style: IdjFonts.monoStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text('打开任意剧集或短剧时自动生效，不再需要每次手动调倍速', style: TextStyle(color: c.secondary, fontSize: 12)),
+                    const SizedBox(height: 10),
+                    Builder(
+                      builder: (_) {
+                        const speeds = [0.75, 1.0, 1.25, 1.5, 2.0];
+                        int bestIdx = 1;
+                        double bestDiff = 99;
+                        for (int i = 0; i < speeds.length; i++) {
+                          final diff = (speeds[i] - ctrl.settings.defaultPlaybackSpeed).abs();
+                          if (diff < bestDiff) {
+                            bestDiff = diff;
+                            bestIdx = i;
+                          }
+                        }
+                        return YMSegmentedTabs(
+                          labels: const ['0.75×', '1.0×', '1.25×', '1.5×', '2.0×'],
+                          selectedIndex: bestIdx,
+                          onChanged: (i) => ctrl.setPlaybackSpeed(speeds[i], persistDefault: true),
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              _SettingSwitchRow(
+                title: '自动连播下一集',
+                subtitle: '当前剧集播放完成后自动无缝切换至下一集',
+                value: ctrl.settings.autoNextEpisode,
+                onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(autoNextEpisode: v)),
+              ),
+              _SettingSwitchRow(
+                title: '硬件加速解码',
+                subtitle: 'libmpv GPU 零拷贝纹理直出（macOS VideoToolbox / Windows D3D11）',
+                value: ctrl.settings.hardwareDecode,
+                onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(hardwareDecode: v)),
+              ),
+              _SettingSwitchRow(
+                title: 'HDR 色调映射',
+                subtitle: '自动适配 SDR / XDR 桌面显示器，杜绝灰片与过曝',
+                value: ctrl.settings.hdrToneMapping,
+                onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(hdrToneMapping: v)),
+              ),
+              _SettingSwitchRow(
+                title: '默认开启弹幕',
+                subtitle: '顶部防碰撞固定轨道渲染，支持红果官方弹幕流与小窗自适应',
+                value: ctrl.settings.danmakuEnabled,
+                onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuEnabled: v)),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                decoration: BoxDecoration(
+                  border: Border(bottom: BorderSide(color: c.hairline)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          '默认弹幕显示区域',
+                          style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600),
+                        ),
+                        Text(
+                          '${(ctrl.settings.danmakuTopRatio * 100).round()}% 屏幕顶部',
+                          style: IdjFonts.monoStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Builder(
+                      builder: (_) {
+                        const ratios = [0.24, 0.34, 0.50, 0.72];
+                        int bestIdx = 0;
+                        double bestDiff = 99;
+                        for (int i = 0; i < ratios.length; i++) {
+                          final d = (ratios[i] - ctrl.settings.danmakuTopRatio).abs();
+                          if (d < bestDiff) {
+                            bestDiff = d;
+                            bestIdx = i;
+                          }
+                        }
+                        return YMSegmentedTabs(
+                          labels: const ['1/4 屏', '1/3 屏', '半屏', '3/4 屏'],
+                          selectedIndex: bestIdx,
+                          onChanged: (i) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuTopRatio: ratios[i])),
+                        );
+                      },
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          '默认弹幕不透明度',
+                          style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600),
+                        ),
+                        Text(
+                          '${(ctrl.settings.danmakuOpacity * 100).round()}%',
+                          style: IdjFonts.monoStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700),
+                        ),
+                      ],
+                    ),
+                    Slider(
+                      value: ctrl.settings.danmakuOpacity.clamp(0.25, 1.0),
+                      min: 0.25,
+                      max: 1.0,
+                      divisions: 15,
+                      activeColor: c.accent,
+                      onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuOpacity: v)),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                decoration: BoxDecoration(
+                  border: Border(bottom: BorderSide(color: c.hairline)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          '默认音乐音效 (EQ)',
+                          style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600),
+                        ),
+                        Text(
+                          musicEqLabel(ctrl.settings.musicEqPreset),
+                          style: IdjFonts.monoStyle(color: c.accent, fontSize: 12, fontWeight: FontWeight.w700),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: kMusicEqPresets.map((p) {
+                        final on = ctrl.settings.musicEqPreset == p.id;
+                        return YMControlSurface(
+                          radius: 999,
+                          height: 30,
+                          focused: on,
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          tooltip: p.desc,
+                          onTap: () => ctrl.setMusicEqPreset(p.id),
+                          child: Center(
+                            widthFactor: 1.0,
+                            child: Text(
+                              p.label,
+                              style: TextStyle(
+                                color: on ? c.accent : c.secondary,
+                                fontSize: 12,
+                                fontWeight: on ? FontWeight.w800 : FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                decoration: BoxDecoration(
+                  border: Border(bottom: BorderSide(color: c.hairline)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '短剧切集预缓冲（Win / Mac 通用）',
+                                style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600),
+                              ),
+                              const SizedBox(height: 2),
+                              Text('后台提前解析并预载后续剧集视频流，切集时秒开不转圈', style: TextStyle(color: c.secondary, fontSize: 12)),
+                            ],
+                          ),
+                        ),
+                        YMAsyncButton(
+                          label: '清缓存',
+                          loadingLabel: '清理中…',
+                          height: 28,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          onPressed: () async {
+                            await ctrl.core?.invoke('proxy.clear_cache');
+                            ctrl.prebufferedEpisodeKeys.clear();
+                            ctrl.showToast('已清空内存预缓冲缓存');
+                          },
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    YMSegmentedTabs(
+                      labels: const ['关闭', '预载 1 集', '预载 2 集', '预载 3 集'],
+                      selectedIndex: ctrl.settings.prebufferEpisodes.clamp(0, 3),
+                      onChanged: (i) => ctrl.updateSettings(ctrl.settings.copyWith(prebufferEpisodes: i)),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                decoration: BoxDecoration(
+                  border: Border(bottom: BorderSide(color: c.hairline)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          'PC 默认弹幕字号',
+                          style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600),
+                        ),
+                        Text(
+                          '${ctrl.settings.danmakuFontSize.round()} px',
+                          style: IdjFonts.monoStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700),
+                        ),
+                      ],
+                    ),
+                    Slider(
+                      value: ctrl.settings.danmakuFontSize.clamp(14.0, 30.0),
+                      min: 14.0,
+                      max: 30.0,
+                      divisions: 16,
+                      activeColor: c.accent,
+                      onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(danmakuFontSize: v)),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 24),
+              const YMDoodleSectionHeader(title: '字体、窗口托盘与引导'),
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                decoration: BoxDecoration(
+                  border: Border(bottom: BorderSide(color: c.hairline)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '界面固定字体',
+                      style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '内置开源思源黑体 + JetBrains Mono，彻底替代 Windows 默认丑字体',
+                      style: TextStyle(color: c.secondary, fontSize: 12),
+                    ),
+                    const SizedBox(height: 10),
+                    YMSegmentedTabs(
+                      labels: const ['内置思源黑体（推荐）', '系统原生字体'],
+                      selectedIndex: ctrl.settings.fontPreset == 'system' ? 1 : 0,
+                      onChanged: (i) =>
+                          ctrl.updateSettings(ctrl.settings.copyWith(fontPreset: i == 1 ? 'system' : 'bundled')),
+                    ),
+                  ],
+                ),
+              ),
+              _SettingSwitchRow(
+                title: Platform.isMacOS ? '点击关闭按钮时隐藏到顶部菜单栏' : '点击关闭按钮时最小化到系统托盘',
+                subtitle: Platform.isMacOS
+                    ? '开启后点左上角关闭将隐藏到菜单栏后台运行（点程序坞图标或菜单栏可恢复）；关闭时直接退出'
+                    : '开启后点右上角 × 将隐藏到托盘后台运行；关闭时点 × 直接彻底退出',
+                value: ctrl.settings.closeToTray,
+                onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(closeToTray: v)),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                decoration: BoxDecoration(
+                  border: Border(bottom: BorderSide(color: c.hairline)),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '顶部片源栏排序与隐藏',
+                            style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '当前首页显示 ${ctrl.videoSources.length} 个 · 已收起 ${(ctrl.allVideoSources.length - ctrl.videoSources.length).clamp(0, 999)} 个',
+                            style: TextStyle(color: c.secondary, fontSize: 12),
+                          ),
+                        ],
+                      ),
+                    ),
+                    YMControlSurface(
+                      radius: 999,
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                      onTap: () => ctrl.setSourceManageOpen(true),
+                      child: Text(
+                        '去管理',
+                        style: TextStyle(color: c.accent, fontSize: 12.5, fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '初次使用新手引导',
+                            style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600),
+                          ),
+                          const SizedBox(height: 2),
+                          Text('随时重新查看导入教程、滚轮横滑、小窗置顶与托盘操作提示', style: TextStyle(color: c.secondary, fontSize: 12)),
+                        ],
+                      ),
+                    ),
+                    YMControlSurface(
+                      radius: 999,
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                      onTap: ctrl.reopenOnboarding,
+                      child: Text(
+                        '重新查看',
+                        style: TextStyle(color: c.text, fontSize: 12.5, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.only(left: 12, bottom: 92),
+            children: [
+              const YMDoodleSectionHeader(title: '跨端备份（兼容 iOS / Android）'),
+              const SizedBox(height: 12),
+              Text(
+                '与手机端 100% 互通 .idjbackup 格式，双向合并观看进度、收藏与插件，并原样保留移动端小说等独立字段绝不覆盖。',
+                style: TextStyle(color: c.secondary, fontSize: 13, height: 1.6),
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  YMAsyncButton(
+                    label: '导入 .idjbackup',
+                    loadingLabel: '导入中…',
+                    icon: Icons.file_download_outlined,
+                    radius: 12,
+                    height: 38,
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    onPressed: _importBackup,
+                  ),
+                  const SizedBox(width: 10),
+                  YMAsyncButton(
+                    label: '导出 .idjbackup',
+                    loadingLabel: '导出中…',
+                    icon: Icons.file_upload_outlined,
+                    radius: 12,
+                    height: 38,
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    onPressed: _exportBackup,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 26),
+              const YMDoodleSectionHeader(title: 'WebDAV 双向同步'),
+              const SizedBox(height: 12),
+              YMTextField(controller: _wdUrlCtrl, placeholder: 'WebDAV 服务器地址 (https://...)', mono: true),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: YMTextField(controller: _wdUserCtrl, placeholder: '账号'),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: YMTextField(controller: _wdPassCtrl, placeholder: '密码 / 应用密钥', obscureText: true),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Align(
+                alignment: Alignment.centerRight,
+                child: YMAsyncButton(
+                  label: '立即双向同步',
+                  loadingLabel: '正在同步…',
+                  icon: Icons.cloud_sync_rounded,
+                  focused: true,
+                  height: 38,
+                  padding: const EdgeInsets.symmetric(horizontal: 18),
+                  onPressed: () => ctrl.syncWebDav({
+                    'url': _wdUrlCtrl.text.trim(),
+                    'username': _wdUserCtrl.text.trim(),
+                    'password': _wdPassCtrl.text,
+                    'remotePath': 'iDuanJu/sync.idjbackup',
+                  }),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
