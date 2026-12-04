@@ -126,7 +126,7 @@ private fun RailItem(tab: RailTab, isCurrent: Boolean, onSelect: (String) -> Uni
     val registry = LocalTvRegistry.current
     val focus = tvFocus(
         key = key,
-        onClick = { if (isCurrent) TvFocusEngine.focusContent(registry) else registry.requestFocus(key) },
+        onClick = { if (isCurrent) TvFocusEngine.focusContent(registry) else if (!registry.requestFocus(key)) onSelect(tab.route) },
         shape = RoundedCornerShape(TvDimens.cardRadius),
         zone = RAIL_ZONE, showFocusRing = false, scaleOnFocus = false,
     )

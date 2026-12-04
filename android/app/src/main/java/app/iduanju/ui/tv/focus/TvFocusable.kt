@@ -3,6 +3,7 @@ package app.iduanju.ui.tv.focus
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.State
@@ -23,6 +24,7 @@ import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
@@ -103,6 +105,13 @@ fun tvFocus(
     } else animateFloatAsState(if (isFocused) 1f else 0f, tween(105), label = "tvFocusRing").value
     val accent = app.iduanju.ui.theme.IdjThemeColors.accent
     val ring = if (showFocusRing && ringAlpha > 0f) Modifier.tvFocusHalo(shape, accent, ringAlpha) else Modifier
+    val tapModifier = if (enabled) {
+        Modifier.pointerInput(key, registry) {
+            detectTapGestures { registry.activateByTap(key, latestEnabled, latestOnClick) }
+        }
+    } else {
+        Modifier
+    }
     val focusModifier = modifier
         .testTag(key)
         .onGloballyPositioned { coords ->
@@ -112,6 +121,7 @@ fun tvFocus(
         .focusRequester(requester)
         .then(focusObserver)
         .focusable(enabled = enabled || retainFocusWhenDisabled)
+        .then(tapModifier)
         .graphicsLayer { scaleX = scale; scaleY = scale }
         .then(ring)
         .semantics(mergeDescendants = true) {
@@ -119,6 +129,14 @@ fun tvFocus(
             onClick { if (latestEnabled) { latestOnClick(); true } else false }
         }
     return TvFocusState(focusModifier, focusState, requester)
+}
+
+/** 触摸点击时同步请求焦点并触发操作，保证手机误切电视模式后仍可正常点击与切回。 */
+internal fun TvFocusRegistry.activateByTap(key: String, enabled: Boolean, onClick: () -> Unit): Boolean {
+    if (!enabled) return false
+    requestFocus(key)
+    onClick()
+    return true
 }
 
 /**

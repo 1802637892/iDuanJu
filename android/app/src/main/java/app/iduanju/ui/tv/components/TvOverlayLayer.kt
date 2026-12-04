@@ -4,6 +4,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,6 +32,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -87,7 +89,11 @@ fun TvOverlayLayer(host: TvOverlayHost) {
                 }
             }
             CompositionLocalProvider(LocalTvFocusScope provides layer.scope) {
-                Box(Modifier.fillMaxSize()) {
+                Box(
+                    Modifier.fillMaxSize().pointerInput(host, layer) {
+                        detectTapGestures { if (host.top === layer) host.closeTop() }
+                    },
+                ) {
                     when (layer.spec.variant) {
                         TvOverlayVariant.Side -> TvSideSheet(layer.spec, Modifier.align(Alignment.CenterEnd))
                         TvOverlayVariant.Center -> TvCenterSheet(layer.spec, Modifier.align(Alignment.Center))
@@ -185,7 +191,9 @@ private fun TvSheetHeader(title: String, subtitle: String?) {
 private fun TvSideSheet(spec: TvOverlaySpec, modifier: Modifier) {
     val sheetShape = RoundedCornerShape(topStart = TvDimens.sheetRadius, bottomStart = TvDimens.sheetRadius)
     Column(
-        modifier.fillMaxHeight().width(SideSheetWidth).verticalScroll(rememberScrollState())
+        modifier.fillMaxHeight().width(SideSheetWidth)
+            .pointerInput(Unit) { detectTapGestures {} }
+            .verticalScroll(rememberScrollState())
             .background(SheetBackground, sheetShape).border(1.dp, IdjThemeColors.glassBorder, sheetShape)
             .padding(horizontal = TvDimens.spaceXl, vertical = TvDimens.safeY),
         verticalArrangement = Arrangement.spacedBy(TvDimens.spaceLg),
@@ -198,7 +206,9 @@ private fun TvSideSheet(spec: TvOverlaySpec, modifier: Modifier) {
 @Composable
 private fun TvCenterSheet(spec: TvOverlaySpec, modifier: Modifier) {
     Column(
-        modifier.width(spec.centerWidth ?: CenterSheetWidth).background(SheetBackground, RoundedCornerShape(TvDimens.sheetRadius))
+        modifier.width(spec.centerWidth ?: CenterSheetWidth)
+            .pointerInput(Unit) { detectTapGestures {} }
+            .background(SheetBackground, RoundedCornerShape(TvDimens.sheetRadius))
             .border(1.dp, IdjThemeColors.glassBorder, RoundedCornerShape(TvDimens.sheetRadius))
             .padding(TvDimens.spaceXl),
         verticalArrangement = Arrangement.spacedBy(TvDimens.spaceLg),

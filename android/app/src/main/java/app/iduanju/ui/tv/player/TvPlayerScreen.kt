@@ -1,6 +1,7 @@
 package app.iduanju.ui.tv.player
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +24,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusTarget
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -96,7 +98,15 @@ private fun TvPlayerStage(seriesId: String, startEp: Int, session: PlayerSession
                 registry.requestFocus(if (error != null) RETRY_KEY else TOGGLE_KEY)
             }
         }
-        Box(Modifier.fillMaxSize().background(Color.Black)) {
+        Box(
+            Modifier.fillMaxSize().background(Color.Black).pointerInput(keys, host) {
+                detectTapGestures {
+                    if (!host.isShowing && session.error == null) {
+                        if (keys.isChromeVisible) keys.hideChrome() else keys.showChrome()
+                    }
+                }
+            },
+        ) {
             TvPlayerSurface(session)
             if (error != null) {
                 TvPlaybackError(session, error, Modifier.align(Alignment.Center))
