@@ -25,7 +25,19 @@ import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-import app.iduanju.music.MusicProviderHub.*
+import app.iduanju.music.MusicProviderHub.ChartCacheEntry
+import app.iduanju.music.MusicProviderHub.DailyRecCacheEntry
+import app.iduanju.music.MusicProviderHub.DailyRecResult
+import app.iduanju.music.MusicProviderHub.KugouQRKind
+import app.iduanju.music.MusicProviderHub.KugouQRPoll
+import app.iduanju.music.MusicProviderHub.KugouQRSession
+import app.iduanju.music.MusicProviderHub.KugouWeChatQRSession
+import app.iduanju.music.MusicProviderHub.NetEasePhoneLoginResult
+import app.iduanju.music.MusicProviderHub.NetEaseSMSResult
+import app.iduanju.music.MusicProviderHub.PersonalFMResult
+import app.iduanju.music.MusicProviderHub.RecPlCacheEntry
+import app.iduanju.music.MusicProviderHub.RecommendPlaylistsResult
+import app.iduanju.music.MusicProviderHub.ResolvedAudio
 
 internal fun MusicProviderHub.kugouSign(params: Map<String, String>, body: String = ""): String {
     val salt = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"

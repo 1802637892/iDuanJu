@@ -303,7 +303,7 @@ struct VSpan: Equatable {
 }
 
 /// Reports where a view really is. Frames scaled by a running navigation transition are skipped.
-private struct SpanReader: View {
+struct SpanReader: View {
     @Binding var span: VSpan?
     var body: some View {
         GeometryReader { g in

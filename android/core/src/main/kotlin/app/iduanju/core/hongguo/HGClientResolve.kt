@@ -23,9 +23,24 @@ import java.io.ByteArrayOutputStream
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
-
-/**
-import app.iduanju.core.hongguo.HongguoClient.Companion.*
+import app.iduanju.core.hongguo.HongguoClient.Companion.BYTEVC2
+import app.iduanju.core.hongguo.HongguoClient.Companion.PURE_HOST
+import app.iduanju.core.hongguo.HongguoClient.Companion.PURE_PATH
+import app.iduanju.core.hongguo.HongguoClient.Companion.PURE_UA
+import app.iduanju.core.hongguo.HongguoClient.Companion.PURE_VC
+import app.iduanju.core.hongguo.HongguoClient.Companion.PURE_VN
+import app.iduanju.core.hongguo.HongguoClient.Companion.RESOLVE_TTL_MS
+import app.iduanju.core.hongguo.HongguoClient.Companion.SINGLE_V5_EXTRA_HOSTS
+import app.iduanju.core.hongguo.HongguoClient.Companion.SINGLE_V5_PATH
+import app.iduanju.core.hongguo.HongguoClient.Companion.UA
+import app.iduanju.core.hongguo.HongguoClient.Companion.URL_BATCH
+import app.iduanju.core.hongguo.HongguoClient.Companion.URL_BATCH_ABOFF
+import app.iduanju.core.hongguo.HongguoClient.Companion.URL_VIDEO_MODEL
+import app.iduanju.core.hongguo.HongguoClient.Companion.V5_UA
+import app.iduanju.core.hongguo.HongguoClient.Companion.VIDEO_MODEL_UA
+import app.iduanju.core.hongguo.HongguoClient.Companion.nowMs
+import app.iduanju.core.hongguo.HongguoClient.Companion.preferredBatchABOff
+import app.iduanju.core.hongguo.HongguoClient.Companion.qualityMap
 import app.iduanju.core.hongguo.HongguoClient.PlayerEmptyBody
 
 // ---- resolve ----

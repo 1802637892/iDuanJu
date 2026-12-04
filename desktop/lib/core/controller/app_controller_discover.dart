@@ -97,8 +97,9 @@ extension AppControllerDiscoverExt on AppController {
   }
 
   Future<void> loadMoreHome() async {
-    if (core == null || activeSourceId == null || activeCategoryId == null)
+    if (core == null || activeSourceId == null || activeCategoryId == null) {
       return;
+    }
     if (loadingMoreHome || !homeHasMore) return;
     loadingMoreHome = true;
     notifyListeners();

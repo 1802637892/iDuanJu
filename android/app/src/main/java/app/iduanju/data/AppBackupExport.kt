@@ -55,6 +55,9 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.zip.Deflater
 import java.util.zip.Inflater
+import app.iduanju.data.AppBackup.BackupException
+import app.iduanju.data.AppBackup.RemoteCarryover
+import app.iduanju.data.AppBackup.RestoreSummary
 
 
 /** 未压缩的归档 JSON；WebDAV 同步在上传前还要往里写删除记录（portable.configTombstones）。 */

@@ -118,8 +118,9 @@ extension AppControllerNovelExt on AppController {
     final targetGroup = cat?.resolvedGroup ?? '分类';
     if (novelCategoryId == id &&
         novelGroup == targetGroup &&
-        _novelSearchQuery == null)
+        _novelSearchQuery == null) {
       return;
+    }
     novelGroup = targetGroup;
     novelCategoryId = id;
     _novelNextOffset = null;
@@ -350,8 +351,9 @@ extension AppControllerNovelExt on AppController {
   Future<void> openNovelChapter(int index) async {
     final pid = novelPluginId;
     final book = novelDetail;
-    if (core == null || pid == null || book == null || novelChapters.isEmpty)
+    if (core == null || pid == null || book == null || novelChapters.isEmpty) {
       return;
+    }
     final gen = ++_novelChapterGen;
     final safe = index.clamp(0, novelChapters.length - 1);
     final chapter = novelChapters[safe];
@@ -505,8 +507,9 @@ extension AppControllerNovelExt on AppController {
   Future<void> openNovelAudio() async {
     final pid = novelPluginId;
     final book = novelDetail;
-    if (core == null || pid == null || book == null || novelChapters.isEmpty)
+    if (core == null || pid == null || book == null || novelChapters.isEmpty) {
       return;
+    }
     final gen = ++_novelAudioGen;
     novelAudioOpen = true;
     novelAudioError = null;
@@ -674,8 +677,9 @@ extension AppControllerNovelExt on AppController {
   }) async {
     final pid = novelPluginId;
     final book = novelDetail;
-    if (core == null || pid == null || book == null || novelChapters.isEmpty)
+    if (core == null || pid == null || book == null || novelChapters.isEmpty) {
       return;
+    }
     novelReviewsOpen = true;
     novelReviewsError = null;
     if (reset) {

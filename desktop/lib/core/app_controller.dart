@@ -552,8 +552,9 @@ class AppController extends ChangeNotifier {
       }
       if (!hasActiveVideo ||
           _activeStreamUrl == null ||
-          _activeStreamUrl!.isEmpty)
+          _activeStreamUrl!.isEmpty) {
         return;
+      }
       final w = videoPlayer.state.width ?? videoPlayer.state.videoParams.w ?? 0;
       final h =
           videoPlayer.state.height ?? videoPlayer.state.videoParams.h ?? 0;
@@ -618,8 +619,9 @@ class AppController extends ChangeNotifier {
     if (_disposed ||
         gen != _playGen ||
         _activeStreamUrl == null ||
-        _activeStreamUrl!.isEmpty)
+        _activeStreamUrl!.isEmpty) {
       return;
+    }
     usingSoftwareFallback = true;
     playerBuffering = true;
     notifyListeners();
@@ -872,8 +874,9 @@ class AppController extends ChangeNotifier {
       'com.my',
     };
     final host = rawHost.trim().toLowerCase();
-    if (host.isEmpty || host.startsWith('*.') || !host.contains('.'))
+    if (host.isEmpty || host.startsWith('*.') || !host.contains('.')) {
       return null;
+    }
     final parts = host.split('.');
     if (parts.length < 2) return null;
     final last2 = '${parts[parts.length - 2]}.${parts[parts.length - 1]}';

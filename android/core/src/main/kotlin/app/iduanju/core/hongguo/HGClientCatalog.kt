@@ -23,9 +23,13 @@ import java.io.ByteArrayOutputStream
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
-
-/**
-import app.iduanju.core.hongguo.HongguoClient.Companion.*
+import app.iduanju.core.hongguo.HongguoClient.Companion.UA
+import app.iduanju.core.hongguo.HongguoClient.Companion.URL_BOOK_DIR
+import app.iduanju.core.hongguo.HongguoClient.Companion.URL_DETAIL
+import app.iduanju.core.hongguo.HongguoClient.Companion.URL_RANK_CELL
+import app.iduanju.core.hongguo.HongguoClient.Companion.nowMs
+import app.iduanju.core.hongguo.HongguoClient.Companion.rankSelected
+import app.iduanju.core.hongguo.HongguoClient.Companion.rankSubIds
 import app.iduanju.core.hongguo.HongguoClient.PlayerEmptyBody
 
 // ---- search (list.go buildSearchTabURL / parseSearchJSONForTab) ----

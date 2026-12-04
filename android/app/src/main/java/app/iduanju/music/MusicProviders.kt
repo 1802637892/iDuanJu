@@ -67,7 +67,7 @@ object MusicProviderHub {
         val isCached: Boolean,
     )
 
-    private data class ChartCacheEntry(val fetchedAtMs: Long, val charts: List<MusicChart>)
+    internal data class ChartCacheEntry(val fetchedAtMs: Long, val charts: List<MusicChart>)
     internal val chartCache = HashMap<MusicSourceKind, ChartCacheEntry>()
     internal val chartsById = HashMap<String, MusicChart>()
 
@@ -77,7 +77,7 @@ object MusicProviderHub {
         val subtitle: String,
     )
 
-    private data class DailyRecCacheEntry(val key: String, val fetchedAtMs: Long, val result: DailyRecResult)
+    internal data class DailyRecCacheEntry(val key: String, val fetchedAtMs: Long, val result: DailyRecResult)
     @Volatile internal var dailyRecCache: DailyRecCacheEntry? = null
 
     fun findCachedChart(id: String): MusicChart? = synchronized(chartsById) { chartsById[id] }
@@ -239,7 +239,7 @@ object MusicProviderHub {
         val isPersonalized: Boolean,
     )
 
-    private data class RecPlCacheEntry(val key: String, val fetchedAtMs: Long, val result: RecommendPlaylistsResult)
+    internal data class RecPlCacheEntry(val key: String, val fetchedAtMs: Long, val result: RecommendPlaylistsResult)
     @Volatile internal var recPlaylistsCache: RecPlCacheEntry? = null
     internal val remotePlaylistsById = HashMap<String, MusicPlaylist>()
 

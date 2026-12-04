@@ -25,7 +25,18 @@ import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-import app.iduanju.music.MusicProviderHub.*
+import app.iduanju.music.MusicProviderHub.ChartCacheEntry
+import app.iduanju.music.MusicProviderHub.DailyRecCacheEntry
+import app.iduanju.music.MusicProviderHub.DailyRecResult
+import app.iduanju.music.MusicProviderHub.PersonalFMResult
+import app.iduanju.music.MusicProviderHub.QQPhoneLoginResult
+import app.iduanju.music.MusicProviderHub.QQQRKind
+import app.iduanju.music.MusicProviderHub.QQQRPoll
+import app.iduanju.music.MusicProviderHub.QQQRSession
+import app.iduanju.music.MusicProviderHub.QQSMSResult
+import app.iduanju.music.MusicProviderHub.RecPlCacheEntry
+import app.iduanju.music.MusicProviderHub.RecommendPlaylistsResult
+import app.iduanju.music.MusicProviderHub.ResolvedAudio
 
 fun MusicProviderHub.qqHash33(s: String, seed: Int = 0): Int {
     var h = seed.toLong() and 0x7fffffffL

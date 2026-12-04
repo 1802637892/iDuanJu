@@ -437,8 +437,9 @@ extension AppControllerPlaybackExt on AppController {
       // Short grace delay so current episode gets full bandwidth for its first second
       await Future<void>.delayed(const Duration(milliseconds: 900));
       for (int delta = 1; delta <= count; delta++) {
-        if (_disposed || gen != _playGen || activeDetail?.sid != detail.sid)
+        if (_disposed || gen != _playGen || activeDetail?.sid != detail.sid) {
           return;
+        }
         final nextIdx = curEp + delta;
         if (nextIdx >= line.episodes.length) break;
         final key = '${detail.sid}:$lineIdx:$nextIdx';
@@ -456,8 +457,9 @@ extension AppControllerPlaybackExt on AppController {
               'episodeId': ep.id,
               'line': line.name,
             }) as Map<String, dynamic>;
-            if (_disposed || gen != _playGen || activeDetail?.sid != detail.sid)
+            if (_disposed || gen != _playGen || activeDetail?.sid != detail.sid) {
               return;
+            }
             final parsed = PlayResult.fromJson(resJson);
             if (parsed.streams.isNotEmpty) {
               _episodePlayCache[key] = _CachedEpisodePlay(
@@ -881,8 +883,9 @@ extension AppControllerPlaybackExt on AppController {
   }) async {
     if (core == null ||
         activeDetail == null ||
-        activeDetail!.pluginId == 'local')
+        activeDetail!.pluginId == 'local') {
       return;
+    }
     final line = activeDetail!.lines.elementAtOrNull(activeLineIndex);
     final ep = line?.episodes.elementAtOrNull(activeEpisodeIndex);
     final durMs = (overrideDurationMs != null && overrideDurationMs > 0)

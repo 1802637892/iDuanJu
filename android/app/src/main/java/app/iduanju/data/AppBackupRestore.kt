@@ -55,6 +55,9 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.zip.Deflater
 import java.util.zip.Inflater
+import app.iduanju.data.AppBackup.BackupException
+import app.iduanju.data.AppBackup.RemoteCarryover
+import app.iduanju.data.AppBackup.RestoreSummary
 
 
 /** 恢复已解析的归档；WebDAV 同步传入写回了合并结果的 R'。 */
