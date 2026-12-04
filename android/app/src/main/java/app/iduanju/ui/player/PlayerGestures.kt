@@ -105,7 +105,7 @@ internal fun systemBrightness(ctx: Context): Float {
 
 /**
  * Tap = chrome · double-tap sides = ±10 s (middle: play / pause) · long-press = 2× · vertical drag = brightness (left
- * 28 %), volume (right 28 %), follow-finger previous / next episode or channel (centre) · horizontal drag = scrub.
+ * 20 %), volume (right 20 %), follow-finger previous / next episode or channel (centre 60 %) · horizontal drag = scrub.
  * Live: no seeking and no 2×; the centre swipe changes channel and wraps around.
  */
 @Composable
@@ -239,7 +239,7 @@ internal fun GestureLayer(session: PlayerSession, ui: PlayerUi, hud: GestureHud,
                 }
                 detectVerticalDragGestures(
                     onDragStart = { o ->
-                        val edge = if (isLandscape) 0.42f else 0.28f
+                        val edge = playerAdjustEdgeFraction(isLandscape)
                         zone = when {
                             ui.locked || pip || ui.panel != null || ui.channelDrawer || session.holding -> 0
                             o.x < size.width * edge -> 1
@@ -307,3 +307,6 @@ internal fun GestureLayer(session: PlayerSession, ui: PlayerUi, hud: GestureHud,
             },
     )
 }
+
+/** Side brightness/volume strip width fraction: 20% on each side (middle 60% reserved for episode/channel swipe). */
+internal fun playerAdjustEdgeFraction(isLandscape: Boolean): Float = if (isLandscape) 0.20f else 0.20f

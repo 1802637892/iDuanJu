@@ -17,8 +17,18 @@ class ConfigLoader(private val net: TVBoxNet) {
     suspend fun load(raw: String, allowLan: Boolean, doh: TVBoxDoh? = null): Loaded = withContext(Dispatchers.Default) {
         val (address, key) = TVBoxDecoder.splitKey(raw)
         val url = normalize(address)
-        val scope = net.Scope(NetRules(doh = doh, allowPrivate = allowLan || TVBoxNet.isPrivateAddress(url)))
-        val r = try { scope.fetch(NetRequest(url, timeoutMs = TIMEOUT_MS, maxBytes = NetRequest.MAX_BYTES)) } catch (e: IOException) { throw ProviderException.upstream(SpiderErrors.text(e)) }
+        val privateTarget = TVBoxNet.isPrivateAddress(url)
+        val nonLoopbackPrivate = privateTarget && !TVBoxNet.isLoopback(TVBoxUrl.host(url))
+        val scope = net.Scope(NetRules(doh = doh, allowPrivate = allowLan || privateTarget))
+        val r = try {
+            scope.fetch(NetRequest(url, timeoutMs = TIMEOUT_MS, maxBytes = NetRequest.MAX_BYTES))
+        } catch (e: IOException) {
+            val baseMsg = SpiderErrors.text(e)
+            val detail = if (nonLoopbackPrivate &&
+                (e is java.net.SocketTimeoutException || e is java.net.ConnectException || e is java.net.NoRouteToHostException)
+            ) "$baseMsg（局域网不可达，请检查系统「本地网络」权限及 Wi-Fi 连接）" else baseMsg
+            throw ProviderException.upstream(detail)
+        }
         if (!r.ok) throw ProviderException.upstream("HTTP ${r.code} · ${TVBoxUrl.host(url)}")
         if (r.body.isEmpty()) throw ProviderException.upstream("配置地址没有返回内容")
         val text = TVBoxDecoder.decode(r.body, key)

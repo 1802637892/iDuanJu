@@ -127,6 +127,14 @@ fun TVBoxConfigScreen(onBack: () -> Unit) {
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) run("正在读取文件…", { val (name, bytes) = withContext(Dispatchers.IO) { readFile(ctx, uri) }; store.importLocal(bytes, name) })
     }
+    var pendingLanImportUrl by remember { mutableStateOf<String?>(null) }
+    val localNetPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
+        val target = pendingLanImportUrl
+        pendingLanImportUrl = null
+        if (!target.isNullOrBlank()) {
+            run("正在获取配置…", { store.importUrl(target) })
+        }
+    }
 
     DSPage {
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -134,7 +142,18 @@ fun TVBoxConfigScreen(onBack: () -> Unit) {
             LazyColumn(Modifier.fillMaxSize().imePadding(), contentPadding = PaddingValues(top = 8.dp, bottom = 48.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 item(key = "import") {
                     Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        val submit = { if (url.isNotBlank()) { focus.clearFocus(); run("正在获取配置…", { store.importUrl(url) }) } }
+                        val submit = {
+                            val trimmed = url.trim()
+                            if (trimmed.isNotEmpty()) {
+                                focus.clearFocus()
+                                if (LanNetworkBinding.shouldRequestLocalNetworkPermission(ctx, trimmed)) {
+                                    pendingLanImportUrl = trimmed
+                                    localNetPermissionLauncher.launch(LanNetworkBinding.PERMISSION_ACCESS_LOCAL_NETWORK)
+                                } else {
+                                    run("正在获取配置…", { store.importUrl(trimmed) })
+                                }
+                            }
+                        }
                         TvField(url, { url = it }, "配置、多仓或直播列表地址", icon = Icons.Rounded.Link, ime = ImeAction.Go, keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri), onAction = submit) {
                             PillButton(if (busy != null) "…" else "导入", small = true, enabled = busy == null && url.isNotBlank(), onClick = submit)
                         }

@@ -113,10 +113,17 @@ class NetRules(
  * The one OkHttp stack behind every TVBox request (configs, CMS, scripts, live lists, parses): shared connection pool and
  * dispatcher, HTTP/2, manual redirects so each hop is checked before it is opened.
  */
-class TVBoxNet(private val localDir: File? = null, private val ownPort: () -> Int = { 0 }) {
+class TVBoxNet(
+    private val localDir: File? = null,
+    private val lanSocketFactory: ((preferPhysical: Boolean) -> javax.net.SocketFactory?)? = null,
+    private val ownPort: () -> Int = { 0 },
+) {
+    constructor(localDir: File? = null, ownPort: () -> Int = { 0 }) : this(localDir, null, ownPort)
+
     /** Built on first use (TLS setup is not free), never on the main thread. */
     val base: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .proxySelector(LAN_DIRECT_PROXY_SELECTOR)
             .connectionPool(ConnectionPool(24, 4, TimeUnit.MINUTES))
             .dispatcher(Dispatcher().apply { maxRequests = 48; maxRequestsPerHost = 8 })
             .connectTimeout(8, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).writeTimeout(20, TimeUnit.SECONDS)
@@ -141,7 +148,21 @@ class TVBoxNet(private val localDir: File? = null, private val ownPort: () -> In
                 return ok
             }
         }
-        private val client by lazy { base.newBuilder().dns(dns).build() }
+        private val proxySelector = object : java.net.ProxySelector() {
+            override fun select(uri: java.net.URI?): List<java.net.Proxy> {
+                val rawHost = uri?.host.orEmpty()
+                val mapped = rules.hosts[rawHost.lowercase()] ?: rawHost
+                if (isLoopback(rawHost) || isPrivateHost(rawHost) || isLoopback(mapped) || isPrivateHost(mapped)) {
+                    return listOf(java.net.Proxy.NO_PROXY)
+                }
+                return LAN_DIRECT_PROXY_SELECTOR.select(uri)
+            }
+
+            override fun connectFailed(uri: java.net.URI?, sa: java.net.SocketAddress?, ioe: IOException?) {
+                LAN_DIRECT_PROXY_SELECTOR.connectFailed(uri, sa, ioe)
+            }
+        }
+        private val client by lazy { base.newBuilder().dns(dns).proxySelector(proxySelector).build() }
         /** Only for requests where a script explicitly asked to skip certificate checks. */
         private val unverified by lazy {
             val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trustAll), SecureRandom()) }
@@ -191,7 +212,23 @@ class TVBoxNet(private val localDir: File? = null, private val ownPort: () -> In
             for (hop in 0..8) {
                 check(u)
                 if (!r.loopback && isLoopback(u.host)) throw IOException("不允许访问本机地址")
-                val resp = c.newCall(build(u, r, method, body)).execute()
+                val req = build(u, r, method, body)
+                val mappedHost = rules.hosts[u.host.lowercase()] ?: u.host
+                val privateHop = !isLoopback(u.host) && (isPrivateHost(u.host) || (!isLoopback(mappedHost) && isPrivateHost(mappedHost)))
+                val preferredSf = if (privateHop) lanSocketFactory?.invoke(false) else null
+                val hopClient = if (preferredSf != null) c.newBuilder().proxy(java.net.Proxy.NO_PROXY).socketFactory(preferredSf).build() else c
+                val resp = try {
+                    hopClient.newCall(req).execute()
+                } catch (e: IOException) {
+                    val retrySf = if (privateHop && preferredSf == null &&
+                        (e is java.net.SocketTimeoutException || e is java.net.ConnectException || e is java.net.NoRouteToHostException)
+                    ) lanSocketFactory?.invoke(true) else null
+                    if (retrySf != null) {
+                        c.newBuilder().proxy(java.net.Proxy.NO_PROXY).socketFactory(retrySf).build().newCall(req).execute()
+                    } else {
+                        throw e
+                    }
+                }
                 val location = resp.header("Location")
                 if (!r.redirect || resp.code !in REDIRECTS || location == null) return resp
                 val next = u.resolve(location)
@@ -270,17 +307,39 @@ class TVBoxNet(private val localDir: File? = null, private val ownPort: () -> In
             }
         }
 
-        fun isLoopback(host: String) = host == "localhost" || host.endsWith(".localhost") || host == "::1" || host.startsWith("127.")
+        fun isLoopback(host: String): Boolean {
+            val h = host.trim().lowercase().removePrefix("[").removeSuffix("]")
+            return h == "localhost" || h.endsWith(".localhost") || h == "::1" || h.startsWith("127.")
+        }
+
+        fun isPrivateHost(host: String): Boolean {
+            val h = host.trim().lowercase().removePrefix("[").removeSuffix("]")
+            return when {
+                h.isEmpty() -> false
+                isLoopback(h) || h.endsWith(".local") || h.endsWith(".lan") -> true
+                NetGuard.isIPLiteral(h) -> NetGuard.isBlockedIP(h)
+                else -> false
+            }
+        }
+
+        /** Bypasses system HTTP/SOCKS proxies for loopback and RFC1918 / `.local` LAN addresses while keeping system proxy for WAN. */
+        val LAN_DIRECT_PROXY_SELECTOR: java.net.ProxySelector = object : java.net.ProxySelector() {
+            override fun select(uri: java.net.URI?): List<java.net.Proxy> {
+                val h = uri?.host.orEmpty()
+                if (isLoopback(h) || isPrivateHost(h)) return listOf(java.net.Proxy.NO_PROXY)
+                return runCatching { getDefault()?.select(uri) }.getOrNull()?.takeIf { it.isNotEmpty() }
+                    ?: listOf(java.net.Proxy.NO_PROXY)
+            }
+
+            override fun connectFailed(uri: java.net.URI?, sa: java.net.SocketAddress?, ioe: IOException?) {
+                runCatching { getDefault()?.connectFailed(uri, sa, ioe) }
+            }
+        }
 
         /** True when a config address itself sits in a private network (then its relative resources may too). Imported files do not. */
         fun isPrivateAddress(url: String): Boolean {
             val h = if (TVBoxUrl.isHttp(url)) TVBoxUrl.host(url) else ""
-            return when {
-                h.isEmpty() -> false
-                h == "localhost" || h.endsWith(".local") || h.endsWith(".lan") -> true
-                NetGuard.isIPLiteral(h) -> NetGuard.isBlockedIP(h)
-                else -> false
-            }
+            return isPrivateHost(h)
         }
     }
 }

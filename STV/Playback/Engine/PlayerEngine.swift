@@ -97,6 +97,8 @@ struct MediaTrack: Identifiable, Hashable, Sendable {
     var presentationSize: CGSize { get }
     /// True once the current item has actually started rendering/advancing playback (not merely parsed duration/metadata).
     var hasRenderedFrame: Bool { get }
+    /// True when a video source opened and began advancing audio, yet dropped or lacks a decodable video track (e.g. HEVC in MPEG-TS HLS on AVPlayer).
+    var droppedVideoTrack: Bool { get }
     var isWaiting: Bool { get }
     var isPaused: Bool { get }
     var muted: Bool { get set }
@@ -129,6 +131,7 @@ struct MediaTrack: Identifiable, Hashable, Sendable {
 
 extension PlayerEngine {
     var hasRenderedFrame: Bool { !isWaiting && !isPaused && presentationSize.width > 0 }
+    var droppedVideoTrack: Bool { false }
     func setSharpen(_ level: Int) {}
     func setSdrToHdr(_ enabled: Bool) {}
 }

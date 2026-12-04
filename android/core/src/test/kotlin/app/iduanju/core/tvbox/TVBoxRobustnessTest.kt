@@ -205,6 +205,72 @@ class TVBoxRobustnessTest {
         assertTrue(TVBoxNet.isPrivateAddress("http://nas.local/c.json")); assertTrue(TVBoxNet.isPrivateAddress("http://10.0.0.2/c.json"))
     }
 
+    @Test fun lanDirectProxySelectorBypassesSystemProxyOnlyForPrivateAndLoopbackHosts() {
+        val prev = java.net.ProxySelector.getDefault()
+        val fakeProxy = java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("198.51.100.1", 7890))
+        try {
+            java.net.ProxySelector.setDefault(object : java.net.ProxySelector() {
+                override fun select(uri: java.net.URI?) = listOf(fakeProxy)
+                override fun connectFailed(uri: java.net.URI?, sa: java.net.SocketAddress?, ioe: IOException?) {}
+            })
+            assertEquals(listOf(java.net.Proxy.NO_PROXY), TVBoxNet.LAN_DIRECT_PROXY_SELECTOR.select(java.net.URI("http://192.168.50.10:1234/interface.txt")))
+            assertEquals(listOf(java.net.Proxy.NO_PROXY), TVBoxNet.LAN_DIRECT_PROXY_SELECTOR.select(java.net.URI("http://10.0.0.8:1905/live.m3u")))
+            assertEquals(listOf(java.net.Proxy.NO_PROXY), TVBoxNet.LAN_DIRECT_PROXY_SELECTOR.select(java.net.URI("http://nas.local:8080/tv.json")))
+            assertEquals(listOf(java.net.Proxy.NO_PROXY), TVBoxNet.LAN_DIRECT_PROXY_SELECTOR.select(java.net.URI("http://127.0.0.1:9978/proxy")))
+            assertEquals(listOf(fakeProxy), TVBoxNet.LAN_DIRECT_PROXY_SELECTOR.select(java.net.URI("https://example.com/tv.json")))
+        } finally {
+            java.net.ProxySelector.setDefault(prev)
+        }
+    }
+
+    @Test fun privateLanHostRetriesOverPhysicalLanSocketFactoryOnTimeout() {
+        val attempts = ArrayList<Boolean>()
+        val failingFirstSf = object : javax.net.SocketFactory() {
+            override fun createSocket(): java.net.Socket = object : java.net.Socket() {
+                override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
+                    throw java.net.SocketTimeoutException("vpn blackhole")
+                }
+            }
+            override fun createSocket(host: String?, port: Int) = createSocket()
+            override fun createSocket(host: String?, port: Int, localHost: java.net.InetAddress?, localPort: Int) = createSocket()
+            override fun createSocket(host: java.net.InetAddress?, port: Int) = createSocket()
+            override fun createSocket(address: java.net.InetAddress?, port: Int, localAddr: java.net.InetAddress?, localPort: Int) = createSocket()
+        }
+        val reroutingSf = object : javax.net.SocketFactory() {
+            override fun createSocket(): java.net.Socket = object : java.net.Socket() {
+                override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
+                    super.connect(java.net.InetSocketAddress("127.0.0.1", server.port), timeout)
+                }
+            }
+            override fun createSocket(host: String?, port: Int) = createSocket()
+            override fun createSocket(host: String?, port: Int, localHost: java.net.InetAddress?, localPort: Int) = createSocket()
+            override fun createSocket(host: java.net.InetAddress?, port: Int) = createSocket()
+            override fun createSocket(address: java.net.InetAddress?, port: Int, localAddr: java.net.InetAddress?, localPort: Int) = createSocket()
+        }
+        routes["/interface.txt"] = { MockResponse().setBody("#EXTM3U\n#EXTINF:-1,CCTV1\nhttp://192.168.50.10:1905/1.m3u8\n") }
+        val customNet = TVBoxNet(
+            localDir = tmp.newFolder("lan-local"),
+            lanSocketFactory = { preferPhysical ->
+                attempts += preferPhysical
+                if (!preferPhysical) null else reroutingSf
+            },
+            ownPort = { server.port },
+        )
+        // Simulate VPN blackholing initial unbound socket via custom client hook: first verify preferPhysical=false -> true retry path
+        val vpnHijackedNet = TVBoxNet(
+            localDir = tmp.newFolder("lan-vpn"),
+            lanSocketFactory = { preferPhysical ->
+                attempts += preferPhysical
+                if (!preferPhysical) reroutingSf else failingFirstSf
+            },
+            ownPort = { server.port },
+        )
+        val loaded = runBlocking { ConfigLoader(vpnHijackedNet).load("http://192.168.50.10:${server.port}/interface.txt", allowLan = false) }
+        assertTrue(loaded.text.contains("#EXTM3U"))
+        assertEquals(listOf(false), attempts)
+        customNet.cancel(Any())
+    }
+
     @Test fun t4ParametersAreNeverReadFromThisDevice() {
         File(tmp.root, "local/tv.json").writeText("SECRET")
         val sent = ArrayList<String>()

@@ -19,16 +19,12 @@ final class PlayerAdjuster: ObservableObject {
     weak var volumeView: MPVolumeView?
     weak var volumeSlider: UISlider?
 
-    /// Outer 28% strips in portrait (preserving middle 44% for episode swiping), full halves in landscape.
+    /// Outer 20% strips in both orientations (preserving middle 60% for episode swiping).
     static func zone(x: CGFloat, width: CGFloat, landscape: Bool, edge: CGFloat) -> AdjustSide? {
         guard width > 0, x >= edge, x <= width - 8 else { return nil }
-        if landscape {
-            if x < width * 0.45 { return .brightness }
-            if x > width * 0.55 { return .volume }
-            return nil
-        }
-        if x < width * 0.28 { return .brightness }
-        if x > width * 0.72 { return .volume }
+        _ = landscape
+        if x < width * 0.20 { return .brightness }
+        if x > width * 0.80 { return .volume }
         return nil
     }
 

@@ -50,7 +50,7 @@ enum MediaContainer: String, Sendable {
         // `play.php?url=…/index.m3u8`, `?type=m3u8`
         let q = (url.query ?? "").lowercased()
         if q.contains(".m3u8") || q.contains("type=m3u8") || q.contains("format=m3u8") { return .hls }
-        if q.contains(".mp4") { return .mp4 }
+        if q.contains(".mp4") || q.contains("video_mp4") { return .mp4 }
         if q.contains(".flv") || q.contains("type=flv") { return .ffmpeg }
         return .unknown
     }

@@ -107,7 +107,7 @@ class TVBoxStore(private val ctx: Context) {
     private val ready = CompletableDeferred<Unit>()
 
     private lateinit var engineRef: TVBoxEngine
-    private val net = TVBoxNet(localDir) { engineRef.runningPort }
+    private val net = TVBoxNet(localDir, { preferPhysical -> LanNetworkBinding.socketFactory(ctx, preferPhysical) }) { engineRef.runningPort }
     private val loader = ConfigLoader(net)
     private val jar = JarRuntime(
         ctx = ctx.applicationContext,

@@ -125,9 +125,15 @@ struct PlayerTech: Equatable {
     private var cache: [Int: UIImage] = [:]
     private var failures = 0
     private var inFlight: Set<Int> = []
+    private var prefetchTasks: [Int: Task<Void, Never>] = [:]
+    private var generation = 0
 
     func attach(_ asset: AVAsset?) {
         guard asset !== self.asset else { return }
+        generation &+= 1
+        generator?.cancelAllCGImageGeneration()
+        for t in prefetchTasks.values { t.cancel() }
+        prefetchTasks.removeAll()
         self.asset = asset; cache = [:]; failures = 0; inFlight = []
         guard let asset else { generator = nil; return }
         if let u = (asset as? AVURLAsset)?.url, u.pathExtension.lowercased() == "m3u8" || u.path.hasSuffix("p.m3u8") {
@@ -150,27 +156,38 @@ struct PlayerTech: Equatable {
     func image(at seconds: Double) async -> UIImage? {
         let b = Int(max(0, seconds) / Self.bucket)
         if let c = cache[b] { prefetch(b + 1); prefetch(b - 1); return c }
-        let img = await generate(b)
+        let gen = generation
+        let img = await generate(b, gen: gen)
+        guard generation == gen else { return nil }
         prefetch(b + 1); prefetch(b - 1)
         return img
     }
 
     private func prefetch(_ b: Int) {
-        guard b >= 0, cache[b] == nil, !inFlight.contains(b), available else { return }
-        Task { _ = await generate(b) }
+        guard b >= 0, cache[b] == nil, !inFlight.contains(b), prefetchTasks[b] == nil, available else { return }
+        let gen = generation
+        prefetchTasks[b] = Task { [weak self] in
+            defer {
+                if self?.generation == gen { self?.prefetchTasks[b] = nil }
+            }
+            _ = await self?.generate(b, gen: gen)
+        }
     }
 
-    private func generate(_ b: Int) async -> UIImage? {
-        guard let g = generator, failures < 3, !inFlight.contains(b) else { return cache[b] }
-        inFlight.insert(b); defer { inFlight.remove(b) }
+    private func generate(_ b: Int, gen: Int) async -> UIImage? {
+        guard generation == gen, let g = generator, failures < 3, !inFlight.contains(b) else { return generation == gen ? cache[b] : nil }
+        inFlight.insert(b)
+        defer { if generation == gen { inFlight.remove(b) } }
         let t = CMTime(seconds: Double(b) * Self.bucket + Self.bucket / 2, preferredTimescale: 600)
         do {
             let (cg, _) = try await g.image(at: t)
+            guard generation == gen, !Task.isCancelled else { return nil }
             let img = UIImage(cgImage: cg)
             if cache.count > 120 { cache.removeAll() }
             cache[b] = img
             return img
         } catch {
+            guard generation == gen, !Task.isCancelled else { return nil }
             failures += 1
             return nil
         }

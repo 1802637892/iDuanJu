@@ -22,11 +22,12 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// AVPlayerItem for a source. Progressive MP4s get an explicit out-of-band MIME type so AVFoundation
     /// never has to guess the container from an extensionless / query-string URL.
     static func makeItem(_ src: Source, stream: HGStream? = nil) -> AVPlayerItem? {
+        let item: AVPlayerItem?
         switch src {
-        case .file(let u): return AVPlayerItem(url: u)
+        case .file(let u): item = AVPlayerItem(url: u)
         case .direct(let u):
             let mp4 = u.path.hasSuffix(".mp4") || u.path.hasPrefix("/tg/")
-            return AVPlayerItem(asset: AVURLAsset(url: u, options: mp4 ? mp4AssetOptions() : nil))
+            item = AVPlayerItem(asset: AVURLAsset(url: u, options: mp4 ? mp4AssetOptions() : nil))
         case .remote(let u, let headers):
             var o: [String: Any] = headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
             // The MIME override must match the media: forcing "video/mp4" on a playlist made every HLS address fail here.
@@ -34,10 +35,12 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             if #available(iOS 17.0, *), let mime = container.mime, container != .hls || MediaContainer.from(url: u) != .hls {
                 o[AVURLAssetOverrideMIMETypeKey] = mime
             }
-            return AVPlayerItem(asset: AVURLAsset(url: u, options: o.isEmpty ? nil : o))
+            item = AVPlayerItem(asset: AVURLAsset(url: u, options: o.isEmpty ? nil : o))
         case .stream(let loader, let url):
-            return loader.makeAsset(url: url).map { AVPlayerItem(asset: $0) }
+            item = loader.makeAsset(url: url).map { AVPlayerItem(asset: $0) }
         }
+        item?.audioTimePitchAlgorithm = .timeDomain
+        return item
     }
 
     /// A loopback-proxied item that failed gets one retry straight from the CDN (fresh resolve → fresh token).
@@ -209,6 +212,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     static let maxAutoSwitches = 3
     /// Container found by reading the first bytes of an address that does not say what it is.
     private var probed: [String: MediaContainer] = [:]
+    private var openedSource: Source?
+    private var openedContainer: MediaContainer = .unknown
     private var watchdog: Task<Void, Never>?
     /// True once the current item has actually rendered a frame or begun advancing playback
     /// (not merely loaded playlist metadata / duration).
@@ -232,6 +237,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     private var seekHold: (target: Double, until: CFTimeInterval)?
     /// Serialized seek loop so rapid scrubber taps coalesce cleanly instead of firing overlapping core seeks.
     private var seekTask: Task<Void, Never>?
+    private var seekTaskID: UUID?
     private var pendingSeekTarget: Double?
     private var pipIdentity: ObjectIdentifier?
     private var timer: Timer?
@@ -244,18 +250,26 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// a jump (seek, stall, new episode) re-anchors immediately, small drift is pulled in gently.
     var playhead: Double {
         let raw = engine.currentTime, now = CACurrentMediaTime()
-        let rate = paused || readyIndex == nil ? 0 : effectiveRate
+        if let hold = seekHold, now <= hold.until, abs(raw - hold.target) >= 1.2 {
+            clockAnchor = (hold.target, now, raw)
+            return hold.target
+        }
+        let stalled = paused || waitingForMedia || !hasFirstFrame || readyIndex == nil || engine.isWaiting || engine.isPaused
+        let rate = stalled ? 0 : effectiveRate
         guard let a = clockAnchor else { clockAnchor = (raw, now, raw); return raw }
-        var est = a.time + (now - a.at) * rate
         if raw != a.raw {
+            var est = a.time + (now - a.at) * rate
             // New core sample: snap if far off, otherwise ease towards it so motion stays continuous.
             if abs(raw - est) > 0.35 { est = raw } else { est += (raw - est) * 0.25 }
             clockAnchor = (est, now, raw)
-        } else if rate == 0 || est - raw > 0.6 {
-            // Paused, or the core stopped advancing (buffering): hold at the core time.
-            est = raw; clockAnchor = (raw, now, raw)
+            return est
         }
-        return est
+        if rate == 0 {
+            clockAnchor = (a.time, now, raw)
+            return a.time
+        }
+        // Hold gentle lead <= +0.35s while awaiting the next core sample instead of snapping back on a 0.6s sawtooth.
+        return min(raw + 0.35, a.time + (now - a.at) * rate)
     }
     private var clockAnchor: (time: Double, at: CFTimeInterval, raw: Double)?
     private var prepared: [Int: Source] = [:]
@@ -295,7 +309,18 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         self.sourceResolver = resolve
         let a = AVPlayerEngine()
         self.av = a
-        self.engine = engine ?? a
+        if let engine {
+            self.engine = engine
+            self.engineKind = engine.kind
+        } else if PlayerEngineSettings.preferred == .mpv, let m = try? MPVPlayerEngine() {
+            self.mpvInitAttempted = true
+            self.mpvInstance = m
+            self.engine = m
+            self.engineKind = .mpv
+        } else {
+            self.engine = a
+            self.engineKind = .avplayer
+        }
         super.init()
     }
 
@@ -395,6 +420,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         activation = UUID()
         seekTask?.cancel()
         seekTask = nil
+        seekTaskID = nil
         pendingSeekTarget = nil
         watchdog?.cancel()
         watchdog = nil
@@ -436,6 +462,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         pipActive = false
         pipPossible = false
         readyIndex = nil
+        openedSource = nil
+        openedContainer = .unknown
         hasFirstFrame = false
         waitingForMedia = false
         current = nil
@@ -450,6 +478,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         prefetchTokens.removeAll()
         prepared.removeAll()
         firstFrames.removeAll()
+        thumbnails.attach(nil)
         telemetry.prebuffer = nil
         externalSubtitles.clear()
         LibraryStore.shared.flush()
@@ -673,8 +702,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         save(force: true)
         LibraryStore.shared.flush()
         if !pipActive && !continuePiP && pip?.isPictureInPictureActive != true && !paused {
-            pausedByBackground = true
             setPaused(true)
+            pausedByBackground = true
         } else {
             pausedByBackground = false
             if !pipActive && !continuePiP { setPrefetchPaused(true) }
@@ -683,8 +712,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     /// Fires before the foreground frame is composited so the inline player never flashes the PiP placeholder pill.
     func willEnterForeground() {
-        pausedByBackground = false
         if pip?.isPictureInPictureActive == true || pipActive {
+            pausedByBackground = false
             continuePiP = false
             restoringPiP = true
             pipActive = false
@@ -694,6 +723,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     func didBecomeActive() {
         clockAnchor = nil
+        let shouldResumeFromBackground = pausedByBackground
         pausedByBackground = false
         guard backgrounded else { return }
         backgrounded = false
@@ -705,6 +735,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             restoringPiP = true
             pipActive = false
             pip?.stopPictureInPicture()
+        }
+        if shouldResumeFromBackground, !interrupted {
+            wantsPlayback = true
+            transportPaused = false
         }
         // Keep `restoringPiP` intact if `willEnterForeground` / `restoreUserInterface` already started
         // stopping PiP; `pictureInPictureControllerDidStopPictureInPicture` will consume and clear it.
@@ -743,6 +777,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     }
 
     @objc private func remotePause(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        pausedByBackground = false
         setPaused(true)
         return .success
     }
@@ -762,6 +797,19 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         let r = Self.nearestStep(rate)
         let clamped = min(r, engine.maxRate)
         playbackRate = clamped
+        // AVPlayer only renders normal audio + full-frame video up to 2.0×; above 2.0× (`2.5×`, `3.0×`) seamlessly
+        // hand over to MPV (`libmpv` + `scaletempo2` + `framedrop=vo`) when inline so speed-up never mutes or stalls.
+        if clamped > 2.0, suppliedEngine == nil, engine.kind == .avplayer,
+           !pipActive, !continuePiP, !backgrounded,
+           let i = current, readyIndex == i,
+           let src = openedSource ?? prepared[i],
+           !(attempts[i]?.engines.contains(.mpv) ?? false),
+           mpv?.supports(src) == true {
+            let pos = max(0, seekHold?.target ?? engine.currentTime)
+            if pos > 0.05 { carryPosition = (i, pos) }
+            activate(i)
+            return
+        }
         if wantsPlayback, !interrupted, readyIndex != nil { engine.setRate(clamped) }
     }
 
@@ -851,6 +899,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         activation = token
         seekTask?.cancel()
         seekTask = nil
+        seekTaskID = nil
         pendingSeekTarget = nil
         watchdog?.cancel()
         hasFirstFrame = false
@@ -859,14 +908,24 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         nextPrepared = false
         if (attempts[i]?.failures ?? 0) == 0 { openedAt = Date() }
         seekHold = nil
+        clockAnchor = nil
         if let r = readyIndex, heldFrame == nil, let img = Self.snapshot(engine.surface) { heldFrame = (img, r) }
         readyIndex = nil
+        openedSource = nil
+        openedContainer = .unknown
         finaleEnded = false
         if pipActive { continuePiP = true }
         // A source/renderer reload can deactivate the shared session independently of this flag.
         // The next play must acquire it again rather than trust the previous episode's value.
         audioSessionActive = false
-        engine.pause()
+        let releasingOtherProxy = prefetchTokens.contains { $0.key != i }
+        if engine.kind == .mpv, releasingOtherProxy {
+            // Stop MPV before releasing the previous episode's loopback proxy token so FFmpeg's readahead/reconnect
+            // loop never hits a dead 127.0.0.1 token and emits a spurious END_FILE error during episode swipe.
+            engine.stop()
+        } else {
+            engine.pause()
+        }
         clock.update { $0 = PlaybackSample(duration: isLive ? 0 : Double(episodes[i].duration)) }
         for k in tasks.keys where k != i && k != i + 1 {
             tasks.removeValue(forKey: k)?.cancel()
@@ -905,6 +964,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 if series.source.isDynamic { armWatchdog(i, src: src, token: token) }
                 let container = await self.container(of: src, stream: chosen[i])
                 guard activation == token else { return }
+                openedSource = src
+                openedContainer = container
                 // Activate the playback audio session BEFORE initializing MPV (`ao=audiounit`) or loading/seeking
                 // an AVPlayerItem at `start > 0` (e.g. resuming from Favorites/History) so audio routing is live.
                 activateAudioSession()
@@ -926,7 +987,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 var start: Double?
                 if !channelList, let p = LibraryStore.shared.progress(for: series), p.episodeIndex == i, p.seconds > 3,
                    p.duration <= 0 || p.seconds < p.duration - 5 { start = p.seconds }
-                if let c = carryPosition, c.index == i, c.seconds > 1 { start = c.seconds }
+                if let c = carryPosition, c.index == i, c.seconds > 0.05 { start = c.seconds }
                 carryPosition = nil
                 startPosition = start ?? 0
                 // Resuming: buffer from the resume point, not from the start of the file.
@@ -1054,7 +1115,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 waited += 0.5
                 guard waited >= patience else { continue }
                 if waited >= 30 || self.hasAlternative(i, src: src) {
-                    self.playbackFailed(i, src: src, container: .unknown, engine: self.engine.kind, error: URLError(.timedOut), stalled: true)
+                    self.playbackFailed(i, src: src, container: self.openedContainer, engine: self.engine.kind, error: URLError(.timedOut), stalled: true)
                     return
                 }
             }
@@ -1062,6 +1123,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     }
 
     private func hasAlternative(_ i: Int, src: Source) -> Bool {
+        if canTryOtherEngine(i, src, openedContainer) { return true }
         let a = attempts[i] ?? Attempts()
         guard a.switches < Self.maxAutoSwitches else { return false }
         return nextStream(i) != nil || nextLine(i) != nil || !series.source.isDynamic && Self.canBypassProxy(src, stream: chosen[i]) && !bypassProxy.contains(i)
@@ -1192,7 +1254,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     private func chooseEngine(_ i: Int, _ src: Source, _ container: MediaContainer) -> PlayerEngine {
         if let suppliedEngine { return suppliedEngine }
         let failed = attempts[i]?.engines ?? []
-        for kind in PlayerEngineSettings.order(container) where !failed.contains(kind) {
+        let order: [PlayerEngineKind] = (!isLive && playbackRate > 2.0 && !pipActive && !continuePiP && !backgrounded)
+            ? [.mpv, .avplayer]
+            : PlayerEngineSettings.order(container)
+        for kind in order where !failed.contains(kind) {
             if kind == .avplayer { return av }
             if let m = mpv, m.supports(src) { return m }
         }
@@ -1223,9 +1288,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     }
 
     /// Fallback ladder: the other core on the same source → a fresh address → straight from the CDN (loopback-proxied source,
-    /// fresh resolve) → next stream (画质 / 播放源) → next 线路 → error with the code. A stall skips the core swap: a source
-    /// that sends nothing to one core sends nothing to the other.
+    /// fresh resolve) → next stream (画质 / 播放源) → next 线路 → error with the code. When AVPlayer stalls before showing a frame,
+    /// MPVKit still gets one chance on the same source before refreshing or switching lines.
     private func playbackFailed(_ i: Int, src: Source, container: MediaContainer, engine kind: PlayerEngineKind, error: Error?, stalled: Bool = false) {
+        let hadFirstFrame = hasFirstFrame
         readyIndex = nil
         hasFirstFrame = false
         waitingForMedia = false
@@ -1238,7 +1304,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         NSLog("%@", "[STV] playback failed engine=\(kind.short) stalled=\(stalled) \(error?.localizedDescription ?? "-")")
         #endif
         guard a.failures <= Self.maxFailures else { return fail(i, error: error, stalled: stalled) }
-        if !stalled, !Self.sourceIsDead(error), canTryOtherEngine(i, src, container) {
+        let avStalledBeforeFirstFrame = stalled && kind == .avplayer && !hadFirstFrame
+        if (!stalled && !Self.sourceIsDead(error)) || avStalledBeforeFirstFrame, canTryOtherEngine(i, src, container) {
+            let pos = max(0, seekHold?.target ?? engine.currentTime)
+            if !isLive, pos > 0.05 { carryPosition = (i, pos) }
             activate(i)
             return
         }
@@ -1280,15 +1349,25 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         cancelPiPHandover()
     }
 
-    /// The address itself is gone (DNS, refused, 4xx): another core would ask the same server the same question.
+    /// The address itself is gone (DNS, refused, offline, 403/404): another core would ask the same server the same question.
+    /// Timeouts and generic bad-server-response (`Range: bytes=0-1` 400/416 rejections on AVPlayer) are intentionally excluded
+    /// so MPVKit's FFmpeg demuxer can still attempt the same source once.
     nonisolated static func sourceIsDead(_ e: Error?) -> Bool {
         guard let ns = e as NSError? else { return false }
-        let dead: Set<Int> = [NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost, NSURLErrorFileDoesNotExist,
-                              NSURLErrorNoPermissionsToReadFile, NSURLErrorBadServerResponse, NSURLErrorTimedOut,
+        let dead: Set<Int> = [NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed, NSURLErrorCannotConnectToHost,
+                              NSURLErrorNotConnectedToInternet, NSURLErrorFileDoesNotExist,
+                              NSURLErrorNoPermissionsToReadFile,
                               -12660 /* HTTP 403 */, -12938 /* HTTP 404 */]
         if ns.domain == NSURLErrorDomain || ns.domain == "CoreMediaErrorDomain", dead.contains(ns.code) { return true }
         return (ns.userInfo[NSUnderlyingErrorKey] as? NSError).map { sourceIsDead($0) } ?? false
     }
+
+    #if DEBUG
+    func simulateWatchdogStallForTesting() {
+        guard let i = current, let src = openedSource ?? prepared[i] else { return }
+        playbackFailed(i, src: src, container: openedContainer, engine: engine.kind, error: URLError(.timedOut), stalled: true)
+    }
+    #endif
 
     /// 重试 from the error card: start over with everything allowed again.
     func retry(_ i: Int) {
@@ -1504,6 +1583,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     }
 
     private func setPaused(_ value: Bool) {
+        pausedByBackground = false
         let wasInterrupted = interrupted
         if !value {
             interrupted = false
@@ -1605,6 +1685,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         let target = max(0, min(duration, duration * fraction))
         clock.update { $0.time = target }
         seekHold = (target, CACurrentMediaTime() + 2.5)
+        clockAnchor = (target, CACurrentMediaTime(), engine.currentTime)
         enqueueSeek(to: target)
         updatePrefetch(at: target, force: true)
     }
@@ -1615,11 +1696,18 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         pendingSeekTarget = target
         guard seekTask == nil else { return }
         let token = activation
+        let taskID = UUID()
+        seekTaskID = taskID
         seekTask = Task { @MainActor [weak self] in
-            defer { self?.seekTask = nil }
-            while let self, let nextTarget = self.pendingSeekTarget {
+            defer {
+                if self?.seekTaskID == taskID {
+                    self?.seekTask = nil
+                    self?.seekTaskID = nil
+                }
+            }
+            while let self, !Task.isCancelled, self.activation == token, let nextTarget = self.pendingSeekTarget {
                 self.pendingSeekTarget = nil
-                guard self.activation == token, self.readyIndex != nil else { return }
+                guard self.readyIndex != nil else { return }
                 let eng = self.engine
                 await eng.seek(to: nextTarget)
                 guard !Task.isCancelled, self.activation == token, self.engine === eng else { return }
@@ -1697,7 +1785,13 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         }
         let s = engine.presentationSize
         if s.width > 0, s != videoSize { videoSize = s }
-        if !hasFirstFrame, (!waiting && !stopped && engine.hasRenderedFrame) || (!waiting && !stopped && t > startPosition + 0.15) {
+        if !hasFirstFrame, let i = readyIndex, let src = openedSource, engine.droppedVideoTrack {
+            if t > 0.05 { carryPosition = (i, t) }
+            playbackFailed(i, src: src, container: openedContainer, engine: engine.kind, error: AVError(.decoderNotFound), stalled: false)
+            return
+        }
+        if !hasFirstFrame, (!waiting && !stopped && engine.hasRenderedFrame)
+            || (!waiting && !stopped && (openedContainer == .audio || s.width > 0) && t > startPosition + 0.15) {
             hasFirstFrame = true
             watchdog?.cancel()
             if let i = readyIndex { attempts[i]?.engines = [] }

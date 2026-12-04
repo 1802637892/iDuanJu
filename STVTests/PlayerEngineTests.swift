@@ -85,6 +85,29 @@ final class PlayerEngineTests: XCTestCase {
         XCTAssertEqual(try c(hinted.url, hinted), .hls)
         XCTAssertEqual(try c("https://v.example/live/1", HGStream(url: "https://v.example/live/1", key: "", kind: .mp4Clear)), .unknown)
         XCTAssertEqual(try c("https://v.example/x", HGStream(url: "https://v.example/x", key: "", kind: .hls)), .hls)
+        // Hongguo CDN URLs carry `mime_type=video_mp4` in query without `.mp4` path extension.
+        XCTAssertEqual(try c("https://v3-vod.hongguoduanju.com/abc123?mime_type=video_mp4&br=1200"), .mp4)
+    }
+
+    func testTVBoxStreamFormatPrefersExplicitContainerOverBoilerplateSpiderHint() {
+        // Explicit path extensions win over generic spider boilerplate formats.
+        let mkv = TVBoxEngine.resolveStreamFormat(url: "https://cdn.example.com/movie.mkv?token=1", spiderFormat: "application/x-mpegURL")
+        XCTAssertFalse(mkv.hls)
+        XCTAssertEqual(mkv.mime, "video/x-matroska")
+
+        let mp4 = TVBoxEngine.resolveStreamFormat(url: "https://cdn.example.com/ep1.mp4", spiderFormat: "application/x-mpegURL")
+        XCTAssertFalse(mp4.hls)
+        XCTAssertEqual(mp4.mime, "video/mp4")
+
+        // Unknown spider hint ("application/octet-stream") falls back to URL HLS markers.
+        let hls = TVBoxEngine.resolveStreamFormat(url: "https://m3u8.example.com/m3u8/109301?auth=1&.m3u8", spiderFormat: "application/octet-stream")
+        XCTAssertTrue(hls.hls)
+        XCTAssertEqual(hls.mime, "application/x-mpegURL")
+
+        // Extensionless stream still honors valid spider MIME hint.
+        let live = TVBoxEngine.resolveStreamFormat(url: "https://live.example.com/channel/1", spiderFormat: "application/x-mpegURL")
+        XCTAssertTrue(live.hls)
+        XCTAssertEqual(live.mime, "application/x-mpegURL")
     }
 
     func testContainerSniffing() {
@@ -100,8 +123,13 @@ final class PlayerEngineTests: XCTestCase {
 
     func testDeadSourcesSkipTheOtherCore() {
         XCTAssertTrue(PlaybackCoordinator.sourceIsDead(URLError(.cannotFindHost)))
+        XCTAssertTrue(PlaybackCoordinator.sourceIsDead(URLError(.cannotConnectToHost)))
+        XCTAssertTrue(PlaybackCoordinator.sourceIsDead(URLError(.notConnectedToInternet)))
         XCTAssertTrue(PlaybackCoordinator.sourceIsDead(NSError(domain: "AVFoundationErrorDomain", code: -11800,
             userInfo: [NSUnderlyingErrorKey: NSError(domain: "CoreMediaErrorDomain", code: -12938)])))
+        // Timeouts and AVPlayer Range-probe BadServerResponse must allow MPVKit fallback on the same source.
+        XCTAssertFalse(PlaybackCoordinator.sourceIsDead(URLError(.timedOut)))
+        XCTAssertFalse(PlaybackCoordinator.sourceIsDead(URLError(.badServerResponse)))
         XCTAssertFalse(PlaybackCoordinator.sourceIsDead(NSError(domain: "AVFoundationErrorDomain", code: -11828)))
         XCTAssertFalse(PlaybackCoordinator.sourceIsDead(nil))
     }

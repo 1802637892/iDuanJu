@@ -432,6 +432,333 @@ import MediaPlayer
         co.applyRate(1.5)
         XCTAssertEqual(e.rateCalls.last ?? -1, 1.5, accuracy: 0.001)
     }
+
+    func testRapidSeeksThenEpisodeSwitchNeverIgnitesPausePlayOscillation() async throws {
+        // 1. Unit check on PlayerTransportObserver: delayed `setRateCalled` echo inside internal suppression window
+        //    must never flip `expectedPaused` or trigger a pause<->play ping-pong loop.
+        let player = AVPlayer()
+        let observer = PlayerTransportObserver()
+        var requests: [Bool] = []
+        observer.bind(player)
+        observer.acceptingRequests = true
+        observer.onRequest = { requests.append($0) }
+        observer.expectPaused(true)
+        observer.suppress(for: 0.20)
+        observer.expectPaused(false)
+        try await Task.sleep(for: .milliseconds(40))
+        NotificationCenter.default.post(
+            name: AVPlayer.rateDidChangeNotification,
+            object: player,
+            userInfo: [AVPlayer.rateDidChangeReasonKey: AVPlayer.RateDidChangeReason.setRateCalled.rawValue]
+        )
+        XCTAssertTrue(requests.isEmpty, "delayed internal pause rate notification must not trigger an external pause request")
+        observer.bind(nil)
+
+        // 2. End-to-end check on real AVPlayerEngine: rapid scrubbing on Ep 1 followed by swiping to cached Ep 2
+        //    (and back) must play smoothly without pausing, oscillating, or rolling back.
+        guard let media = Bundle(for: PlayerTransportTests.self).url(
+            forResource: "player_landscape", withExtension: "mp4", subdirectory: "Fixtures"
+        ) else { throw XCTSkip("Local player fixture is not in the test bundle") }
+        let id = "rapid-seek-switch-" + UUID().uuidString
+        let series = HGSeries(source: .hongguo, seriesId: id, title: "Rapid seek switch", cover: "")
+        let co = PlaybackCoordinator(series: series, resolve: { _ in .file(media) })
+        defer { co.teardown() }
+        co.detail = HGSeriesDetail(
+            source: .hongguo, seriesId: id, title: "Rapid seek switch", author: nil, actors: [], onlineTime: 0, totalEps: 3,
+            episodes: (1...3).map { HGEpisode(ep: $0, vid: "ep\($0)", duration: 5, title: "第\($0)集") }
+        )
+        co.start()
+        co.select(0)
+        try await ready(co, 0)
+
+        // Rapid seeks on Episode 1 followed immediately by switching to Episode 2.
+        co.seek(fraction: 0.25)
+        co.seek(fraction: 0.55)
+        co.seek(fraction: 0.80)
+        co.select(1)
+        try await ready(co, 1)
+
+        // Inject a delayed stale `setRateCalled` notification on AVPlayer right after Episode 2 starts.
+        NotificationCenter.default.post(
+            name: AVPlayer.rateDidChangeNotification,
+            object: co.av.player,
+            userInfo: [AVPlayer.rateDidChangeReasonKey: AVPlayer.RateDidChangeReason.setRateCalled.rawValue]
+        )
+        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertFalse(co.paused, "Episode 2 must remain playing without pause/play oscillation")
+        XCTAssertGreaterThan(co.av.currentTime, 0.15, "Episode 2 must advance normally instead of getting stuck at 0:00")
+    }
+
+    func testCancelledPreviousEpisodeSeekDoesNotClobberNextEpisodeSeekSerialization() async throws {
+        let e = TestPlayerEngine()
+        e.seekDelay = .milliseconds(70)
+        let co = coordinator(e)
+        defer { co.teardown() }
+        co.select(0)
+        try await ready(co, 0)
+
+        // Start an in-flight seek on Episode 0, then immediately switch to Episode 1 before it finishes.
+        co.seek(fraction: 0.50)
+        co.select(1)
+        try await ready(co, 1)
+
+        // Episode 0's cancelled seek task is still sleeping (~70 ms). Start a longer seek on Episode 1,
+        // wait past Episode 0's defer (~80 ms), then fire a second seek on Episode 1 while its first is still running.
+        e.maxConcurrentSeeks = 0
+        e.seekDelay = .milliseconds(140)
+        co.seek(fraction: 0.20)
+        try await Task.sleep(for: .milliseconds(90))
+        co.seek(fraction: 0.75)
+        try await Task.sleep(for: .milliseconds(250))
+
+        XCTAssertEqual(e.maxConcurrentSeeks, 1, "cancelled seekTask defer from previous episode must not clear the new episode's seekTask")
+        XCTAssertEqual(e.seekTargets.last ?? -1, 45.0, accuracy: 0.1)
+    }
+
+    func testPlayheadNeverSnapsBackwardWhileSeekingOrBuffering() async throws {
+        let e = TestPlayerEngine()
+        e.holdSeeks = true
+        let co = coordinator(e)
+        defer { co.teardown() }
+        co.select(0)
+        try await ready(co, 0)
+        e.renderedFrame = true
+        e.currentTime = 1.0
+        try await Task.sleep(for: .milliseconds(350))
+
+        // Seek to 15s while engine clock has not caught up yet: playhead must stay at 15s, never snap back to 1s.
+        co.seek(fraction: 0.25)
+        XCTAssertEqual(co.playhead, 15.0, accuracy: 0.05)
+
+        // Once core arrives at 15s and stalls, playhead must never sawtooth-rollback across > 0.7s wall time.
+        e.currentTime = 15.0
+        var samples: [Double] = []
+        for _ in 0..<10 {
+            samples.append(co.playhead)
+            try await Task.sleep(for: .milliseconds(80))
+        }
+        for (prev, next) in zip(samples, samples.dropFirst()) {
+            XCTAssertGreaterThanOrEqual(next, prev - 0.001, "playhead must be monotonic without sawtooth rollback when stalled")
+        }
+    }
+
+    func testRateAboveTwoSwitchesFromAVPlayerToMPVAndPlays() async throws {
+        let data = try TDLibStreamTests.fixture("player_landscape.mp4")
+        let u = FileManager.default.temporaryDirectory.appendingPathComponent("rate_handover_\(UUID().uuidString).mp4")
+        try data.write(to: u)
+        defer { try? FileManager.default.removeItem(at: u) }
+
+        let d = UserDefaults.standard
+        let oldEngine = d.object(forKey: PlayerEngineSettings.key)
+        let oldRate = d.object(forKey: "stv.player.rate")
+        d.set("auto", forKey: PlayerEngineSettings.key)
+        d.set(1.0, forKey: "stv.player.rate")
+        defer {
+            d.set(oldEngine, forKey: PlayerEngineSettings.key)
+            d.set(oldRate, forKey: "stv.player.rate")
+        }
+
+        let id = "rate-handover-" + UUID().uuidString
+        let series = HGSeries(source: .telegram, seriesId: id, title: "Rate Handover", cover: "")
+        let co = PlaybackCoordinator(series: series, resolve: { _ in .file(u) })
+        defer { co.teardown() }
+        co.detail = HGSeriesDetail(source: .telegram, seriesId: id, title: "Rate Handover", author: nil, actors: [], onlineTime: 0, totalEps: 1,
+            episodes: [HGEpisode(ep: 1, vid: "ep1", duration: 10, title: "ep1")])
+        co.setMuted(true)
+        co.start()
+        co.select(0)
+        try await ready(co, 0)
+        if ProcessInfo.processInfo.environment["STV_ENGINE"] == nil {
+            XCTAssertEqual(co.engineKind, .avplayer)
+        }
+
+        co.applyRate(2.5)
+        let deadline = Date().addingTimeInterval(6.0)
+        while (co.engineKind != .mpv || co.readyIndex != 0) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(co.engineKind, .mpv, "rates above 2.0x must seamlessly hand over to MPV")
+        XCTAssertEqual(co.playbackRate, 2.5, accuracy: 0.01)
+    }
+
+    func testDroppedVideoTrackAutomaticallySwitchesFromAVPlayerToMPV() async throws {
+        let data = try TDLibStreamTests.fixture("player_landscape.mp4")
+        let srcURL = FileManager.default.temporaryDirectory.appendingPathComponent("src_av_\(UUID().uuidString).mp4")
+        try data.write(to: srcURL)
+        defer { try? FileManager.default.removeItem(at: srcURL) }
+
+        // Build an `.mp4` carrying only the AAC audio track so AVPlayer opens it (`readyToPlay`, `presentationSize == .zero`)
+        // and advances `currentTime` with no video track — matching 4K HEVC-in-MPEG-TS streams where AVPlayer drops video.
+        let srcAsset = AVURLAsset(url: srcURL)
+        let audioTracks = try await srcAsset.loadTracks(withMediaType: .audio)
+        guard let srcAudio = audioTracks.first else { throw XCTSkip("fixture has no audio track") }
+        let comp = AVMutableComposition()
+        let dstAudio = try XCTUnwrap(comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid))
+        let dur = try await srcAsset.load(.duration)
+        try dstAudio.insertTimeRange(CMTimeRange(start: .zero, duration: dur), of: srcAudio, at: .zero)
+
+        let m4aURL = FileManager.default.temporaryDirectory.appendingPathComponent("audio_only_\(UUID().uuidString).m4a")
+        let disguisedMP4 = FileManager.default.temporaryDirectory.appendingPathComponent("disguised_video_\(UUID().uuidString).mp4")
+        defer {
+            try? FileManager.default.removeItem(at: m4aURL)
+            try? FileManager.default.removeItem(at: disguisedMP4)
+        }
+        let exporter = try XCTUnwrap(AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetAppleM4A))
+        exporter.outputURL = m4aURL
+        exporter.outputFileType = .m4a
+        await exporter.export()
+        guard exporter.status == .completed else { throw XCTSkip("audio export failed: \(String(describing: exporter.error))") }
+        try FileManager.default.moveItem(at: m4aURL, to: disguisedMP4)
+
+        let d = UserDefaults.standard
+        let oldEngine = d.object(forKey: PlayerEngineSettings.key)
+        let oldRate = d.object(forKey: "stv.player.rate")
+        d.set("auto", forKey: PlayerEngineSettings.key)
+        d.set(1.0, forKey: "stv.player.rate")
+        defer {
+            d.set(oldEngine, forKey: PlayerEngineSettings.key)
+            d.set(oldRate, forKey: "stv.player.rate")
+        }
+
+        let id = "dropped-video-" + UUID().uuidString
+        let series = HGSeries(source: .telegram, seriesId: id, title: "Dropped Video", cover: "")
+        let co = PlaybackCoordinator(series: series, resolve: { _ in .file(disguisedMP4) })
+        defer { co.teardown() }
+        co.detail = HGSeriesDetail(source: .telegram, seriesId: id, title: "Dropped Video", author: nil, actors: [], onlineTime: 0, totalEps: 1,
+            episodes: [HGEpisode(ep: 1, vid: "ep1", duration: 10, title: "ep1")])
+        co.setMuted(true)
+        co.start()
+        co.select(0)
+
+        let deadline = Date().addingTimeInterval(6.0)
+        while co.engineKind != .mpv && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(co.engineKind, .mpv, "AVPlayer playing audio with missing/undecodable video track must auto-fallback to MPV")
+    }
+
+    func testMPVEngineClearsWaitingWhenSurfaceMountsDuringLoad() async throws {
+        let data = try TDLibStreamTests.fixture("player_landscape.mp4")
+        let u = FileManager.default.temporaryDirectory.appendingPathComponent("mpv_portrait_\(UUID().uuidString).mp4")
+        try data.write(to: u)
+        defer { try? FileManager.default.removeItem(at: u) }
+
+        let e = try MPVPlayerEngine()
+        defer { e.stop() }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        let host = UIViewController()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+
+        // Simulate portrait short-drama feed mounting `e.surface` while `load` is in flight (`mounted == false`).
+        let loadTask = Task {
+            try await e.load(.file(u), stream: nil, start: nil, title: "Portrait Short Drama")
+        }
+        e.surface.frame = host.view.bounds
+        host.view.addSubview(e.surface)
+        host.view.layoutIfNeeded()
+        try await loadTask.value
+
+        e.muted = true
+        e.play(rate: 1.0)
+        let deadline = Date().addingTimeInterval(6.0)
+        while (e.isWaiting || !e.hasRenderedFrame) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertFalse(e.isWaiting, "MPV must clear isWaiting after FILE_LOADED + PLAYBACK_RESTART burst")
+        XCTAssertTrue(e.hasRenderedFrame, "MPV must report hasRenderedFrame after portrait surface mount")
+    }
+
+    func testAutoModeFallsBackFromAVPlayerToMPVOnWatchdogStallAndTimeout() async throws {
+        let data = try TDLibStreamTests.fixture("player_landscape.mp4")
+        let u = FileManager.default.temporaryDirectory.appendingPathComponent("auto_mpv_fallback_\(UUID().uuidString).mp4")
+        try data.write(to: u)
+        defer { try? FileManager.default.removeItem(at: u) }
+
+        let d = UserDefaults.standard
+        let oldEngine = d.object(forKey: PlayerEngineSettings.key)
+        let oldRate = d.object(forKey: "stv.player.rate")
+        d.set("auto", forKey: PlayerEngineSettings.key)
+        d.set(1.0, forKey: "stv.player.rate")
+        defer {
+            d.set(oldEngine, forKey: PlayerEngineSettings.key)
+            d.set(oldRate, forKey: "stv.player.rate")
+        }
+
+        let id = "auto-stall-" + UUID().uuidString
+        let series = HGSeries(source: .telegram, seriesId: id, title: "Auto Fallback", cover: "")
+        let co = PlaybackCoordinator(series: series, resolve: { _ in .file(u) })
+        defer { co.teardown() }
+        co.detail = HGSeriesDetail(source: .telegram, seriesId: id, title: "Auto Fallback", author: nil, actors: [], onlineTime: 0, totalEps: 2,
+            episodes: [
+                HGEpisode(ep: 1, vid: "ep1", duration: 10, title: "ep1"),
+                HGEpisode(ep: 2, vid: "ep2", duration: 10, title: "ep2"),
+            ])
+        co.setMuted(true)
+        co.start()
+        co.select(0)
+        try await ready(co, 0)
+        if ProcessInfo.processInfo.environment["STV_ENGINE"] == nil {
+            XCTAssertEqual(co.engineKind, .avplayer)
+            // Case 1: First-frame watchdog stall on AVPlayer switches to MPV on the same source.
+            co.simulateWatchdogStallForTesting()
+            let stallDeadline = Date().addingTimeInterval(6.0)
+            while (co.engineKind != .mpv || co.readyIndex != 0) && Date() < stallDeadline {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertEqual(co.engineKind, .mpv, "AVPlayer first-frame watchdog stall must switch to MPV in auto mode")
+            XCTAssertNil(co.errors[0])
+        }
+
+        // Case 2: Episode 1 opens on AVPlayer and fails with URLError.timedOut -> must switch to MPV, not error out.
+        co.select(1)
+        try await ready(co, 1)
+        if ProcessInfo.processInfo.environment["STV_ENGINE"] == nil {
+            XCTAssertEqual(co.engineKind, .avplayer)
+            co.av.onFailed?(URLError(.timedOut))
+            let timeoutDeadline = Date().addingTimeInterval(6.0)
+            while (co.engineKind != .mpv || co.readyIndex != 1) && Date() < timeoutDeadline {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertEqual(co.engineKind, .mpv, "AVPlayer timeout must fall back to MPV on the same source")
+            XCTAssertNil(co.errors[1])
+        }
+    }
+
+    func testMPVRapidLoopbackEpisodeSwitchDoesNotEmitSpuriousError() async throws {
+        let data = try TDLibStreamTests.fixture("player_landscape.mp4")
+        let d = UserDefaults.standard
+        let oldEngine = d.object(forKey: PlayerEngineSettings.key)
+        d.set("mpv", forKey: PlayerEngineSettings.key)
+        defer { d.set(oldEngine, forKey: PlayerEngineSettings.key) }
+
+        let id = "mpv-swipe-" + UUID().uuidString
+        let series = HGSeries(source: .hongguo, seriesId: id, title: "MPV Rapid Swipe", cover: "")
+        let co = PlaybackCoordinator(series: series, resolve: { idx in
+            let src = MockTDFileSource(data, block: 16_384)
+            let proxied = try XCTUnwrap(LocalHLSProxy.shared.tdURL(TDFileRef(id: Int32(7000 + idx), size: data.count), budget: 2 * 1_048_576, source: src, chunk: 65_536))
+            return .direct(try XCTUnwrap(URL(string: proxied)))
+        })
+        defer { co.teardown() }
+        co.detail = HGSeriesDetail(source: .hongguo, seriesId: id, title: "MPV Rapid Swipe", author: nil, actors: [], onlineTime: 0, totalEps: 3,
+            episodes: [
+                HGEpisode(ep: 1, vid: "v1", duration: 10, title: "ep1"),
+                HGEpisode(ep: 2, vid: "v2", duration: 10, title: "ep2"),
+                HGEpisode(ep: 3, vid: "v3", duration: 10, title: "ep3"),
+            ])
+        co.setMuted(true)
+        co.start()
+        co.select(0)
+        try await ready(co, 0)
+        co.select(1)
+        try await ready(co, 1)
+        co.select(2)
+        try await ready(co, 2)
+        XCTAssertNil(co.errors[0])
+        XCTAssertNil(co.errors[1])
+        XCTAssertNil(co.errors[2])
+        XCTAssertEqual(co.engineKind, .mpv)
+    }
 }
 
 @MainActor private final class TestPlayerEngine: PlayerEngine {

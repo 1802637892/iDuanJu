@@ -317,10 +317,13 @@ final class DanmakuRegionTests: XCTestCase {
         XCTAssertEqual(t.fileURL.absoluteString, "https://dav.jianguoyun.com/dav/iDuanJu/sync/sync.idjbackup")
         XCTAssertTrue(t.authHeader.hasPrefix("Basic "))
 
-        XCTAssertEqual(PlayerAdjuster.zone(x: 90, width: 393, landscape: false, edge: 36), .brightness)
-        XCTAssertEqual(PlayerAdjuster.zone(x: 310, width: 393, landscape: false, edge: 36), .volume)
+        XCTAssertEqual(PlayerAdjuster.zone(x: 70, width: 393, landscape: false, edge: 36), .brightness)
+        XCTAssertNil(PlayerAdjuster.zone(x: 90, width: 393, landscape: false, edge: 36))
         XCTAssertNil(PlayerAdjuster.zone(x: 200, width: 393, landscape: false, edge: 36))
-        XCTAssertEqual(PlayerAdjuster.zone(x: 520, width: 852, landscape: true, edge: 36), .volume)
+        XCTAssertNil(PlayerAdjuster.zone(x: 310, width: 393, landscape: false, edge: 36))
+        XCTAssertEqual(PlayerAdjuster.zone(x: 330, width: 393, landscape: false, edge: 36), .volume)
+        XCTAssertNil(PlayerAdjuster.zone(x: 520, width: 852, landscape: true, edge: 36))
+        XCTAssertEqual(PlayerAdjuster.zone(x: 720, width: 852, landscape: true, edge: 36), .volume)
     }
 
     func testSeasonParserHandlesSubtitleSuffixesAndDeduplicatesImplicitSeasonOne() {

@@ -534,6 +534,30 @@ final class TVBoxEngine {
         }
     }
 
+    nonisolated static func resolveStreamFormat(url: String, spiderFormat: String) -> (hls: Bool, mime: String?) {
+        let l = url.lowercased()
+        let path = l.substringBefore("?").substringBefore("#")
+        let explicitExtMime: String? = {
+            if path.hasSuffix(".m3u8") || path.hasSuffix(".m3u") { return "application/x-mpegURL" }
+            if path.hasSuffix(".mpd") { return "application/dash+xml" }
+            if path.hasSuffix(".mkv") { return "video/x-matroska" }
+            if path.hasSuffix(".flv") { return "video/x-flv" }
+            if path.hasSuffix(".webm") { return "video/webm" }
+            if path.hasSuffix(".avi") { return "video/x-msvideo" }
+            if path.hasSuffix(".mp4") || path.hasSuffix(".m4v") || path.hasSuffix(".mov") { return "video/mp4" }
+            return nil
+        }()
+        if let explicitExtMime {
+            return (explicitExtMime == "application/x-mpegURL", explicitExtMime)
+        }
+        let trimmed = spiderFormat.trimmingCharacters(in: .whitespacesAndNewlines)
+        let knownSpiderMime = MediaContainer.from(mime: trimmed) != .unknown ? trimmed.nilIfEmpty : nil
+        let urlLooksHLS = l.contains(".m3u8") || path.contains("/m3u8/")
+        let hls = (knownSpiderMime?.containsIgnoringCase("mpegurl") == true) || (knownSpiderMime == nil && urlLooksHLS)
+        let mime = knownSpiderMime ?? (hls ? "application/x-mpegURL" : nil)
+        return (hls, mime)
+    }
+
     private func stream(_ repo: RepoRuntime, _ id: String, _ name: String, _ s: TVBoxUrl.Stream, _ headers: [String: String], _ subs: [HGSubtitle], _ format: String) throws -> HGStream? {
         if s.url.isEmpty { return nil }
         if let p = TVBoxUrl.p2p(s.url) { throw TVBoxError("\(p) 链接需要 P2P 内核，暂不支持") }
@@ -541,16 +565,7 @@ final class TVBoxEngine {
         let host = TVBoxUrl.host(s.url)
         var all = headers.merging(s.headers) { $1 }
         for rule in repo.config.headers where rule.matches(host) { all.merge(rule.headers) { $1 } }
-        let l = s.url.lowercased()
-        let path = l.substringBefore("?").substringBefore("#")
-        let hls = format.containsIgnoringCase("mpegurl") || (format.isEmpty && l.contains(".m3u8"))
-        var mime = format.nilIfEmpty
-        if mime == nil {
-            if hls { mime = "application/x-mpegURL" }
-            else if path.hasSuffix(".mpd") { mime = "application/dash+xml" }
-            else if path.hasSuffix(".flv") { mime = "video/x-flv" }
-            else if path.hasSuffix(".mkv") { mime = "video/x-matroska" }
-        }
+        let (hls, mime) = Self.resolveStreamFormat(url: s.url, spiderFormat: format)
         return HGStream(streamId: id, quality: name.nilIfEmpty ?? s.label.nilIfEmpty, url: s.url, key: "", kind: hls ? .hls : .mp4Clear, headers: all, subtitles: subs, format: mime, lan: repo.allowPrivate)
     }
 
