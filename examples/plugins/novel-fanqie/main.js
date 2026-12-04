@@ -220,13 +220,13 @@ var __BUF = (() => {
       var base64 = require_base64_js();
       var ieee754 = require_ieee754();
       var customInspectSymbol = typeof Symbol === "function" && typeof Symbol["for"] === "function" ? Symbol["for"]("nodejs.util.inspect.custom") : null;
-      exports.Buffer = Buffer3;
+      exports.Buffer = Buffer2;
       exports.SlowBuffer = SlowBuffer;
       exports.INSPECT_MAX_BYTES = 50;
       var K_MAX_LENGTH = 2147483647;
       exports.kMaxLength = K_MAX_LENGTH;
-      Buffer3.TYPED_ARRAY_SUPPORT = typedArraySupport();
-      if (!Buffer3.TYPED_ARRAY_SUPPORT && typeof console !== "undefined" && typeof console.error === "function") {
+      Buffer2.TYPED_ARRAY_SUPPORT = typedArraySupport();
+      if (!Buffer2.TYPED_ARRAY_SUPPORT && typeof console !== "undefined" && typeof console.error === "function") {
         console.error(
           "This browser lacks typed array (Uint8Array) support which is required by `buffer` v5.x. Use `buffer` v4.x if you require old browser support."
         );
@@ -244,17 +244,17 @@ var __BUF = (() => {
           return false;
         }
       }
-      Object.defineProperty(Buffer3.prototype, "parent", {
+      Object.defineProperty(Buffer2.prototype, "parent", {
         enumerable: true,
         get: function() {
-          if (!Buffer3.isBuffer(this)) return void 0;
+          if (!Buffer2.isBuffer(this)) return void 0;
           return this.buffer;
         }
       });
-      Object.defineProperty(Buffer3.prototype, "offset", {
+      Object.defineProperty(Buffer2.prototype, "offset", {
         enumerable: true,
         get: function() {
-          if (!Buffer3.isBuffer(this)) return void 0;
+          if (!Buffer2.isBuffer(this)) return void 0;
           return this.byteOffset;
         }
       });
@@ -263,10 +263,10 @@ var __BUF = (() => {
           throw new RangeError('The value "' + length + '" is invalid for option "size"');
         }
         const buf = new Uint8Array(length);
-        Object.setPrototypeOf(buf, Buffer3.prototype);
+        Object.setPrototypeOf(buf, Buffer2.prototype);
         return buf;
       }
-      function Buffer3(arg, encodingOrOffset, length) {
+      function Buffer2(arg, encodingOrOffset, length) {
         if (typeof arg === "number") {
           if (typeof encodingOrOffset === "string") {
             throw new TypeError(
@@ -277,7 +277,7 @@ var __BUF = (() => {
         }
         return from(arg, encodingOrOffset, length);
       }
-      Buffer3.poolSize = 8192;
+      Buffer2.poolSize = 8192;
       function from(value, encodingOrOffset, length) {
         if (typeof value === "string") {
           return fromString(value, encodingOrOffset);
@@ -303,22 +303,22 @@ var __BUF = (() => {
         }
         const valueOf = value.valueOf && value.valueOf();
         if (valueOf != null && valueOf !== value) {
-          return Buffer3.from(valueOf, encodingOrOffset, length);
+          return Buffer2.from(valueOf, encodingOrOffset, length);
         }
         const b = fromObject(value);
         if (b) return b;
         if (typeof Symbol !== "undefined" && Symbol.toPrimitive != null && typeof value[Symbol.toPrimitive] === "function") {
-          return Buffer3.from(value[Symbol.toPrimitive]("string"), encodingOrOffset, length);
+          return Buffer2.from(value[Symbol.toPrimitive]("string"), encodingOrOffset, length);
         }
         throw new TypeError(
           "The first argument must be one of type string, Buffer, ArrayBuffer, Array, or Array-like Object. Received type " + typeof value
         );
       }
-      Buffer3.from = function(value, encodingOrOffset, length) {
+      Buffer2.from = function(value, encodingOrOffset, length) {
         return from(value, encodingOrOffset, length);
       };
-      Object.setPrototypeOf(Buffer3.prototype, Uint8Array.prototype);
-      Object.setPrototypeOf(Buffer3, Uint8Array);
+      Object.setPrototypeOf(Buffer2.prototype, Uint8Array.prototype);
+      Object.setPrototypeOf(Buffer2, Uint8Array);
       function assertSize(size) {
         if (typeof size !== "number") {
           throw new TypeError('"size" argument must be of type number');
@@ -336,24 +336,24 @@ var __BUF = (() => {
         }
         return createBuffer(size);
       }
-      Buffer3.alloc = function(size, fill, encoding) {
+      Buffer2.alloc = function(size, fill, encoding) {
         return alloc(size, fill, encoding);
       };
       function allocUnsafe(size) {
         assertSize(size);
         return createBuffer(size < 0 ? 0 : checked(size) | 0);
       }
-      Buffer3.allocUnsafe = function(size) {
+      Buffer2.allocUnsafe = function(size) {
         return allocUnsafe(size);
       };
-      Buffer3.allocUnsafeSlow = function(size) {
+      Buffer2.allocUnsafeSlow = function(size) {
         return allocUnsafe(size);
       };
       function fromString(string, encoding) {
         if (typeof encoding !== "string" || encoding === "") {
           encoding = "utf8";
         }
-        if (!Buffer3.isEncoding(encoding)) {
+        if (!Buffer2.isEncoding(encoding)) {
           throw new TypeError("Unknown encoding: " + encoding);
         }
         const length = byteLength(string, encoding) | 0;
@@ -394,11 +394,11 @@ var __BUF = (() => {
         } else {
           buf = new Uint8Array(array, byteOffset, length);
         }
-        Object.setPrototypeOf(buf, Buffer3.prototype);
+        Object.setPrototypeOf(buf, Buffer2.prototype);
         return buf;
       }
       function fromObject(obj) {
-        if (Buffer3.isBuffer(obj)) {
+        if (Buffer2.isBuffer(obj)) {
           const len = checked(obj.length) | 0;
           const buf = createBuffer(len);
           if (buf.length === 0) {
@@ -427,15 +427,15 @@ var __BUF = (() => {
         if (+length != length) {
           length = 0;
         }
-        return Buffer3.alloc(+length);
+        return Buffer2.alloc(+length);
       }
-      Buffer3.isBuffer = function isBuffer(b) {
-        return b != null && b._isBuffer === true && b !== Buffer3.prototype;
+      Buffer2.isBuffer = function isBuffer(b) {
+        return b != null && b._isBuffer === true && b !== Buffer2.prototype;
       };
-      Buffer3.compare = function compare(a, b) {
-        if (isInstance(a, Uint8Array)) a = Buffer3.from(a, a.offset, a.byteLength);
-        if (isInstance(b, Uint8Array)) b = Buffer3.from(b, b.offset, b.byteLength);
-        if (!Buffer3.isBuffer(a) || !Buffer3.isBuffer(b)) {
+      Buffer2.compare = function compare(a, b) {
+        if (isInstance(a, Uint8Array)) a = Buffer2.from(a, a.offset, a.byteLength);
+        if (isInstance(b, Uint8Array)) b = Buffer2.from(b, b.offset, b.byteLength);
+        if (!Buffer2.isBuffer(a) || !Buffer2.isBuffer(b)) {
           throw new TypeError(
             'The "buf1", "buf2" arguments must be one of type Buffer or Uint8Array'
           );
@@ -454,7 +454,7 @@ var __BUF = (() => {
         if (y < x) return 1;
         return 0;
       };
-      Buffer3.isEncoding = function isEncoding(encoding) {
+      Buffer2.isEncoding = function isEncoding(encoding) {
         switch (String(encoding).toLowerCase()) {
           case "hex":
           case "utf8":
@@ -472,12 +472,12 @@ var __BUF = (() => {
             return false;
         }
       };
-      Buffer3.concat = function concat(list, length) {
+      Buffer2.concat = function concat(list, length) {
         if (!Array.isArray(list)) {
           throw new TypeError('"list" argument must be an Array of Buffers');
         }
         if (list.length === 0) {
-          return Buffer3.alloc(0);
+          return Buffer2.alloc(0);
         }
         let i;
         if (length === void 0) {
@@ -486,13 +486,13 @@ var __BUF = (() => {
             length += list[i].length;
           }
         }
-        const buffer = Buffer3.allocUnsafe(length);
+        const buffer = Buffer2.allocUnsafe(length);
         let pos = 0;
         for (i = 0; i < list.length; ++i) {
           let buf = list[i];
           if (isInstance(buf, Uint8Array)) {
             if (pos + buf.length > buffer.length) {
-              if (!Buffer3.isBuffer(buf)) buf = Buffer3.from(buf);
+              if (!Buffer2.isBuffer(buf)) buf = Buffer2.from(buf);
               buf.copy(buffer, pos);
             } else {
               Uint8Array.prototype.set.call(
@@ -501,7 +501,7 @@ var __BUF = (() => {
                 pos
               );
             }
-          } else if (!Buffer3.isBuffer(buf)) {
+          } else if (!Buffer2.isBuffer(buf)) {
             throw new TypeError('"list" argument must be an Array of Buffers');
           } else {
             buf.copy(buffer, pos);
@@ -511,7 +511,7 @@ var __BUF = (() => {
         return buffer;
       };
       function byteLength(string, encoding) {
-        if (Buffer3.isBuffer(string)) {
+        if (Buffer2.isBuffer(string)) {
           return string.length;
         }
         if (ArrayBuffer.isView(string) || isInstance(string, ArrayBuffer)) {
@@ -553,7 +553,7 @@ var __BUF = (() => {
           }
         }
       }
-      Buffer3.byteLength = byteLength;
+      Buffer2.byteLength = byteLength;
       function slowToString(encoding, start, end) {
         let loweredCase = false;
         if (start === void 0 || start < 0) {
@@ -600,13 +600,13 @@ var __BUF = (() => {
           }
         }
       }
-      Buffer3.prototype._isBuffer = true;
+      Buffer2.prototype._isBuffer = true;
       function swap(b, n, m) {
         const i = b[n];
         b[n] = b[m];
         b[m] = i;
       }
-      Buffer3.prototype.swap16 = function swap16() {
+      Buffer2.prototype.swap16 = function swap16() {
         const len = this.length;
         if (len % 2 !== 0) {
           throw new RangeError("Buffer size must be a multiple of 16-bits");
@@ -616,7 +616,7 @@ var __BUF = (() => {
         }
         return this;
       };
-      Buffer3.prototype.swap32 = function swap32() {
+      Buffer2.prototype.swap32 = function swap32() {
         const len = this.length;
         if (len % 4 !== 0) {
           throw new RangeError("Buffer size must be a multiple of 32-bits");
@@ -627,7 +627,7 @@ var __BUF = (() => {
         }
         return this;
       };
-      Buffer3.prototype.swap64 = function swap64() {
+      Buffer2.prototype.swap64 = function swap64() {
         const len = this.length;
         if (len % 8 !== 0) {
           throw new RangeError("Buffer size must be a multiple of 64-bits");
@@ -640,19 +640,19 @@ var __BUF = (() => {
         }
         return this;
       };
-      Buffer3.prototype.toString = function toString() {
+      Buffer2.prototype.toString = function toString() {
         const length = this.length;
         if (length === 0) return "";
         if (arguments.length === 0) return utf8Slice(this, 0, length);
         return slowToString.apply(this, arguments);
       };
-      Buffer3.prototype.toLocaleString = Buffer3.prototype.toString;
-      Buffer3.prototype.equals = function equals(b) {
-        if (!Buffer3.isBuffer(b)) throw new TypeError("Argument must be a Buffer");
+      Buffer2.prototype.toLocaleString = Buffer2.prototype.toString;
+      Buffer2.prototype.equals = function equals(b) {
+        if (!Buffer2.isBuffer(b)) throw new TypeError("Argument must be a Buffer");
         if (this === b) return true;
-        return Buffer3.compare(this, b) === 0;
+        return Buffer2.compare(this, b) === 0;
       };
-      Buffer3.prototype.inspect = function inspect() {
+      Buffer2.prototype.inspect = function inspect() {
         let str = "";
         const max = exports.INSPECT_MAX_BYTES;
         str = this.toString("hex", 0, max).replace(/(.{2})/g, "$1 ").trim();
@@ -660,13 +660,13 @@ var __BUF = (() => {
         return "<Buffer " + str + ">";
       };
       if (customInspectSymbol) {
-        Buffer3.prototype[customInspectSymbol] = Buffer3.prototype.inspect;
+        Buffer2.prototype[customInspectSymbol] = Buffer2.prototype.inspect;
       }
-      Buffer3.prototype.compare = function compare(target, start, end, thisStart, thisEnd) {
+      Buffer2.prototype.compare = function compare(target, start, end, thisStart, thisEnd) {
         if (isInstance(target, Uint8Array)) {
-          target = Buffer3.from(target, target.offset, target.byteLength);
+          target = Buffer2.from(target, target.offset, target.byteLength);
         }
-        if (!Buffer3.isBuffer(target)) {
+        if (!Buffer2.isBuffer(target)) {
           throw new TypeError(
             'The "target" argument must be one of type Buffer or Uint8Array. Received type ' + typeof target
           );
@@ -739,9 +739,9 @@ var __BUF = (() => {
           else return -1;
         }
         if (typeof val === "string") {
-          val = Buffer3.from(val, encoding);
+          val = Buffer2.from(val, encoding);
         }
-        if (Buffer3.isBuffer(val)) {
+        if (Buffer2.isBuffer(val)) {
           if (val.length === 0) {
             return -1;
           }
@@ -809,13 +809,13 @@ var __BUF = (() => {
         }
         return -1;
       }
-      Buffer3.prototype.includes = function includes(val, byteOffset, encoding) {
+      Buffer2.prototype.includes = function includes(val, byteOffset, encoding) {
         return this.indexOf(val, byteOffset, encoding) !== -1;
       };
-      Buffer3.prototype.indexOf = function indexOf(val, byteOffset, encoding) {
+      Buffer2.prototype.indexOf = function indexOf(val, byteOffset, encoding) {
         return bidirectionalIndexOf(this, val, byteOffset, encoding, true);
       };
-      Buffer3.prototype.lastIndexOf = function lastIndexOf(val, byteOffset, encoding) {
+      Buffer2.prototype.lastIndexOf = function lastIndexOf(val, byteOffset, encoding) {
         return bidirectionalIndexOf(this, val, byteOffset, encoding, false);
       };
       function hexWrite(buf, string, offset, length) {
@@ -853,7 +853,7 @@ var __BUF = (() => {
       function ucs2Write(buf, string, offset, length) {
         return blitBuffer(utf16leToBytes(string, buf.length - offset), buf, offset, length);
       }
-      Buffer3.prototype.write = function write(string, offset, length, encoding) {
+      Buffer2.prototype.write = function write(string, offset, length, encoding) {
         if (offset === void 0) {
           encoding = "utf8";
           length = this.length;
@@ -908,7 +908,7 @@ var __BUF = (() => {
           }
         }
       };
-      Buffer3.prototype.toJSON = function toJSON() {
+      Buffer2.prototype.toJSON = function toJSON() {
         return {
           type: "Buffer",
           data: Array.prototype.slice.call(this._arr || this, 0)
@@ -1031,7 +1031,7 @@ var __BUF = (() => {
         }
         return res;
       }
-      Buffer3.prototype.slice = function slice(start, end) {
+      Buffer2.prototype.slice = function slice(start, end) {
         const len = this.length;
         start = ~~start;
         end = end === void 0 ? len : ~~end;
@@ -1049,14 +1049,14 @@ var __BUF = (() => {
         }
         if (end < start) end = start;
         const newBuf = this.subarray(start, end);
-        Object.setPrototypeOf(newBuf, Buffer3.prototype);
+        Object.setPrototypeOf(newBuf, Buffer2.prototype);
         return newBuf;
       };
       function checkOffset(offset, ext, length) {
         if (offset % 1 !== 0 || offset < 0) throw new RangeError("offset is not uint");
         if (offset + ext > length) throw new RangeError("Trying to access beyond buffer length");
       }
-      Buffer3.prototype.readUintLE = Buffer3.prototype.readUIntLE = function readUIntLE(offset, byteLength2, noAssert) {
+      Buffer2.prototype.readUintLE = Buffer2.prototype.readUIntLE = function readUIntLE(offset, byteLength2, noAssert) {
         offset = offset >>> 0;
         byteLength2 = byteLength2 >>> 0;
         if (!noAssert) checkOffset(offset, byteLength2, this.length);
@@ -1068,7 +1068,7 @@ var __BUF = (() => {
         }
         return val;
       };
-      Buffer3.prototype.readUintBE = Buffer3.prototype.readUIntBE = function readUIntBE(offset, byteLength2, noAssert) {
+      Buffer2.prototype.readUintBE = Buffer2.prototype.readUIntBE = function readUIntBE(offset, byteLength2, noAssert) {
         offset = offset >>> 0;
         byteLength2 = byteLength2 >>> 0;
         if (!noAssert) {
@@ -1081,32 +1081,32 @@ var __BUF = (() => {
         }
         return val;
       };
-      Buffer3.prototype.readUint8 = Buffer3.prototype.readUInt8 = function readUInt8(offset, noAssert) {
+      Buffer2.prototype.readUint8 = Buffer2.prototype.readUInt8 = function readUInt8(offset, noAssert) {
         offset = offset >>> 0;
         if (!noAssert) checkOffset(offset, 1, this.length);
         return this[offset];
       };
-      Buffer3.prototype.readUint16LE = Buffer3.prototype.readUInt16LE = function readUInt16LE(offset, noAssert) {
+      Buffer2.prototype.readUint16LE = Buffer2.prototype.readUInt16LE = function readUInt16LE(offset, noAssert) {
         offset = offset >>> 0;
         if (!noAssert) checkOffset(offset, 2, this.length);
         return this[offset] | this[offset + 1] << 8;
       };
-      Buffer3.prototype.readUint16BE = Buffer3.prototype.readUInt16BE = function readUInt16BE(offset, noAssert) {
+      Buffer2.prototype.readUint16BE = Buffer2.prototype.readUInt16BE = function readUInt16BE(offset, noAssert) {
         offset = offset >>> 0;
         if (!noAssert) checkOffset(offset, 2, this.length);
         return this[offset] << 8 | this[offset + 1];
       };
-      Buffer3.prototype.readUint32LE = Buffer3.prototype.readUInt32LE = function readUInt32LE(offset, noAssert) {
+      Buffer2.prototype.readUint32LE = Buffer2.prototype.readUInt32LE = function readUInt32LE(offset, noAssert) {
         offset = offset >>> 0;
         if (!noAssert) checkOffset(offset, 4, this.length);
         return (this[offset] | this[offset + 1] << 8 | this[offset + 2] << 16) + this[offset + 3] * 16777216;
       };
-      Buffer3.prototype.readUint32BE = Buffer3.prototype.readUInt32BE = function readUInt32BE(offset, noAssert) {
+      Buffer2.prototype.readUint32BE = Buffer2.prototype.readUInt32BE = function readUInt32BE(offset, noAssert) {
         offset = offset >>> 0;
         if (!noAssert) checkOffset(offset, 4, this.length);
         return this[offset] * 16777216 + (this[offset + 1] << 16 | this[offset + 2] << 8 | this[offset + 3]);
       };
-      Buffer3.prototype.readBigUInt64LE = defineBigIntMethod(function readBigUInt64LE(offset) {
+      Buffer2.prototype.readBigUInt64LE = defineBigIntMethod(function readBigUInt64LE(offset) {
         offset = offset >>> 0;
         validateNumber(offset, "offset");
         const first = this[offset];
@@ -1118,7 +1118,7 @@ var __BUF = (() => {
         const hi = this[++offset] + this[++offset] * 2 ** 8 + this[++offset] * 2 ** 16 + last * 2 ** 24;
         return BigInt(lo) + (BigInt(hi) << BigInt(32));
       });
-      Buffer3.prototype.readBigUInt64BE = defineBigIntMethod(function readBigUInt64BE(offset) {
+      Buffer2.prototype.readBigUInt64BE = defineBigIntMethod(function readBigUInt64BE(offset) {
         offset = offset >>> 0;
         validateNumber(offset, "offset");
         const first = this[offset];
@@ -1130,7 +1130,7 @@ var __BUF = (() => {
         const lo = this[++offset] * 2 ** 24 + this[++offset] * 2 ** 16 + this[++offset] * 2 ** 8 + last;
         return (BigInt(hi) << BigInt(32)) + BigInt(lo);
       });
-      Buffer3.prototype.readIntLE = function readIntLE(offset, byteLength2, noAssert) {
+      Buffer2.prototype.readIntLE = function readIntLE(offset, byteLength2, noAssert) {
         offset = offset >>> 0;
         byteLength2 = byteLength2 >>> 0;
         if (!noAssert) checkOffset(offset, byteLength2, this.length);
@@ -1144,7 +1144,7 @@ var __BUF = (() => {
         if (val >= mul) val -= Math.pow(2, 8 * byteLength2);
         return val;
       };
-      Buffer3.prototype.readIntBE = function readIntBE(offset, byteLength2, noAssert) {
+      Buffer2.prototype.readIntBE = function readIntBE(offset, byteLength2, noAssert) {
         offset = offset >>> 0;
         byteLength2 = byteLength2 >>> 0;
         if (!noAssert) checkOffset(offset, byteLength2, this.length);
@@ -1158,35 +1158,35 @@ var __BUF = (() => {
         if (val >= mul) val -= Math.pow(2, 8 * byteLength2);
         return val;
       };
-      Buffer3.prototype.readInt8 = function readInt8(offset, noAssert) {
+      Buffer2.prototype.readInt8 = function readInt8(offset, noAssert) {
         offset = offset >>> 0;
         if (!noAssert) checkOffset(offset, 1, this.length);
         if (!(this[offset] & 128)) return this[offset];
         return (255 - this[offset] + 1) * -1;
       };
-      Buffer3.prototype.readInt16LE = function readInt16LE(offset, noAssert) {
+      Buffer2.prototype.readInt16LE = function readInt16LE(offset, noAssert) {
         offset = offset >>> 0;
         if (!noAssert) checkOffset(offset, 2, this.length);
         const val = this[offset] | this[offset + 1] << 8;
         return val & 32768 ? val | 4294901760 : val;
       };
-      Buffer3.prototype.readInt16BE = function readInt16BE(offset, noAssert) {
+      Buffer2.prototype.readInt16BE = function readInt16BE(offset, noAssert) {
         offset = offset >>> 0;
         if (!noAssert) checkOffset(offset, 2, this.length);
         const val = this[offset + 1] | this[offset] << 8;
         return val & 32768 ? val | 4294901760 : val;
       };
-      Buffer3.prototype.readInt32LE = function readInt32LE(offset, noAssert) {
+      Buffer2.prototype.readInt32LE = function readInt32LE(offset, noAssert) {
         offset = offset >>> 0;
         if (!noAssert) checkOffset(offset, 4, this.length);
         return this[offset] | this[offset + 1] << 8 | this[offset + 2] << 16 | this[offset + 3] << 24;
       };
-      Buffer3.prototype.readInt32BE = function readInt32BE(offset, noAssert) {
+      Buffer2.prototype.readInt32BE = function readInt32BE(offset, noAssert) {
         offset = offset >>> 0;
         if (!noAssert) checkOffset(offset, 4, this.length);
         return this[offset] << 24 | this[offset + 1] << 16 | this[offset + 2] << 8 | this[offset + 3];
       };
-      Buffer3.prototype.readBigInt64LE = defineBigIntMethod(function readBigInt64LE(offset) {
+      Buffer2.prototype.readBigInt64LE = defineBigIntMethod(function readBigInt64LE(offset) {
         offset = offset >>> 0;
         validateNumber(offset, "offset");
         const first = this[offset];
@@ -1197,7 +1197,7 @@ var __BUF = (() => {
         const val = this[offset + 4] + this[offset + 5] * 2 ** 8 + this[offset + 6] * 2 ** 16 + (last << 24);
         return (BigInt(val) << BigInt(32)) + BigInt(first + this[++offset] * 2 ** 8 + this[++offset] * 2 ** 16 + this[++offset] * 2 ** 24);
       });
-      Buffer3.prototype.readBigInt64BE = defineBigIntMethod(function readBigInt64BE(offset) {
+      Buffer2.prototype.readBigInt64BE = defineBigIntMethod(function readBigInt64BE(offset) {
         offset = offset >>> 0;
         validateNumber(offset, "offset");
         const first = this[offset];
@@ -1209,32 +1209,32 @@ var __BUF = (() => {
         this[++offset] * 2 ** 16 + this[++offset] * 2 ** 8 + this[++offset];
         return (BigInt(val) << BigInt(32)) + BigInt(this[++offset] * 2 ** 24 + this[++offset] * 2 ** 16 + this[++offset] * 2 ** 8 + last);
       });
-      Buffer3.prototype.readFloatLE = function readFloatLE(offset, noAssert) {
+      Buffer2.prototype.readFloatLE = function readFloatLE(offset, noAssert) {
         offset = offset >>> 0;
         if (!noAssert) checkOffset(offset, 4, this.length);
         return ieee754.read(this, offset, true, 23, 4);
       };
-      Buffer3.prototype.readFloatBE = function readFloatBE(offset, noAssert) {
+      Buffer2.prototype.readFloatBE = function readFloatBE(offset, noAssert) {
         offset = offset >>> 0;
         if (!noAssert) checkOffset(offset, 4, this.length);
         return ieee754.read(this, offset, false, 23, 4);
       };
-      Buffer3.prototype.readDoubleLE = function readDoubleLE(offset, noAssert) {
+      Buffer2.prototype.readDoubleLE = function readDoubleLE(offset, noAssert) {
         offset = offset >>> 0;
         if (!noAssert) checkOffset(offset, 8, this.length);
         return ieee754.read(this, offset, true, 52, 8);
       };
-      Buffer3.prototype.readDoubleBE = function readDoubleBE(offset, noAssert) {
+      Buffer2.prototype.readDoubleBE = function readDoubleBE(offset, noAssert) {
         offset = offset >>> 0;
         if (!noAssert) checkOffset(offset, 8, this.length);
         return ieee754.read(this, offset, false, 52, 8);
       };
       function checkInt(buf, value, offset, ext, max, min) {
-        if (!Buffer3.isBuffer(buf)) throw new TypeError('"buffer" argument must be a Buffer instance');
+        if (!Buffer2.isBuffer(buf)) throw new TypeError('"buffer" argument must be a Buffer instance');
         if (value > max || value < min) throw new RangeError('"value" argument is out of bounds');
         if (offset + ext > buf.length) throw new RangeError("Index out of range");
       }
-      Buffer3.prototype.writeUintLE = Buffer3.prototype.writeUIntLE = function writeUIntLE(value, offset, byteLength2, noAssert) {
+      Buffer2.prototype.writeUintLE = Buffer2.prototype.writeUIntLE = function writeUIntLE(value, offset, byteLength2, noAssert) {
         value = +value;
         offset = offset >>> 0;
         byteLength2 = byteLength2 >>> 0;
@@ -1250,7 +1250,7 @@ var __BUF = (() => {
         }
         return offset + byteLength2;
       };
-      Buffer3.prototype.writeUintBE = Buffer3.prototype.writeUIntBE = function writeUIntBE(value, offset, byteLength2, noAssert) {
+      Buffer2.prototype.writeUintBE = Buffer2.prototype.writeUIntBE = function writeUIntBE(value, offset, byteLength2, noAssert) {
         value = +value;
         offset = offset >>> 0;
         byteLength2 = byteLength2 >>> 0;
@@ -1266,14 +1266,14 @@ var __BUF = (() => {
         }
         return offset + byteLength2;
       };
-      Buffer3.prototype.writeUint8 = Buffer3.prototype.writeUInt8 = function writeUInt8(value, offset, noAssert) {
+      Buffer2.prototype.writeUint8 = Buffer2.prototype.writeUInt8 = function writeUInt8(value, offset, noAssert) {
         value = +value;
         offset = offset >>> 0;
         if (!noAssert) checkInt(this, value, offset, 1, 255, 0);
         this[offset] = value & 255;
         return offset + 1;
       };
-      Buffer3.prototype.writeUint16LE = Buffer3.prototype.writeUInt16LE = function writeUInt16LE(value, offset, noAssert) {
+      Buffer2.prototype.writeUint16LE = Buffer2.prototype.writeUInt16LE = function writeUInt16LE(value, offset, noAssert) {
         value = +value;
         offset = offset >>> 0;
         if (!noAssert) checkInt(this, value, offset, 2, 65535, 0);
@@ -1281,7 +1281,7 @@ var __BUF = (() => {
         this[offset + 1] = value >>> 8;
         return offset + 2;
       };
-      Buffer3.prototype.writeUint16BE = Buffer3.prototype.writeUInt16BE = function writeUInt16BE(value, offset, noAssert) {
+      Buffer2.prototype.writeUint16BE = Buffer2.prototype.writeUInt16BE = function writeUInt16BE(value, offset, noAssert) {
         value = +value;
         offset = offset >>> 0;
         if (!noAssert) checkInt(this, value, offset, 2, 65535, 0);
@@ -1289,7 +1289,7 @@ var __BUF = (() => {
         this[offset + 1] = value & 255;
         return offset + 2;
       };
-      Buffer3.prototype.writeUint32LE = Buffer3.prototype.writeUInt32LE = function writeUInt32LE(value, offset, noAssert) {
+      Buffer2.prototype.writeUint32LE = Buffer2.prototype.writeUInt32LE = function writeUInt32LE(value, offset, noAssert) {
         value = +value;
         offset = offset >>> 0;
         if (!noAssert) checkInt(this, value, offset, 4, 4294967295, 0);
@@ -1299,7 +1299,7 @@ var __BUF = (() => {
         this[offset] = value & 255;
         return offset + 4;
       };
-      Buffer3.prototype.writeUint32BE = Buffer3.prototype.writeUInt32BE = function writeUInt32BE(value, offset, noAssert) {
+      Buffer2.prototype.writeUint32BE = Buffer2.prototype.writeUInt32BE = function writeUInt32BE(value, offset, noAssert) {
         value = +value;
         offset = offset >>> 0;
         if (!noAssert) checkInt(this, value, offset, 4, 4294967295, 0);
@@ -1349,13 +1349,13 @@ var __BUF = (() => {
         buf[offset] = hi;
         return offset + 8;
       }
-      Buffer3.prototype.writeBigUInt64LE = defineBigIntMethod(function writeBigUInt64LE(value, offset = 0) {
+      Buffer2.prototype.writeBigUInt64LE = defineBigIntMethod(function writeBigUInt64LE(value, offset = 0) {
         return wrtBigUInt64LE(this, value, offset, BigInt(0), BigInt("0xffffffffffffffff"));
       });
-      Buffer3.prototype.writeBigUInt64BE = defineBigIntMethod(function writeBigUInt64BE(value, offset = 0) {
+      Buffer2.prototype.writeBigUInt64BE = defineBigIntMethod(function writeBigUInt64BE(value, offset = 0) {
         return wrtBigUInt64BE(this, value, offset, BigInt(0), BigInt("0xffffffffffffffff"));
       });
-      Buffer3.prototype.writeIntLE = function writeIntLE(value, offset, byteLength2, noAssert) {
+      Buffer2.prototype.writeIntLE = function writeIntLE(value, offset, byteLength2, noAssert) {
         value = +value;
         offset = offset >>> 0;
         if (!noAssert) {
@@ -1374,7 +1374,7 @@ var __BUF = (() => {
         }
         return offset + byteLength2;
       };
-      Buffer3.prototype.writeIntBE = function writeIntBE(value, offset, byteLength2, noAssert) {
+      Buffer2.prototype.writeIntBE = function writeIntBE(value, offset, byteLength2, noAssert) {
         value = +value;
         offset = offset >>> 0;
         if (!noAssert) {
@@ -1393,7 +1393,7 @@ var __BUF = (() => {
         }
         return offset + byteLength2;
       };
-      Buffer3.prototype.writeInt8 = function writeInt8(value, offset, noAssert) {
+      Buffer2.prototype.writeInt8 = function writeInt8(value, offset, noAssert) {
         value = +value;
         offset = offset >>> 0;
         if (!noAssert) checkInt(this, value, offset, 1, 127, -128);
@@ -1401,7 +1401,7 @@ var __BUF = (() => {
         this[offset] = value & 255;
         return offset + 1;
       };
-      Buffer3.prototype.writeInt16LE = function writeInt16LE(value, offset, noAssert) {
+      Buffer2.prototype.writeInt16LE = function writeInt16LE(value, offset, noAssert) {
         value = +value;
         offset = offset >>> 0;
         if (!noAssert) checkInt(this, value, offset, 2, 32767, -32768);
@@ -1409,7 +1409,7 @@ var __BUF = (() => {
         this[offset + 1] = value >>> 8;
         return offset + 2;
       };
-      Buffer3.prototype.writeInt16BE = function writeInt16BE(value, offset, noAssert) {
+      Buffer2.prototype.writeInt16BE = function writeInt16BE(value, offset, noAssert) {
         value = +value;
         offset = offset >>> 0;
         if (!noAssert) checkInt(this, value, offset, 2, 32767, -32768);
@@ -1417,7 +1417,7 @@ var __BUF = (() => {
         this[offset + 1] = value & 255;
         return offset + 2;
       };
-      Buffer3.prototype.writeInt32LE = function writeInt32LE(value, offset, noAssert) {
+      Buffer2.prototype.writeInt32LE = function writeInt32LE(value, offset, noAssert) {
         value = +value;
         offset = offset >>> 0;
         if (!noAssert) checkInt(this, value, offset, 4, 2147483647, -2147483648);
@@ -1427,7 +1427,7 @@ var __BUF = (() => {
         this[offset + 3] = value >>> 24;
         return offset + 4;
       };
-      Buffer3.prototype.writeInt32BE = function writeInt32BE(value, offset, noAssert) {
+      Buffer2.prototype.writeInt32BE = function writeInt32BE(value, offset, noAssert) {
         value = +value;
         offset = offset >>> 0;
         if (!noAssert) checkInt(this, value, offset, 4, 2147483647, -2147483648);
@@ -1438,10 +1438,10 @@ var __BUF = (() => {
         this[offset + 3] = value & 255;
         return offset + 4;
       };
-      Buffer3.prototype.writeBigInt64LE = defineBigIntMethod(function writeBigInt64LE(value, offset = 0) {
+      Buffer2.prototype.writeBigInt64LE = defineBigIntMethod(function writeBigInt64LE(value, offset = 0) {
         return wrtBigUInt64LE(this, value, offset, -BigInt("0x8000000000000000"), BigInt("0x7fffffffffffffff"));
       });
-      Buffer3.prototype.writeBigInt64BE = defineBigIntMethod(function writeBigInt64BE(value, offset = 0) {
+      Buffer2.prototype.writeBigInt64BE = defineBigIntMethod(function writeBigInt64BE(value, offset = 0) {
         return wrtBigUInt64BE(this, value, offset, -BigInt("0x8000000000000000"), BigInt("0x7fffffffffffffff"));
       });
       function checkIEEE754(buf, value, offset, ext, max, min) {
@@ -1457,10 +1457,10 @@ var __BUF = (() => {
         ieee754.write(buf, value, offset, littleEndian, 23, 4);
         return offset + 4;
       }
-      Buffer3.prototype.writeFloatLE = function writeFloatLE(value, offset, noAssert) {
+      Buffer2.prototype.writeFloatLE = function writeFloatLE(value, offset, noAssert) {
         return writeFloat(this, value, offset, true, noAssert);
       };
-      Buffer3.prototype.writeFloatBE = function writeFloatBE(value, offset, noAssert) {
+      Buffer2.prototype.writeFloatBE = function writeFloatBE(value, offset, noAssert) {
         return writeFloat(this, value, offset, false, noAssert);
       };
       function writeDouble(buf, value, offset, littleEndian, noAssert) {
@@ -1472,14 +1472,14 @@ var __BUF = (() => {
         ieee754.write(buf, value, offset, littleEndian, 52, 8);
         return offset + 8;
       }
-      Buffer3.prototype.writeDoubleLE = function writeDoubleLE(value, offset, noAssert) {
+      Buffer2.prototype.writeDoubleLE = function writeDoubleLE(value, offset, noAssert) {
         return writeDouble(this, value, offset, true, noAssert);
       };
-      Buffer3.prototype.writeDoubleBE = function writeDoubleBE(value, offset, noAssert) {
+      Buffer2.prototype.writeDoubleBE = function writeDoubleBE(value, offset, noAssert) {
         return writeDouble(this, value, offset, false, noAssert);
       };
-      Buffer3.prototype.copy = function copy(target, targetStart, start, end) {
-        if (!Buffer3.isBuffer(target)) throw new TypeError("argument should be a Buffer");
+      Buffer2.prototype.copy = function copy(target, targetStart, start, end) {
+        if (!Buffer2.isBuffer(target)) throw new TypeError("argument should be a Buffer");
         if (!start) start = 0;
         if (!end && end !== 0) end = this.length;
         if (targetStart >= target.length) targetStart = target.length;
@@ -1508,7 +1508,7 @@ var __BUF = (() => {
         }
         return len;
       };
-      Buffer3.prototype.fill = function fill(val, start, end, encoding) {
+      Buffer2.prototype.fill = function fill(val, start, end, encoding) {
         if (typeof val === "string") {
           if (typeof start === "string") {
             encoding = start;
@@ -1521,7 +1521,7 @@ var __BUF = (() => {
           if (encoding !== void 0 && typeof encoding !== "string") {
             throw new TypeError("encoding must be a string");
           }
-          if (typeof encoding === "string" && !Buffer3.isEncoding(encoding)) {
+          if (typeof encoding === "string" && !Buffer2.isEncoding(encoding)) {
             throw new TypeError("Unknown encoding: " + encoding);
           }
           if (val.length === 1) {
@@ -1550,7 +1550,7 @@ var __BUF = (() => {
             this[i] = val;
           }
         } else {
-          const bytes = Buffer3.isBuffer(val) ? val : Buffer3.from(val, encoding);
+          const bytes = Buffer2.isBuffer(val) ? val : Buffer2.from(val, encoding);
           const len = bytes.length;
           if (len === 0) {
             throw new TypeError('The value "' + val + '" is invalid for argument "value"');
@@ -1806,54 +1806,53 @@ var __BUF = (() => {
   });
 
   // buffer-global.js
-  var import_buffer = __toESM(require_buffer(), 1);
-  globalThis.Buffer = import_buffer.Buffer;
-  if (typeof window !== "undefined") window.Buffer = import_buffer.Buffer;
-  if (typeof globalThis.URLSearchParams === "undefined") {
-    globalThis.URLSearchParams = class URLSearchParams {
-      constructor(init) {
-        this._p = [];
-        if (init && typeof init === "object") for (const k of Object.keys(init)) this.append(k, init[k]);
+  var require_buffer_global = __commonJS({
+    "buffer-global.js"() {
+      var import_buffer = __toESM(require_buffer());
+      globalThis.Buffer = import_buffer.Buffer;
+      if (typeof window !== "undefined") window.Buffer = import_buffer.Buffer;
+      if (typeof globalThis.URLSearchParams === "undefined") {
+        globalThis.URLSearchParams = class URLSearchParams {
+          constructor(init) {
+            this._p = [];
+            if (init && typeof init === "object") for (const k of Object.keys(init)) this.append(k, init[k]);
+          }
+          append(k, v) {
+            this._p.push([String(k), String(v)]);
+          }
+          set(k, v) {
+            this._p = this._p.filter((x) => x[0] !== String(k));
+            this.append(k, v);
+          }
+          get(k) {
+            const h = this._p.find((x) => x[0] === String(k));
+            return h ? h[1] : null;
+          }
+          toString() {
+            return this._p.map((x) => encodeURIComponent(x[0]) + "=" + encodeURIComponent(x[1])).join("&");
+          }
+        };
       }
-      append(k, v) {
-        this._p.push([String(k), String(v)]);
+      if (typeof globalThis.AbortController === "undefined") {
+        globalThis.AbortController = class AbortController {
+          constructor() {
+            this.signal = { aborted: false };
+          }
+          abort() {
+            this.signal.aborted = true;
+          }
+        };
       }
-      set(k, v) {
-        this._p = this._p.filter(function(x) {
-          return x[0] !== String(k);
-        });
-        this.append(k, v);
+      if (typeof globalThis.setTimeout === "undefined") {
+        globalThis.setTimeout = function() {
+          return 0;
+        };
+        globalThis.clearTimeout = function() {
+        };
       }
-      get(k) {
-        const hit = this._p.find(function(x) {
-          return x[0] === String(k);
-        });
-        return hit ? hit[1] : null;
-      }
-      toString() {
-        return this._p.map(function(x) {
-          return encodeURIComponent(x[0]) + "=" + encodeURIComponent(x[1]);
-        }).join("&");
-      }
-    };
-  }
-  if (typeof globalThis.AbortController === "undefined") {
-    globalThis.AbortController = class AbortController {
-      constructor() {
-        this.signal = { aborted: false };
-      }
-      abort() {
-        this.signal.aborted = true;
-      }
-    };
-  }
-  if (typeof globalThis.setTimeout === "undefined") {
-    globalThis.setTimeout = function() {
-      return 0;
-    };
-    globalThis.clearTimeout = function() {
-    };
-  }
+    }
+  });
+  return require_buffer_global();
 })();
 /*! Bundled license information:
 
@@ -2509,6 +2508,18 @@ var FQPLUGIN = (() => {
   function dirname(p) {
     const i = String(p).lastIndexOf("/");
     return i > 0 ? String(p).slice(0, i) : ".";
+  }
+
+  // pure-aes.js
+  var import_aes_js = __toESM(require_aes_js());
+  var { ModeOfOperation } = import_aes_js.default;
+  function aesCbcEncrypt(key, iv, data) {
+    const cbc = new ModeOfOperation.cbc(new Uint8Array(key), new Uint8Array(iv));
+    return Buffer.from(cbc.encrypt(new Uint8Array(data)));
+  }
+  function aesCbcDecrypt(key, iv, data) {
+    const cbc = new ModeOfOperation.cbc(new Uint8Array(key), new Uint8Array(iv));
+    return Buffer.from(cbc.decrypt(new Uint8Array(data)));
   }
 
   // node_modules/js-md5/build/md5.mjs
@@ -3957,26 +3968,20 @@ var FQPLUGIN = (() => {
     return Buffer.from(sha512.arrayBuffer(arr));
   }
 
-  // pure-aes.js
-  var pure_aes_exports = {};
-  __export(pure_aes_exports, {
-    aesCbcDecrypt: () => aesCbcDecrypt,
-    aesCbcEncrypt: () => aesCbcEncrypt
-  });
-  var import_aes_js = __toESM(require_aes_js(), 1);
-  var { ModeOfOperation, utils } = import_aes_js.default;
-  function aesCbcEncrypt(key, iv, data) {
-    const cbc = new ModeOfOperation.cbc(new Uint8Array(key), new Uint8Array(iv));
-    return Buffer.from(cbc.encrypt(new Uint8Array(data)));
-  }
-  function aesCbcDecrypt(key, iv, data) {
-    const cbc = new ModeOfOperation.cbc(new Uint8Array(key), new Uint8Array(iv));
-    return Buffer.from(cbc.decrypt(new Uint8Array(data)));
-  }
-
   // shim-crypto.js
+  function pkcs7Pad(buf) {
+    const n = 16 - buf.length % 16;
+    return Buffer.concat([buf, Buffer.alloc(n, n)]);
+  }
+  function pkcs7Strip(buf) {
+    if (!buf.length) return buf;
+    const n = buf[buf.length - 1];
+    if (n < 1 || n > 16 || n > buf.length) return buf;
+    for (let i = buf.length - n; i < buf.length; i++) if (buf[i] !== n) return buf;
+    return buf.subarray(0, buf.length - n);
+  }
   function createHash(alg) {
-    let chunks = [];
+    const chunks = [];
     return {
       update(d) {
         chunks.push(Buffer.isBuffer(d) ? d : Buffer.from(d));
@@ -4002,11 +4007,12 @@ var FQPLUGIN = (() => {
     const h = b.toString("hex");
     return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);
   }
-  function createCipheriv(alg, key, iv) {
-    const { aesCbcEncrypt: aesCbcEncrypt3 } = require_aes();
-    let chunks = [];
+  function cipherStream(key, iv, encrypt, autoPadDefault) {
+    const chunks = [];
+    let pad = autoPadDefault;
     return {
-      setAutoPadding() {
+      setAutoPadding(v) {
+        pad = v !== false;
         return this;
       },
       update(d) {
@@ -4014,31 +4020,22 @@ var FQPLUGIN = (() => {
         return Buffer.alloc(0);
       },
       final() {
-        const data = Buffer.concat(chunks);
-        const out = aesCbcEncrypt3(key, iv, data);
-        return Buffer.from(out);
+        let data = Buffer.concat(chunks);
+        if (encrypt) {
+          if (pad) data = pkcs7Pad(data);
+          return Buffer.from(aesCbcEncrypt(key, iv, data));
+        }
+        let out = Buffer.from(aesCbcDecrypt(key, iv, data));
+        if (pad) out = pkcs7Strip(out);
+        return out;
       }
     };
+  }
+  function createCipheriv(alg, key, iv) {
+    return cipherStream(key, iv, true, true);
   }
   function createDecipheriv(alg, key, iv) {
-    const { aesCbcDecrypt: aesCbcDecrypt3 } = require_aes();
-    let chunks = [];
-    return {
-      setAutoPadding() {
-        return this;
-      },
-      update(d) {
-        chunks.push(Buffer.isBuffer(d) ? d : Buffer.from(d));
-        return Buffer.alloc(0);
-      },
-      final() {
-        const data = Buffer.concat(chunks);
-        return Buffer.from(aesCbcDecrypt3(key, iv, data));
-      }
-    };
-  }
-  function require_aes() {
-    return pure_aes_exports;
+    return cipherStream(key, iv, false, true);
   }
 
   // src/protocol/device.js
@@ -7588,11 +7585,11 @@ var FQPLUGIN = (() => {
   }
 
   // shim-zlib.js
-  function gzipSync(data) {
-    return Buffer.from(gzip(new Uint8Array(data)));
+  function gzipSync(d) {
+    return Buffer.from(gzip(new Uint8Array(d)));
   }
-  function gunzipSync(data) {
-    return Buffer.from(inflate(new Uint8Array(data)));
+  function gunzipSync(d) {
+    return Buffer.from(inflate(new Uint8Array(d)));
   }
 
   // src/protocol/ttEncrypt.js
@@ -9368,71 +9365,31 @@ var FQPLUGIN = (() => {
 
   // entry-plugin.js
   function toBase64(u8) {
-    const B = globalThis.Buffer;
-    return B.from(u8).toString("base64");
-  }
-  function splitSetCookieHeader(raw) {
-    if (!raw) return [];
-    const out = [];
-    for (const line of String(raw).split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let start = 0;
-      let inExpires = false;
-      for (let i = 0; i < trimmed.length; i++) {
-        const ch = trimmed[i];
-        if (ch === ";") {
-          const rest = trimmed.slice(i + 1).trimStart().toLowerCase();
-          inExpires = rest.startsWith("expires=");
-        } else if (ch === ",") {
-          if (inExpires) {
-            inExpires = false;
-          } else if (/^\s*[^=;\s,]+\s*=/.test(trimmed.slice(i + 1))) {
-            const part = trimmed.slice(start, i).trim();
-            if (part) out.push(part);
-            start = i + 1;
-          }
-        }
-      }
-      const tail = trimmed.slice(start).trim();
-      if (tail) out.push(tail);
-    }
-    return out;
-  }
-  function parseCookieHeader(raw) {
-    const out = {};
-    for (const part of String(raw || "").split(";")) {
-      const idx = part.indexOf("=");
-      if (idx <= 0) continue;
-      const name = part.slice(0, idx).trim();
-      const val = part.slice(idx + 1).trim();
-      if (name) out[name] = val;
-    }
-    return out;
+    return globalThis.Buffer.from(u8).toString("base64");
   }
   function makeHeaders(raw) {
     const map = {};
     for (const k of Object.keys(raw || {})) map[String(k).toLowerCase()] = String(raw[k]);
     return {
-      get(name) {
-        return map[String(name).toLowerCase()] ?? null;
+      get(n) {
+        return map[String(n).toLowerCase()] ?? null;
       },
       getSetCookie() {
-        return splitSetCookieHeader(map["set-cookie"]);
+        const v = map["set-cookie"];
+        return v ? String(v).split("\n") : [];
       }
     };
   }
   function makeResponse(res, bodyBytes) {
-    const h = makeHeaders(res.headers);
     return {
       ok: res.status >= 200 && res.status < 300,
       status: res.status,
-      headers: h,
+      headers: makeHeaders(res.headers),
       async text() {
-        return bodyBytes ? bodyBytes.toString("utf8") : "";
+        return bodyBytes.toString("utf8");
       },
       async arrayBuffer() {
-        return bodyBytes ? bodyBytes.buffer.slice(bodyBytes.byteOffset, bodyBytes.byteOffset + bodyBytes.byteLength) : new ArrayBuffer(0);
+        return bodyBytes.buffer.slice(bodyBytes.byteOffset, bodyBytes.byteOffset + bodyBytes.byteLength);
       }
     };
   }
@@ -9440,31 +9397,15 @@ var FQPLUGIN = (() => {
     const host = hostBind;
     const fetchImpl = async (url, init = {}) => {
       const headers = {};
-      let cookies = null;
-      const src = init.headers || {};
-      for (const k of Object.keys(src)) {
-        if (String(k).toLowerCase() === "cookie") {
-          const parsed = parseCookieHeader(src[k]);
-          if (Object.keys(parsed).length) cookies = Object.assign(cookies || {}, parsed);
-        } else {
-          headers[k] = String(src[k]);
-        }
-      }
-      const opts = {
-        url: String(url),
-        method: (init.method || "GET").toUpperCase(),
-        headers,
-        timeout: 2e4,
-        responseType: "base64"
-      };
-      if (cookies) opts.cookies = cookies;
+      for (const k of Object.keys(init.headers || {})) headers[k] = String(init.headers[k]);
+      const opts = { url: String(url), method: (init.method || "GET").toUpperCase(), headers, timeout: 2e4, responseType: "base64" };
       if (init.body != null) {
-        const bytes = init.body instanceof Uint8Array ? init.body : Uint8Array.from(Buffer.from(init.body));
+        const bytes = init.body instanceof Uint8Array ? init.body : Uint8Array.from(globalThis.Buffer.from(init.body));
         opts.body = toBase64(bytes);
         opts.bodyType = "base64";
       }
       const res = await host.http.request(opts);
-      const bodyBytes = res.body ? Buffer.from(String(res.body), "base64") : Buffer.alloc(0);
+      const bodyBytes = res.body ? globalThis.Buffer.from(String(res.body), "base64") : globalThis.Buffer.alloc(0);
       return makeResponse(res, bodyBytes);
     };
     return new FanqieClient({ profilePath: null, fetch: fetchImpl, profile: profile || null });
@@ -9756,6 +9697,22 @@ async function searchViaApp(keyword, page, count) {
   return { items: items, page: page, hasMore: rows.length >= count };
 }
 
+/** 用 App 读接口取整章正文（SSR 只给第一页，后面的必须走 /reading/reader/full/v + 内容密钥解密）。 */
+async function contentViaApp(bookId, chapterId) {
+  const client = mobileSearchClient();
+  const r = await client.chapter(String(bookId || ''), String(chapterId));
+  saveDeviceProfile(client.snapshot());
+  const lines = (r && r.paragraphs) || [];
+  const paragraphs = [];
+  for (const line of lines) {
+    const t = String(line || '').trim();
+    if (!t) continue;
+    paragraphs.push({ index: paragraphs.length, text: t });
+  }
+  if (!paragraphs.length) throw host.error('E_NOT_FOUND', 'App 接口没有返回正文');
+  return { title: r.title || '', paragraphs: paragraphs, images: [] };
+}
+
 export default {
   async home() {
     return { categories: SECTIONS.map(s => ({ id: s.id, name: s.name, group: s.group })) };
@@ -9892,7 +9849,17 @@ export default {
 
   async content(arg) {
     const chapterId = String(arg.chapterId || '').trim();
+    const bookId = String(arg.bookId || '').trim();
     if (!chapterId) throw host.error('E_PARSE', '缺少章节 id');
+    // 1) 优先走 App 读接口：网页 SSR 只内联第一章/第一页，后面章节会缺正文
+    if (bookId) {
+      try {
+        return await contentViaApp(bookId, chapterId);
+      } catch (e) {
+        host.log && host.log('App 正文接口失败，回退网页：' + (e && e.message ? e.message : e));
+      }
+    }
+    // 2) 回退：网页 SSR（早期章节是完整的）
     const st = initialState(await fetchText('/reader/' + encodeURIComponent(chapterId)));
     const chapter = (st.reader && st.reader.chapterData) || {};
     const html = chapter.content || '';
