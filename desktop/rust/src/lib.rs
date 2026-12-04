@@ -1,3 +1,5 @@
+#![warn(clippy::await_holding_lock)]
+
 pub mod cenc;
 pub mod crypto_host;
 pub mod html_host;

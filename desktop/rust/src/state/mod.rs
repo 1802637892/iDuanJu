@@ -1,0 +1,1075 @@
+use crate::library::{read_file_bytes, LibraryStore};
+use crate::maccms_tvbox::{normalize_maccms_api, parse_m3u, parse_tvbox_json, probe_stream_latency};
+use crate::models::{CoreLogEntry, FavoriteMedia, LivePlaylistSource, MacCmsSite, MusicPluginConfig, MusicTrack, NasMusicConfig, NovelShelfEntry, PluginType, RpcResponse, WatchProgress, WebDavConfig, APP_VERSION, PLUGIN_COMPAT_VERSION};
+use crate::music_runtime::nas_fetch_tracks;
+use crate::plugin_runtime::{clear_plugin_cookies, LogSink};
+use crate::proxy::ProxyServer;
+use crate::security::is_blocked_private_host;
+use crate::settings_patch::apply_settings_patch;
+use crate::sync::base::delete_base;
+use crate::sync::flow::run_webdav_sync;
+use parking_lot::RwLock;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+use url::Url;
+
+mod accounts;
+mod helpers;
+mod media;
+mod music;
+mod plugins;
+
+use self::helpers::str_vec;
+
+pub struct CoreEngine {
+    pub rt: tokio::runtime::Runtime,
+    pub store: Arc<RwLock<LibraryStore>>,
+    pub plugins_dir: PathBuf,
+    pub proxy: ProxyServer,
+    pub logs: Arc<RwLock<VecDeque<CoreLogEntry>>>,
+}
+
+impl CoreEngine {
+    pub fn init(data_dir: PathBuf) -> Result<Self, String> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(6)
+            .build()
+            .map_err(|e| format!("Tokio 启动失败：{}", e))?;
+        let store = LibraryStore::open(data_dir)?;
+        let plugins_dir = store.plugins_dir.clone();
+        let proxy = rt.block_on(ProxyServer::start())?;
+        let logs = Arc::new(RwLock::new(VecDeque::with_capacity(400)));
+        let engine = Self {
+            rt,
+            store: Arc::new(RwLock::new(store)),
+            plugins_dir,
+            proxy,
+            logs,
+        };
+        engine.push_log(
+            "core",
+            "OK",
+            &format!(
+                "iDuanJu Desktop Core v{} 启动完成，本地流媒体/图片代理监听 127.0.0.1:{}",
+                APP_VERSION, engine.proxy.port
+            ),
+        );
+        Ok(engine)
+    }
+
+    pub fn push_log(&self, scope: &str, level: &str, msg: &str) {
+        let mut q = self.logs.write();
+        if q.len() >= 400 {
+            q.pop_front();
+        }
+        q.push_back(CoreLogEntry {
+            ts_ms: chrono::Utc::now().timestamp_millis(),
+            scope: scope.to_string(),
+            level: level.to_string(),
+            message: msg.to_string(),
+        });
+    }
+
+    pub(crate) fn log_sink(&self) -> LogSink {
+        let logs = self.logs.clone();
+        Arc::new(move |scope: &str, level: &str, msg: &str| {
+            let mut q = logs.write();
+            if q.len() >= 400 {
+                q.pop_front();
+            }
+            q.push_back(CoreLogEntry {
+                ts_ms: chrono::Utc::now().timestamp_millis(),
+                scope: scope.to_string(),
+                level: level.to_string(),
+                message: msg.to_string(),
+            });
+        })
+    }
+
+    pub fn invoke(&self, method: &str, params: Value) -> RpcResponse {
+        match self.rt.block_on(self.dispatch(method, params)) {
+            Ok(v) => RpcResponse::success(v),
+            Err((code, msg)) => {
+                self.push_log("rpc", "ERR", &format!("{} -> [{}] {}", method, code, msg));
+                RpcResponse::fail(code, msg)
+            }
+        }
+    }
+
+    async fn dispatch(&self, method: &str, p: Value) -> Result<Value, (String, String)> {
+        let str_p = |k: &str| -> String {
+            p.get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+
+        match method {
+            "core.status" => {
+                let s = self.store.read();
+                let idj_music = s
+                    .state
+                    .plugins
+                    .iter()
+                    .filter(|x| x.manifest.kind == PluginType::Music)
+                    .count();
+                Ok(json!({
+                    "appVersion": APP_VERSION,
+                    "pluginCompatVersion": PLUGIN_COMPAT_VERSION,
+                    "proxyPort": self.proxy.port,
+                    "pluginCount": s.state.plugins.len(),
+                    "musicPluginCount": s.state.music_plugins.len() + idj_music,
+                    "maccmsCount": s.state.maccms_sites.len(),
+                    "liveSourceCount": s.state.live_sources.len(),
+                    "settings": s.state.settings
+                }))
+            }
+            "logs.list" => {
+                let scope = str_p("scope");
+                let list: Vec<CoreLogEntry> = self
+                    .logs
+                    .read()
+                    .iter()
+                    .filter(|e| scope.is_empty() || e.scope == scope)
+                    .cloned()
+                    .collect();
+                Ok(json!(list))
+            }
+            "logs.clear" => {
+                self.logs.write().clear();
+                Ok(json!(true))
+            }
+            "proxy.prefetch" => {
+                let target = str_p("url");
+                if !target.is_empty() {
+                    let proxy = self.proxy.clone();
+                    tokio::spawn(async move {
+                        proxy.prefetch_stream(&target).await;
+                    });
+                }
+                Ok(json!(true))
+            }
+            "proxy.prefetch_images" => {
+                let urls: Vec<String> = p
+                    .get("urls")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let queued = self.proxy.prefetch_images(urls);
+                Ok(json!({ "queued": queued }))
+            }
+            "proxy.clear_cache" => {
+                self.proxy.clear_prefetch_caches();
+                Ok(json!(true))
+            }
+
+            // -------- Settings & Library --------
+            "settings.get" => Ok(json!(self.store.read().state.settings)),
+            "settings.update" => {
+                // 按字段更新：只覆盖传来的键，避免同步期间被界面手里的旧整份设置覆盖
+                let mut s = self.store.write();
+                let next = apply_settings_patch(&s.state.settings, &p).map_err(|e| ("E_PARSE".into(), e))?;
+                let webdav_cleared = s.state.settings.webdav.is_some() && next.webdav.is_none();
+                s.state.settings = next.clone();
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                if webdav_cleared {
+                    delete_base(&s.data_dir).map_err(|e| ("E_IO".into(), e))?;
+                }
+                Ok(json!(next))
+            }
+            "library.snapshot" => {
+                let s = self.store.read();
+                Ok(json!({
+                    "plugins": s.state.plugins,
+                    "subscriptions": s.state.subscriptions,
+                    "musicPlugins": s.state.music_plugins,
+                    "maccmsSites": s.state.maccms_sites,
+                    "liveSources": s.state.live_sources,
+                    "history": s.state.history,
+                    "favorites": s.state.favorites,
+                    "musicFavorites": s.state.music_favorites,
+                    "accountProfiles": s.state.account_profiles,
+                    "settings": s.state.settings
+                }))
+            }
+            "history.upsert" => {
+                let item: WatchProgress = serde_json::from_value(p)
+                    .map_err(|e| ("E_PARSE".into(), e.to_string()))?;
+                let mut s = self.store.write();
+                s.state.history.retain(|h| h.sid != item.sid);
+                s.state.history.insert(0, item);
+                s.state.history.truncate(200);
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(s.state.history))
+            }
+            "history.remove" => {
+                let sid = str_p("sid");
+                let mut s = self.store.write();
+                s.state.history.retain(|h| h.sid != sid);
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(s.state.history))
+            }
+            "history.clear" => {
+                let mut s = self.store.write();
+                s.state.history.clear();
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(true))
+            }
+            "favorite.toggle" => {
+                let item: FavoriteMedia = serde_json::from_value(p)
+                    .map_err(|e| ("E_PARSE".into(), e.to_string()))?;
+                let mut s = self.store.write();
+                let existed = s.state.favorites.iter().any(|f| f.sid == item.sid);
+                if existed {
+                    s.state.favorites.retain(|f| f.sid != item.sid);
+                } else {
+                    s.state.favorites.insert(0, item);
+                }
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!({ "favorited": !existed, "favorites": s.state.favorites }))
+            }
+            "favorite.remove" => {
+                let sid = str_p("sid");
+                let mut s = self.store.write();
+                s.state.favorites.retain(|f| f.sid != sid);
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(s.state.favorites))
+            }
+
+            // -------- idj1 Plugins Install / Manage / Run --------
+            "plugin.install_text" => {
+                let text = str_p("text");
+                let origin = p.get("originUrl").and_then(|v| v.as_str()).map(|s| s.to_string());
+                self.install_plugin_archive_text(&text, origin)
+            }
+            "plugin.install_file" => {
+                let path = PathBuf::from(str_p("path"));
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| ("E_IO".into(), format!("读取插件文件失败：{}", e)))?;
+                self.install_plugin_archive_text(&text, Some(path.to_string_lossy().into_owned()))
+            }
+            "plugin.install_url" => {
+                let url_str = str_p("url");
+                self.install_from_url(&url_str).await
+            }
+            "plugin.refresh_subscriptions" => {
+                let urls: Vec<String> = self
+                    .store
+                    .read()
+                    .state
+                    .subscriptions
+                    .iter()
+                    .map(|x| x.url.clone())
+                    .collect();
+                let mut total_installed = 0usize;
+                for u in urls {
+                    if let Ok(res) = self.install_from_url(&u).await {
+                        total_installed += res
+                            .get("installed")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                    }
+                }
+                Ok(json!({ "refreshed": total_installed }))
+            }
+            "plugin.remove_subscription" => {
+                let url_str = str_p("url");
+                let mut s = self.store.write();
+                s.state.subscriptions.retain(|x| x.url != url_str);
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(s.state.subscriptions))
+            }
+            "plugin.toggle" => {
+                let id = str_p("id");
+                let enabled = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let mut s = self.store.write();
+                let updated = if let Some(pl) = s.state.plugins.iter_mut().find(|x| x.id == id) {
+                    pl.enabled = enabled;
+                    Some(pl.clone())
+                } else {
+                    None
+                };
+                if let Some(pl) = updated {
+                    s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                    Ok(json!(pl))
+                } else {
+                    Err(("E_NOT_FOUND".into(), "插件不存在".into()))
+                }
+            }
+            "plugin.remove" => {
+                let id = str_p("id");
+                let _ = self.novel_clear_cache(Some(&id));
+                let mut s = self.store.write();
+                s.state.plugins.retain(|x| x.id != id);
+                s.state.account_profiles.remove(&id);
+                s.state.novel_shelf.retain(|x| x.plugin_id != id);
+                s.remove_plugin_dir(&id);
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(true))
+            }
+            "plugin.clear_data" => {
+                let id = str_p("id");
+                let _ = self.novel_clear_cache(Some(&id));
+                let dir = self.store.read().plugin_dir(&id);
+                let _ = std::fs::remove_file(dir.join("storage.json"));
+                clear_plugin_cookies(&dir);
+                let mut s = self.store.write();
+                s.state.account_profiles.remove(&id);
+                if let Some(pl) = s.state.plugins.iter_mut().find(|x| x.id == id) {
+                    pl.cached_categories.clear();
+                }
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(true))
+            }
+            "plugin.update_settings" => {
+                let id = str_p("id");
+                let map = p.get("settings").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                let mut s = self.store.write();
+                let Some(pl) = s.state.plugins.iter_mut().find(|x| x.id == id) else {
+                    return Err(("E_NOT_FOUND".into(), "插件不存在".into()));
+                };
+                for (k, v) in map {
+                    if let Some(sv) = v.as_str() {
+                        pl.settings.insert(k, sv.to_string());
+                    }
+                }
+                let cloned = pl.clone();
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(cloned))
+            }
+            "plugin.add_domain" => {
+                let id = str_p("id");
+                let dom = str_p("domain").trim().to_ascii_lowercase();
+                if dom.is_empty() || dom.contains('/') || dom.contains(' ') || !dom.contains('.') {
+                    return Err(("E_PARSE".into(), "域名格式无效（示例：example.com 或 *.example.com）".into()));
+                }
+                let mut s = self.store.write();
+                let Some(pl) = s.state.plugins.iter_mut().find(|x| x.id == id) else {
+                    return Err(("E_NOT_FOUND".into(), "插件不存在".into()));
+                };
+                if !pl.extra_domains.iter().any(|d| d.eq_ignore_ascii_case(&dom)) {
+                    pl.extra_domains.push(dom);
+                }
+                let cloned = pl.clone();
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(cloned))
+            }
+            "plugin.remove_domain" => {
+                let id = str_p("id");
+                let dom = str_p("domain").trim().to_ascii_lowercase();
+                let mut s = self.store.write();
+                let Some(pl) = s.state.plugins.iter_mut().find(|x| x.id == id) else {
+                    return Err(("E_NOT_FOUND".into(), "插件不存在".into()));
+                };
+                pl.extra_domains.retain(|d| !d.eq_ignore_ascii_case(&dom));
+                let cloned = pl.clone();
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(cloned))
+            }
+            "plugin.home" => {
+                let pid = str_p("pluginId");
+                self.run_plugin_home(&pid).await
+            }
+            "plugin.category" => {
+                let pid = str_p("pluginId");
+                let cat_id = str_p("categoryId");
+                let page = p.get("page").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                let filters = p.get("filters").cloned();
+                let offset = p.get("offset").and_then(|v| v.as_i64()).map(|n| n as i32);
+                let session_id = p.get("sessionId").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let seen_ids = str_vec(p.get("seenIds"));
+                self.run_plugin_category(&pid, &cat_id, page, filters, offset, session_id, seen_ids)
+                    .await
+            }
+            "plugin.filter_panel" => {
+                let pid = str_p("pluginId");
+                let genre = str_p("genre");
+                self.run_filter_panel(&pid, &genre).await
+            }
+            "plugin.suggestions" => {
+                let pid = str_p("pluginId");
+                let keyword = str_p("keyword");
+                let limit = p.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+                self.run_suggestions(&pid, &keyword, limit).await
+            }
+            "plugin.people_rank" => {
+                let pid = str_p("pluginId");
+                let offset = p.get("offset").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let session_id = str_p("sessionId");
+                let limit = p.get("limit").and_then(|v| v.as_i64()).unwrap_or(20) as i32;
+                let start_rank = p.get("startRank").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                self.run_people_rank(&pid, offset, &session_id, limit, start_rank)
+                    .await
+            }
+            "plugin.person" => {
+                let pid = str_p("pluginId");
+                let id = str_p("id");
+                self.run_person(&pid, &id).await
+            }
+            "plugin.search" => {
+                let keyword = str_p("keyword");
+                let plugin_id = str_p("pluginId");
+                let page = p.get("page").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                let cursor = p.get("cursor").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+                self.run_search(&keyword, &plugin_id, page, cursor).await
+            }
+            "plugin.detail" => {
+                let pid = str_p("pluginId");
+                let id = str_p("id");
+                self.run_detail(&pid, &id).await
+            }
+            "plugin.play" => {
+                let pid = str_p("pluginId");
+                let id = str_p("id");
+                let ep_id = str_p("episodeId");
+                let line = str_p("line");
+                self.run_play(&pid, &id, &ep_id, &line).await
+            }
+            "plugin.danmaku" => {
+                let pid = str_p("pluginId");
+                self.run_danmaku(&pid, p.clone()).await
+            }
+            "plugin.pages" => {
+                let pid = str_p("pluginId");
+                let manga_id = p
+                    .get("mangaId")
+                    .or_else(|| p.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let chapter_id = str_p("chapterId");
+                self.run_comic_pages(&pid, &manga_id, &chapter_id).await
+            }
+
+            // -------- idj1 novel plugins (type: "novel", SPEC_ZH §6.6) --------
+            "novel.home" => {
+                let pid = str_p("pluginId");
+                self.run_novel_home(&pid).await
+            }
+            "novel.category" => {
+                let pid = str_p("pluginId");
+                let cat_id = str_p("categoryId");
+                let page = p.get("page").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                let offset = p.get("offset").cloned();
+                let session_id = p.get("sessionId").and_then(|v| v.as_str()).map(|s| s.to_string());
+                self.run_novel_category(&pid, &cat_id, page, offset, session_id)
+                    .await
+            }
+            "novel.search" => {
+                let pid = str_p("pluginId");
+                let keyword = str_p("keyword");
+                let page = p.get("page").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                self.run_novel_search(&pid, &keyword, page).await
+            }
+            "novel.detail" => {
+                let pid = str_p("pluginId");
+                let id = p
+                    .get("bookId")
+                    .or_else(|| p.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.run_novel_detail(&pid, &id).await
+            }
+            "novel.chapters" => {
+                let pid = str_p("pluginId");
+                let id = p
+                    .get("bookId")
+                    .or_else(|| p.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let page = p.get("page").and_then(|v| v.as_i64()).map(|n| n as i32);
+                let cursor = p.get("cursor").and_then(|v| v.as_str()).map(|s| s.to_string());
+                self.run_novel_chapters(&pid, &id, page, cursor).await
+            }
+            "novel.content" => {
+                let pid = str_p("pluginId");
+                let book_id = str_p("bookId");
+                let chapter_id = str_p("chapterId");
+                self.run_novel_content(&pid, &book_id, &chapter_id).await
+            }
+            "novel.reviews" => {
+                let pid = str_p("pluginId");
+                let book_id = str_p("bookId");
+                let page = p.get("page").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                let cursor = p.get("cursor").and_then(|v| v.as_str()).map(|s| s.to_string());
+                self.run_novel_reviews(&pid, &book_id, page, cursor).await
+            }
+            "novel.paragraph_comments" => {
+                let pid = str_p("pluginId");
+                let book_id = str_p("bookId");
+                let chapter_id = str_p("chapterId");
+                let para_index = p.get("paraIndex").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let cursor = p.get("cursor").and_then(|v| v.as_str()).map(|s| s.to_string());
+                self.run_novel_paragraph_comments(&pid, &book_id, &chapter_id, para_index, cursor)
+                    .await
+            }
+            "novel.audio" => {
+                let pid = str_p("pluginId");
+                let book_id = str_p("bookId");
+                let chapter_id = str_p("chapterId");
+                let tone_id = p.get("toneId").and_then(|v| v.as_str()).map(|s| s.to_string());
+                self.run_novel_audio(&pid, &book_id, &chapter_id, tone_id)
+                    .await
+            }
+            "novel.bookshelf" => {
+                let pid = str_p("pluginId");
+                let page = p.get("page").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+                let group = p.get("group").and_then(|v| v.as_str()).map(|s| s.to_string());
+                self.run_novel_bookshelf(&pid, page, group).await
+            }
+            "novel.set_bookshelf" => {
+                let pid = str_p("pluginId");
+                let book_id = str_p("bookId");
+                let in_shelf = p.get("inShelf").and_then(|v| v.as_bool()).unwrap_or(false);
+                let group_id = p.get("groupId").and_then(|v| v.as_str()).map(|s| s.to_string());
+                self.run_novel_set_bookshelf(&pid, &book_id, in_shelf, group_id)
+                    .await
+            }
+            "novel.clear_cache" => {
+                let pid = p.get("pluginId").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                self.novel_clear_cache(if pid.is_empty() { None } else { Some(pid.as_str()) })
+            }
+            "novel.shelf" => Ok(self.novel_shelf_list()),
+            "novel.shelf_upsert" => {
+                let row = NovelShelfEntry {
+                    plugin_id: str_p("pluginId"),
+                    book_id: str_p("bookId"),
+                    title: str_p("title"),
+                    author: str_p("author"),
+                    cover: str_p("cover"),
+                    chapter_id: str_p("chapterId"),
+                    chapter_index: p.get("chapterIndex").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    chapter_title: str_p("chapterTitle"),
+                    chapter_count: p.get("chapterCount").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    progress_ratio: p.get("progressRatio").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    updated_at_ms: p
+                        .get("updatedAtMs")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
+                };
+                self.novel_shelf_upsert(row)
+            }
+            "novel.shelf_remove" => {
+                let pid = str_p("pluginId");
+                let book_id = str_p("bookId");
+                self.novel_shelf_remove(&pid, &book_id)
+            }
+            "novel.report_progress" => {
+                let pid = str_p("pluginId");
+                let book_id = str_p("bookId");
+                let chapter_id = str_p("chapterId");
+                let chapter_index = p.get("chapterIndex").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let progress_ratio = p
+                    .get("progressRatio")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let read_at_ms = p
+                    .get("readAtMs")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+                self.run_novel_report_progress(
+                    &pid,
+                    &book_id,
+                    &chapter_id,
+                    chapter_index,
+                    progress_ratio,
+                    read_at_ms,
+                )
+                .await
+            }
+            "plugin.test" => {
+                let pid = str_p("pluginId");
+                let (kind, has_home) = self
+                    .store
+                    .read()
+                    .state
+                    .plugins
+                    .iter()
+                    .find(|x| x.id == pid)
+                    .map(|x| {
+                        (
+                            x.manifest.kind.clone(),
+                            x.manifest.capabilities.iter().any(|c| c == "home"),
+                        )
+                    })
+                    .unwrap_or((PluginType::Video, true));
+                let t0 = std::time::Instant::now();
+                let res = match kind {
+                    PluginType::Music => self.music_charts(Some(&pid)).await,
+                    PluginType::Novel => {
+                        if has_home {
+                            self.run_novel_home(&pid).await
+                        } else {
+                            Ok(json!({ "items": [] }))
+                        }
+                    }
+                    _ => self.run_plugin_home(&pid).await,
+                };
+                let elapsed = t0.elapsed().as_millis() as u64;
+                let mut s = self.store.write();
+                if let Some(pl) = s.state.plugins.iter_mut().find(|x| x.id == pid) {
+                    pl.last_latency_ms = Some(elapsed);
+                    pl.last_error = res.as_ref().err().map(|(_, m)| m.clone());
+                    let _ = s.save();
+                }
+                match res {
+                    Ok(v) => {
+                        let count = v
+                            .get("items")
+                            .or_else(|| v.get("charts"))
+                            .and_then(|x| x.as_array())
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        self.push_log(
+                            &pid,
+                            "OK",
+                            &format!("测试解析通过：返回 {} 条内容 ({}ms)", count, elapsed),
+                        );
+                        Ok(json!({ "ok": true, "itemCount": count, "latencyMs": elapsed }))
+                    }
+                    Err((c, m)) => Err((c, m)),
+                }
+            }
+
+            // -------- Generic Plugin Account & QR Login (idj1) --------
+            "plugin.auth_qr_start" => {
+                let pid = str_p("pluginId");
+                self.run_auth_qr_start(&pid).await
+            }
+            "plugin.auth_qr_poll" => {
+                let pid = str_p("pluginId");
+                let token = str_p("token");
+                let extra = p.get("extra").cloned().unwrap_or(json!({}));
+                self.run_auth_qr_poll(&pid, &token, extra).await
+            }
+            "plugin.account_profile" => {
+                let pid = str_p("pluginId");
+                self.run_account_profile(&pid).await
+            }
+            "plugin.account_sync" => {
+                let pid = str_p("pluginId");
+                self.run_account_sync(&pid).await
+            }
+            "plugin.account_report_progress" => {
+                let pid = str_p("pluginId");
+                self.run_account_report_progress(&pid, p.clone()).await
+            }
+            "plugin.account_set_favorite" => {
+                let pid = str_p("pluginId");
+                self.run_account_set_favorite(&pid, p.clone()).await
+            }
+            "plugin.account_logout" => {
+                let pid = str_p("pluginId");
+                self.run_account_logout(&pid).await
+            }
+            "plugin.import_cookies" => {
+                let pid = str_p("pluginId");
+                let url = str_p("url");
+                let cookies = str_p("cookies");
+                self.run_import_cookies(&pid, &url, &cookies).await
+            }
+
+            // -------- Unified Music Hub (idj1 Music + MusicFree + LX + NAS + LRCLIB) --------
+            "music.sources" => Ok(self.list_music_sources()),
+            "music.import_url" => {
+                let url_str = str_p("url");
+                self.import_music_url(&url_str).await
+            }
+            "music.import_script" => {
+                let script = str_p("script");
+                let protocol = str_p("protocol");
+                self.install_music_script(&script, &protocol, None).await
+            }
+            "music.add_nas" => {
+                let name = str_p("name");
+                let cfg: NasMusicConfig = serde_json::from_value(
+                    p.get("config").cloned().unwrap_or(Value::Null),
+                )
+                .map_err(|e| ("E_PARSE".into(), e.to_string()))?;
+                let kind_label = match cfg.kind.to_ascii_lowercase().as_str() {
+                    "emby" => "Emby",
+                    "jellyfin" => "Jellyfin",
+                    "fnos" => "飞牛音乐 fnOS",
+                    _ => "Navidrome",
+                };
+                let item = MusicPluginConfig {
+                    id: format!("nas_{}", uuid::Uuid::new_v4().simple()),
+                    protocol: "nas".to_string(),
+                    name: if name.is_empty() { kind_label.to_string() } else { name },
+                    version: "1.0.0".to_string(),
+                    author: format!("个人 NAS · {}", kind_label),
+                    source_url: Some(cfg.server_url.clone()),
+                    script: String::new(),
+                    enabled: true,
+                    capabilities: vec!["search".into(), "mediaSource".into(), cfg.kind.to_ascii_lowercase()],
+                    nas_config: Some(cfg),
+                    added_at_ms: chrono::Utc::now().timestamp_millis(),
+                    last_error: None,
+                };
+                let mut s = self.store.write();
+                s.state.music_plugins.push(item.clone());
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(item))
+            }
+            "music.test_nas" => {
+                let cfg: NasMusicConfig = serde_json::from_value(
+                    p.get("config").cloned().unwrap_or(Value::Null),
+                )
+                .map_err(|e| ("E_PARSE".into(), e.to_string()))?;
+                let started = std::time::Instant::now();
+                let tracks = nas_fetch_tracks(&cfg, None, "test")
+                    .await
+                    .map_err(|e| ("E_NET".into(), e))?;
+                let sample: Vec<String> = tracks.iter().take(3).map(|t| t.title.clone()).collect();
+                Ok(json!({
+                    "ok": true,
+                    "trackCount": tracks.len(),
+                    "latencyMs": started.elapsed().as_millis() as u64,
+                    "sampleTitles": sample
+                }))
+            }
+            "music.nas_tracks" => {
+                let id = str_p("id");
+                let src = self
+                    .store
+                    .read()
+                    .state
+                    .music_plugins
+                    .iter()
+                    .find(|m| m.id == id && m.protocol == "nas")
+                    .cloned()
+                    .ok_or(("E_NOT_FOUND".into(), "NAS 音源不存在".into()))?;
+                let ncfg = src
+                    .nas_config
+                    .as_ref()
+                    .ok_or(("E_CONFIG".into(), "缺少 NAS 配置".into()))?;
+                let mut tracks = nas_fetch_tracks(ncfg, None, &src.id)
+                    .await
+                    .map_err(|e| ("E_NET".into(), e))?;
+                self.proxy_nas_track_covers(&mut tracks);
+                Ok(json!({ "tracks": tracks }))
+            }
+            "music.toggle" => {
+                let id = str_p("id");
+                let enabled = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let mut s = self.store.write();
+                if let Some(pl) = s.state.music_plugins.iter_mut().find(|x| x.id == id) {
+                    pl.enabled = enabled;
+                    let cloned = pl.clone();
+                    s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                    return Ok(json!(cloned));
+                }
+                if let Some(pl) = s
+                    .state
+                    .plugins
+                    .iter_mut()
+                    .find(|x| x.id == id && x.manifest.kind == PluginType::Music)
+                {
+                    pl.enabled = enabled;
+                    let cloned = pl.clone();
+                    s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                    return Ok(json!(cloned));
+                }
+                Err(("E_NOT_FOUND".into(), "音源不存在".into()))
+            }
+            "music.remove" => {
+                let id = str_p("id");
+                let mut s = self.store.write();
+                let before_m = s.state.music_plugins.len();
+                s.state.music_plugins.retain(|x| x.id != id);
+                if s.state.music_plugins.len() == before_m {
+                    s.state.plugins.retain(|x| x.id != id);
+                    s.state.account_profiles.remove(&id);
+                    s.remove_plugin_dir(&id);
+                }
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(true))
+            }
+            "music.charts" => {
+                let pid = str_p("pluginId");
+                self.music_charts(if pid.is_empty() { None } else { Some(pid.as_str()) })
+                    .await
+            }
+            "music.playlists" => {
+                let pid = str_p("pluginId");
+                self.music_playlists(if pid.is_empty() { None } else { Some(pid.as_str()) })
+                    .await
+            }
+            "music.playlist_detail" => {
+                let pid = str_p("pluginId");
+                let id = str_p("id");
+                self.music_playlist_detail(&pid, &id).await
+            }
+            "music.daily" => self.music_daily().await,
+            "music.fm" => self.music_fm().await,
+            "music.account_playlists" => self.music_account_playlists().await,
+            "music.artist" => {
+                let pid = str_p("pluginId");
+                let id = str_p("id");
+                let name = str_p("name");
+                self.music_artist(&pid, &id, &name).await
+            }
+            "music.album" => {
+                let pid = str_p("pluginId");
+                let id = str_p("id");
+                let name = str_p("name");
+                let artist = str_p("artist");
+                self.music_album(&pid, &id, &name, &artist).await
+            }
+            "music.search" => {
+                let query = str_p("query");
+                let pid = str_p("pluginId");
+                self.search_music(&query, if pid.is_empty() { None } else { Some(pid.as_str()) })
+                    .await
+            }
+            "music.resolve" => {
+                let plugin_id = str_p("pluginId");
+                let track = p.get("track").cloned().unwrap_or(json!({}));
+                let quality = str_p("quality");
+                self.resolve_music(
+                    &plugin_id,
+                    track,
+                    if quality.is_empty() { "high".into() } else { quality },
+                )
+                .await
+            }
+            "music.lyrics" => {
+                let plugin_id = str_p("pluginId");
+                let song_id = str_p("id");
+                let title = str_p("title");
+                let artist = str_p("artist");
+                let extra_hash = str_p("extraHash");
+                self.fetch_music_lyrics(&plugin_id, &song_id, &title, &artist, &extra_hash)
+                    .await
+            }
+            "music.favorite_toggle" => {
+                let track: MusicTrack = serde_json::from_value(p)
+                    .map_err(|e| ("E_PARSE".into(), e.to_string()))?;
+                let mut s = self.store.write();
+                let key = format!("{}:{}", track.plugin_id, track.id);
+                let existed = s
+                    .state
+                    .music_favorites
+                    .iter()
+                    .any(|t| format!("{}:{}", t.plugin_id, t.id) == key);
+                if existed {
+                    s.state
+                        .music_favorites
+                        .retain(|t| format!("{}:{}", t.plugin_id, t.id) != key);
+                } else {
+                    s.state.music_favorites.insert(0, track);
+                }
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!({
+                    "favorited": !existed,
+                    "musicFavorites": s.state.music_favorites
+                }))
+            }
+
+            // -------- Optional MacCMS / M3U / TVBox --------
+            "maccms.add" => {
+                let name = str_p("name");
+                let api = normalize_maccms_api(&str_p("api"));
+                let Ok(u) = Url::parse(&api) else {
+                    return Err(("E_PARSE".into(), "采集站 API 地址无效".into()));
+                };
+                if is_blocked_private_host(u.host_str().unwrap_or("")) {
+                    return Err(("E_PERMISSION".into(), "禁止内网地址".into()));
+                }
+                let site = MacCmsSite {
+                    key: format!("cms_{}", uuid::Uuid::new_v4().simple()),
+                    name: if name.is_empty() {
+                        u.host_str().unwrap_or("采集站").to_string()
+                    } else {
+                        name
+                    },
+                    api,
+                    adult: p.get("adult").and_then(|v| v.as_bool()).unwrap_or(false),
+                    enabled: true,
+                    origin: Some("manual".into()),
+                };
+                let mut s = self.store.write();
+                s.state.maccms_sites.push(site.clone());
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(site))
+            }
+            "maccms.toggle" => {
+                let key = str_p("key");
+                let enabled = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let mut s = self.store.write();
+                let Some(site) = s.state.maccms_sites.iter_mut().find(|x| x.key == key) else {
+                    return Err(("E_NOT_FOUND".into(), "采集站不存在".into()));
+                };
+                site.enabled = enabled;
+                let cloned = site.clone();
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(cloned))
+            }
+            "maccms.remove" => {
+                let key = str_p("key");
+                let mut s = self.store.write();
+                s.state.maccms_sites.retain(|x| x.key != key);
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(true))
+            }
+            "tvbox.remove_live" => {
+                let id = str_p("id");
+                let mut s = self.store.write();
+                s.state.live_sources.retain(|x| x.id != id);
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(true))
+            }
+            "tvbox.import_m3u" => {
+                let name = str_p("name");
+                let content = if !str_p("url").is_empty() {
+                    let u = str_p("url");
+                    reqwest::get(&u)
+                        .await
+                        .map_err(|e| ("E_NETWORK".into(), e.to_string()))?
+                        .text()
+                        .await
+                        .map_err(|e| ("E_NETWORK".into(), e.to_string()))?
+                } else {
+                    str_p("content")
+                };
+                let channels = parse_m3u(&content);
+                if channels.is_empty() {
+                    return Err(("E_PARSE".into(), "未解析到有效直播频道".into()));
+                }
+                let src = LivePlaylistSource {
+                    id: format!("live_{}", uuid::Uuid::new_v4().simple()),
+                    name: if name.is_empty() {
+                        "自定义直播列表".into()
+                    } else {
+                        name
+                    },
+                    url: if str_p("url").is_empty() {
+                        None
+                    } else {
+                        Some(str_p("url"))
+                    },
+                    channels,
+                    updated_at_ms: chrono::Utc::now().timestamp_millis(),
+                };
+                let mut s = self.store.write();
+                s.state.live_sources.push(src.clone());
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(src))
+            }
+            "tvbox.import_json" => {
+                let content = if !str_p("url").is_empty() {
+                    reqwest::get(&str_p("url"))
+                        .await
+                        .map_err(|e| ("E_NETWORK".into(), e.to_string()))?
+                        .text()
+                        .await
+                        .map_err(|e| ("E_NETWORK".into(), e.to_string()))?
+                } else {
+                    str_p("content")
+                };
+                let (sites, live_urls) =
+                    parse_tvbox_json(&content).map_err(|e| ("E_PARSE".into(), e))?;
+                let mut added_sites = 0usize;
+                let mut added_lives = 0usize;
+                {
+                    let mut s = self.store.write();
+                    for site in sites {
+                        if !s.state.maccms_sites.iter().any(|x| x.api == site.api) {
+                            s.state.maccms_sites.push(site);
+                            added_sites += 1;
+                        }
+                    }
+                    s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                }
+                for (lname, lurl) in live_urls.into_iter().take(3) {
+                    if let Ok(resp) = reqwest::get(&lurl).await {
+                        if let Ok(text) = resp.text().await {
+                            let chs = parse_m3u(&text);
+                            if !chs.is_empty() {
+                                let mut s = self.store.write();
+                                s.state.live_sources.push(LivePlaylistSource {
+                                    id: format!("live_{}", uuid::Uuid::new_v4().simple()),
+                                    name: lname,
+                                    url: Some(lurl),
+                                    channels: chs,
+                                    updated_at_ms: chrono::Utc::now().timestamp_millis(),
+                                });
+                                let _ = s.save();
+                                added_lives += 1;
+                            }
+                        }
+                    }
+                }
+                Ok(json!({ "addedSites": added_sites, "addedLives": added_lives }))
+            }
+            "tvbox.probe_channel" => {
+                let url = str_p("url");
+                let ms = probe_stream_latency(&url).await;
+                Ok(json!({ "url": url, "latencyMs": ms }))
+            }
+
+            // -------- Backup & WebDAV Sync --------
+            "backup.export_file" => {
+                let path = PathBuf::from(str_p("path"));
+                let bytes = self
+                    .store
+                    .read()
+                    .export_idjbackup()
+                    .map_err(|e| ("E_INTERNAL".into(), e))?;
+                std::fs::write(&path, &bytes).map_err(|e| ("E_IO".into(), e.to_string()))?;
+                Ok(json!({ "path": path.to_string_lossy(), "bytes": bytes.len() }))
+            }
+            "backup.import_file" => {
+                let path = PathBuf::from(str_p("path"));
+                let raw = read_file_bytes(&path).map_err(|e| ("E_IO".into(), e))?;
+                let res = self
+                    .store
+                    .write()
+                    .import_idjbackup(&raw)
+                    .map_err(|e| ("E_PARSE".into(), e))?;
+                self.push_log("sync", "OK", &format!("导入 .idjbackup 成功：{}", res));
+                Ok(res)
+            }
+            "webdav.sync" => {
+                let cfg: WebDavConfig = match p.get("config") {
+                    Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                        .map_err(|e| ("E_PARSE".into(), e.to_string()))?,
+                    _ => self
+                        .store
+                        .read()
+                        .state
+                        .settings
+                        .webdav
+                        .clone()
+                        .ok_or(("E_CONFIG".into(), "请先配置 WebDAV 地址与凭据".into()))?,
+                };
+                let pulled = run_webdav_sync(&self.store, &cfg)
+                    .await
+                    .map_err(|e| (e.code().to_string(), e.to_string()))?;
+                let now = chrono::Utc::now().timestamp_millis();
+                {
+                    let mut s = self.store.write();
+                    let mut updated_cfg = cfg;
+                    updated_cfg.last_sync_ms = Some(now);
+                    s.state.settings.webdav = Some(updated_cfg);
+                    s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                }
+                self.push_log("sync", "OK", "WebDAV 三方合并同步完成");
+                Ok(json!({ "syncedAtMs": now, "pulled": pulled }))
+            }
+            _ => Err(("E_UNSUPPORTED".into(), format!("未知接口：{}", method))),
+        }
+    }
+
+}
