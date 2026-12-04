@@ -62,8 +62,16 @@ enum EpisodeGroups {
 }
 
 struct DramaDetailView: View {
-    let series: HGSeries
-    var seededDetail: HGSeriesDetail? = nil
+    private let initialSeries: HGSeries
+    let seededDetail: HGSeriesDetail?
+    @State private var activeSeriesOverride: HGSeries? = nil
+    private var series: HGSeries { activeSeriesOverride ?? initialSeries }
+
+    init(series: HGSeries, seededDetail: HGSeriesDetail? = nil) {
+        self.initialSeries = series
+        self.seededDetail = seededDetail
+    }
+
     @State private var detail: HGSeriesDetail?
     @State private var error: Error?
     @State private var group = 0
@@ -80,6 +88,7 @@ struct DramaDetailView: View {
     @State private var verifySheet: VerifyTarget?
     /// Half-screen drawer for all episodes + deferred NavigationStack push on pick.
     @State private var showAllEpisodes = false
+    @State private var showSwitchSource = false
     @State private var pendingSheetPlayIndex: Int?
     @State private var sheetPlayIndex: Int = 0
     @State private var pushSheetPlay = false
@@ -204,6 +213,18 @@ struct DramaDetailView: View {
                 allEpisodesSheet(d)
             }
         }
+        .sheet(isPresented: $showSwitchSource) {
+            DetailSourceSwitchSheet(
+                currentSeries: series,
+                currentTitle: title,
+                currentEpisodeCount: detail.map { max($0.totalEps, $0.episodes.count) } ?? series.episodeCount,
+                onSelect: { target in
+                    switchToSourceSeries(target)
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
         .task {
             if let seededDetail { detail = seededDetail; settle() }
             else if detail == nil { await load() }
@@ -293,7 +314,7 @@ struct DramaDetailView: View {
                                 .aspectRatio(series.isLandscapeCover ? 16 / 9 : 3 / 4, contentMode: .fit)
                                 .frame(maxHeight: 430)
                                 .modifier(PosterLift(corner: 20))
-                            DetailSourceBadge(text: series.source.label)
+                            DetailSourceBadge(text: series.source.label, switchable: canSwitchSource) { showSwitchSource = true }
                             Text(title).dsFont(26, .heavy, relativeTo: .title).foregroundStyle(STVTheme.text)
                             if !heroMeta.isEmpty { Text(heroMeta).dsFont(13.5, relativeTo: .footnote).foregroundStyle(STVTheme.secondary) }
                             DetailInlineStats(detail: d)
@@ -302,6 +323,9 @@ struct DramaDetailView: View {
                                     DetailPlayButton(series: series, multi: episodes(d).count > 1, height: 48, id: "detail.play", enabled: !d.episodes.isEmpty)
                                 }
                                 DetailHeart(series: series, size: 48, id: "detail.favorite")
+                                if canSwitchSource {
+                                    DetailSwitchSourceButton(size: 48, id: "detail.switchSource") { showSwitchSource = true }
+                                }
                             }
                             .padding(.top, 4)
                         }
@@ -429,7 +453,7 @@ struct DramaDetailView: View {
                     .modifier(PosterLift(corner: 14))
 
                 VStack(alignment: .leading, spacing: 7) {
-                    DetailSourceBadge(text: series.source.label)
+                    DetailSourceBadge(text: series.source.label, switchable: canSwitchSource) { showSwitchSource = true }
                     Text(title)
                         .dsFont(22, .heavy, relativeTo: .title2)
                         .foregroundStyle(STVTheme.text)
@@ -486,7 +510,7 @@ struct DramaDetailView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    DetailSourceBadge(text: series.source.label)
+                    DetailSourceBadge(text: series.source.label, switchable: canSwitchSource) { showSwitchSource = true }
                     if !heroMeta.isEmpty {
                         Text(heroMeta)
                             .dsFont(13, relativeTo: .footnote)
@@ -529,7 +553,7 @@ struct DramaDetailView: View {
                 .modifier(PosterLift(corner: 16))
 
             VStack(alignment: .leading, spacing: 10) {
-                DetailSourceBadge(text: series.source.label)
+                DetailSourceBadge(text: series.source.label, switchable: canSwitchSource) { showSwitchSource = true }
                 Text(title).dsFont(26, .heavy, relativeTo: .title).foregroundStyle(STVTheme.text).lineLimit(2)
                 if !heroMeta.isEmpty { Text(heroMeta).dsFont(14, relativeTo: .subheadline).foregroundStyle(STVTheme.secondary).lineLimit(1) }
                 DetailInlineStats(detail: d)
@@ -538,6 +562,9 @@ struct DramaDetailView: View {
                         DetailPlayButton(series: series, multi: episodes(d).count > 1, height: 48, id: "detail.play", enabled: !d.episodes.isEmpty)
                     }
                     DetailHeart(series: series, size: 48, id: "detail.favorite")
+                    if canSwitchSource {
+                        DetailSwitchSourceButton(size: 48, id: "detail.switchSource") { showSwitchSource = true }
+                    }
                 }
                 .padding(.top, 4)
             }
@@ -562,6 +589,9 @@ struct DramaDetailView: View {
                     DetailPlayButton(series: series, multi: episodes(d).count > 1, height: 50, id: "detail.play", enabled: !d.episodes.isEmpty)
                 }
                 DetailHeart(series: series, size: 50, id: "detail.favorite")
+                if canSwitchSource {
+                    DetailSwitchSourceButton(size: 50, id: "detail.switchSource") { showSwitchSource = true }
+                }
                 if hidePlay { Spacer(minLength: 0) }
             }
             .padding(.horizontal, 20)
@@ -1035,6 +1065,48 @@ struct DramaDetailView: View {
         }
     }
 
+    private var availableSwitchTargets: [DramaSource] {
+        var list = SourceGate.shared.searchSources
+        if let repo = TVBoxStore.shared.activeRepo {
+            let tvb = TVBoxStore.shared.visibleSites(repo, adult: SourceGate.shared.unlocked)
+                .filter { $0.site.searchable && repo.block($0.site.kind) == nil }
+                .map { DramaSource.tvbox($0.uid) }
+            for s in tvb where !list.contains(s) {
+                list.append(s)
+            }
+        }
+        return list.filter { $0 != series.source }
+    }
+
+    private var canSwitchSource: Bool {
+        !availableSwitchTargets.isEmpty
+    }
+
+    private func switchToSourceSeries(_ target: HGSeries) {
+        if let curProg = LibraryStore.shared.progress(for: series),
+           LibraryStore.shared.progress(for: target) == nil {
+            LibraryStore.shared.record(
+                target,
+                index: max(0, curProg.episodeNumber - 1),
+                ep: max(1, curProg.episodeNumber),
+                seconds: curProg.seconds,
+                duration: curProg.duration
+            )
+        }
+        showSwitchSource = false
+        activeSeriesOverride = target
+        detail = nil
+        error = nil
+        group = 0
+        lineID = nil
+        namedEpisodes = false
+        seasons = []
+        sources = []
+        sourcesError = nil
+        sourcesVerify = nil
+        Task { await load() }
+    }
+
     private func load() async {
         do {
             let d = try await Catalog.detail(series)
@@ -1054,16 +1126,255 @@ struct DramaDetailView: View {
 
 private struct DetailSourceBadge: View {
     let text: String
+    var switchable: Bool = false
+    var onSwitch: (() -> Void)? = nil
+
     var body: some View {
-        HStack(spacing: 5) {
+        let label = HStack(spacing: 5) {
             Circle().fill(STVTheme.accent).frame(width: 5, height: 5)
             Text(text).font(.system(size: 11, weight: .semibold)).lineLimit(1)
+            if switchable {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 9.5, weight: .bold))
+            }
         }
         .foregroundStyle(STVTheme.accent)
         .padding(.horizontal, 8)
         .frame(height: 22)
         .background(STVTheme.accentSoft, in: Capsule())
         .overlay(Capsule().strokeBorder(STVTheme.accentLine.opacity(0.45), lineWidth: 0.6))
+
+        if switchable, let onSwitch {
+            Button {
+                DS.tick()
+                onSwitch()
+            } label: {
+                label.contentShape(Rectangle().inset(by: -6))
+            }
+            .buttonStyle(PressScale())
+            .accessibilityLabel("\(text)，点击换源")
+            .accessibilityIdentifier("detail.sourceBadge")
+        } else {
+            label
+        }
+    }
+}
+
+private struct DetailSwitchSourceButton: View {
+    var size: CGFloat = 50
+    var floating: Bool = false
+    var id = "detail.switchSource"
+    let action: () -> Void
+
+    var body: some View {
+        Button {
+            DS.tick()
+            action()
+        } label: {
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .font(.system(size: 17.5, weight: .semibold))
+                .foregroundStyle(STVTheme.text)
+                .frame(width: size, height: size)
+                .ymControlSurface(Circle(), floating: floating)
+                .contentShape(Circle())
+        }
+        .buttonStyle(GlassPress())
+        .accessibilityLabel("换源")
+        .accessibilityIdentifier(id)
+    }
+}
+
+private struct DetailSourceSwitchSheet: View {
+    let currentSeries: HGSeries
+    let currentTitle: String
+    let currentEpisodeCount: Int
+    let onSelect: (HGSeries) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var loading = true
+    @State private var candidates: [HGSeries] = []
+    @State private var searchedCount = 0
+    @State private var totalSources = 0
+
+    private func sourceLabel(_ s: DramaSource) -> String {
+        SourceGate.shared.displayLabel(for: "site:" + s.rawValue, fallback: s.label)
+    }
+
+    private func matchTier(for item: HGSeries, targetNorm: String) -> Int {
+        guard !targetNorm.isEmpty else { return 2 }
+        let candNorm = SearchResultGrouper.normalizeTitle(item.title)
+        if candNorm == targetNorm { return 0 }
+        if min(candNorm.count, targetNorm.count) >= 2 &&
+            (candNorm.contains(targetNorm) || targetNorm.contains(candNorm)) {
+            return 1
+        }
+        return 2
+    }
+
+    var body: some View {
+        DSSheet(
+            "换源",
+            subtitle: loading
+                ? "正在搜索其他已启用片源（\(searchedCount)/\(max(totalSources, 1))）…"
+                : "当前：\(sourceLabel(currentSeries.source)) · 找到 \(candidates.count) 个候选片源",
+            onClose: { dismiss() }
+        ) {
+            Group {
+                if loading && candidates.isEmpty {
+                    VStack(spacing: 14) {
+                        ProgressView()
+                        Text("正在并发搜索「\(currentTitle)」…")
+                            .dsFont(13, relativeTo: .footnote)
+                            .foregroundStyle(STVTheme.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.vertical, 48)
+                } else if candidates.isEmpty {
+                    DSEmptyState(
+                        "其他片源暂无同名结果",
+                        systemImage: "arrow.triangle.2.circlepath",
+                        message: "已搜索 \(totalSources) 个已启用片源，未找到「\(currentTitle)」的其他源。"
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.vertical, 36)
+                } else {
+                    let targetNorm = SearchResultGrouper.normalizeTitle(currentTitle)
+                    ScrollView {
+                        LazyVStack(spacing: 10) {
+                            ForEach(candidates, id: \.id) { item in
+                                let tier = matchTier(for: item, targetNorm: targetNorm)
+                                let extraEps = (currentEpisodeCount > 0 && item.episodeCount > currentEpisodeCount)
+                                    ? (item.episodeCount - currentEpisodeCount)
+                                    : 0
+                                Button {
+                                    DS.tick()
+                                    onSelect(item)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        CoverView(url: item.cover, corner: 10, maxPixelSize: CoverPixels.thumb)
+                                            .frame(width: 54, height: 72)
+                                        VStack(alignment: .leading, spacing: 5) {
+                                            HStack(spacing: 6) {
+                                                Text(sourceLabel(item.source))
+                                                    .font(.system(size: 11, weight: .bold))
+                                                    .foregroundStyle(STVTheme.accent)
+                                                    .padding(.horizontal, 7)
+                                                    .frame(height: 20)
+                                                    .background(STVTheme.accentSoft, in: Capsule())
+                                                if extraEps > 0 {
+                                                    Text("多 \(extraEps) 集")
+                                                        .font(.system(size: 10.5, weight: .bold))
+                                                        .foregroundStyle(STVTheme.onAccent)
+                                                        .padding(.horizontal, 7)
+                                                        .frame(height: 20)
+                                                        .background(STVTheme.accent, in: Capsule())
+                                                } else if tier == 0 {
+                                                    Text("同名")
+                                                        .font(.system(size: 10.5, weight: .semibold))
+                                                        .foregroundStyle(STVTheme.secondary)
+                                                        .padding(.horizontal, 6)
+                                                        .frame(height: 20)
+                                                        .background(STVTheme.glass, in: Capsule())
+                                                }
+                                            }
+                                            Text(item.title)
+                                                .dsFont(15, .semibold, relativeTo: .subheadline)
+                                                .foregroundStyle(STVTheme.text)
+                                                .lineLimit(1)
+                                            let metaParts = [
+                                                item.episodeCount > 0 ? "共 \(item.episodeCount) 集" : nil,
+                                                item.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                                                item.author?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                                            ].compactMap { $0 }
+                                            if !metaParts.isEmpty {
+                                                Text(metaParts.joined(separator: " · "))
+                                                    .dsFont(12, relativeTo: .caption)
+                                                    .foregroundStyle(STVTheme.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        Spacer(minLength: 4)
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .foregroundStyle(STVTheme.tertiary)
+                                    }
+                                    .padding(12)
+                                    .background(STVTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .strokeBorder(STVTheme.hairline, lineWidth: 0.7)
+                                    )
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(PressScale(scale: 0.98))
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                    }
+                }
+            }
+            .task(id: currentSeries.id) {
+                await runSearch()
+            }
+        }
+    }
+
+    private func runSearch() async {
+        let kw = currentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        var allSources = SourceGate.shared.searchSources
+        if let repo = TVBoxStore.shared.activeRepo {
+            let tvb = TVBoxStore.shared.visibleSites(repo, adult: SourceGate.shared.unlocked)
+                .filter { $0.site.searchable && repo.block($0.site.kind) == nil }
+                .map { DramaSource.tvbox($0.uid) }
+            for s in tvb where !allSources.contains(s) {
+                allSources.append(s)
+            }
+        }
+        let targets = Array(
+            allSources
+                .filter { $0 != currentSeries.source }
+                .prefix(12)
+        )
+        totalSources = targets.count
+        searchedCount = 0
+        guard !kw.isEmpty, !targets.isEmpty else {
+            loading = false
+            candidates = []
+            return
+        }
+        loading = true
+        let targetNorm = SearchResultGrouper.normalizeTitle(kw)
+        await withTaskGroup(of: [HGSeries].self) { group in
+            for src in targets {
+                group.addTask {
+                    if src.pluginID != nil {
+                        return (try? await JSVideoProvider(source: src).search(kw, page: 1, cursor: nil).items) ?? []
+                    } else if let p = Sites.provider(src) {
+                        return (try? await p.search(kw, page: 1).items) ?? []
+                    }
+                    return []
+                }
+            }
+            var collected: [HGSeries] = []
+            var seen = Set<String>()
+            for await batch in group {
+                searchedCount += 1
+                for item in batch where item.id != currentSeries.id && seen.insert(item.id).inserted {
+                    collected.append(item)
+                }
+                let ranked = collected.sorted { a, b in
+                    let ta = matchTier(for: a, targetNorm: targetNorm)
+                    let tb = matchTier(for: b, targetNorm: targetNorm)
+                    if ta != tb { return ta < tb }
+                    if a.episodeCount != b.episodeCount { return a.episodeCount > b.episodeCount }
+                    return false
+                }
+                let exactOrSub = ranked.filter { matchTier(for: $0, targetNorm: targetNorm) <= 1 }
+                candidates = Array((exactOrSub.isEmpty ? ranked : exactOrSub).prefix(24))
+            }
+        }
+        loading = false
     }
 }
 

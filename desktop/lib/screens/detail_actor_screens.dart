@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import '../core/app_controller.dart';
 import '../core/models.dart';
+import '../core/search_grouper.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
 import '../theme/motion_kit.dart';
@@ -462,6 +463,24 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
                                       size: 20,
                                     ),
                                   ),
+                                  if (ctrl.switchableSourcesFor(detail.pluginId).isNotEmpty) ...[
+                                    const SizedBox(width: 10),
+                                    YMControlSurface(
+                                      circle: true,
+                                      width: 46,
+                                      height: 46,
+                                      tooltip: '换源（搜索其他片源同名剧集）',
+                                      onTap: () => showDialog<void>(
+                                        context: context,
+                                        builder: (_) => _SwitchSourceDialog(ctrl: ctrl, detail: detail),
+                                      ),
+                                      child: Icon(
+                                        Icons.swap_horiz_rounded,
+                                        color: c.text,
+                                        size: 20,
+                                      ),
+                                    ),
+                                  ],
                                 ],
                               ),
                               const SizedBox(height: 16),
@@ -522,6 +541,27 @@ class _DramaDetailScreenState extends State<DramaDetailScreen> {
                                   ),
                                 ),
                                 const SizedBox(width: 12),
+                                if (ctrl.switchableSourcesFor(detail.pluginId).isNotEmpty) ...[
+                                  YMControlSurface(
+                                    radius: 999,
+                                    height: 32,
+                                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                                    tooltip: '切换到其他已启用片源的同名剧集',
+                                    onTap: () => showDialog<void>(
+                                      context: context,
+                                      builder: (_) => _SwitchSourceDialog(ctrl: ctrl, detail: detail),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(Icons.swap_horiz_rounded, size: 14, color: c.accent),
+                                        const SizedBox(width: 4),
+                                        Text('换源', style: TextStyle(color: c.text, fontSize: 12, fontWeight: FontWeight.w600)),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                ],
                                 YMControlSurface(
                                   radius: 999,
                                   height: 32,
@@ -1763,5 +1803,306 @@ class _QrLoginDialogState extends State<QrLoginDialog> {
       );
     }
     return const Text('无有效二维码', style: TextStyle(color: Colors.black54));
+  }
+}
+
+class _SwitchSourceCandidate {
+  final String sourceName;
+  final MediaItem item;
+  final int tier;
+
+  const _SwitchSourceCandidate({
+    required this.sourceName,
+    required this.item,
+    required this.tier,
+  });
+}
+
+class _SwitchSourceDialog extends StatefulWidget {
+  final AppController ctrl;
+  final MediaDetail detail;
+
+  const _SwitchSourceDialog({
+    required this.ctrl,
+    required this.detail,
+  });
+
+  @override
+  State<_SwitchSourceDialog> createState() => _SwitchSourceDialogState();
+}
+
+class _SwitchSourceDialogState extends State<_SwitchSourceDialog> {
+  bool _loading = true;
+  int _searchedCount = 0;
+  int _totalSources = 0;
+  List<_SwitchSourceCandidate> _candidates = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _runSearch();
+  }
+
+  int _matchTier(String itemTitle, String targetNorm) {
+    if (targetNorm.isEmpty) return 2;
+    final candNorm = SearchResultGrouper.normalizeTitle(itemTitle);
+    if (candNorm == targetNorm) return 0;
+    final minLen = candNorm.length < targetNorm.length ? candNorm.length : targetNorm.length;
+    if (minLen >= 2 && (candNorm.contains(targetNorm) || targetNorm.contains(candNorm))) {
+      return 1;
+    }
+    return 2;
+  }
+
+  Future<void> _runSearch() async {
+    final ctrl = widget.ctrl;
+    final q = widget.detail.title.trim();
+    final targets = ctrl.switchableSourcesFor(widget.detail.pluginId);
+    setState(() {
+      _totalSources = targets.length;
+      _searchedCount = 0;
+      _loading = true;
+    });
+    if (q.isEmpty || targets.isEmpty || ctrl.core == null) {
+      if (mounted) setState(() => _loading = false);
+      return;
+    }
+
+    final targetNorm = SearchResultGrouper.normalizeTitle(q);
+    final collected = <_SwitchSourceCandidate>[];
+    final seen = <String>{};
+
+    await Future.wait(targets.map((src) async {
+      final srcId = src.$1;
+      final srcLabel = ctrl.displaySourceName(src.$1, src.$2);
+      try {
+        final r = await ctrl.core!
+            .invoke('plugin.search', {
+              'keyword': q,
+              'pluginId': srcId,
+              'page': 1,
+            })
+            .timeout(const Duration(seconds: 12)) as Map<String, dynamic>;
+        final items = ((r['items'] as List?) ?? const [])
+            .map((e) => MediaItem.fromJson(Map<String, dynamic>.from(e as Map)))
+            .toList();
+        for (final it in items) {
+          if (it.sid != widget.detail.sid && seen.add(it.sid)) {
+            collected.add(_SwitchSourceCandidate(
+              sourceName: srcLabel,
+              item: it,
+              tier: _matchTier(it.title, targetNorm),
+            ));
+          }
+        }
+      } catch (_) {}
+      if (!mounted) return;
+      final sorted = List<_SwitchSourceCandidate>.from(collected)
+        ..sort((a, b) {
+          if (a.tier != b.tier) return a.tier.compareTo(b.tier);
+          return (b.item.episodeCount ?? 0).compareTo(a.item.episodeCount ?? 0);
+        });
+      final exactOrSub = sorted.where((x) => x.tier <= 1).toList();
+      setState(() {
+        _searchedCount += 1;
+        _candidates = (exactOrSub.isNotEmpty ? exactOrSub : sorted).take(24).toList();
+      });
+    }));
+
+    if (mounted) {
+      setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.idj;
+    final ctrl = widget.ctrl;
+    final curSource = ctrl.sourceDisplayNameFor(widget.detail.pluginId);
+    final curEps = widget.detail.totalEps;
+
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 520, maxHeight: 600),
+        child: YMDockSurface(
+          radius: 22,
+          padding: const EdgeInsets.fromLTRB(22, 18, 22, 18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.swap_horiz_rounded, color: c.accent, size: 20),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '换源',
+                          style: TextStyle(color: c.text, fontSize: 17, fontWeight: FontWeight.w800),
+                        ),
+                        Text(
+                          _loading
+                              ? '正在搜索其他片源（$_searchedCount/${_totalSources == 0 ? 1 : _totalSources}）…'
+                              : '当前：$curSource · 找到 ${_candidates.length} 个候选片源',
+                          style: TextStyle(color: c.secondary, fontSize: 12),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: Icon(Icons.close_rounded, color: c.secondary, size: 18),
+                    tooltip: '关闭',
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Flexible(
+                child: _loading && _candidates.isEmpty
+                    ? Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 42),
+                        child: Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const YMCrayonWave(active: true, width: 28, height: 14),
+                              const SizedBox(height: 12),
+                              Text(
+                                '正在并发搜索「${widget.detail.title}」…',
+                                style: TextStyle(color: c.secondary, fontSize: 13),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    : _candidates.isEmpty
+                        ? Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 38),
+                            child: Center(
+                              child: Text(
+                                '已搜索 $_totalSources 个已启用片源，未找到「${widget.detail.title}」的其他源',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(color: c.secondary, fontSize: 13),
+                              ),
+                            ),
+                          )
+                        : ListView.separated(
+                            shrinkWrap: true,
+                            itemCount: _candidates.length,
+                            separatorBuilder: (_, _) => const SizedBox(height: 8),
+                            itemBuilder: (ctx, idx) {
+                              final cand = _candidates[idx];
+                              final item = cand.item;
+                              final candEps = item.episodeCount ?? 0;
+                              final extraEps = (curEps > 0 && candEps > curEps) ? (candEps - curEps) : 0;
+                              final metaParts = <String>[
+                                if (candEps > 0) '共 $candEps 集',
+                                if (item.remarks.trim().isNotEmpty) item.remarks.trim(),
+                              ];
+                              return InkWell(
+                                borderRadius: BorderRadius.circular(14),
+                                onTap: () {
+                                  Navigator.of(context).pop();
+                                  ctrl.switchDetailSource(widget.detail, item);
+                                },
+                                child: Container(
+                                  padding: const EdgeInsets.all(10),
+                                  decoration: BoxDecoration(
+                                    color: c.surface,
+                                    borderRadius: BorderRadius.circular(14),
+                                    border: Border.all(color: c.hairline, width: 0.7),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      ClipRRect(
+                                        borderRadius: BorderRadius.circular(8),
+                                        child: SizedBox(
+                                          width: 48,
+                                          height: 64,
+                                          child: item.cover.isNotEmpty
+                                              ? Image.network(
+                                                  item.cover,
+                                                  fit: BoxFit.cover,
+                                                  errorBuilder: (_, _, _) => Container(color: c.bg),
+                                                )
+                                              : Container(color: c.bg),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 12),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                Container(
+                                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                                  decoration: BoxDecoration(
+                                                    color: c.accent.withValues(alpha: 0.16),
+                                                    borderRadius: BorderRadius.circular(999),
+                                                  ),
+                                                  child: Text(
+                                                    cand.sourceName,
+                                                    style: TextStyle(color: c.accent, fontSize: 11, fontWeight: FontWeight.w700),
+                                                  ),
+                                                ),
+                                                if (extraEps > 0) ...[
+                                                  const SizedBox(width: 6),
+                                                  Container(
+                                                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                                    decoration: BoxDecoration(
+                                                      color: c.accent,
+                                                      borderRadius: BorderRadius.circular(999),
+                                                    ),
+                                                    child: Text(
+                                                      '多 $extraEps 集',
+                                                      style: TextStyle(color: c.onAccent, fontSize: 10.5, fontWeight: FontWeight.w800),
+                                                    ),
+                                                  ),
+                                                ] else if (cand.tier == 0) ...[
+                                                  const SizedBox(width: 6),
+                                                  Text(
+                                                    '同名',
+                                                    style: TextStyle(color: c.secondary, fontSize: 11, fontWeight: FontWeight.w600),
+                                                  ),
+                                                ],
+                                              ],
+                                            ),
+                                            const SizedBox(height: 5),
+                                            Text(
+                                              item.title,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(color: c.text, fontSize: 14.5, fontWeight: FontWeight.w700),
+                                            ),
+                                            if (metaParts.isNotEmpty) ...[
+                                              const SizedBox(height: 3),
+                                              Text(
+                                                metaParts.join(' · '),
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(color: c.secondary, fontSize: 12),
+                                              ),
+                                            ],
+                                          ],
+                                        ),
+                                      ),
+                                      Icon(Icons.chevron_right_rounded, color: c.tertiary, size: 18),
+                                    ],
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }

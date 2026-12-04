@@ -219,8 +219,17 @@ class _DesktopShellState extends State<DesktopShell> {
               },
               const SingleActivator(LogicalKeyboardKey.keyH, meta: true, shift: true): () =>
                   ctrl.toggleBossHide(),
+              const SingleActivator(LogicalKeyboardKey.f11): () {
+                if (ctrl.activeTab == NavTab.player && !ctrl.miniDramaWindowMode) {
+                  ctrl.togglePlayerFullScreen();
+                } else if (ctrl.activeTab == NavTab.tvbox) {
+                  ctrl.setTvImmersive(!ctrl.tvImmersive);
+                }
+              },
               const SingleActivator(LogicalKeyboardKey.escape): () {
-                if (ctrl.sourceManageOpen) {
+                if (ctrl.pendingDomainAuth != null) {
+                  ctrl.resolvePendingDomainAuth(null);
+                } else if (ctrl.sourceManageOpen) {
                   ctrl.setSourceManageOpen(false);
                 } else if (ctrl.commandPaletteOpen) {
                   ctrl.setCommandPalette(false);
@@ -228,6 +237,8 @@ class _DesktopShellState extends State<DesktopShell> {
                     ctrl.inspectingActor != null ||
                     ctrl.inspectingDetail != null) {
                   ctrl.closeOverlays();
+                } else if (ctrl.windowFullScreen) {
+                  ctrl.togglePlayerFullScreen(false);
                 } else if (ctrl.activeTab == NavTab.comic && ctrl.comicImmersive) {
                   ctrl.setComicImmersive(false);
                 } else if (ctrl.activeTab == NavTab.tvbox && ctrl.tvImmersive) {
@@ -499,6 +510,15 @@ class _DesktopShellState extends State<DesktopShell> {
                                   ),
                                 ),
                               ),
+                            ),
+                          ),
+
+                        // Runtime Plugin Domain Permission Prompt (#79)
+                        if (ctrl.pendingDomainAuth != null)
+                          Positioned.fill(
+                            child: _DomainAuthModal(
+                              req: ctrl.pendingDomainAuth!,
+                              onSelectRule: ctrl.resolvePendingDomainAuth,
                             ),
                           ),
                       ],
@@ -2069,6 +2089,148 @@ class _QuickCmdRow extends StatelessWidget {
       leading: Icon(icon, color: c.accent, size: 18),
       title: Text(label, style: TextStyle(color: c.text, fontSize: 13.5, fontWeight: FontWeight.w600)),
       onTap: onTap,
+    );
+  }
+}
+
+class _DomainAuthModal extends StatelessWidget {
+  final PendingDomainAuthRequest req;
+  final void Function(String? chosenRule) onSelectRule;
+
+  const _DomainAuthModal({
+    required this.req,
+    required this.onSelectRule,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.idj;
+    return ColoredBox(
+      color: Colors.black.withValues(alpha: 0.56),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: YMDockSurface(
+            radius: 22,
+            padding: const EdgeInsets.fromLTRB(24, 22, 24, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 46,
+                  height: 46,
+                  decoration: BoxDecoration(
+                    color: c.accent.withValues(alpha: 0.16),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(Icons.language_rounded, color: c.accent, size: 24),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  '允许插件访问新域名？',
+                  style: TextStyle(
+                    color: c.text,
+                    fontSize: 17,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '插件「${req.pluginName}」请求访问未声明的公网域名：',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: c.secondary, fontSize: 13),
+                ),
+                const SizedBox(height: 10),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: c.bg.withValues(alpha: 0.72),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: c.hairline, width: 0.8),
+                  ),
+                  child: SelectableText(
+                    req.host,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: c.text,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  '部分站点会定期更换域名或使用独立接口/图床域名。确认信任后会自动加入该插件的域名权限并继续加载。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: c.tertiary, fontSize: 12, height: 1.45),
+                ),
+                const SizedBox(height: 18),
+                if (req.wildcard != null) ...[
+                  SizedBox(
+                    width: double.infinity,
+                    height: 40,
+                    child: FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: c.accent,
+                        foregroundColor: c.onAccent,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+                      ),
+                      onPressed: () => onSelectRule(req.wildcard),
+                      child: Text(
+                        '允许 ${req.wildcard}（含子域名）',
+                        style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 38,
+                    child: OutlinedButton(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: c.text,
+                        side: BorderSide(color: c.hairline),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+                      ),
+                      onPressed: () => onSelectRule(req.host),
+                      child: Text(
+                        '仅允许 ${req.host}',
+                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  ),
+                ] else
+                  SizedBox(
+                    width: double.infinity,
+                    height: 40,
+                    child: FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: c.accent,
+                        foregroundColor: c.onAccent,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+                      ),
+                      onPressed: () => onSelectRule(req.host),
+                      child: Text(
+                        '允许 ${req.host}',
+                        style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                  ),
+                const SizedBox(height: 6),
+                TextButton(
+                  onPressed: () => onSelectRule(null),
+                  child: Text(
+                    '拒绝 (Esc)',
+                    style: TextStyle(color: c.secondary, fontSize: 12.5, fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

@@ -215,6 +215,39 @@ struct DomainRule: Hashable, Codable {
         return wildcard && h.hasSuffix("." + suffix)
     }
     var text: String { wildcard ? "*." + suffix : suffix }
+
+    private static let multiTenantSuffixes: Set<String> = [
+        "github.io", "githubusercontent.com", "pages.dev", "workers.dev",
+        "vercel.app", "netlify.app", "fly.dev", "onrender.com",
+        "web.app", "firebaseapp.com", "jsdelivr.net", "cloudfront.net",
+        "azurewebsites.net", "herokuapp.com"
+    ]
+
+    private static let twoPartPublicSuffixes: Set<String> = [
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+        "co.jp", "ne.jp", "or.jp", "co.kr", "or.kr",
+        "co.uk", "org.uk", "com.hk", "com.tw", "org.tw", "idv.tw",
+        "com.au", "net.au", "com.sg", "com.my"
+    ]
+
+    /// Suggests a `*.<registrableRoot>` wildcard rule for a concrete host (excluding shared multi-tenant suffixes).
+    static func suggestedWildcard(for rawHost: String) -> String? {
+        guard let exact = DomainRule(rawHost), !exact.wildcard else { return nil }
+        let parts = exact.suffix.split(separator: ".").map(String.init)
+        guard parts.count >= 2 else { return nil }
+        let last2 = "\(parts[parts.count - 2]).\(parts[parts.count - 1])"
+        let root: String
+        if multiTenantSuffixes.contains(last2) {
+            guard parts.count >= 4 else { return nil }
+            root = "\(parts[parts.count - 3]).\(last2)"
+        } else if twoPartPublicSuffixes.contains(last2) {
+            guard parts.count >= 3 else { return nil }
+            root = "\(parts[parts.count - 3]).\(last2)"
+        } else {
+            root = last2
+        }
+        return DomainRule("*." + root)?.text
+    }
 }
 
 struct DomainPolicy: Hashable {

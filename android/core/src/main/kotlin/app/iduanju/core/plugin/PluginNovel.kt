@@ -417,10 +417,9 @@ class PluginNovel(private val inst: PluginInstance) {
         if (url.isEmpty()) throw ProviderException.upstream("插件没有返回音频地址")
         val parsed = runCatching { java.net.URI(url) }.getOrNull()
         val host = parsed?.host
-        val mediaPolicy = DomainPolicy(inst.bundle.manifest.mediaDomains + inst.bundle.manifest.httpDomains)
         if (parsed == null || host.isNullOrBlank() || parsed.scheme != "https" ||
             parsed.rawUserInfo != null || (parsed.port != -1 && parsed.port != 443) ||
-            NetGuard.isIPLiteral(host) || !mediaPolicy.allows(host) ||
+            NetGuard.isIPLiteral(host) || !inst.host.allowsMedia(host) ||
             (inst.host.fixture == null && NetGuard.resolvesToBlocked(host))
         ) {
             throw ProviderException.upstream("音频地址不在插件白名单或不是安全的公网 HTTPS 地址")

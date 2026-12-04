@@ -51,6 +51,7 @@ final class PluginTests: XCTestCase {
         PluginFixtures.responder = nil
         PluginNet.testProtocolClasses = nil
         NetGuard.resolverOverride = nil
+        PluginDomainAuthorizer.resetForTesting()
         super.tearDown()
     }
 
@@ -1025,5 +1026,87 @@ final class PluginTests: XCTestCase {
 
         let listDet = try await prov.detail(HGSeries(source: .plugin("com.test.blocks"), seriesId: "col1", title: "专题合集", cover: ""))
         XCTAssertEqual(listDet.nestedItems.map(\.seriesId), ["p1", "p2"])
+    }
+
+    func testSuggestedWildcardRules() {
+        XCTAssertEqual(DomainRule.suggestedWildcard(for: "911bl2026.xyz"), "*.911bl2026.xyz")
+        XCTAssertEqual(DomainRule.suggestedWildcard(for: "api.911bl2026.xyz"), "*.911bl2026.xyz")
+        XCTAssertEqual(DomainRule.suggestedWildcard(for: "img.sub.example.com.cn"), "*.example.com.cn")
+        XCTAssertNil(DomainRule.suggestedWildcard(for: "demo.pages.dev"), "multi-tenant suffix must not suggest *.pages.dev")
+        XCTAssertEqual(DomainRule.suggestedWildcard(for: "api.demo.pages.dev"), "*.demo.pages.dev")
+        XCTAssertNil(DomainRule.suggestedWildcard(for: "127.0.0.1"))
+    }
+
+    @MainActor
+    func testDynamicDomainAuthorizationPromptAndCooldown() async throws {
+        PluginFixtures.responder = { req in
+            PluginFixtures.Reply(body: Data("ok:\(req.url?.host ?? "")".utf8))
+        }
+        NetGuard.resolverOverride = { h in
+            h.hasPrefix("lan.") ? ["192.168.1.20"] : ["93.184.216.34"]
+        }
+        var prompts: [(String, String, String?)] = []
+        PluginDomainAuthorizer.testHandler = { pluginID, host, wild in
+            prompts.append((pluginID, host, wild))
+            if host.hasSuffix("mirror2026.xyz") { return .allowWildcard }
+            return .deny
+        }
+
+        let srcCode = """
+        export default {
+          async home() { return { items: [] }; },
+          async detail() { return {}; },
+          async play() { return { streams: [] }; }
+        };
+        """
+        let manifestObj: [String: Any] = [
+            "schema": 1, "id": "com.test.dynauth", "name": "DynAuthTest", "version": "1.0.0",
+            "author": ["name": "t"], "type": "video", "adult": false, "minAppVersion": "1.5",
+            "entry": "main.js",
+            "permissions": ["http": ["seed.example.com"]],
+            "capabilities": ["home", "detail", "play"],
+        ]
+        let bundleData = try JSONSerialization.data(withJSONObject: ["manifest": manifestObj, "files": ["main.js": srcCode]])
+        let pending = try PluginInstaller.prepare(bundle: bundleData, origin: "test")
+        try PluginStore.shared.commit(pending)
+        defer { PluginStore.shared.uninstall("com.test.dynauth") }
+
+        let inst = try await PluginRuntime.instance("com.test.dynauth")
+
+        // 1. Passive host.http.allowed() must NOT trigger authorization prompt.
+        let passiveAllowed = try await inst.evalForTest("host.http.allowed('https://api.mirror2026.xyz/list')")
+        XCTAssertEqual(passiveAllowed as? Bool, false)
+        XCTAssertTrue(prompts.isEmpty)
+
+        // 2. First request to undeclared domain prompts once, persists *.mirror2026.xyz, and succeeds in-flight.
+        let firstBody = try await inst.evalForTest("(async () => (await host.http.get('https://api.mirror2026.xyz/list')).body)()")
+        XCTAssertEqual(firstBody as? String, "ok:api.mirror2026.xyz")
+        XCTAssertEqual(prompts.count, 1)
+        XCTAssertEqual(prompts.first?.1, "api.mirror2026.xyz")
+        XCTAssertEqual(prompts.first?.2, "*.mirror2026.xyz")
+        XCTAssertEqual(PluginStore.shared.plugin("com.test.dynauth")?.extraDomains, ["*.mirror2026.xyz"])
+
+        // 3. Sibling subdomain is now covered without a second prompt, and http.allowed() reflects it immediately.
+        let siblingBody = try await inst.evalForTest("(async () => (await host.http.get('https://img.mirror2026.xyz/cover.jpg')).body)()")
+        XCTAssertEqual(siblingBody as? String, "ok:img.mirror2026.xyz")
+        XCTAssertEqual(prompts.count, 1)
+        let activeAllowed = try await inst.evalForTest("host.http.allowed('https://cdn.mirror2026.xyz/x')")
+        XCTAssertEqual(activeAllowed as? Bool, true)
+
+        // 4. Denied domain throws E_PERMISSION and caches denial during cooldown so repeated calls don't spam prompts.
+        await expectCode("E_PERMISSION") {
+            try await inst.evalForTest("(async () => (await host.http.get('https://blocked-mirror.org/a')).body)()")
+        }
+        XCTAssertEqual(prompts.count, 2)
+        await expectCode("E_PERMISSION") {
+            try await inst.evalForTest("(async () => (await host.http.get('https://blocked-mirror.org/b')).body)()")
+        }
+        XCTAssertEqual(prompts.count, 2, "denied host must not re-prompt during cooldown")
+
+        // 5. IP literals must never invoke prompt handler.
+        await expectCode("E_PERMISSION") {
+            try await inst.evalForTest("(async () => (await host.http.get('https://127.0.0.1/')).body)()")
+        }
+        XCTAssertEqual(prompts.count, 2)
     }
 }

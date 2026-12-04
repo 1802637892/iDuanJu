@@ -46,7 +46,9 @@ class PluginHost(
     val log: (String) -> Unit = {},
 ) {
     val id get() = manifest.id
-    private val policy = DomainPolicy(manifest.httpDomains + extraDomains)
+    private val extraDomainsSet = LinkedHashSet(extraDomains.mapNotNull { DomainRule.parse(it)?.text })
+    @Volatile private var policy = DomainPolicy(manifest.httpDomains + extraDomainsSet)
+    @Volatile private var mediaPolicy = DomainPolicy(manifest.mediaDomains + manifest.httpDomains + extraDomainsSet)
     private val cookiesFile = File(dir, "cookies.json")
     private val cookies = HashMap<String, MutableList<Cookie>>()
     private val pendingExtraCookies = ThreadLocal<Map<String, String>?>()
@@ -111,8 +113,45 @@ class PluginHost(
     @Volatile var learnedUA: String? = null
     /** Optional interactive user-verification hook (opens visible WebView so the user can complete verification). */
     @Volatile var onVerifyRequired: ((String) -> Boolean)? = null
+    /** Optional interactive domain-consent hook when a plugin accesses an undeclared public domain (#79). */
+    @Volatile var onDomainPermissionRequired: ((String) -> Boolean)? = null
     /** Test hook: request → (status, headers, body). */
     @Volatile var fixture: ((String, String) -> Triple<Int, Map<String, String>, ByteArray>?)? = null
+
+    fun currentExtraDomains(): List<String> = synchronized(extraDomainsSet) { extraDomainsSet.toList() }
+    fun currentMediaPolicy(): DomainPolicy = mediaPolicy
+
+    fun addExtraDomain(rule: String): Boolean {
+        val parsed = DomainRule.parse(rule) ?: return false
+        synchronized(extraDomainsSet) {
+            if (extraDomainsSet.add(parsed.text)) {
+                policy = DomainPolicy(manifest.httpDomains + extraDomainsSet)
+                mediaPolicy = DomainPolicy(manifest.mediaDomains + manifest.httpDomains + extraDomainsSet)
+            }
+        }
+        return true
+    }
+
+    fun ensureHttpDomainAllowed(rawHost: String, skipDns: Boolean = fixture != null): Boolean {
+        val host = rawHost.lowercase().trim()
+        if (host.isEmpty() || NetGuard.isIPLiteral(host)) return false
+        if (policy.allows(host)) return true
+        if (DomainRule.parse(host)?.wildcard != false) return false
+        if (!skipDns && NetGuard.resolvesToBlocked(host)) return false
+        val handler = onDomainPermissionRequired ?: return false
+        return handler(host) && policy.allows(host)
+    }
+
+    fun allowsMedia(rawHost: String, promptIfBlocked: Boolean = true, skipDns: Boolean = fixture != null): Boolean {
+        val host = rawHost.lowercase().trim()
+        if (host.isEmpty() || NetGuard.isIPLiteral(host)) return false
+        if (mediaPolicy.allows(host)) return true
+        if (!promptIfBlocked) return false
+        if (DomainRule.parse(host)?.wildcard != false) return false
+        if (!skipDns && NetGuard.resolvesToBlocked(host)) return false
+        val handler = onDomainPermissionRequired ?: return false
+        return handler(host) && mediaPolicy.allows(host)
+    }
 
     init {
         loadPersistedCookies()
@@ -224,17 +263,6 @@ class PluginHost(
     fun importCookies(urlStr: String, rawCookieHeader: String) {
         val url = urlStr.toHttpUrlOrNull() ?: return
         if (rawCookieHeader.isBlank()) return
-        val hostParts = url.host.lowercase().split('.').filter { it.isNotEmpty() }
-        val targetDomain = if (hostParts.size >= 3) {
-            val last2 = "${hostParts[hostParts.size - 2]}.${hostParts[hostParts.size - 1]}"
-            if (last2 in setOf("com.cn", "net.cn", "org.cn", "co.kr", "co.jp", "co.uk") && hostParts.size >= 4) {
-                "${hostParts[hostParts.size - 3]}.$last2"
-            } else {
-                last2
-            }
-        } else {
-            url.host
-        }
         val parsed = rawCookieHeader.split(';').mapNotNull { part ->
             val trimmed = part.trim()
             val eq = trimmed.indexOf('=')
@@ -242,11 +270,12 @@ class PluginHost(
             val name = trimmed.substring(0, eq).trim()
             val value = trimmed.substring(eq + 1).trim()
             if (name.isEmpty()) return@mapNotNull null
+            // 只通过 cookieShare 白名单跨域，私有 Cookie 不得随父域名扩散
             runCatching {
                 Cookie.Builder()
                     .name(name)
                     .value(value)
-                    .domain(targetDomain)
+                    .hostOnlyDomain(url.host)
                     .path("/")
                     .expiresAt(System.currentTimeMillis() + 30L * 24 * 60 * 60_000L)
                     .build()
@@ -260,18 +289,22 @@ class PluginHost(
 
     private fun perm(m: String) = PluginException("E_PERMISSION", m)
 
-    fun check(u: String): HttpUrl {
+    fun check(u: String, promptIfBlocked: Boolean = true): HttpUrl {
         val url = u.toHttpUrlOrNull() ?: throw perm("地址无效")
         if (url.scheme != "https" && url.scheme != "http") throw perm("只允许 http/https：${u.take(80)}")
         if(url.username.isNotEmpty()||url.password.isNotEmpty())throw perm("网址不可携带凭证")
         val host = url.host.lowercase()
         if (NetGuard.isIPLiteral(host)) throw perm("不允许直接访问 IP：$host")
         if (url.port != 443 && url.port != 80) throw perm("不允许非标准端口：$host:${url.port}")
-        if (!policy.allows(host)) throw perm("域名未授权：$host")
+        if (!policy.allows(host)) {
+            if (!promptIfBlocked || !ensureHttpDomainAllowed(host)) {
+                throw perm("域名未授权：$host")
+            }
+        }
         if (fixture == null && NetGuard.resolvesToBlocked(host)) throw perm("$host 解析到本机/内网地址，已拦截")
         return url
     }
-    fun allowed(u: String) = try { check(u); true } catch (_: Exception) { false }
+    fun allowed(u: String) = try { check(u, promptIfBlocked = false); true } catch (_: Exception) { false }
 
     private fun rateLimit() {
         val deadline = System.currentTimeMillis() + if (fixture == null) 15_000L else 0L

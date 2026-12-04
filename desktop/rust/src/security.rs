@@ -50,6 +50,49 @@ impl DomainRule {
         }
         self.wildcard && h.ends_with(&format!(".{}", self.suffix))
     }
+
+    pub fn text(&self) -> String {
+        if self.wildcard {
+            format!("*.{}", self.suffix)
+        } else {
+            self.suffix.clone()
+        }
+    }
+
+    pub fn suggested_wildcard(raw_host: &str) -> Option<String> {
+        const MULTI_TENANT: &[&str] = &[
+            "github.io", "githubusercontent.com", "pages.dev", "workers.dev",
+            "vercel.app", "netlify.app", "fly.dev", "onrender.com",
+            "web.app", "firebaseapp.com", "jsdelivr.net", "cloudfront.net",
+            "azurewebsites.net", "herokuapp.com",
+        ];
+        const TWO_PART_TLDS: &[&str] = &[
+            "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+            "co.jp", "ne.jp", "or.jp", "co.kr", "or.kr",
+            "co.uk", "org.uk", "com.hk", "com.tw", "org.tw", "idv.tw",
+            "com.au", "net.au", "com.sg", "com.my",
+        ];
+        let exact = Self::parse(raw_host).filter(|r| !r.wildcard)?;
+        let parts: Vec<&str> = exact.suffix.split('.').collect();
+        if parts.len() < 2 {
+            return None;
+        }
+        let last2 = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+        let root = if MULTI_TENANT.contains(&last2.as_str()) {
+            if parts.len() < 4 {
+                return None;
+            }
+            format!("{}.{}", parts[parts.len() - 3], last2)
+        } else if TWO_PART_TLDS.contains(&last2.as_str()) {
+            if parts.len() < 3 {
+                return None;
+            }
+            format!("{}.{}", parts[parts.len() - 3], last2)
+        } else {
+            last2
+        };
+        Self::parse(&format!("*.{}", root)).map(|r| r.text())
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -154,6 +197,51 @@ pub fn is_safe_playback_url(raw: &str, block_ip_literal: bool) -> bool {
         }
     }
     true
+}
+
+/// Returns `Some(normalized_host)` if `raw` is a valid public HTTP/HTTPS domain URL (standard port 80/443,
+/// no credentials, non-IP, non-private-LAN) that is currently rejected solely because `policy` does not list it.
+pub fn unauthorized_public_host(policy: &DomainPolicy, raw: &str) -> Option<String> {
+    let u = Url::parse(raw.trim()).ok()?;
+    if u.scheme() != "https" && u.scheme() != "http" {
+        return None;
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return None;
+    }
+    let port = u.port_or_known_default().unwrap_or(443);
+    if port != 80 && port != 443 {
+        return None;
+    }
+    let host = u.host_str()?.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if is_blocked_private_host(&host) || host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let exact = DomainRule::parse(&host).filter(|r| !r.wildcard)?;
+    if policy.allows_host(&exact.suffix) {
+        return None;
+    }
+    if let Ok(addrs) = (exact.suffix.as_str(), port).to_socket_addrs() {
+        for sa in addrs {
+            if is_blocked_ip(sa.ip()) {
+                return None;
+            }
+        }
+    }
+    Some(exact.suffix)
+}
+
+pub fn format_unauth_domain_error(
+    policy: &DomainPolicy,
+    plugin_id: &str,
+    raw_url: &str,
+    fallback_msg: String,
+) -> String {
+    if let Some(host) = unauthorized_public_host(policy, raw_url) {
+        format!("[UNAUTH_DOMAIN:{}:{}] {}", plugin_id, host, fallback_msg)
+    } else {
+        fallback_msg
+    }
 }
 
 pub fn validate_manifest(m: &PluginManifest, files: &HashMap<String, String>) -> Vec<String> {

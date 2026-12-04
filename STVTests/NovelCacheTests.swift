@@ -231,4 +231,60 @@ import XCTest
         XCTAssertGreaterThanOrEqual(NovelLayout.paginate(attr, size: CGSize(width: 320, height: 600)).count, 1)
     }
 
+    @MainActor
+    func testNovelPagerTapBothNextTurnsForwardOnLeftAndRightAndKeepsCenterMenu() throws {
+        let store = NovelStore.shared
+        let body = "第一章 翻页测试\n" + String(repeating: "这是一段足够长的测试正文，用来生成多页分页内容以验证左右侧单击翻页行为。\n", count: 45)
+        let chapters = [NovelChapter(title: "第一章 翻页测试", start: 0, end: (body as NSString).length)]
+        let parsed = NovelParsed(title: "单手翻页测试书", author: "QA", text: body, chapters: chapters, cover: nil)
+        let book = try store.add(parsed, format: "txt")
+        defer { store.remove(book) }
+
+        let paginator = NovelPaginator(book: book)
+        paginator.configure(NovelPageStyle(
+            size: CGSize(width: 350, height: 660), fontSize: 18, lineSpacing: 0.5, indent: true, fontID: "system",
+            text: .black, secondary: .gray, background: .white, highlight: .green
+        ))
+        let vc = NovelPagerController(paginator: paginator, start: NovelPageRef(chapter: 0, index: 0))
+        vc.insets = UIEdgeInsets(top: 50, left: 20, bottom: 34, right: 20)
+        vc.setStyle(.none)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+        vc.view.layoutIfNeeded()
+
+        var centerTaps = 0
+        vc.onCenterTap = { centerTaps += 1 }
+
+        // Default (`tapBothNext == false`): right third -> next page, left third -> previous page.
+        XCTAssertFalse(vc.tapBothNext)
+        vc.handleTap(x: 320, width: 390)
+        XCTAssertEqual(vc.current, NovelPageRef(chapter: 0, index: 1))
+        vc.handleTap(x: 40, width: 390)
+        XCTAssertEqual(vc.current, NovelPageRef(chapter: 0, index: 0))
+
+        // Enabled (`tapBothNext == true`): both left third and right third turn to the next page; center still opens menu.
+        vc.tapBothNext = true
+        vc.handleTap(x: 40, width: 390)
+        XCTAssertEqual(vc.current, NovelPageRef(chapter: 0, index: 1))
+        vc.handleTap(x: 320, width: 390)
+        XCTAssertEqual(vc.current, NovelPageRef(chapter: 0, index: 2))
+        vc.handleTap(x: 195, width: 390)
+        XCTAssertEqual(vc.current, NovelPageRef(chapter: 0, index: 2))
+        XCTAssertEqual(centerTaps, 1)
+
+        // Preference persistence round-trip.
+        let d = UserDefaults.standard
+        let old = d.object(forKey: "stv.novel.tapBothNext")
+        defer {
+            if let old { d.set(old, forKey: "stv.novel.tapBothNext") }
+            else { d.removeObject(forKey: "stv.novel.tapBothNext") }
+            NovelPrefs.shared.reloadFromDefaults()
+        }
+        NovelPrefs.shared.tapBothNext = true
+        XCTAssertEqual(d.object(forKey: "stv.novel.tapBothNext") as? Bool, true)
+        d.set(false, forKey: "stv.novel.tapBothNext")
+        NovelPrefs.shared.reloadFromDefaults()
+        XCTAssertFalse(NovelPrefs.shared.tapBothNext)
+    }
 }

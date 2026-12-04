@@ -31,7 +31,7 @@ object PluginOut {
 class PluginVideo(val inst: PluginInstance, private val extraDomains: List<String> = emptyList()) {
     val m get() = inst.bundle.manifest
     val pid get() = m.id
-    private val media get() = DomainPolicy(m.mediaDomains + m.httpDomains + extraDomains)
+    private val media get() = DomainPolicy(m.mediaDomains + m.httpDomains + extraDomains + inst.host.currentExtraDomains())
     var categories: List<CMSCategory> = emptyList(); private set
 
     private fun transformOf(v: Any?): JSONObject? {
@@ -39,9 +39,15 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
         return if (o.optString("type") in setOf("stripes", "aes", "xor")) o else null
     }
 
+    private fun allowsMediaHost(h: String): Boolean {
+        if (NetGuard.isIPLiteral(h)) return false
+        if (media.allows(h)) return true
+        return inst.host.allowsMedia(h)
+    }
+
     private fun cover(u: String, headers: Map<String, String> = emptyMap(), transform: JSONObject? = null): String {
         val h = runCatching { java.net.URI(u).host }.getOrNull() ?: return ""
-        if (!media.allows(h) || NetGuard.isIPLiteral(h)) return ""
+        if (!allowsMediaHost(h)) return ""
         return if (headers.isNotEmpty() || transform != null) PluginMedia.ref(pid, u, headers, transform) else u
     }
 
@@ -279,6 +285,7 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
                 learnedUA = inst.host.learnedUA,
                 skipDns = inst.host.fixture != null,
                 log = { inst.host.log(it) },
+                onCheckHost = { h -> allowsMediaHost(h) },
             ),
             nestedItems = if (PluginOut.s(o.opt("mode"), 20).equals("list", ignoreCase = true)) {
                 PluginOut.objs(o.opt("items"), 120).mapNotNull(::series).distinctBy { it.seriesId }
@@ -293,7 +300,8 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
         learnedUA: String? = null,
         skipDns: Boolean = false,
         log: (String) -> Unit = {},
-    ): List<HGDetailBlock> = Companion.parseBlocks(raw, media, pid, learnedUA, skipDns, log)
+        onCheckHost: ((String) -> Boolean)? = null,
+    ): List<HGDetailBlock> = Companion.parseBlocks(raw, media, pid, learnedUA, skipDns, log, onCheckHost)
 
     fun resolve(ep: HGEpisode): HGResolvedVideo {
         val (_, sidRaw, eid) = parseEp(ep.vid) ?: throw ProviderException.invalid("插件剧集 id 无效")
@@ -466,6 +474,7 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
             learnedUA: String? = null,
             skipDns: Boolean = false,
             log: (String) -> Unit = {},
+            onCheckHost: ((String) -> Boolean)? = null,
         ): List<HGDetailBlock> {
             val list = PluginOut.objs(raw, 80)
             if (list.isEmpty()) return emptyList()
@@ -473,9 +482,10 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
                 val o = v as? JSONObject ?: return null
                 return if (o.optString("type") in setOf("stripes", "aes", "xor")) o else null
             }
+            fun hostAllowed(h: String): Boolean = !NetGuard.isIPLiteral(h) && (media.allows(h) || onCheckHost?.invoke(h) == true)
             fun safeImage(u: String, headers: Map<String, String> = emptyMap(), transform: JSONObject? = null): String {
                 val h = runCatching { java.net.URI(u).host }.getOrNull() ?: return ""
-                if (!media.allows(h) || NetGuard.isIPLiteral(h)) return ""
+                if (!hostAllowed(h)) return ""
                 return if (headers.isNotEmpty() || transform != null) PluginMedia.ref(pid, u, headers, transform) else u
             }
             val out = ArrayList<HGDetailBlock>()
@@ -500,8 +510,8 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
                         val uri = runCatching { java.net.URI(u) }.getOrNull()
                         val host = uri?.host
                         if (uri == null || host == null || uri.scheme != "https" || uri.rawUserInfo != null ||
-                            (uri.port != -1 && uri.port != 443) || !media.allows(host) ||
-                            NetGuard.isIPLiteral(host) || (!skipDns && NetGuard.resolvesToBlocked(host))
+                            (uri.port != -1 && uri.port != 443) || !hostAllowed(host) ||
+                            (!skipDns && NetGuard.resolvesToBlocked(host))
                         ) {
                             log("✕ 丢弃非公网或未授权的详情视频块 ${host ?: u.take(40)}")
                             continue

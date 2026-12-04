@@ -119,6 +119,7 @@ struct NovelPagedView: UIViewControllerRepresentable {
     let handle: NovelPagerHandle
     var start: NovelPageRef
     var style: NovelTurnStyle
+    var tapBothNext: Bool = false
     var insets: UIEdgeInsets
     var highlight: NovelHighlight?
     var version: Int
@@ -129,6 +130,7 @@ struct NovelPagedView: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> NovelPagerController {
         let c = NovelPagerController(paginator: paginator, start: start)
         c.insets = insets
+        c.tapBothNext = tapBothNext
         c.setStyle(style)
         handle.controller = c
         handle.version = version
@@ -139,6 +141,7 @@ struct NovelPagedView: UIViewControllerRepresentable {
         c.onPageChange = onPage
         c.onCenterTap = onCenter
         c.onSwipeUp = onSwipeUp
+        c.tapBothNext = tapBothNext
         let insetsChanged = c.insets != insets
         let versionChanged = handle.version != version
         c.insets = insets
@@ -245,7 +248,8 @@ struct NovelReaderView: View {
                                 .frame(maxWidth: layout.readerMaxWidth)
                                 .frame(maxWidth: .infinity)
                         } else {
-                            NovelPagedView(paginator: paginator, handle: handle, start: ref, style: prefs.turn, insets: insets,
+                            NovelPagedView(paginator: paginator, handle: handle, start: ref, style: prefs.turn,
+                                tapBothNext: prefs.tapBothNext, insets: insets,
                                 highlight: highlight, version: version,
                                 onPage: { r in ref = r; save() },
                                 onCenter: { menu ? hideMenu() : showMenu() },
@@ -951,7 +955,34 @@ struct NovelReaderView: View {
                     }
                 }
             }
-            Text("仿真：像纸书一样卷页；滑动：两页并排滑过；覆盖：当前页盖在下一页上被拖走；上下滚动：整本书连续滚动。左右轻点也能翻页。")
+            if prefs.turn != .scroll {
+                Button {
+                    DS.tick()
+                    prefs.tapBothNext.toggle()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: prefs.tapBothNext ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(prefs.tapBothNext ? NovelLayout.accent : pal.secondary)
+                        Text("左右侧单击均翻下一页")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(pal.ink)
+                        Spacer()
+                        Text("右滑返回上一页")
+                            .font(.system(size: 12))
+                            .foregroundStyle(pal.secondary)
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 42)
+                    .background(Capsule().fill(prefs.tapBothNext ? NovelLayout.accent.opacity(0.14) : fill))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(PressScale(scale: 0.98))
+                .accessibilityIdentifier("novel.turn.tapBothNext")
+            }
+            Text(prefs.tapBothNext && prefs.turn != .scroll
+                 ? "仿真：像纸书一样卷页；滑动：两页并排滑过；覆盖：当前页盖在下一页上被拖走；上下滚动：整本书连续滚动。已开启左右侧轻点均翻下一页，向右滑动可返回上一页。"
+                 : "仿真：像纸书一样卷页；滑动：两页并排滑过；覆盖：当前页盖在下一页上被拖走；上下滚动：整本书连续滚动。左右轻点也能翻页。")
                 .font(.system(size: 11)).foregroundStyle(pal.secondary).lineSpacing(2)
         }
     }

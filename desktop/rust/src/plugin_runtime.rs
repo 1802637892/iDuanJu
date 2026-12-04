@@ -763,7 +763,15 @@ impl HostBridgeState {
         let resolved_url = substitute_secrets(raw_url, &self.plugin.settings);
         let parsed = Url::parse(&resolved_url).map_err(|_| ("E_PERMISSION".into(), "地址无效".into()))?;
         if !self.policy.allows_url(parsed.as_str()) {
-            return Err(("E_PERMISSION".into(), format!("域名未授权：{}", resolved_url)));
+            return Err((
+                "E_PERMISSION".into(),
+                crate::security::format_unauth_domain_error(
+                    &self.policy,
+                    &self.plugin.id,
+                    parsed.as_str(),
+                    format!("域名未授权：{}", resolved_url),
+                ),
+            ));
         }
         let share_rules = self
             .plugin
@@ -798,7 +806,15 @@ impl HostBridgeState {
         let resolved_url = substitute_secrets(raw_url, &self.plugin.settings);
         let parsed = Url::parse(&resolved_url).map_err(|_| ("E_PERMISSION".into(), "地址无效".into()))?;
         if !self.policy.allows_url(parsed.as_str()) {
-            return Err(("E_PERMISSION".into(), format!("域名未授权：{}", resolved_url)));
+            return Err((
+                "E_PERMISSION".into(),
+                crate::security::format_unauth_domain_error(
+                    &self.policy,
+                    &self.plugin.id,
+                    parsed.as_str(),
+                    format!("域名未授权：{}", resolved_url),
+                ),
+            ));
         }
         let host = parsed
             .host_str()
@@ -850,7 +866,12 @@ impl HostBridgeState {
             );
             return Err((
                 "E_PERMISSION".into(),
-                format!("域名未在 permissions.http 中声明：{}", resolved_url),
+                crate::security::format_unauth_domain_error(
+                    &self.policy,
+                    &self.plugin.id,
+                    &resolved_url,
+                    format!("域名未在 permissions.http 中声明：{}", resolved_url),
+                ),
             ));
         }
         let method_str = a
@@ -982,7 +1003,12 @@ impl HostBridgeState {
                     return (
                         Err((
                             "E_PERMISSION".to_string(),
-                            format!("跳转目标不在域名白名单内：{}", cur_url),
+                            crate::security::format_unauth_domain_error(
+                                &policy,
+                                &plugin_id,
+                                cur_url.as_str(),
+                                format!("跳转目标不在域名白名单内：{}", cur_url),
+                            ),
                         )),
                         cookies_local,
                         dirty,

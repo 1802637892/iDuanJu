@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.*
 import androidx.compose.ui.window.Dialog
@@ -78,7 +79,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** Same as iOS/spec: groups of 30 (≤300), 50 (≤600), 60; tablet portrait uses 50 per tab so 10-col grids fill naturally. */
@@ -113,32 +116,41 @@ object EpisodeGroups {
 @Composable
 fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> Unit, onOpenSeries: (String) -> Unit = {}) {
     val c = IdjThemeColors
-    val lib = IdjApp.instance.library
-    var d by remember { mutableStateOf<HGSeriesDetail?>(null) }
-    var err by remember { mutableStateOf<String?>(null) }
+    val ia = IdjApp.instance
+    val lib = ia.library
+    var activeSid by remember(seriesId) { mutableStateOf(seriesId) }
+    var d by remember(seriesId) { mutableStateOf<HGSeriesDetail?>(null) }
+    var err by remember(seriesId) { mutableStateOf<String?>(null) }
     var reload by remember { mutableIntStateOf(0) }
-    LaunchedEffect(seriesId, reload) {
+    var switchSourceOpen by remember { mutableStateOf(false) }
+
+    val availableSwitchSources = remember(activeSid, ia.plugins.plugins.toList(), ia.cms.sites.toList(), ia.cms.adultUnlocked, ia.tvbox.activeRepo) {
+        collectSwitchableSources(ia, activeSid)
+    }
+    val canSwitchSource = availableSwitchSources.isNotEmpty() && d?.isLive != true
+
+    LaunchedEffect(activeSid, reload) {
         err = null
         try {
-            if (app.iduanju.BuildConfig.DEBUG && seriesId in listOf("ui-color-bars", "ui-detail-sparse", "ui-detail-full")) {
+            if (app.iduanju.BuildConfig.DEBUG && activeSid in listOf("ui-color-bars", "ui-detail-sparse", "ui-detail-full")) {
                 d = HGSeriesDetail(
-                    seriesId = seriesId, title = "本地界面测试 · 非真实片源",
+                    seriesId = activeSid, title = "本地界面测试 · 非真实片源",
                     desc = "此页面使用明确标注的本地样例数据，用于检查详情页的排版、折叠、选集和滚动吸顶，不代表真实片源服务。".repeat(4),
                     author = "界面验证", totalEps = 48,
                     episodes = (1..48).map { HGEpisode(it, "fixture-$it", 60, "测试第 $it 集") },
                     tags = listOf("本地样例", "排版验证"), favoriteCount = 403000,
-                    rating = if (seriesId == "ui-detail-sparse") 0.0 else 8.6,
-                    ratingCount = if (seriesId == "ui-detail-sparse") "" else "1.2万",
-                    hotText = if (seriesId == "ui-detail-sparse") "" else "512万",
+                    rating = if (activeSid == "ui-detail-sparse") 0.0 else 8.6,
+                    ratingCount = if (activeSid == "ui-detail-sparse") "" else "1.2万",
+                    hotText = if (activeSid == "ui-detail-sparse") "" else "512万",
                     source = "本地样例",
-                    relatedSeries = (1..3).map { HGSeries(seriesId = if (it == 1) seriesId else "sample-$it", title = "本地系列样例 $it", episodeCount = 48) },
+                    relatedSeries = (1..3).map { HGSeries(seriesId = if (it == 1) activeSid else "sample-$it", title = "本地系列样例 $it", episodeCount = 48) },
                     cast = (1..5).map { app.iduanju.core.hongguo.HGCelebrity(id = "sample-$it", name = "样例演员 $it", role = "饰 样例") },
                 )
             } else {
-                val base = app.iduanju.data.Catalog.load(seriesId)
+                val base = app.iduanju.data.Catalog.load(activeSid)
                 d = base
-                if (app.iduanju.data.Catalog.isHongguo(seriesId) && base.cast.isEmpty() && base.tags.isEmpty()) {
-                    val enriched = withContext(Dispatchers.IO) { app.iduanju.data.Catalog.enrich(seriesId, base) }
+                if (app.iduanju.data.Catalog.isHongguo(activeSid) && base.cast.isEmpty() && base.tags.isEmpty()) {
+                    val enriched = withContext(Dispatchers.IO) { app.iduanju.data.Catalog.enrich(activeSid, base) }
                     if (enriched != null && d?.seriesId == enriched.seriesId) d = enriched
                 }
             }
@@ -155,27 +167,27 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
     val isTabletPortrait = !metrics.isLandscape && metrics.tier != SizeTier.Compact
     val epGroupSize = if (isTabletPortrait) 50 else 30
 
-    val resume = lib.progress(seriesId)
-    var lineIndex by remember(seriesId) { mutableIntStateOf(0) }
-    LaunchedEffect(d) {
+    val resume = lib.progress(activeSid)
+    var lineIndex by remember(activeSid) { mutableIntStateOf(0) }
+    LaunchedEffect(d, activeSid) {
         d?.lines?.let { ls ->
-            lineIndex = lib.preferredLine(seriesId)?.let { id -> ls.indexOfFirst { it.id == id && it.episodes.isNotEmpty() } }?.takeIf { it >= 0 } ?: 0
+            lineIndex = lib.preferredLine(activeSid)?.let { id -> ls.indexOfFirst { it.id == id && it.episodes.isNotEmpty() } }?.takeIf { it >= 0 } ?: 0
         }
     }
     val eps = remember(d, lineIndex) { d?.let { dd -> dd.lines.getOrNull(lineIndex)?.episodes?.takeIf { it.isNotEmpty() } ?: dd.episodes }.orEmpty() }
-    val picker = remember(seriesId) { EpisodePickerState() }
+    val picker = remember(activeSid) { EpisodePickerState() }
     LaunchedEffect(eps, epGroupSize) {
         picker.group = EpisodeGroups.ranges(eps.size, epGroupSize).indexOfFirst { resume != null && resume.episodeIndex in it }.coerceAtLeast(0)
     }
     val selectLine: (Int) -> Unit = { i ->
         lineIndex = i
-        d?.lines?.getOrNull(i)?.let { lib.setPreferredLine(seriesId, it.id) }
+        d?.lines?.getOrNull(i)?.let { lib.setPreferredLine(activeSid, it.id) }
     }
-    LaunchedEffect(eps, resume?.episodeNumber) {
-        if (eps.isEmpty() || !seriesId.all { it.isDigit() } || !IdjApp.instance.settings.prefetchEnabled) return@LaunchedEffect
+    LaunchedEffect(eps, resume?.episodeNumber, activeSid) {
+        if (eps.isEmpty() || !activeSid.all { it.isDigit() } || !IdjApp.instance.settings.prefetchEnabled) return@LaunchedEffect
         kotlinx.coroutines.delay(1_200)
         val ep = eps.firstOrNull { it.ep == resume?.episodeNumber } ?: eps.first()
-        app.iduanju.ui.player.EpisodeCache.warm(ep, lib.preferredQuality(seriesId))
+        app.iduanju.ui.player.EpisodeCache.warm(ep, lib.preferredQuality(activeSid))
     }
     val scroll = rememberScrollState()
     LaunchedEffect(d) {
@@ -193,7 +205,7 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
     val pinned by remember(pinThresholdPx) { derivedStateOf { scroll.value > pinThresholdPx } }
     var episodeDrawerOpen by remember { mutableStateOf(false) }
     val predictiveBackProgress = remember { Animatable(0f) }
-    PredictiveBackHandler(enabled = !episodeDrawerOpen) { progressFlow ->
+    PredictiveBackHandler(enabled = !episodeDrawerOpen && !switchSourceOpen) { progressFlow ->
         try {
             progressFlow.collect { event ->
                 predictiveBackProgress.snapTo(event.progress.coerceIn(0f, 1f))
@@ -294,19 +306,21 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
                                         .fillMaxWidth()
                                         .aspectRatio(3f / 4f)
                                         .heightIn(max = 430.dp)
-                                        .continuitySharedElement("poster-$seriesId")
+                                        .continuitySharedElement("poster-$activeSid")
                                         .shadow(20.dp, RoundedCornerShape(20.dp), ambientColor = Color.Black.copy(0.45f), spotColor = Color.Black.copy(0.45f)),
                                 ) {
                                     PosterArt(dd.cover, Modifier.fillMaxSize(), corner = 20.dp)
                                 }
-                                if (dd.source.isNotBlank()) DSStatus(dd.source, StatusTone.Accent)
+                                if (dd.source.isNotBlank()) {
+                                    SourceBadgePill(dd.source, canSwitchSource) { switchSourceOpen = true }
+                                }
                                 Text(
                                     dd.title,
                                     color = c.text,
                                     fontSize = 26.sp,
                                     fontWeight = FontWeight.ExtraBold,
                                     lineHeight = 32.sp,
-                                    modifier = Modifier.continuitySharedElement("title-$seriesId"),
+                                    modifier = Modifier.continuitySharedElement("title-$activeSid"),
                                 )
                                 val meta = listOfNotNull(
                                     if (dd.episodeLabel.isEmpty()) total.takeIf { it.isNotEmpty() } else DS.spaced(dd.episodeLabel),
@@ -316,9 +330,10 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
                                 InlineStatsRow(dd)
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                                     if (dd.blocks.isEmpty() && dd.nestedItems.isEmpty()) {
-                                        PrimaryPlayButton(playTitle, resumeFraction, eps.isNotEmpty(), Modifier.weight(1f), height = 48.dp) { play(seriesId, startEp) }
+                                        PrimaryPlayButton(playTitle, resumeFraction, eps.isNotEmpty(), Modifier.weight(1f), height = 48.dp) { play(activeSid, startEp) }
                                     }
-                                    Heart(seriesId, dd, 48.dp)
+                                    Heart(activeSid, dd, 48.dp)
+                                    if (canSwitchSource) SwitchSourceButton(48.dp) { switchSourceOpen = true }
                                     ShareButton(dd.title, 48.dp)
                                 }
                             }
@@ -331,7 +346,7 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
                             ) {
                                 DetailBody(
                                     d = dd,
-                                    sid = seriesId,
+                                    sid = activeSid,
                                     resume = resume,
                                     eps = eps,
                                     lineIndex = lineIndex,
@@ -343,6 +358,8 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
                                     playTitle = playTitle,
                                     resumeFraction = resumeFraction,
                                     startEp = startEp,
+                                    canSwitchSource = canSwitchSource,
+                                    onSwitchSource = { switchSourceOpen = true },
                                     showActions = false,
                                     onActions = { actionsBottom = it },
                                 )
@@ -362,10 +379,12 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
                     ) {
                         TabletPortraitHero(
                             d = dd,
-                            sid = seriesId,
+                            sid = activeSid,
                             playTitle = playTitle,
                             resumeFraction = resumeFraction,
                             startEp = startEp,
+                            canSwitchSource = canSwitchSource,
+                            onSwitchSource = { switchSourceOpen = true },
                             onPlay = play,
                         )
                         if (dd.nestedItems.isNotEmpty()) {
@@ -389,7 +408,7 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
                             }
                             EpisodeSection(
                                 d = dd,
-                                sid = seriesId,
+                                sid = activeSid,
                                 resume = resume,
                                 eps = eps,
                                 lineIndex = lineIndex,
@@ -406,7 +425,7 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
                             RelatedShelf(dd.relatedSeries, dd.seriesId, onOpenSeries, inset = 24.dp, cardWidth = 128.dp)
                         }
                         if (dd.cast.isNotEmpty()) {
-                            CastShelf(dd.cast, seriesId = seriesId, inset = 24.dp)
+                            CastShelf(dd.cast, seriesId = activeSid, inset = 24.dp)
                         }
                     }
                 }
@@ -421,16 +440,18 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
                     ) {
                         DetailHero(
                             d = d,
-                            sid = seriesId,
-                            coverHint = remember(seriesId) { app.iduanju.data.Catalog.peekCover(seriesId) },
-                            titleHint = remember(seriesId) { app.iduanju.data.Catalog.peekTitle(seriesId) },
+                            sid = activeSid,
+                            coverHint = remember(activeSid) { app.iduanju.data.Catalog.peekCover(activeSid) },
+                            titleHint = remember(activeSid) { app.iduanju.data.Catalog.peekTitle(activeSid) },
                             collapseProgress = if (reduceMotion) 0f else collapseProgress,
+                            canSwitchSource = canSwitchSource,
+                            onSwitchSource = { switchSourceOpen = true },
                         )
                         val dd = d
                         when {
                             dd != null -> DetailBody(
                                 d = dd,
-                                sid = seriesId,
+                                sid = activeSid,
                                 resume = resume,
                                 eps = eps,
                                 lineIndex = lineIndex,
@@ -442,6 +463,8 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
                                 playTitle = playTitle,
                                 resumeFraction = resumeFraction,
                                 startEp = startEp,
+                                canSwitchSource = canSwitchSource,
+                                onSwitchSource = { switchSourceOpen = true },
                             ) { actionsBottom = it }
                             err != null -> ErrorState(err!!, Modifier.padding(top = 12.dp)) { reload++ }
                             else -> Column(Modifier.padding(horizontal = 20.dp).padding(top = 18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -489,8 +512,9 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                PrimaryPlayButton(playTitle, resumeFraction, true, Modifier.weight(1f), height = 46.dp) { play(seriesId, startEp) }
-                d?.let { Heart(seriesId, it, 46.dp, floating = true) }
+                PrimaryPlayButton(playTitle, resumeFraction, true, Modifier.weight(1f), height = 46.dp) { play(activeSid, startEp) }
+                d?.let { Heart(activeSid, it, 46.dp, floating = true) }
+                if (canSwitchSource) SwitchSourceButton(46.dp, floating = true) { switchSourceOpen = true }
             }
         }
     }
@@ -499,7 +523,7 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
     val dd = d
     if (episodeDrawerOpen && dd != null && eps.isNotEmpty()) {
         val drawerCols = when (metrics.tier) { SizeTier.Compact -> 5; SizeTier.Medium -> 8; SizeTier.Expanded -> 10 }
-        val textual = remember(eps) { !seriesId.all { it.isDigit() } && EpisodeNames.textual(eps) }
+        val textual = remember(eps, activeSid) { !activeSid.all { it.isDigit() } && EpisodeNames.textual(eps) }
         val ranges = remember(eps.size, epGroupSize) { EpisodeGroups.ranges(eps.size, epGroupSize) }
         val g = picker.group.coerceIn(0, (ranges.size - 1).coerceAtLeast(0))
         val cells = remember(ranges, g, picker.reversed) { ranges.getOrNull(g)?.toList().orEmpty().let { if (picker.reversed) it.reversed() else it } }
@@ -539,10 +563,45 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
                     textual = textual,
                 ) { idx ->
                     episodeDrawerOpen = false
-                    play(seriesId, eps[idx].ep)
+                    play(activeSid, eps[idx].ep)
                 }
             }
         }
+    }
+
+    if (switchSourceOpen) {
+        val currentTitle = (d?.title?.takeIf { it.isNotBlank() } ?: app.iduanju.data.Catalog.peekTitle(activeSid)).trim()
+        val currentEpCount = d?.let { maxOf(it.totalEps, it.episodes.size) } ?: 0
+        SwitchSourceSheet(
+            currentSid = activeSid,
+            currentSourceName = d?.source.orEmpty(),
+            currentTitle = currentTitle,
+            currentEpCount = currentEpCount,
+            sources = availableSwitchSources,
+            onDismiss = { switchSourceOpen = false },
+            onSelect = { cand ->
+                val curProg = lib.progress(activeSid)
+                if (curProg != null && lib.progress(cand.series.seriesId) == null) {
+                    lib.record(
+                        WatchProgress(
+                            seriesId = cand.series.seriesId,
+                            title = cand.series.title,
+                            cover = cand.series.cover,
+                            episodeIndex = (curProg.episodeNumber - 1).coerceAtLeast(0),
+                            episodeNumber = curProg.episodeNumber.coerceAtLeast(1),
+                            seconds = curProg.seconds,
+                            duration = curProg.duration,
+                            updatedAt = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+                app.iduanju.data.Catalog.rememberPreview(cand.series.seriesId, cand.series.title, cand.series.cover)
+                switchSourceOpen = false
+                d = null
+                err = null
+                activeSid = cand.series.seriesId
+            },
+        )
     }
 }
 
@@ -593,6 +652,8 @@ private fun DetailHero(
     coverHint: String = "",
     titleHint: String = "",
     collapseProgress: Float = 0f,
+    canSwitchSource: Boolean = false,
+    onSwitchSource: () -> Unit = {},
 ) {
     val c = IdjThemeColors
     val coverUrl = d?.cover?.takeIf { it.isNotEmpty() } ?: coverHint
@@ -616,7 +677,9 @@ private fun DetailHero(
                 )
             }
             Column(Modifier.padding(horizontal = 20.dp).offset(y = (-14).dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (d?.source?.isNotBlank() == true) DSStatus(d.source, StatusTone.Accent)
+                if (d?.source?.isNotBlank() == true) {
+                    SourceBadgePill(d.source, canSwitchSource, onSwitchSource)
+                }
                 Text(
                     displayTitle, color = c.text, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold,
                     maxLines = 2, overflow = TextOverflow.Ellipsis, lineHeight = 28.sp,
@@ -663,7 +726,7 @@ private fun DetailHero(
             }
             Column(Modifier.weight(1f).padding(bottom = 2.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 val srcLabel = d?.source?.takeIf { it.isNotBlank() }
-                if (srcLabel != null) DSStatus(srcLabel, StatusTone.Accent)
+                if (srcLabel != null) SourceBadgePill(srcLabel, canSwitchSource, onSwitchSource)
                 Text(
                     displayTitle,
                     color = c.text,
@@ -760,6 +823,47 @@ private fun Heart(sid: String, d: HGSeriesDetail, size: Dp, floating: Boolean = 
 }
 
 @Composable
+private fun SourceBadgePill(source: String, switchable: Boolean, onSwitch: () -> Unit) {
+    if (!switchable) {
+        DSStatus(source, StatusTone.Accent)
+        return
+    }
+    val c = IdjThemeColors
+    Row(
+        Modifier
+            .height(22.dp)
+            .clip(CircleShape)
+            .background(c.accentSoft)
+            .border(0.6.dp, c.accent.copy(alpha = 0.35f), CircleShape)
+            .pressClick(label = "$source，点击换源", onClick = onSwitch)
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(Modifier.size(5.dp).clip(CircleShape).background(c.accent))
+        Text(source, color = c.accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Icon(Icons.Rounded.SwapHoriz, null, Modifier.size(12.dp), tint = c.accent)
+    }
+}
+
+@Composable
+private fun SwitchSourceButton(size: Dp, floating: Boolean = false, onClick: () -> Unit) {
+    val c = IdjThemeColors
+    val haptics = rememberHaptics()
+    Box(
+        Modifier.size(size)
+            .ymControlSurface(CircleShape, floating = floating)
+            .pressClick(label = "换源") {
+                haptics.tick()
+                onClick()
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(Icons.Rounded.SwapHoriz, null, Modifier.size(21.dp), tint = c.text)
+    }
+}
+
+@Composable
 private fun ShareButton(title: String, size: Dp) {
     val c = IdjThemeColors
     val ctx = LocalContext.current
@@ -789,6 +893,8 @@ private fun TabletPortraitHero(
     playTitle: String,
     resumeFraction: Float,
     startEp: Int,
+    canSwitchSource: Boolean = false,
+    onSwitchSource: () -> Unit = {},
     onPlay: (String, Int) -> Unit,
 ) {
     val c = IdjThemeColors
@@ -839,7 +945,7 @@ private fun TabletPortraitHero(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                     itemVerticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (d.source.isNotBlank()) DSStatus(d.source, StatusTone.Accent)
+                    if (d.source.isNotBlank()) SourceBadgePill(d.source, canSwitchSource, onSwitchSource)
                     val epBadge = if (d.episodeLabel.isEmpty()) epsLabel else DS.spaced(d.episodeLabel)
                     if (epBadge.isNotEmpty()) HeroStatChip(epBadge)
                     if (d.author.isNotEmpty()) HeroStatChip(d.author)
@@ -890,6 +996,7 @@ private fun TabletPortraitHero(
                         PrimaryPlayButton(playTitle, resumeFraction, d.episodes.isNotEmpty(), Modifier.weight(1f), height = 50.dp) { onPlay(sid, startEp) }
                     }
                     Heart(sid, d, 50.dp)
+                    if (canSwitchSource) SwitchSourceButton(50.dp, onClick = onSwitchSource)
                     ShareButton(d.title, 50.dp)
                 }
             }
@@ -928,6 +1035,8 @@ private fun DetailBody(
     playTitle: String,
     resumeFraction: Float,
     startEp: Int,
+    canSwitchSource: Boolean = false,
+    onSwitchSource: () -> Unit = {},
     showActions: Boolean = true,
     onActions: (Float) -> Unit,
 ) {
@@ -944,6 +1053,7 @@ private fun DetailBody(
                 PrimaryPlayButton(playTitle, resumeFraction, eps.isNotEmpty(), Modifier.weight(1f), height = 48.dp) { onPlay(sid, startEp) }
             }
             Heart(sid, d, 48.dp)
+            if (canSwitchSource) SwitchSourceButton(48.dp, onClick = onSwitchSource)
             ShareButton(d.title, 48.dp)
         }
     }
@@ -1437,6 +1547,236 @@ private fun RelatedShelf(
                 val seasonLabel = app.iduanju.core.hongguo.SeasonParser.label(s, items)
                 val sub = listOfNotNull(seasonLabel, if (s.episodeCount > 0) "${s.episodeCount} 集" else null).joinToString(" · ")
                 if (sub.isNotEmpty()) Text(sub, color = c.secondary, fontSize = 11.sp, maxLines = 1, modifier = Modifier.padding(top = 2.dp))
+            }
+        }
+    }
+}
+
+private data class SwitchSourceCandidate(
+    val sourceKey: String,
+    val sourceLabel: String,
+    val series: HGSeries,
+    val tier: Int,
+)
+
+private fun sourceKeyOfSid(sid: String): String = when {
+    sid.startsWith("plugin:") -> {
+        val pid = app.iduanju.core.plugin.PluginVideo.pluginId(sid)
+        if (pid != null) "plugin:$pid" else sid
+    }
+    sid.startsWith("cms:") -> "cms:" + sid.removePrefix("cms:").substringBefore(':')
+    sid.startsWith("tvb:") -> "tvb:" + sid.removePrefix("tvb:").substringBefore(':')
+    sid.startsWith("hg:") -> "huangguo"
+    sid.all { it.isDigit() } && sid.isNotEmpty() -> "hongguo"
+    else -> sid
+}
+
+private fun collectSwitchableSources(ia: IdjApp, currentSid: String): List<Pair<String, String>> {
+    val curKey = sourceKeyOfSid(currentSid)
+    val adult = ia.cms.adultUnlocked
+    val st = ia.settings
+    val out = ArrayList<Pair<String, String>>()
+    for (p in ia.plugins.visible(adult)) {
+        if (p.type == "video" || p.type == "shortdrama") {
+            val k = "plugin:${p.id}"
+            if (k != curKey) out += k to st.displayLabel(k, p.name)
+        }
+    }
+    if (st.enableCMS) {
+        for (s in ia.cms.visibleSites) {
+            val k = "cms:${s.key}"
+            if (k != curKey) out += k to st.displayLabel(k, s.name)
+        }
+    }
+    ia.tvbox.activeRepo?.let { repo ->
+        val tvSites = ia.tvbox.visibleSites(repo, adult).filter {
+            it.site.searchable &&
+                it.site.kind != app.iduanju.core.tvbox.SiteKind.Unsupported &&
+                (!it.site.kind.isCode || repo.trusted)
+        }
+        for (ref in tvSites) {
+            val k = "tvb:${ref.uid}"
+            if (k != curKey && out.none { it.first == k }) {
+                out += k to ref.site.name
+            }
+        }
+    }
+    return out.take(12)
+}
+
+@Composable
+private fun SwitchSourceSheet(
+    currentSid: String,
+    currentSourceName: String,
+    currentTitle: String,
+    currentEpCount: Int,
+    sources: List<Pair<String, String>>,
+    onDismiss: () -> Unit,
+    onSelect: (SwitchSourceCandidate) -> Unit,
+) {
+    val c = IdjThemeColors
+    val ia = IdjApp.instance
+    var loading by remember(currentSid, currentTitle) { mutableStateOf(true) }
+    var searchedCount by remember(currentSid, currentTitle) { mutableIntStateOf(0) }
+    var candidates by remember(currentSid, currentTitle) { mutableStateOf<List<SwitchSourceCandidate>>(emptyList()) }
+
+    fun matchTier(itemTitle: String, targetNorm: String): Int {
+        if (targetNorm.isEmpty()) return 2
+        val candNorm = app.iduanju.core.util.SearchResultGrouper.normalizeTitle(itemTitle)
+        if (candNorm == targetNorm) return 0
+        if (minOf(candNorm.length, targetNorm.length) >= 2 &&
+            (candNorm.contains(targetNorm) || targetNorm.contains(candNorm))
+        ) return 1
+        return 2
+    }
+
+    LaunchedEffect(currentSid, currentTitle, sources) {
+        val q = currentTitle.trim()
+        if (q.isEmpty() || sources.isEmpty()) {
+            loading = false
+            candidates = emptyList()
+            return@LaunchedEffect
+        }
+        loading = true
+        searchedCount = 0
+        val targetNorm = app.iduanju.core.util.SearchResultGrouper.normalizeTitle(q)
+        val collected = java.util.Collections.synchronizedList(ArrayList<SwitchSourceCandidate>())
+        val seen = java.util.Collections.synchronizedSet(HashSet<String>())
+
+        withContext(Dispatchers.IO) {
+            coroutineScope {
+                sources.forEach { (srcKey, srcLabel) ->
+                    launch {
+                        val items: List<HGSeries> = runCatching {
+                            when {
+                                srcKey.startsWith("plugin:") -> ia.plugins.video(srcKey.removePrefix("plugin:")).search(q, 1, null).items
+                                srcKey.startsWith("cms:") -> ia.cms.site(srcKey.removePrefix("cms:"))?.let {
+                                    app.iduanju.core.cms.MacCMS.search(it, q, 1).items
+                                }.orEmpty()
+                                srcKey.startsWith("tvb:") -> {
+                                    val uid = srcKey.removePrefix("tvb:")
+                                    ia.tvbox.engine.search(uid, q, 1).items
+                                        .filter { !it.folder && it.action.isEmpty() }
+                                        .map { v ->
+                                            HGSeries(
+                                                seriesId = v.sid,
+                                                title = v.title,
+                                                cover = v.cover,
+                                                subtitle = v.remark.ifEmpty { null },
+                                            )
+                                        }
+                                }
+                                else -> emptyList()
+                            }
+                        }.getOrDefault(emptyList())
+
+                        for (it in items) {
+                            if (it.seriesId != currentSid && seen.add(it.seriesId)) {
+                                collected += SwitchSourceCandidate(
+                                    sourceKey = srcKey,
+                                    sourceLabel = srcLabel,
+                                    series = it,
+                                    tier = matchTier(it.title, targetNorm),
+                                )
+                            }
+                        }
+                        val snap = synchronized(collected) { collected.toList() }
+                            .sortedWith(compareBy<SwitchSourceCandidate> { it.tier }.thenByDescending { it.series.episodeCount })
+                        val exactOrSub = snap.filter { it.tier <= 1 }
+                        val display = (if (exactOrSub.isNotEmpty()) exactOrSub else snap).take(24)
+                        withContext(Dispatchers.Main) {
+                            searchedCount += 1
+                            candidates = display
+                        }
+                    }
+                }
+            }
+        }
+        loading = false
+    }
+
+    val subText = if (loading) {
+        "正在搜索其他片源（$searchedCount/${maxOf(sources.size, 1)}）…"
+    } else {
+        buildString {
+            if (currentSourceName.isNotBlank()) append("当前：$currentSourceName · ")
+            append("找到 ${candidates.size} 个候选片源")
+        }
+    }
+
+    GlassBottomSheet(
+        onDismissRequest = onDismiss,
+        title = "换源",
+        doneText = "关闭",
+        scroll = true,
+    ) {
+        Column(Modifier.fillMaxWidth().padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(subText, color = c.secondary, fontSize = 12.5.sp)
+
+            if (loading && candidates.isEmpty()) {
+                Box(Modifier.fillMaxWidth().padding(vertical = 36.dp), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        GlassSpinner(size = 24.dp, stroke = 2.4.dp)
+                        Text("正在并发搜索「$currentTitle」…", color = c.secondary, fontSize = 13.sp)
+                    }
+                }
+            } else if (candidates.isEmpty()) {
+                Box(Modifier.fillMaxWidth().padding(vertical = 32.dp), contentAlignment = Alignment.Center) {
+                    Text("已搜索 ${sources.size} 个已启用片源，未找到「$currentTitle」的其他源", color = c.secondary, fontSize = 13.sp)
+                }
+            } else {
+                candidates.forEach { cand ->
+                    val item = cand.series
+                    val extraEps = if (currentEpCount > 0 && item.episodeCount > currentEpCount) item.episodeCount - currentEpCount else 0
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(c.card)
+                            .border(0.7.dp, c.cardBorder, RoundedCornerShape(14.dp))
+                            .pressClick(0.98f, label = "${cand.sourceLabel} ${item.title}") { onSelect(cand) }
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        PosterArt(item.cover, Modifier.size(54.dp, 72.dp), corner = 10.dp)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Box(
+                                    Modifier.height(20.dp).clip(CircleShape).background(c.accentSoft).padding(horizontal = 7.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(cand.sourceLabel, color = c.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                }
+                                if (extraEps > 0) {
+                                    Box(
+                                        Modifier.height(20.dp).clip(CircleShape).background(c.accent).padding(horizontal = 7.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text("多 $extraEps 集", color = c.onAccent, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                } else if (cand.tier == 0) {
+                                    Box(
+                                        Modifier.height(20.dp).clip(CircleShape).background(c.glass).padding(horizontal = 6.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text("同名", color = c.secondary, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                            Text(item.title, color = c.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val meta = listOfNotNull(
+                                if (item.episodeCount > 0) "共 ${item.episodeCount} 集" else null,
+                                item.subtitle?.takeIf { it.isNotBlank() },
+                                item.author?.takeIf { it.isNotBlank() },
+                            ).joinToString(" · ")
+                            if (meta.isNotEmpty()) {
+                                Text(meta, color = c.secondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, Modifier.size(18.dp), tint = c.tertiary)
+                    }
+                }
             }
         }
     }

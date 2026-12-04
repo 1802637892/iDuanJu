@@ -29,8 +29,11 @@ class RpcException implements Exception {
 /// Typed asynchronous FFI bridge to `libidj_core` (Rust).
 /// All RPC invocations execute inside worker Isolates so the 120fps Flutter UI thread never stalls.
 class IdjCoreBridge {
+  static final RegExp _unauthDomainRe = RegExp(r'\[UNAUTH_DOMAIN:([^:\]]+):([^:\]]+)\]\s*');
+
   final String _libPath;
   int _proxyPort = 0;
+  Future<bool> Function(String pluginId, String host)? onUnauthorizedDomain;
 
   IdjCoreBridge._(this._libPath);
 
@@ -89,16 +92,35 @@ class IdjCoreBridge {
   Future<dynamic> invoke(String method, [Map<String, dynamic> params = const {}]) async {
     final libPath = _libPath;
     final paramsJson = jsonEncode(params);
-    final raw = await Isolate.run(() => _ffiInvoke(libPath, method, paramsJson));
-    final parsed = jsonDecode(raw) as Map<String, dynamic>;
-    if (parsed['ok'] != true) {
+    for (var attempt = 0; attempt < 4; attempt++) {
+      final raw = await Isolate.run(() => _ffiInvoke(libPath, method, paramsJson));
+      final parsed = jsonDecode(raw) as Map<String, dynamic>;
+      if (parsed['ok'] == true) {
+        return parsed['data'];
+      }
       final err = (parsed['error'] as Map?) ?? const {};
-      throw RpcException(
-        (err['code'] ?? 'E_INTERNAL').toString(),
-        (err['message'] ?? '未知错误').toString(),
-      );
+      final code = (err['code'] ?? 'E_INTERNAL').toString();
+      final rawMsg = (err['message'] ?? '未知错误').toString();
+      if (code == 'E_PERMISSION' &&
+          method != 'plugin.add_domain' &&
+          onUnauthorizedDomain != null &&
+          attempt < 3) {
+        final match = _unauthDomainRe.firstMatch(rawMsg);
+        if (match != null) {
+          final pluginId = match.group(1) ?? '';
+          final host = match.group(2) ?? '';
+          if (pluginId.isNotEmpty && host.isNotEmpty) {
+            final granted = await onUnauthorizedDomain!(pluginId, host);
+            if (granted) {
+              continue;
+            }
+          }
+        }
+      }
+      final cleanMsg = rawMsg.replaceFirst(_unauthDomainRe, '');
+      throw RpcException(code, cleanMsg);
     }
-    return parsed['data'];
+    throw const RpcException('E_PERMISSION', '域名授权重试次数超限');
   }
 
   static String _ffiInit(String libPath, String dataDir) {

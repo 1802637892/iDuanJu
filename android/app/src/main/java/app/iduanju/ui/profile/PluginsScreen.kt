@@ -137,6 +137,7 @@ fun PluginsScreen(onBack: () -> Unit) {
     var confirmBatchDelete by remember { mutableStateOf(false) }
     var loginPluginId by remember { mutableStateOf<String?>(null) }
     var viewingLogPlugin by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var managingDomainsPlugin by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     var search by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf("all") }
@@ -393,6 +394,7 @@ fun PluginsScreen(onBack: () -> Unit) {
                     onOpenDialog = { dialog = it },
                     onOpenLogin = { loginPluginId = it },
                     onOpenLogs = { id, name -> viewingLogPlugin = id to name },
+                    onOpenDomains = { id, name -> managingDomainsPlugin = id to name },
                     onRemove = { key, name -> removing = key to name },
                     report = ::report,
                     runTask = ::run,
@@ -458,6 +460,15 @@ fun PluginsScreen(onBack: () -> Unit) {
             store = store,
             onDismiss = { viewingLogPlugin = null },
             onToast = { msg -> report(msg, null) },
+        )
+    }
+    managingDomainsPlugin?.let { (pid, pname) ->
+        PluginDomainsDialog(
+            pluginId = pid,
+            pluginName = pname,
+            store = store,
+            onDismiss = { managingDomainsPlugin = null },
+            onToast = { ok, err -> report(ok, err) },
         )
     }
     removing?.let { (key, name) ->
@@ -592,6 +603,7 @@ private fun PluginsMainList(
     onOpenDialog: (String) -> Unit,
     onOpenLogin: (String) -> Unit,
     onOpenLogs: (String, String) -> Unit,
+    onOpenDomains: (String, String) -> Unit,
     onRemove: (String, String) -> Unit,
     report: (String?, String?) -> Unit,
     runTask: (suspend () -> String) -> Unit,
@@ -692,6 +704,7 @@ private fun PluginsMainList(
                 onOpenDialog = onOpenDialog,
                 onOpenLogin = onOpenLogin,
                 onOpenLogs = onOpenLogs,
+                onOpenDomains = onOpenDomains,
                 onRemove = onRemove,
                 report = report,
                 runTask = runTask,
@@ -752,6 +765,7 @@ private fun LazyListScope.channelWorkbenchItems(
     onOpenDialog: (String) -> Unit,
     onOpenLogin: (String) -> Unit,
     onOpenLogs: (String, String) -> Unit,
+    onOpenDomains: (String, String) -> Unit,
     onRemove: (String, String) -> Unit,
     report: (String?, String?) -> Unit,
     runTask: (suspend () -> String) -> Unit,
@@ -872,6 +886,7 @@ private fun LazyListScope.channelWorkbenchItems(
                             tags = listOfNotNull(
                                 if (updatePair != null) "可更新" else null,
                                 if (prof != null) "已登录" else null,
+                                if (p.extraDomains.isNotEmpty()) "授权域 +${p.extraDomains.size}" else null,
                                 if (p.adult) "18+" else null,
                             ),
                             sub = subText,
@@ -905,6 +920,8 @@ private fun LazyListScope.channelWorkbenchItems(
                                         })
                                     }
                                 }
+                                val domLabel = if (p.extraDomains.isNotEmpty()) "域名权限（+${p.extraDomains.size}）" else "域名权限"
+                                add(domLabel to { onOpenDomains(p.id, p.name) })
                                 add("查看运行日志" to { onOpenLogs(p.id, p.name) })
                                 add("清除 Cookie 与存储" to {
                                     store.clearData(p.id)
@@ -1831,6 +1848,125 @@ private fun EntryRow(title: String, tags: List<String>, action: String?, sub: St
             }
         }
         if (action != null) TextAction(action, onClick = onAction) else Text("已安装", color = c.ok, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 12.dp))
+    }
+}
+
+@Composable
+private fun PluginDomainsDialog(
+    pluginId: String,
+    pluginName: String,
+    store: PluginStore,
+    onDismiss: () -> Unit,
+    onToast: (String?, String?) -> Unit,
+) {
+    val c = IdjThemeColors
+    val manifest = remember(pluginId) { store.manifest(pluginId) }
+    val builtinDomains = remember(manifest) {
+        ((manifest?.httpDomains ?: emptyList()) + (manifest?.mediaDomains ?: emptyList())).distinct()
+    }
+    val pluginEntry = store.plugins.firstOrNull { it.id == pluginId }
+    val extraDomains = pluginEntry?.extraDomains.orEmpty()
+    var input by remember { mutableStateOf("") }
+
+    fun submitNewDomain() {
+        val raw = input.trim().removePrefix("https://").removePrefix("http://").substringBefore('/')
+        if (raw.isEmpty()) return
+        if (store.addDomain(pluginId, raw)) {
+            input = ""
+            onToast("已添加域名权限：$raw", null)
+        } else {
+            onToast(null, "域名格式不合法（支持 example.com 或 *.example.com，不支持纯 IP）")
+        }
+    }
+
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            Modifier
+                .padding(horizontal = 20.dp)
+                .widthIn(max = 520.dp)
+                .fillMaxWidth()
+                .heightIn(min = 260.dp, max = 580.dp)
+                .glassSurface(RoundedCornerShape(24.dp), shadowRadius = 24.dp, fallbackAlpha = 2.4f)
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(Modifier.fillMaxWidth()) {
+                Text("$pluginName · 域名权限", color = c.text, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("当插件站点更换域名或使用新图床时，可手动添加或由拦截弹窗自动加入。", color = c.secondary, fontSize = 12.sp, lineHeight = 17.sp)
+            }
+
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.weight(1f)) {
+                    GlassTextField(
+                        input,
+                        { input = it },
+                        placeholder = "example.com 或 *.example.com",
+                        keyboardOptions = UrlKeyboard,
+                        keyboardActions = KeyboardActions(onDone = { submitNewDomain() }),
+                    )
+                }
+                PillButton(
+                    title = "添加",
+                    small = true,
+                    enabled = input.trim().isNotEmpty(),
+                ) {
+                    submitNewDomain()
+                }
+            }
+
+            LazyColumn(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(c.bg.copy(alpha = 0.55f))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (extraDomains.isNotEmpty()) {
+                    item("hdr_extra") {
+                        Text("已手动/弹窗授权（${extraDomains.size}）", color = c.accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    items(extraDomains, key = { "extra_$it" }) { dom ->
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(dom, color = c.text, fontSize = 13.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1f))
+                            app.iduanju.ui.components.GlassTextButton("移除", color = c.danger, fontSize = 12.5.sp) {
+                                store.removeDomain(pluginId, dom)
+                                onToast("已移除域名权限：$dom", null)
+                            }
+                        }
+                    }
+                }
+                item("hdr_builtin") {
+                    Text(
+                        "清单声明域名（${builtinDomains.size}）",
+                        color = c.secondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(top = if (extraDomains.isNotEmpty()) 6.dp else 0.dp),
+                    )
+                }
+                if (builtinDomains.isEmpty()) {
+                    item("empty_builtin") {
+                        Text("清单未声明固定域名", color = c.tertiary, fontSize = 12.sp)
+                    }
+                } else {
+                    items(builtinDomains, key = { "builtin_$it" }) { dom ->
+                        Text(dom, color = c.secondary, fontSize = 12.5.sp, fontFamily = FontFamily.Monospace)
+                    }
+                }
+            }
+
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextAction("关闭", onClick = onDismiss)
+            }
+        }
     }
 }
 

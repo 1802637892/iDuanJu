@@ -35,11 +35,39 @@ final class PluginThread: Thread, @unchecked Sendable {
 
 /// What a plugin's host calls can touch: its own manifest, its own cookie jar / storage / settings / log.
 final class PluginHostContext: @unchecked Sendable {
+    final class PolicyBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private let baseDomains: [String]
+        private var extraDomains: [String]
+        private var cached: DomainPolicy
+
+        init(baseDomains: [String], extraDomains: [String]) {
+            self.baseDomains = baseDomains
+            self.extraDomains = extraDomains
+            self.cached = DomainPolicy(baseDomains + extraDomains)
+        }
+
+        func policy() -> DomainPolicy {
+            lock.lock(); defer { lock.unlock() }
+            return cached
+        }
+
+        func add(_ ruleText: String) {
+            lock.lock()
+            if !extraDomains.contains(ruleText) {
+                extraDomains.append(ruleText)
+                cached = DomainPolicy(baseDomains + extraDomains)
+            }
+            lock.unlock()
+        }
+    }
+
     let id: String
     let manifest: PluginManifest
     let dir: URL
     let net: PluginNet
     let html = HTMLSession()
+    private let policyBox: PolicyBox
     private var settings: [String: String]
     private let lock = NSLock()
     private var kv: [String: Any]
@@ -55,12 +83,33 @@ final class PluginHostContext: @unchecked Sendable {
         self.settings = settings
         self.learnedUA = learnedUA
         let jar = PluginCookieJar(file: dir.appendingPathComponent("cookies.plist"), persistSessionCookies: manifest.allowsLogin)
-        let policy = DomainPolicy(manifest.httpDomains + extraDomains)
+        let box = PolicyBox(baseDomains: manifest.httpDomains, extraDomains: extraDomains)
+        self.policyBox = box
         let rules = manifest.cookieShareRules
         let pid = manifest.id
-        net = PluginNet(pluginID: pid, jar: jar, policy: { policy }, shareRules: { rules }, log: { PluginLog.add(pid, $0) })
+        let pname = manifest.name
+        net = PluginNet(
+            pluginID: pid,
+            jar: jar,
+            policy: { box.policy() },
+            shareRules: { rules },
+            onUnauthorizedDomain: { host in
+                PluginDomainAuthorizer.requestApprovalBlocking(
+                    pluginID: pid,
+                    pluginName: pname,
+                    host: host,
+                    isAlreadyAllowed: { box.policy().allows(host) },
+                    onGrant: { box.add($0) }
+                )
+            },
+            log: { PluginLog.add(pid, $0) }
+        )
         let f = dir.appendingPathComponent("storage.json")
         kv = (try? Data(contentsOf: f)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+    }
+
+    func addExtraDomain(_ ruleText: String) {
+        policyBox.add(ruleText)
     }
 
     func beginCall() { requestsThisCall = 0 }

@@ -14,9 +14,47 @@ class PluginStore(private val ctx: Context,
     // Production callers keep the HTTPS/NetGuard/capped downloader below.
     private val subscriptionLoader: (String) -> String = { download(it) }
 ) {
-    data class Installed(val id: String, val name: String, val type: String, val adult: Boolean, val version: String, val enabled: Boolean, val origin: String) {
-        fun toJSON() = JSONObject().put("id", id).put("name", name).put("type", type).put("adult", adult).put("version", version).put("enabled", enabled).put("origin", origin)
-        companion object { fun of(o: JSONObject) = Installed(o.optString("id"), o.optString("name"), o.optString("type"), o.optBoolean("adult"), o.optString("version"), o.optBoolean("enabled", true), o.optString("origin")) }
+    data class Installed(
+        val id: String,
+        val name: String,
+        val type: String,
+        val adult: Boolean,
+        val version: String,
+        val enabled: Boolean,
+        val origin: String,
+        val extraDomains: List<String> = emptyList(),
+    ) {
+        fun toJSON() = JSONObject()
+            .put("id", id)
+            .put("name", name)
+            .put("type", type)
+            .put("adult", adult)
+            .put("version", version)
+            .put("enabled", enabled)
+            .put("origin", origin)
+            .apply {
+                if (extraDomains.isNotEmpty()) put("extraDomains", JSONArray(extraDomains))
+            }
+        companion object {
+            fun of(o: JSONObject): Installed {
+                val arr = o.optJSONArray("extraDomains")
+                val extra = if (arr != null) {
+                    (0 until arr.length()).mapNotNull { idx ->
+                        DomainRule.parse(arr.optString(idx))?.text
+                    }.distinct()
+                } else emptyList()
+                return Installed(
+                    id = o.optString("id"),
+                    name = o.optString("name"),
+                    type = o.optString("type"),
+                    adult = o.optBoolean("adult"),
+                    version = o.optString("version"),
+                    enabled = o.optBoolean("enabled", true),
+                    origin = o.optString("origin"),
+                    extraDomains = extra,
+                )
+            }
+        }
     }
 
     private val sp = ctx.getSharedPreferences("idj", Context.MODE_PRIVATE)
@@ -27,11 +65,15 @@ class PluginStore(private val ctx: Context,
     private val danmakuCaps = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     private val manifestCache = java.util.concurrent.ConcurrentHashMap<String, PluginManifest>()
     private val capsCache = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
+    private val extraDomainsCache = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
     val logs = HashMap<String, ArrayDeque<String>>()
 
     init {
         try { val a = JSONArray(sp.getString(KEY, "[]")); for (i in 0 until a.length()) plugins.add(Installed.of(a.getJSONObject(i))) } catch (_: Exception) {}
-        plugins.forEach { refreshDanmakuCap(it.id) }
+        plugins.forEach {
+            extraDomainsCache[it.id] = it.extraDomains
+            refreshDanmakuCap(it.id)
+        }
     }
 
     private fun onMainSync(block: () -> Unit) {
@@ -104,10 +146,14 @@ class PluginStore(private val ctx: Context,
         danmakuCaps.clear()
         manifestCache.clear()
         capsCache.clear()
+        extraDomainsCache.clear()
         onMainSync {
             plugins.clear()
             runCatching { val a = JSONArray(sp.getString(KEY, "[]")); for (i in 0 until a.length()) plugins.add(Installed.of(a.getJSONObject(i))) }
-            plugins.forEach { refreshDanmakuCap(it.id) }
+            plugins.forEach {
+                extraDomainsCache[it.id] = it.extraDomains
+                refreshDanmakuCap(it.id)
+            }
             subscriptions.clear()
             runCatching { val a = JSONArray(sp.getString(SUBS, "[]")); for (i in 0 until a.length()) subscriptions.add(PluginSubscription.fromJSON(a.getJSONObject(i))) }
             app.iduanju.ui.profile.invalidateActorRanking()
@@ -144,7 +190,18 @@ class PluginStore(private val ctx: Context,
         val m = b.manifest
         var rec: Installed? = null
         onMainSync {
-            val r = Installed(m.id, m.name, m.typeRaw, m.adult, m.version, plugins.firstOrNull { it.id == m.id }?.enabled ?: true, origin)
+            val prev = plugins.firstOrNull { it.id == m.id }
+            val r = Installed(
+                id = m.id,
+                name = m.name,
+                type = m.typeRaw,
+                adult = m.adult,
+                version = m.version,
+                enabled = prev?.enabled ?: true,
+                origin = origin,
+                extraDomains = prev?.extraDomains.orEmpty(),
+            )
+            extraDomainsCache[m.id] = r.extraDomains
             val i = plugins.indexOfFirst { it.id == m.id }
             if (i >= 0) plugins[i] = r else plugins.add(r)
             save()
@@ -164,6 +221,8 @@ class PluginStore(private val ctx: Context,
         danmakuCaps.remove(id)
         manifestCache.remove(id)
         capsCache.remove(id)
+        extraDomainsCache.remove(id)
+        app.iduanju.ui.components.DomainAuthHost.clearDenials(id)
         File(root, id).deleteRecursively()
         onMainSync {
             plugins.removeAll { it.id == id }
@@ -198,10 +257,50 @@ class PluginStore(private val ctx: Context,
         runCatching { File(root, "$id/cookies.json").delete() }
     }
 
-    fun importWebCookies(id: String, url: String, rawCookies: String, ua: String = "") {
+    fun authorizedCookieProbeUrls(id: String): List<String> {
+        val m = manifest(id)
+        val rules: List<String> = m?.httpDomains.orEmpty() + extraDomains(id)
+        val policy = DomainPolicy(rules)
+        return buildList {
+            for (d in rules) {
+                val trimmed = d.trim().lowercase()
+                val clean = trimmed.removePrefix("*.")
+                if (clean.isEmpty()) continue
+                if (policy.allows(clean)) add("https://$clean/")
+                if (trimmed.startsWith("*.")) {
+                    for (sub in listOf("www", "api", "m")) {
+                        val subHost = "$sub.$clean"
+                        if (policy.allows(subHost)) add("https://$subHost/")
+                    }
+                }
+                val parts = clean.split('.')
+                if (parts.size >= 3) {
+                    val rootHost = "${parts[parts.size - 2]}.${parts[parts.size - 1]}"
+                    if (policy.allows(rootHost)) add("https://$rootHost/")
+                }
+            }
+        }.distinct()
+    }
+
+    fun importWebCookies(
+        id: String,
+        url: String,
+        rawCookies: String,
+        ua: String = "",
+        perUrlCookies: Map<String, String> = emptyMap(),
+    ) {
         val v = runCatching { video(id) }.getOrNull() ?: return
-        v.inst.host.importCookies(url, rawCookies)
-        if (ua.isNotBlank()) v.inst.host.learnedUA = ua
+        val host = v.inst.host
+        if (perUrlCookies.isNotEmpty()) {
+            for ((u, raw) in perUrlCookies) {
+                if (host.allowed(u) && raw.isNotBlank()) {
+                    host.importCookies(u, raw)
+                }
+            }
+        } else {
+            host.importCookies(url, rawCookies)
+        }
+        if (ua.isNotBlank()) host.learnedUA = ua
         log(id, "已从登录/验证页同步 Cookie")
     }
 
@@ -218,7 +317,7 @@ class PluginStore(private val ctx: Context,
         m.loginUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { lu ->
             runCatching { java.net.URI(lu).host?.lowercase() }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { hosts += it }
         }
-        for (d in m.httpDomains) {
+        for (d in m.httpDomains + extraDomains(id)) {
             val clean = d.trim().lowercase().removePrefix("*.").trimStart('.')
             if (clean.isNotEmpty()) hosts += clean
         }
@@ -316,6 +415,8 @@ class PluginStore(private val ctx: Context,
             danmakuCaps.remove(id)
             manifestCache.remove(id)
             capsCache.remove(id)
+            extraDomainsCache.remove(id)
+            app.iduanju.ui.components.DomainAuthHost.clearDenials(id)
             File(root, id).deleteRecursively()
         }
         onMainSync {
@@ -343,21 +444,91 @@ class PluginStore(private val ctx: Context,
         .filter { it.enabled && (!it.adult || adultUnlocked) }
         .sortedBy { it.adult }
 
+    fun extraDomains(id: String): List<String> = extraDomainsCache[id].orEmpty()
+
+    fun addDomain(id: String, domain: String): Boolean {
+        val rule = DomainRule.parse(domain) ?: return false
+        var added = false
+        onMainSync {
+            val i = plugins.indexOfFirst { it.id == id }
+            if (i >= 0) {
+                val cur = plugins[i]
+                val next = if (rule.text in cur.extraDomains) cur.extraDomains else (cur.extraDomains + rule.text)
+                plugins[i] = cur.copy(extraDomains = next)
+                extraDomainsCache[id] = next
+                save()
+                app.iduanju.data.Catalog.invalidatePlugin(id)
+                app.iduanju.ui.home.PluginEditorialCache.invalidate(id)
+                app.iduanju.ui.home.BoardCache.invalidate(id)
+                added = true
+            }
+        }
+        if (added) {
+            synchronized(live) { live[id]?.inst?.host?.addExtraDomain(rule.text) }
+            app.iduanju.ui.components.DomainAuthHost.clearDenials(id)
+            log(id, "✓ 已授权域名 ${rule.text}")
+        }
+        return added
+    }
+
+    fun removeDomain(id: String, domain: String) {
+        val normalized = DomainRule.parse(domain)?.text ?: domain.trim().lowercase()
+        synchronized(live) { live.remove(id)?.inst?.close() }
+        onMainSync {
+            val i = plugins.indexOfFirst { it.id == id }
+            if (i >= 0) {
+                val cur = plugins[i]
+                val next = cur.extraDomains.filterNot { it == normalized }
+                plugins[i] = cur.copy(extraDomains = next)
+                extraDomainsCache[id] = next
+                save()
+                app.iduanju.data.Catalog.invalidatePlugin(id)
+                app.iduanju.ui.home.PluginEditorialCache.invalidate(id)
+                app.iduanju.ui.home.BoardCache.invalidate(id)
+            }
+        }
+        app.iduanju.ui.components.DomainAuthHost.clearDenials(id)
+        log(id, "已移除授权域名 $normalized")
+    }
+
     /** Loaded video/shortdrama provider (lazily creates the QuickJS instance on the caller's IO thread). */
     fun video(id: String): PluginVideo = synchronized(live) {
         live[id]?.takeIf { it.inst.broken == null }?.let { return it }
         val text = File(root, "$id/bundle.idjplugin").takeIf { it.exists() }?.readText() ?: throw PluginException("E_INTERNAL", "插件未安装")
         val b = PluginBundle.parse(text)
         refreshDanmakuCap(id, b)
-        val host = PluginHost(b.manifest, File(root, id), log = { log(id, it) }).apply {
+        val initialExtra = extraDomains(id)
+        val host = PluginHost(b.manifest, File(root, id), extraDomains = initialExtra, log = { log(id, it) }).apply {
             onVerifyRequired = { url ->
-                app.iduanju.ui.components.SiteVerifyHost.requestUserVerificationBlocking(b.manifest.name, url) { rawCookies, ua ->
+                val probeUrls = authorizedCookieProbeUrls(id)
+                app.iduanju.ui.components.SiteVerifyHost.requestUserVerificationBlocking(
+                    title = b.manifest.name,
+                    url = url,
+                    extraCookieUrls = probeUrls,
+                    onSyncedPerUrl = { perUrl, _ ->
+                        for ((u, raw) in perUrl) {
+                            if (allowed(u) && raw.isNotBlank()) importCookies(u, raw)
+                        }
+                    },
+                ) { rawCookies, ua ->
                     importCookies(url, rawCookies)
                     if (ua.isNotBlank()) learnedUA = ua
                 }
             }
+            onDomainPermissionRequired = { reqHost ->
+                app.iduanju.ui.components.DomainAuthHost.requestApprovalBlocking(
+                    pluginId = id,
+                    pluginName = b.manifest.name,
+                    rawHost = reqHost,
+                    isAlreadyAllowed = { currentMediaPolicy().allows(reqHost) && DomainPolicy(b.manifest.httpDomains + currentExtraDomains()).allows(reqHost) },
+                    onGrant = { ruleText ->
+                        addExtraDomain(ruleText)
+                        addDomain(id, ruleText)
+                    },
+                )
+            }
         }
-        val v = PluginVideo(PluginInstance(b, host, ::QuickJSEngine))
+        val v = PluginVideo(PluginInstance(b, host, ::QuickJSEngine), extraDomains = initialExtra)
         live[id] = v; v
     }
 
@@ -375,10 +546,10 @@ class PluginStore(private val ctx: Context,
         val v = video(id); val m = v.inst.bundle.manifest
         return app.iduanju.core.plugin.PluginComic(v.inst, m.name, m.description ?: "JS 插件")
     }
-    /** Media allow-list for idjimg:// refs (manifest media + http domains); null when the plugin is missing or disabled. */
+    /** Media allow-list for idjimg:// refs (manifest media + http + extra domains); null when the plugin is missing or disabled. */
     fun mediaPolicy(id: String): app.iduanju.core.plugin.DomainPolicy? {
         if (plugins.none { it.id == id && it.enabled }) return null
-        return manifest(id)?.let { app.iduanju.core.plugin.DomainPolicy(it.mediaDomains + it.httpDomains) }
+        return manifest(id)?.let { app.iduanju.core.plugin.DomainPolicy(it.mediaDomains + it.httpDomains + extraDomains(id)) }
     }
 
     // MARK: subscriptions (iOS PluginStore.subscriptions, key stv.plugins.subscriptions)

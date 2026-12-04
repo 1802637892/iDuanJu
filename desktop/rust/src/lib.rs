@@ -110,6 +110,39 @@ mod tests {
         assert!(!policy.allows_url("http://127.0.0.1:8080/secret"));
         assert!(!policy.allows_url("http://192.168.1.1/admin"));
         assert!(!policy.allows_url("http://localhost/test"));
+
+        assert_eq!(
+            security::unauthorized_public_host(&policy, "https://api.mirror2026.invalid/v1"),
+            Some("api.mirror2026.invalid".to_string())
+        );
+        assert_eq!(
+            security::unauthorized_public_host(&policy, "https://example.com/api"),
+            None
+        );
+        assert_eq!(
+            security::unauthorized_public_host(&policy, "http://127.0.0.1/secret"),
+            None
+        );
+        assert_eq!(
+            security::unauthorized_public_host(&policy, "http://192.168.1.1/admin"),
+            None
+        );
+        assert_eq!(
+            security::unauthorized_public_host(&policy, "https://evil.org:8443/steal"),
+            None
+        );
+        assert_eq!(
+            security::DomainRule::suggested_wildcard("api.911bl2026.xyz").as_deref(),
+            Some("*.911bl2026.xyz")
+        );
+        assert_eq!(
+            security::DomainRule::suggested_wildcard("demo.pages.dev"),
+            None
+        );
+        assert_eq!(
+            security::DomainRule::suggested_wildcard("api.demo.pages.dev").as_deref(),
+            Some("*.demo.pages.dev")
+        );
     }
 
     #[test]
@@ -880,6 +913,81 @@ mod tests {
         assert_eq!(h2["title"], "有封面的剧");
         assert!(!h2["cover"].as_str().unwrap_or("").is_empty());
 
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn account_sync_zero_timestamps_preserve_local_newest_and_cloud_order() {
+        let tmp = std::env::temp_dir().join(format!("idj-zero-ts-test-{}", uuid::Uuid::new_v4()));
+        let eng = CoreEngine::init(tmp.clone()).expect("init core");
+        let archive = json!({
+            "manifest": {
+                "schema": 1,
+                "id": "com.test.zerots",
+                "name": "无时间戳历史测试源",
+                "version": "1.0.0",
+                "author": { "name": "QA" },
+                "type": "shortdrama",
+                "adult": false,
+                "minAppVersion": "1.0.0",
+                "entry": "main.js",
+                "permissions": {
+                    "http": ["example.com"],
+                    "media": ["img.example.com"],
+                    "login": true
+                },
+                "capabilities": ["home", "category", "detail", "play", "accountHistory"]
+            },
+            "files": {
+                "main.js": r#"
+                    export default {
+                        async home() { return { categories: [], items: [] }; },
+                        async category() { return { items: [], hasMore: false }; },
+                        async detail() { return { title: "x", lines: [] }; },
+                        async play() { return { streams: [] }; },
+                        async accountHistory() {
+                            return {
+                                items: [
+                                    { seriesId: "8001", title: "云端第1新", cover: "", episodeNumber: 3, positionMs: 5000, durationMs: 60000, updatedAtMs: 0 },
+                                    { seriesId: "8002", title: "云端第2", cover: "", episodeNumber: 1, positionMs: 2000, durationMs: 60000, updatedAtMs: 0 },
+                                    { seriesId: "8003", title: "云端最老", cover: "", episodeNumber: 1, positionMs: 1000, durationMs: 60000 }
+                                ]
+                            };
+                        }
+                    };
+                "#
+            }
+        });
+        assert!(eng.invoke("plugin.install_text", json!({ "text": archive.to_string() })).ok);
+        assert!(eng.invoke("history.upsert", json!({
+            "sid": "com.test.zerots:9999",
+            "pluginId": "com.test.zerots",
+            "title": "本机刚看的剧",
+            "cover": "",
+            "epIndex": 0,
+            "ep": 1,
+            "sec": 12.0,
+            "dur": 60.0,
+            "updatedAtMs": 1_765_000_500_000_i64
+        })).ok);
+
+        assert!(eng.invoke("plugin.account_sync", json!({ "pluginId": "com.test.zerots" })).ok);
+        let snap = eng.invoke("library.snapshot", json!({})).data.unwrap();
+        let sids: Vec<&str> = snap["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["sid"].as_str())
+            .collect();
+        assert_eq!(
+            sids,
+            vec![
+                "com.test.zerots:9999",
+                "com.test.zerots:8001",
+                "com.test.zerots:8002",
+                "com.test.zerots:8003"
+            ]
+        );
         let _ = std::fs::remove_dir_all(tmp);
     }
 }

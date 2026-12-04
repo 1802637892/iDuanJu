@@ -46,6 +46,7 @@ object SiteVerifyHost {
         val url: String,
         val extraCookieUrls: List<String> = emptyList(),
         val finish: (cookies: String?, ua: String?) -> Unit,
+        val finishPerUrl: ((perUrlCookies: Map<String, String>) -> Unit)? = null,
     )
 
     var pending by mutableStateOf<Pending?>(null)
@@ -62,6 +63,7 @@ object SiteVerifyHost {
         title: String,
         url: String,
         extraCookieUrls: List<String> = emptyList(),
+        onSyncedPerUrl: ((perUrlCookies: Map<String, String>, ua: String) -> Unit)? = null,
         onSynced: (cookies: String, ua: String) -> Unit,
     ): Boolean {
         if (Looper.myLooper() == Looper.getMainLooper()) return false
@@ -69,10 +71,14 @@ object SiteVerifyHost {
             val latch = CountDownLatch(1)
             val completed = AtomicBoolean(false)
             val resultOk = AtomicBoolean(false)
+            var capturedPerUrl: Map<String, String> = emptyMap()
+            var capturedCookies: String? = null
+            var capturedUa: String = ""
             val finishFn: (String?, String?) -> Unit = { cookies, ua ->
                 if (completed.compareAndSet(false, true)) {
                     if (cookies != null) {
-                        onSynced(cookies, ua.orEmpty())
+                        capturedCookies = cookies
+                        capturedUa = ua.orEmpty()
                         resultOk.set(true)
                     }
                     mainHandler.post { pending = null }
@@ -80,11 +86,23 @@ object SiteVerifyHost {
                 }
             }
             mainHandler.post {
-                pending = Pending(title = title, url = url, extraCookieUrls = extraCookieUrls, finish = finishFn)
+                pending = Pending(
+                    title = title,
+                    url = url,
+                    extraCookieUrls = extraCookieUrls,
+                    finish = finishFn,
+                    finishPerUrl = { capturedPerUrl = it },
+                )
             }
             latch.await(180, TimeUnit.SECONDS)
             if (completed.compareAndSet(false, true)) {
                 mainHandler.post { pending = null }
+            }
+            if (resultOk.get()) {
+                capturedCookies?.let { onSynced(it, capturedUa) }
+                if (capturedPerUrl.isNotEmpty()) {
+                    onSyncedPerUrl?.invoke(capturedPerUrl, capturedUa)
+                }
             }
             return resultOk.get()
         }
@@ -103,9 +121,11 @@ fun SiteVerifyHostOverlay() {
         val cm = CookieManager.getInstance()
         runCatching { cm.flush() }
         val merged = LinkedHashMap<String, String>()
+        val perUrl = LinkedHashMap<String, String>()
         fun collect(u: String?) {
             if (u.isNullOrBlank()) return
             val raw = runCatching { cm.getCookie(u) }.getOrNull().orEmpty()
+            if (raw.isNotBlank()) perUrl[u] = raw
             for (seg in raw.split(';')) {
                 val t = seg.trim()
                 val eq = t.indexOf('=')
@@ -124,6 +144,7 @@ fun SiteVerifyHostOverlay() {
         }
         val cookies = merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
         val ua = runCatching { webView?.settings?.userAgentString }.getOrNull().orEmpty()
+        req.finishPerUrl?.invoke(perUrl)
         req.finish(cookies, ua)
     }
 

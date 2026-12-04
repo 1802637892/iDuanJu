@@ -234,6 +234,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
       ctrl.updateSettings(ctrl.settings.copyWith(danmakuEnabled: next));
       _showOsd(next ? '弹幕已开启' : '弹幕已关闭');
       return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.keyF || key == LogicalKeyboardKey.f11) {
+      final entering = !ctrl.windowFullScreen;
+      ctrl.togglePlayerFullScreen();
+      _showOsd(entering ? '全屏播放' : '已退出全屏');
+      _flashChrome();
+      return KeyEventResult.handled;
     } else if (key == LogicalKeyboardKey.keyP) {
       if (ctrl.miniDramaWindowMode) {
         ctrl.toggleMiniDramaWindow();
@@ -244,6 +250,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
     } else if (key == LogicalKeyboardKey.escape) {
       if (_miniSheet != _MiniSheet.none) {
         setState(() => _miniSheet = _MiniSheet.none);
+        return KeyEventResult.handled;
+      }
+      if (ctrl.windowFullScreen) {
+        ctrl.togglePlayerFullScreen(false);
+        _showOsd('已退出全屏');
+        _flashChrome();
         return KeyEventResult.handled;
       }
       if (ctrl.miniDramaWindowMode) {
@@ -267,6 +279,29 @@ class _PlayerScreenState extends State<PlayerScreen> {
               focusNode: _focusNode,
               onKeyEvent: _handleKey,
               child: _buildMiniMobileStyleWindow(context, c, ctrl),
+            );
+          }
+          if (ctrl.windowFullScreen) {
+            return Focus(
+              focusNode: _focusNode,
+              onKeyEvent: _handleKey,
+              child: ColoredBox(
+                color: Colors.black,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    _buildDesktopVideoStage(c, ctrl),
+                    if (ctrl.playerDrawerOpen)
+                      Positioned(
+                        top: 56,
+                        bottom: 78,
+                        right: 16,
+                        width: 316,
+                        child: _buildRightDrawer(c, ctrl),
+                      ),
+                  ],
+                ),
+              ),
             );
           }
           return Focus(
@@ -420,6 +455,19 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 ),
               ),
             ),
+            const SizedBox(width: 8),
+            YMControlSurface(
+              circle: true,
+              width: 34,
+              height: 34,
+              tooltip: '全屏播放 (F / F11 / 双击画面)',
+              onTap: () {
+                ctrl.togglePlayerFullScreen(true);
+                _showOsd('全屏播放');
+                _flashChrome();
+              },
+              child: Icon(Icons.fullscreen_rounded, size: 18, color: c.text),
+            ),
             if (!Platform.isMacOS) ...[
               const SizedBox(width: 10),
               WindowCaptionButtons(ctrl: ctrl, onMedia: true),
@@ -449,7 +497,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
           }
         },
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(18),
+          borderRadius: ctrl.windowFullScreen ? BorderRadius.zero : BorderRadius.circular(18),
           child: Container(
             color: Colors.black,
             child: Stack(
@@ -480,8 +528,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     }
                   },
                   onDoubleTap: () {
-                    ctrl.videoPlayer.playOrPause();
-                    _showOsd(ctrl.videoPlayer.state.playing ? '已暂停' : '继续播放');
+                    final entering = !ctrl.windowFullScreen;
+                    ctrl.togglePlayerFullScreen();
+                    _showOsd(entering ? '全屏播放' : '已退出全屏');
                     _flashChrome();
                   },
                   onLongPressStart: (_) => _startHold2x(),
@@ -712,6 +761,73 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     ),
                   ),
 
+                // Fullscreen Top Overlay Bar (auto-hides with _chromeVisible)
+                if (ctrl.windowFullScreen)
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    child: IgnorePointer(
+                      ignoring: !_chromeVisible,
+                      child: AnimatedOpacity(
+                        opacity: _chromeVisible ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 200),
+                        child: Container(
+                          padding: const EdgeInsets.fromLTRB(20, 14, 20, 22),
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [Colors.black.withValues(alpha: 0.82), Colors.transparent],
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              _DockPill(
+                                icon: Icons.fullscreen_exit_rounded,
+                                label: '退出全屏',
+                                active: false,
+                                onTap: () {
+                                  ctrl.togglePlayerFullScreen(false);
+                                  _flashChrome();
+                                },
+                              ),
+                              const SizedBox(width: 14),
+                              Expanded(
+                                child: Text(
+                                  ctrl.activeDetail != null
+                                      ? '${ctrl.activeDetail!.title}  ${eps.elementAtOrNull(ctrl.activeEpisodeIndex)?.name ?? ''}'
+                                      : (ctrl.activeLiveChannelTitle ?? '全屏播放'),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700),
+                                ),
+                              ),
+                              YMSegmentedTabs(
+                                labels: const ['16:9 影院', '9:16 竖屏'],
+                                selectedIndex: ctrl.verticalDramaMode ? 1 : 0,
+                                onChanged: (i) {
+                                  ctrl.toggleVerticalDramaMode(i == 1);
+                                  _flashChrome();
+                                },
+                              ),
+                              const SizedBox(width: 10),
+                              _DockPill(
+                                icon: Icons.playlist_play_rounded,
+                                label: ctrl.playerDrawerOpen ? '收起选集' : '选集',
+                                active: ctrl.playerDrawerOpen,
+                                onTap: () {
+                                  ctrl.togglePlayerDrawer();
+                                  _flashChrome();
+                                },
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+
                 // Bottom Gradient + Mobile-Parity Timeline & Action Bar
                 Positioned(
                   left: 0,
@@ -853,6 +969,22 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                   onTap: () {
                                     final next = !ctrl.settings.danmakuEnabled;
                                     ctrl.updateSettings(ctrl.settings.copyWith(danmakuEnabled: next));
+                                    _flashChrome();
+                                  },
+                                ),
+                                const SizedBox(width: 8),
+                                _CircleGlassIcon(
+                                  icon: ctrl.windowFullScreen
+                                      ? Icons.fullscreen_exit_rounded
+                                      : Icons.fullscreen_rounded,
+                                  size: 34,
+                                  iconSize: 18,
+                                  accent: ctrl.windowFullScreen,
+                                  tooltip: ctrl.windowFullScreen ? '退出全屏 (F / Esc)' : '全屏播放 (F / F11)',
+                                  onTap: () {
+                                    final entering = !ctrl.windowFullScreen;
+                                    ctrl.togglePlayerFullScreen();
+                                    _showOsd(entering ? '全屏播放' : '已退出全屏');
                                     _flashChrome();
                                   },
                                 ),
@@ -1924,8 +2056,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
         cap('M / ±', '音量'),
         const SizedBox(width: 14),
         cap('P', '9:16 小窗'),
+        const SizedBox(width: 14),
+        cap('F / F11', '全屏'),
         const Spacer(),
-        Text('9:16 竖屏支持鼠标滚轮切集', style: TextStyle(color: c.tertiary, fontSize: 12)),
+        Text('双击画面切换全屏 · 9:16 竖屏支持滚轮切集', style: TextStyle(color: c.tertiary, fontSize: 12)),
       ],
     );
   }

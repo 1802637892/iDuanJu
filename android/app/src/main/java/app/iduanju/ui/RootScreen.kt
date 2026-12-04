@@ -596,6 +596,7 @@ fun RootScreen(initialRoute: String? = null) {
                     )
                     app.iduanju.update.UpdateDialog(updater)
                     app.iduanju.ui.components.SiteVerifyHostOverlay()
+                    app.iduanju.ui.components.DomainAuthHostOverlay()
                 }
             }
         }

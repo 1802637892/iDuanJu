@@ -13,6 +13,22 @@ import 'novel_models.dart';
 
 enum NavTab { home, discover, player, tvbox, comic, novel, music, plugins }
 
+class PendingDomainAuthRequest {
+  final String pluginId;
+  final String pluginName;
+  final String host;
+  final String? wildcard;
+  final void Function(String? chosenRule) finish;
+
+  const PendingDomainAuthRequest({
+    required this.pluginId,
+    required this.pluginName,
+    required this.host,
+    required this.wildcard,
+    required this.finish,
+  });
+}
+
 /// Central application controller bridging Flutter UI, `media_kit` (`libmpv`), `window_manager`, and Rust `idj_core`.
 class AppController extends ChangeNotifier {
   IdjCoreBridge? core;
@@ -184,8 +200,13 @@ class AppController extends ChangeNotifier {
   // First-launch onboarding guide state
   bool showOnboarding = false;
   bool sourceManageOpen = false;
+  PendingDomainAuthRequest? pendingDomainAuth;
+  final Map<String, Future<bool>> _inflightDomainAuth = {};
+  final Map<String, DateTime> _deniedDomainAuthUntil = {};
+  Future<void> _domainDialogSerial = Future.value();
   // Window & tray state
   bool windowMaximized = false;
+  bool windowFullScreen = false;
 
   // Comic Reader state
   MediaDetail? activeComic;
@@ -683,6 +704,7 @@ class AppController extends ChangeNotifier {
       final supportDir = await getApplicationSupportDirectory();
       final dataDir = '${supportDir.path}${Platform.pathSeparator}iduanju_core';
       core = await IdjCoreBridge.initialize(dataDir);
+      core!.onUnauthorizedDomain = requestPluginDomainAuth;
       await refreshSnapshot();
       await refreshLogs();
       playbackSpeed = settings.defaultPlaybackSpeed.clamp(0.5, 3.0);
@@ -1274,6 +1296,27 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setWindowFullScreen(bool v) {
+    if (windowFullScreen == v) return;
+    windowFullScreen = v;
+    notifyListeners();
+  }
+
+  Future<void> togglePlayerFullScreen([bool? force]) async {
+    try {
+      final actual = await windowManager.isFullScreen();
+      final next = force ?? !actual;
+      if (next && miniDramaWindowMode) {
+        await toggleMiniDramaWindow();
+      }
+      await windowManager.setFullScreen(next);
+      windowFullScreen = next;
+      notifyListeners();
+    } catch (e) {
+      showToast('全屏切换失败：$e');
+    }
+  }
+
   List<InstalledPlugin> get videoOnlyPlugins => visiblePlugins
       .where((p) => p.enabled && (p.type == 'video' || p.type == 'shortdrama'))
       .toList();
@@ -1460,6 +1503,9 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> closePlayer() async {
+    if (windowFullScreen) {
+      await togglePlayerFullScreen(false);
+    }
     if (miniDramaWindowMode) {
       await toggleMiniDramaWindow();
     }
@@ -2661,10 +2707,29 @@ class AppController extends ChangeNotifier {
     );
     notifyListeners();
     try {
-      final detailJson = await core!.invoke('plugin.detail', {
+      var detailJson = await core!.invoke('plugin.detail', {
         'pluginId': item.pluginId,
         'id': item.id,
       }) as Map<String, dynamic>;
+      final unauthMedia = (detailJson['unauthorizedMediaDomains'] as List?)
+              ?.map((e) => e.toString().trim())
+              .where((s) => s.isNotEmpty)
+              .toList() ??
+          const <String>[];
+      if (unauthMedia.isNotEmpty) {
+        var anyGranted = false;
+        for (final host in unauthMedia.take(3)) {
+          if (await requestPluginDomainAuth(item.pluginId, host)) {
+            anyGranted = true;
+          }
+        }
+        if (anyGranted) {
+          detailJson = await core!.invoke('plugin.detail', {
+            'pluginId': item.pluginId,
+            'id': item.id,
+          }) as Map<String, dynamic>;
+        }
+      }
       inspectingDetail = MediaDetail.fromJson(detailJson);
     } catch (e) {
       detailError = e.toString();
@@ -2672,6 +2737,49 @@ class AppController extends ChangeNotifier {
       loadingDetail = false;
       notifyListeners();
     }
+  }
+
+  List<(String, String, String)> switchableSourcesFor(String currentPluginId) {
+    return allVideoSources
+        .where((s) => s.$3 != 'comic' && s.$1 != currentPluginId)
+        .take(12)
+        .toList();
+  }
+
+  String sourceDisplayNameFor(String pluginId) {
+    final hit = allVideoSources.where((s) => s.$1 == pluginId).firstOrNull;
+    if (hit != null) return displaySourceName(hit.$1, hit.$2);
+    final p = plugins.where((x) => x.id == pluginId).firstOrNull;
+    if (p != null) return displaySourceName(p.id, p.name);
+    final m = maccmsSites.where((x) => x.key == pluginId).firstOrNull;
+    if (m != null) return displaySourceName(m.key, m.name);
+    return pluginId;
+  }
+
+  Future<void> switchDetailSource(MediaDetail from, MediaItem to) async {
+    if (core != null) {
+      final prevProg = history.where((h) => h.sid == from.sid).firstOrNull;
+      final existingTarget = history.where((h) => h.sid == to.sid).firstOrNull;
+      if (prevProg != null && existingTarget == null) {
+        final aligned = WatchProgress(
+          sid: to.sid,
+          pluginId: to.pluginId,
+          title: to.title,
+          cover: to.cover,
+          epIndex: math.max(0, prevProg.ep - 1),
+          ep: math.max(1, prevProg.ep),
+          sec: prevProg.sec,
+          dur: prevProg.dur,
+          updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+          epTitle: prevProg.epTitle,
+        );
+        try {
+          await core!.invoke('history.upsert', aligned.toJson());
+          await refreshSnapshot();
+        } catch (_) {}
+      }
+    }
+    await openDetail(to);
   }
 
   bool pluginSupportsPerson(String pluginId) =>
@@ -3254,6 +3362,9 @@ class AppController extends ChangeNotifier {
       final posMs = videoPlayer.state.position.inMilliseconds;
       final vol = effectiveVideoVolume * 100.0;
       await videoPlayer.pause();
+      if (windowFullScreen) {
+        await togglePlayerFullScreen(false);
+      }
       if (miniDramaWindowMode) {
         await toggleMiniDramaWindow();
       }
@@ -3318,6 +3429,10 @@ class AppController extends ChangeNotifier {
     }
     try {
       if (!miniDramaWindowMode) {
+        if (windowFullScreen) {
+          await windowManager.setFullScreen(false);
+          windowFullScreen = false;
+        }
         _savedWindowBounds = await windowManager.getBounds();
         miniDramaWindowMode = true;
         verticalDramaMode = true;
@@ -4398,10 +4513,161 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  static String? suggestedWildcardDomain(String rawHost) {
+    const multiTenant = {
+      'github.io', 'githubusercontent.com', 'pages.dev', 'workers.dev',
+      'vercel.app', 'netlify.app', 'fly.dev', 'onrender.com',
+      'web.app', 'firebaseapp.com', 'jsdelivr.net', 'cloudfront.net',
+      'azurewebsites.net', 'herokuapp.com',
+    };
+    const twoPartTlds = {
+      'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn',
+      'co.jp', 'ne.jp', 'or.jp', 'co.kr', 'or.kr',
+      'co.uk', 'org.uk', 'com.hk', 'com.tw', 'org.tw', 'idv.tw',
+      'com.au', 'net.au', 'com.sg', 'com.my',
+    };
+    final host = rawHost.trim().toLowerCase();
+    if (host.isEmpty || host.startsWith('*.') || !host.contains('.')) return null;
+    final parts = host.split('.');
+    if (parts.length < 2) return null;
+    final last2 = '${parts[parts.length - 2]}.${parts[parts.length - 1]}';
+    String root;
+    if (multiTenant.contains(last2)) {
+      if (parts.length < 4) return null;
+      root = '${parts[parts.length - 3]}.$last2';
+    } else if (twoPartTlds.contains(last2)) {
+      if (parts.length < 3) return null;
+      root = '${parts[parts.length - 3]}.$last2';
+    } else {
+      root = last2;
+    }
+    return '*.$root';
+  }
+
+  bool _pluginAlreadyAllowsHost(String pluginId, String host) {
+    final p = plugins.where((x) => x.id == pluginId).firstOrNull;
+    if (p == null) return false;
+    final allRules = <String>[
+      ...p.httpDomains,
+      ...p.mediaDomains,
+      ...p.extraDomains,
+    ];
+    final h = host.toLowerCase();
+    for (final raw in allRules) {
+      final r = raw.trim().toLowerCase();
+      if (r.startsWith('*.')) {
+        final suffix = r.substring(2);
+        if (h == suffix || h.endsWith('.$suffix')) return true;
+      } else if (h == r) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  String _pluginDisplayName(String pluginId) {
+    final p = plugins.where((x) => x.id == pluginId).firstOrNull;
+    return p?.name ?? pluginId;
+  }
+
+  void _clearDomainAuthDenials(String pluginId) {
+    final prefix = '$pluginId#';
+    _deniedDomainAuthUntil.removeWhere((k, _) => k.startsWith(prefix));
+  }
+
+  Future<bool> requestPluginDomainAuth(String pluginId, String rawHost) async {
+    if (core == null) return false;
+    final host = rawHost.trim().toLowerCase();
+    if (host.isEmpty || !host.contains('.')) return false;
+    if (_pluginAlreadyAllowsHost(pluginId, host)) return true;
+
+    final key = '$pluginId#$host';
+    final deniedUntil = _deniedDomainAuthUntil[key];
+    if (deniedUntil != null && deniedUntil.isAfter(DateTime.now())) {
+      return false;
+    }
+
+    final existing = _inflightDomainAuth[key];
+    if (existing != null) {
+      return await existing;
+    }
+
+    final completer = Completer<bool>();
+    _inflightDomainAuth[key] = completer.future;
+
+    final prev = _domainDialogSerial;
+    final releaseGate = Completer<void>();
+    _domainDialogSerial = releaseGate.future;
+
+    () async {
+      try {
+        await prev;
+        await refreshSnapshot();
+        if (_pluginAlreadyAllowsHost(pluginId, host)) {
+          completer.complete(true);
+          return;
+        }
+        final untilNow = _deniedDomainAuthUntil[key];
+        if (untilNow != null && untilNow.isAfter(DateTime.now())) {
+          completer.complete(false);
+          return;
+        }
+        final decisionCompleter = Completer<String?>();
+        pendingDomainAuth = PendingDomainAuthRequest(
+          pluginId: pluginId,
+          pluginName: _pluginDisplayName(pluginId),
+          host: host,
+          wildcard: suggestedWildcardDomain(host),
+          finish: (chosenRule) {
+            if (!decisionCompleter.isCompleted) {
+              decisionCompleter.complete(chosenRule);
+            }
+          },
+        );
+        notifyListeners();
+
+        final chosen = await decisionCompleter.future.timeout(
+          const Duration(seconds: 60),
+          onTimeout: () => null,
+        );
+        pendingDomainAuth = null;
+        notifyListeners();
+
+        if (chosen != null && chosen.isNotEmpty) {
+          await core!.invoke('plugin.add_domain', {'id': pluginId, 'domain': chosen});
+          _clearDomainAuthDenials(pluginId);
+          invalidateDiscoverCaches();
+          await refreshSnapshot();
+          showToast('已授权域名：$chosen');
+          completer.complete(true);
+        } else {
+          _deniedDomainAuthUntil[key] = DateTime.now().add(const Duration(seconds: 60));
+          completer.complete(false);
+        }
+      } catch (_) {
+        pendingDomainAuth = null;
+        notifyListeners();
+        if (!completer.isCompleted) completer.complete(false);
+      } finally {
+        _inflightDomainAuth.remove(key);
+        if (!releaseGate.isCompleted) releaseGate.complete();
+      }
+    }();
+
+    return completer.future;
+  }
+
+  void resolvePendingDomainAuth(String? chosenRule) {
+    final req = pendingDomainAuth;
+    if (req == null) return;
+    req.finish(chosenRule);
+  }
+
   Future<bool> addPluginExtraDomain(String id, String domain) async {
     if (core == null || domain.trim().isEmpty) return false;
     try {
       await core!.invoke('plugin.add_domain', {'id': id, 'domain': domain.trim()});
+      _clearDomainAuthDenials(id);
       await refreshSnapshot();
       showToast('已授权域名：${domain.trim()}');
       return true;
@@ -4415,6 +4681,7 @@ class AppController extends ChangeNotifier {
     if (core == null) return;
     try {
       await core!.invoke('plugin.remove_domain', {'id': id, 'domain': domain});
+      _clearDomainAuthDenials(id);
       await refreshSnapshot();
       showToast('已移除域名：$domain');
     } catch (e) {

@@ -281,4 +281,62 @@ class PluginHostTest {
         assertEquals("hls", b3.format)
         assertEquals("视频1", b3.caption)
     }
+
+    @Test fun dynamicDomainPermissionHookUpdatesPolicyWithoutPassivePrompt() {
+        assertEquals("*.911bl2026.xyz", DomainRule.suggestedWildcard("api.911bl2026.xyz"))
+        assertEquals("*.example.com.cn", DomainRule.suggestedWildcard("img.example.com.cn"))
+        assertNull(DomainRule.suggestedWildcard("demo.pages.dev"))
+        assertEquals("*.demo.pages.dev", DomainRule.suggestedWildcard("api.demo.pages.dev"))
+        assertNull(DomainRule.suggestedWildcard("127.0.0.1"))
+
+        val h = host()
+        h.fixture = { _, u ->
+            if (u == "https://www.example.com/jump") {
+                Triple(302, mapOf("location" to "https://redir.mirror2026.xyz/final"), ByteArray(0))
+            } else {
+                Triple(200, mapOf("content-type" to "text/plain"), "ok:$u".toByteArray())
+            }
+        }
+        val asked = mutableListOf<String>()
+        h.onDomainPermissionRequired = { reqHost ->
+            asked += reqHost
+            if (reqHost.endsWith("mirror2026.xyz")) {
+                h.addExtraDomain("*.mirror2026.xyz")
+                true
+            } else {
+                false
+            }
+        }
+
+        // Passive http.allowed must NOT prompt
+        assertEquals("false", h.handle("http.allowed", JSONObject().put("url", "https://api.mirror2026.xyz/a").toString()))
+        assertTrue(asked.isEmpty())
+
+        // Direct request prompts once, grants *.mirror2026.xyz, and succeeds immediately
+        val r1 = JSONObject(h.handle("http.request", JSONObject().put("url", "https://api.mirror2026.xyz/a").toString())!!)
+        assertEquals("ok:https://api.mirror2026.xyz/a", r1.getString("body"))
+        assertEquals(listOf("api.mirror2026.xyz"), asked)
+        assertEquals("true", h.handle("http.allowed", JSONObject().put("url", "https://img.mirror2026.xyz/b").toString()))
+
+        // 302 redirect to sibling subdomain succeeds without another prompt
+        val r2 = JSONObject(h.handle("http.request", JSONObject().put("url", "https://www.example.com/jump").toString())!!)
+        assertEquals("ok:https://redir.mirror2026.xyz/final", r2.getString("body"))
+        assertEquals(1, asked.size)
+
+        // Denied host throws E_PERMISSION; IP literal never prompts
+        try {
+            h.handle("http.request", JSONObject().put("url", "https://denied.test/x").toString())
+            fail()
+        } catch (e: PluginException) {
+            assertEquals("E_PERMISSION", e.code)
+        }
+        assertEquals(listOf("api.mirror2026.xyz", "denied.test"), asked)
+        try {
+            h.handle("http.request", JSONObject().put("url", "https://127.0.0.1/").toString())
+            fail()
+        } catch (e: PluginException) {
+            assertEquals("E_PERMISSION", e.code)
+        }
+        assertEquals(2, asked.size)
+    }
 }

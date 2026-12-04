@@ -171,13 +171,44 @@ data class PluginManifest(
 
 /** `example.com` (exact host) or `*.example.com` (the domain itself and any subdomain). */
 data class DomainRule(val suffix: String, val wildcard: Boolean) {
+    val text: String get() = if (wildcard) "*.$suffix" else suffix
     fun matches(host: String): Boolean { val h = host.lowercase(); return h == suffix || (wildcard && h.endsWith(".$suffix")) }
     companion object {
         private val re = Regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+        private val multiTenantSuffixes = setOf(
+            "github.io", "githubusercontent.com", "pages.dev", "workers.dev",
+            "vercel.app", "netlify.app", "fly.dev", "onrender.com",
+            "web.app", "firebaseapp.com", "jsdelivr.net", "cloudfront.net",
+            "azurewebsites.net", "herokuapp.com",
+        )
+        private val twoPartPublicSuffixes = setOf(
+            "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+            "co.jp", "ne.jp", "or.jp", "co.kr", "or.kr",
+            "co.uk", "org.uk", "com.hk", "com.tw", "org.tw", "idv.tw",
+            "com.au", "net.au", "com.sg", "com.my",
+        )
         fun parse(raw: String): DomainRule? {
             val s = raw.lowercase().trim(); val wild = s.startsWith("*."); val d = if (wild) s.drop(2) else s
             if (!re.matches(d) || d.none { it.isLetter() }) return null
             return DomainRule(d, wild)
+        }
+        fun suggestedWildcard(rawHost: String): String? {
+            val exact = parse(rawHost)?.takeIf { !it.wildcard } ?: return null
+            val parts = exact.suffix.split('.')
+            if (parts.size < 2) return null
+            val last2 = "${parts[parts.size - 2]}.${parts[parts.size - 1]}"
+            val root = when {
+                last2 in multiTenantSuffixes -> {
+                    if (parts.size < 4) return null
+                    "${parts[parts.size - 3]}.$last2"
+                }
+                last2 in twoPartPublicSuffixes -> {
+                    if (parts.size < 3) return null
+                    "${parts[parts.size - 3]}.$last2"
+                }
+                else -> last2
+            }
+            return parse("*.$root")?.text
         }
     }
 }

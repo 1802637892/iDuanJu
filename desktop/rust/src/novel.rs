@@ -727,12 +727,20 @@ impl CoreEngine {
         if url.is_empty() {
             return Err(("E_PARSE".into(), "插件没有返回音频地址".into()));
         }
-        if !crate::security::is_safe_playback_url(&url, true)
-            || !allowed_media_policy(&plugin).allows_url(&url)
-        {
+        let media_policy = allowed_media_policy(&plugin);
+        if !crate::security::is_safe_playback_url(&url, true) || !media_policy.allows_url(&url) {
             return Err((
                 "E_PERMISSION".into(),
-                "音频地址不在插件白名单或不是安全的公网地址".into(),
+                if crate::security::is_safe_playback_url(&url, true) {
+                    crate::security::format_unauth_domain_error(
+                        &media_policy,
+                        pid,
+                        &url,
+                        "音频地址不在插件白名单或不是安全的公网地址".into(),
+                    )
+                } else {
+                    "音频地址不在插件白名单或不是安全的公网地址".into()
+                },
             ));
         }
         let headers = media_headers(raw.get("headers"));

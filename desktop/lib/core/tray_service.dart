@@ -17,6 +17,7 @@ class TrayService with TrayListener, WindowListener {
       windowManager.addListener(this);
       await windowManager.setPreventClose(true);
       ctrl.setWindowMaximized(await windowManager.isMaximized());
+      ctrl.setWindowFullScreen(await windowManager.isFullScreen());
     } catch (_) {}
 
     try {
@@ -109,6 +110,16 @@ class TrayService with TrayListener, WindowListener {
   @override
   void onWindowUnmaximize() {
     ctrl.setWindowMaximized(false);
+  }
+
+  @override
+  void onWindowEnterFullScreen() {
+    ctrl.setWindowFullScreen(true);
+  }
+
+  @override
+  void onWindowLeaveFullScreen() {
+    ctrl.setWindowFullScreen(false);
   }
 
   Future<void> _forceExit() async {

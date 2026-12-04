@@ -420,6 +420,8 @@ pub struct MediaDetail {
     pub blocks: Vec<DetailBlock>,
     #[serde(default)]
     pub nested_items: Vec<MediaItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unauthorized_media_domains: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

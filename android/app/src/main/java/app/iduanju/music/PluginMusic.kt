@@ -23,7 +23,7 @@ class PluginMusic(private val pluginId: String) {
 
     private fun mediaPolicy(): DomainPolicy? {
         val m = plugins.manifest(pluginId) ?: return null
-        return DomainPolicy(m.mediaDomains + m.httpDomains)
+        return DomainPolicy(m.mediaDomains + m.httpDomains + plugins.extraDomains(pluginId))
     }
 
     private fun parseTrack(o: JSONObject): MusicTrack? {

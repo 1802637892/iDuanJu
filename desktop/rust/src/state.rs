@@ -2043,7 +2043,7 @@ impl CoreEngine {
             raw.get("coverHeaders"),
             raw.get("coverTransform"),
         );
-        let blocks = self.parse_detail_blocks(&plugin, &dir, raw.get("blocks"));
+        let (blocks, unauthorized_media_domains) = self.parse_detail_blocks(&plugin, &dir, raw.get("blocks"));
         let nested_items = if str_field(raw.get("mode")).eq_ignore_ascii_case("list") {
             let mut seen_nested = HashSet::new();
             self.normalize_media_items(raw.get("items"), &plugin)
@@ -2076,6 +2076,7 @@ impl CoreEngine {
             chapters,
             blocks,
             nested_items,
+            unauthorized_media_domains,
         }))
     }
 
@@ -2084,10 +2085,10 @@ impl CoreEngine {
         plugin: &InstalledPlugin,
         dir: &PathBuf,
         raw: Option<&Value>,
-    ) -> Vec<DetailBlock> {
+    ) -> (Vec<DetailBlock>, Vec<String>) {
         const ALLOWED_HEADERS: &[&str] = &["referer", "user-agent", "origin", "accept", "accept-language"];
         let Some(arr) = raw.and_then(|v| v.as_array()) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let mut domains = plugin.manifest.permissions.http.clone();
         if let Some(m) = &plugin.manifest.permissions.media {
@@ -2116,6 +2117,7 @@ impl CoreEngine {
         };
 
         let mut blocks = Vec::new();
+        let mut unauth_domains = Vec::new();
         for item in arr.iter().take(80) {
             let kind = str_field(item.get("type")).to_ascii_lowercase();
             match kind.as_str() {
@@ -2153,6 +2155,11 @@ impl CoreEngine {
                         continue;
                     };
                     if !policy.allows_host(host) || !is_safe_playback_url(&raw_u, true) {
+                        if let Some(uh) = crate::security::unauthorized_public_host(&policy, &raw_u) {
+                            if is_safe_playback_url(&raw_u, true) && !unauth_domains.contains(&uh) {
+                                unauth_domains.push(uh);
+                            }
+                        }
                         continue;
                     }
                     let hdrs = clean_headers(item.get("headers"));
@@ -2187,6 +2194,11 @@ impl CoreEngine {
                         continue;
                     };
                     if !policy.allows_host(host) || !is_safe_playback_url(&raw_u, true) {
+                        if let Some(uh) = crate::security::unauthorized_public_host(&policy, &raw_u) {
+                            if is_safe_playback_url(&raw_u, true) && !unauth_domains.contains(&uh) {
+                                unauth_domains.push(uh);
+                            }
+                        }
                         continue;
                     }
                     let lower_u = raw_u.to_ascii_lowercase();
@@ -2250,7 +2262,7 @@ impl CoreEngine {
                 _ => {}
             }
         }
-        blocks
+        (blocks, unauth_domains)
     }
 
     async fn run_play(
@@ -2820,8 +2832,9 @@ impl CoreEngine {
                 if let Some(arr) = raw.get("items").and_then(|v| v.as_array()) {
                     // Build entries and proxy image URLs BEFORE acquiring `self.store.write()`
                     // to avoid lock contention or re-entrant lock ordering hazards.
+                    let total = arr.len().min(200);
                     let mut incoming_entries: Vec<(String, WatchProgress)> = Vec::new();
-                    for it in arr.iter().take(200) {
+                    for (idx, it) in arr.iter().take(200).enumerate() {
                         let sid_raw = str_field(it.get("seriesId").or_else(|| it.get("id")));
                         let title = str_field(it.get("title"));
                         if sid_raw.is_empty() {
@@ -2832,10 +2845,16 @@ impl CoreEngine {
                         let ep = it.get("episodeNumber").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
                         let sec = it.get("positionMs").and_then(|v| v.as_f64()).unwrap_or(0.0) / 1000.0;
                         let dur = it.get("durationMs").and_then(|v| v.as_f64()).unwrap_or(0.0) / 1000.0;
-                        let upd = it
-                            .get("updatedAtMs")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+                        let raw_upd = it.get("updatedAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let upd = if raw_upd > 1_000_000_000_000 {
+                            raw_upd
+                        } else if raw_upd > 1_000_000_000 {
+                            raw_upd * 1000
+                        } else if raw_upd > 0 {
+                            raw_upd
+                        } else {
+                            (total.min(999).saturating_sub(idx)).max(1) as i64
+                        };
                         let entry = WatchProgress {
                             sid: full_sid,
                             plugin_id: pid.to_string(),
@@ -2858,7 +2877,14 @@ impl CoreEngine {
                                 entry.title.trim().is_empty() || entry.title.trim() == sid_raw;
                             let existing_title_placeholder =
                                 ex.title.trim().is_empty() || ex.title.trim() == sid_raw;
-                            if entry.updated_at_ms >= ex.updated_at_ms {
+                            let incoming_wins = if (1..=999).contains(&ex.updated_at_ms)
+                                && (1..=999).contains(&entry.updated_at_ms)
+                            {
+                                true
+                            } else {
+                                entry.updated_at_ms >= ex.updated_at_ms
+                            };
+                            if incoming_wins {
                                 if incoming_title_placeholder && !existing_title_placeholder {
                                     entry.title = ex.title.clone();
                                 }
@@ -2898,8 +2924,9 @@ impl CoreEngine {
             .await
             {
                 if let Some(arr) = raw.get("items").and_then(|v| v.as_array()) {
+                    let fav_total = arr.len().min(200);
                     let mut incoming_favs: Vec<FavoriteMedia> = Vec::new();
-                    for it in arr.iter().take(200) {
+                    for (idx, it) in arr.iter().take(200).enumerate() {
                         let sid_raw = str_field(it.get("id").or_else(|| it.get("seriesId")));
                         let title = str_field(it.get("title"));
                         if sid_raw.is_empty() || title.is_empty() {
@@ -2907,10 +2934,16 @@ impl CoreEngine {
                         }
                         let full_sid = format!("{}:{}", pid, sid_raw);
                         let cover = self.proxy_image_if_needed(&plugin, &str_field(it.get("cover")), None, None);
-                        let upd = it
-                            .get("updatedAtMs")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+                        let raw_upd = it.get("updatedAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let upd = if raw_upd > 1_000_000_000_000 {
+                            raw_upd
+                        } else if raw_upd > 1_000_000_000 {
+                            raw_upd * 1000
+                        } else if raw_upd > 0 {
+                            raw_upd
+                        } else {
+                            (fav_total.min(999).saturating_sub(idx)).max(1) as i64
+                        };
                         incoming_favs.push(FavoriteMedia {
                             sid: full_sid,
                             plugin_id: pid.to_string(),
@@ -2920,7 +2953,7 @@ impl CoreEngine {
                         });
                     }
                     let mut s = self.store.write();
-                    for fav in incoming_favs {
+                    for fav in incoming_favs.into_iter().rev() {
                         if let Some(ex) = s.state.favorites.iter_mut().find(|f| f.sid == fav.sid) {
                             if ex.cover.trim().is_empty() && !fav.cover.trim().is_empty() {
                                 ex.cover = fav.cover;

@@ -37,6 +37,7 @@ class InstalledPlugin {
   final String? loginUrl;
   final List<String> capabilities;
   final List<String> httpDomains;
+  final List<String> mediaDomains;
   final List<String> extraDomains;
   final Map<String, String> settings;
   final List<PluginSettingSpec> settingSpecs;
@@ -57,6 +58,7 @@ class InstalledPlugin {
     this.loginUrl,
     required this.capabilities,
     required this.httpDomains,
+    this.mediaDomains = const [],
     this.extraDomains = const [],
     this.settings = const {},
     this.settingSpecs = const [],
@@ -94,6 +96,7 @@ class InstalledPlugin {
       loginUrl: m['loginUrl']?.toString(),
       capabilities: ((m['capabilities'] as List?) ?? const []).map((e) => e.toString()).toList(),
       httpDomains: ((perms['http'] as List?) ?? const []).map((e) => e.toString()).toList(),
+      mediaDomains: ((perms['media'] as List?) ?? const []).map((e) => e.toString()).toList(),
       extraDomains: ((j['extraDomains'] as List?) ?? const []).map((e) => e.toString()).toList(),
       settings: ((j['settings'] as Map?) ?? const {}).map((k, v) => MapEntry(k.toString(), v.toString())),
       settingSpecs: ((m['settings'] as List?) ?? const [])

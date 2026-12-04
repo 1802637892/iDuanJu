@@ -86,22 +86,17 @@ fun PluginLoginDialog(
 
     fun launchWebLogin() {
         val url = webUrl ?: return
-        val extraUrls = buildList {
-            val domains = ia.plugins.manifest(pluginId)?.httpDomains.orEmpty()
-            for (d in domains) {
-                val clean = d.trim().removePrefix("*.")
-                if (clean.isNotEmpty()) {
-                    add("https://$clean/")
-                    val parts = clean.split('.')
-                    if (parts.size >= 3) {
-                        add("https://${parts[parts.size - 2]}.${parts[parts.size - 1]}/")
-                    }
-                }
-            }
-        }.distinct()
+        val extraUrls = ia.plugins.authorizedCookieProbeUrls(pluginId)
         scope.launch {
             val ok = withContext(Dispatchers.IO) {
-                SiteVerifyHost.requestUserVerificationBlocking("$pluginName 登录", url, extraUrls) { rawCookies, ua ->
+                SiteVerifyHost.requestUserVerificationBlocking(
+                    title = "$pluginName 登录",
+                    url = url,
+                    extraCookieUrls = extraUrls,
+                    onSyncedPerUrl = { perUrl, ua ->
+                        ia.plugins.importWebCookies(pluginId, url, "", ua, perUrlCookies = perUrl)
+                    },
+                ) { rawCookies, ua ->
                     ia.plugins.importWebCookies(pluginId, url, rawCookies, ua)
                 }
             }

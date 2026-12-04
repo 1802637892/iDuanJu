@@ -267,14 +267,19 @@ final class PluginStore: ObservableObject {
 
     func addDomain(_ id: String, _ domain: String) -> Bool {
         guard let r = DomainRule(domain) else { return false }
+        guard plugin(id) != nil else { return false }
         mutate(id) { if !$0.extraDomains.contains(r.text) { $0.extraDomains.append(r.text) } }
+        PluginDomainAuthorizer.shared.clearDenials(for: id)
         PluginLog.add(id, "用户授权新域名 \(r.text)")
-        PluginRuntime.unload(id)
+        PluginRuntime.grantDomainInPlace(id, r.text)
+        BoardCache.shared.invalidate(pluginID: id)
+        Catalog.invalidate(pluginID: id)
         return true
     }
 
     func removeDomain(_ id: String, _ domain: String) {
         mutate(id) { $0.extraDomains.removeAll { $0 == domain } }
+        PluginDomainAuthorizer.shared.clearDenials(for: id)
         PluginRuntime.unload(id)
     }
 
@@ -720,6 +725,10 @@ enum PluginRuntime {
     static func unload(_ id: String) {
         lock.lock(); let i = instances.removeValue(forKey: id); jars[id] = nil; lock.unlock()
         i?.shutdown()
+    }
+
+    static func grantDomainInPlace(_ id: String, _ ruleText: String) {
+        lock.withLock { instances[id]?.host.addExtraDomain(ruleText) }
     }
 
     static func unloadAll() {

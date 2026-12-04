@@ -276,6 +276,7 @@ final class NovelPagerController: UIViewController, UIPageViewControllerDataSour
     var onPageChange: ((NovelPageRef) -> Void)?
     var onCenterTap: (() -> Void)?
     var onSwipeUp: (() -> Void)?
+    var tapBothNext = false
     var highlight: NovelHighlight? { didSet { if highlight != oldValue { refreshCurrent() } } }
     private(set) var current: NovelPageRef
     private(set) var style: NovelTurnStyle = .slide
@@ -493,8 +494,12 @@ final class NovelPagerController: UIViewController, UIPageViewControllerDataSour
     // MARK: Taps
 
     @objc private func tapped(_ g: UITapGestureRecognizer) {
-        let x = g.location(in: view).x, w = view.bounds.width
-        if x < w / 3 { turn(-1) } else if x > w * 2 / 3 { turn(+1) } else { onCenterTap?() }
+        handleTap(x: g.location(in: view).x, width: view.bounds.width)
+    }
+
+    func handleTap(x: CGFloat, width w: CGFloat) {
+        guard w > 0 else { return }
+        if x < w / 3 { turn(tapBothNext ? +1 : -1) } else if x > w * 2 / 3 { turn(+1) } else { onCenterTap?() }
     }
 
     @objc private func swipedUp() { onSwipeUp?() }

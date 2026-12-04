@@ -65,11 +65,26 @@ enum PluginMedia {
     /// Final image bytes (transform applied).
     static func load(_ ref: String) async throws -> Data {
         guard let r = parse(ref) else { throw ProviderError.invalid("图片地址无效") }
-        guard let rec = PluginStore.snapshot(r.plugin), rec.enabled else { throw ProviderError.invalid("插件未启用") }
-        let policy = DomainPolicy(rec.manifest.mediaDomains + rec.manifest.httpDomains + rec.extraDomains)
-        guard let host = r.url.host, r.url.scheme == "https" || r.url.scheme == "http", policy.allows(host), !NetGuard.isIPLiteral(host) else {
+        guard var rec = PluginStore.snapshot(r.plugin), rec.enabled else { throw ProviderError.invalid("插件未启用") }
+        var policy = DomainPolicy(rec.manifest.mediaDomains + rec.manifest.httpDomains + rec.extraDomains)
+        guard let host = r.url.host?.lowercased(), r.url.scheme == "https" || r.url.scheme == "http", !NetGuard.isIPLiteral(host) else {
             PluginLog.add(r.plugin, "✕ 图片域名未授权 \(r.url.host ?? "?")")
             throw ProviderError.invalid("图片域名未授权：\(r.url.host ?? "")")
+        }
+        if !policy.allows(host) {
+            let granted = await PluginDomainAuthorizer.requestApprovalAsync(
+                pluginID: r.plugin,
+                pluginName: rec.manifest.name,
+                host: host
+            )
+            if granted, let refreshed = PluginStore.snapshot(r.plugin) {
+                rec = refreshed
+                policy = DomainPolicy(rec.manifest.mediaDomains + rec.manifest.httpDomains + rec.extraDomains)
+            }
+        }
+        guard policy.allows(host) else {
+            PluginLog.add(r.plugin, "✕ 图片域名未授权 \(host)")
+            throw ProviderError.invalid("图片域名未授权：\(host)")
         }
         let blocked = await Task.detached { NetGuard.resolvesToBlocked(host) }.value
         if blocked { throw ProviderError.invalid("图片地址解析到内网") }
@@ -607,8 +622,21 @@ struct JSVideoProvider: SiteProvider {
 
     private func parseDetailBlocks(_ raw: Any?) async -> [HGDetailBlock] {
         guard let list = raw as? [[String: Any]], !list.isEmpty else { return [] }
-        let rec = PluginStore.snapshot(pluginID)
-        let policy = DomainPolicy((rec?.manifest.mediaDomains ?? []) + (rec?.manifest.httpDomains ?? []) + (rec?.extraDomains ?? []))
+        var rec = PluginStore.snapshot(pluginID)
+        var policy = DomainPolicy((rec?.manifest.mediaDomains ?? []) + (rec?.manifest.httpDomains ?? []) + (rec?.extraDomains ?? []))
+        func ensureHostAllowed(_ host: String) async -> Bool {
+            if policy.allows(host) { return true }
+            let granted = await PluginDomainAuthorizer.requestApprovalAsync(
+                pluginID: pluginID,
+                pluginName: rec?.manifest.name ?? pluginID,
+                host: host
+            )
+            if granted, let refreshed = PluginStore.snapshot(pluginID) {
+                rec = refreshed
+                policy = DomainPolicy(refreshed.manifest.mediaDomains + refreshed.manifest.httpDomains + refreshed.extraDomains)
+            }
+            return policy.allows(host)
+        }
         var out: [HGDetailBlock] = []
         for (idx, item) in list.prefix(80).enumerated() {
             let kind = PluginOut.s(item["type"], max: 20).lowercased()
@@ -621,17 +649,17 @@ struct JSVideoProvider: SiteProvider {
                 out.append(HGDetailBlock(id: "b\(idx)", kind: .text(text, heading: heading)))
             case "image":
                 let u = PluginOut.url(item["url"])
-                guard let url = URL(string: u), let host = url.host, url.scheme == "https" || url.scheme == "http",
-                      policy.allows(host), !NetGuard.isIPLiteral(host) else { continue }
+                guard let url = URL(string: u), let host = url.host?.lowercased(), url.scheme == "https" || url.scheme == "http",
+                      !NetGuard.isIPLiteral(host), await ensureHostAllowed(host) else { continue }
                 let caption = PluginOut.s(item["caption"], max: 300).nilIfEmpty
                 if let caption, ContentFilter.isBlocked([caption]) { continue }
                 let ref = PluginMedia.ref(plugin: pluginID, url: u, headers: PluginOut.headers(item["headers"]), transform: PluginOut.transform(item["transform"]))
                 out.append(HGDetailBlock(id: "b\(idx)", kind: .image(url: ref, caption: caption)))
             case "video":
                 let u = PluginOut.url(item["url"])
-                guard let url = URL(string: u), let host = url.host, url.scheme == "https",
+                guard let url = URL(string: u), let host = url.host?.lowercased(), url.scheme == "https",
                       url.user == nil, url.password == nil, (url.port == nil || url.port == 443),
-                      policy.allows(host), !NetGuard.isIPLiteral(host) else { continue }
+                      !NetGuard.isIPLiteral(host), await ensureHostAllowed(host) else { continue }
                 if PluginFixtures.responder == nil {
                     let blocked = await Task.detached { NetGuard.resolvesToBlocked(host) }.value
                     if blocked { continue }
@@ -694,8 +722,9 @@ struct JSVideoProvider: SiteProvider {
             }()
             var h = PluginOut.headers(st["headers"])
             if h["User-Agent"] == nil { h["User-Agent"] = rec.learnedUA ?? PluginHostContext.defaultUA }
+            let mimeHint = (fmt == "hls" || inlineManifest != nil) ? "application/x-mpegURL" : "video/mp4"
             streams.append(HGStream(streamId: "p\(i)", quality: PluginOut.s(st["name"], max: 40).nonEmptyOr(host), url: u, key: key,
-                                    kind: kind, headers: h, hlsManifest: inlineManifest))
+                                    kind: kind, headers: h, format: mimeHint, hlsManifest: inlineManifest))
         }
         guard let first = streams.first else { throw ProviderError.upstream("插件没有返回可播放的公网 HTTPS 地址") }
         let danmakuURL = PluginDanmaku.capturePlayDanmaku(
@@ -933,9 +962,9 @@ final class PluginAccountManager: ObservableObject {
         if PluginRuntime.supportsCapability(pluginID, "accountHistory") || PluginRuntime.supportsCapability(pluginID, "account") {
             do {
                 let o = try await PluginRuntime.call(pluginID, "accountHistory", ["page": 1], timeout: 20, countWatchdog: false) as? [String: Any] ?? [:]
-                let rawItems = (o["items"] as? [[String: Any]]) ?? []
+                let rawItems = Array(((o["items"] as? [[String: Any]]) ?? []).prefix(200))
                 var cloudProgress: [WatchProgress] = []
-                for it in rawItems.prefix(200) {
+                for (idx, it) in rawItems.enumerated() {
                     let sid = PluginOut.s(it["seriesId"] ?? it["id"], max: 120)
                     let title = PluginOut.s(it["title"], max: 200)
                     guard !sid.isEmpty, !ContentFilter.isBlocked([title]) else { continue }
@@ -946,8 +975,7 @@ final class PluginAccountManager: ObservableObject {
                     let posMs = (it["positionMs"] as? NSNumber)?.doubleValue ?? 0
                     let durMs = (it["durationMs"] as? NSNumber)?.doubleValue ?? 0
                     let updMs = (it["updatedAtMs"] as? NSNumber)?.doubleValue ?? 0
-                    let updatedAt = updMs > 1_000_000_000_000 ? Date(timeIntervalSince1970: updMs / 1000.0)
-                        : (updMs > 1_000_000_000 ? Date(timeIntervalSince1970: updMs) : Date())
+                    let updatedAt = LibraryStore.cloudHistoryDate(rawUpdatedAtMs: updMs, index: idx, total: rawItems.count)
                     let series = HGSeries(source: src, seriesId: sid, title: title.isEmpty ? sid : title, cover: cover, episodeCount: epCount)
                     cloudProgress.append(WatchProgress(series: series, episodeIndex: max(0, ep - 1), episodeNumber: ep,
                                                        seconds: max(0, posMs / 1000.0), duration: max(0, durMs / 1000.0), updatedAt: updatedAt))
