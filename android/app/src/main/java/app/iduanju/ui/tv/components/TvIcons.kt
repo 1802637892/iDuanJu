@@ -3,7 +3,6 @@ package app.iduanju.ui.tv.components
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Forward
-import androidx.compose.material.icons.automirrored.filled.KeyboardBackspace
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Bolt
@@ -11,6 +10,7 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Dns
@@ -60,6 +60,7 @@ enum class TvIcon(val vector: ImageVector) {
     Delete(Icons.Filled.Delete),
     Refresh(Icons.Filled.Refresh),
     Close(Icons.Filled.Close),
+    Check(Icons.Filled.Check),
     Speed(Icons.Filled.Speed),
     Quality(Icons.Filled.Hd),
     Episodes(Icons.Filled.Apps),
@@ -71,7 +72,6 @@ enum class TvIcon(val vector: ImageVector) {
     Extension(Icons.Filled.Extension),
     Link(Icons.Filled.Link),
     File(Icons.Filled.FilePresent),
-    Backspace(Icons.AutoMirrored.Filled.KeyboardBackspace),
     Filter(Icons.Filled.FilterList),
     SkipNext(Icons.Filled.SkipNext),
     CloudUpload(Icons.Filled.CloudUpload),

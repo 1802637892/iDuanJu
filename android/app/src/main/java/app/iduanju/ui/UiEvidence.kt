@@ -11,4 +11,5 @@ object UiEvidence {
     /** Written by PlayerScreen's position poll in every build; native playback tests read them. */
     @Volatile var playerPositionMs = 0L
     @Volatile var playerPlaying = false
+    @Volatile var onTvFocus: ((String) -> Unit)? = null
 }

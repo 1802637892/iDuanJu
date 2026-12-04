@@ -18,6 +18,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -26,6 +28,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.iduanju.core.hongguo.HGSeries
 import app.iduanju.data.WatchProgress
@@ -38,7 +41,6 @@ import coil.compose.AsyncImage
 
 private val PosterShape = RoundedCornerShape(TvDimens.posterRadius)
 private val WideShape = RoundedCornerShape(TvDimens.cardRadius)
-private val CardBorder = Color.White.copy(alpha = 0.11f)
 
 /**
  * 竖版海报卡（3:4）：封面、排名徽标、底部状态角标；标题与「题材 · N 集」在海报下方。
@@ -54,22 +56,29 @@ fun TvPosterCard(
     meta: String? = null,
     zone: String? = null,
 ) {
-    val focus = tvFocus(key = key, onClick = onClick, shape = PosterShape, zone = zone)
+    val focus = tvFocus(key = key, onClick = {
+        Catalog.rememberPreview(series.seriesId, series.title, series.cover)
+        onClick()
+    }, shape = PosterShape, zone = zone)
+    val c = IdjThemeColors
     Column(focus.modifier.then(modifier).width(TvDimens.posterWidth)) {
-        Box(Modifier.width(TvDimens.posterWidth).aspectRatio(3f / 4f).clip(PosterShape).background(IdjThemeColors.glass).border(1.dp, CardBorder, PosterShape)) {
-            AsyncImage(series.cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            if (series.cover.isBlank()) TvPosterPlaceholder(series.title)
+        Box(Modifier.fillMaxWidth().aspectRatio(3f / 4f).clip(PosterShape).background(c.elevated).border(1.dp, c.cardBorder, PosterShape)) {
+            var unavailable by androidx.compose.runtime.remember(series.cover) { androidx.compose.runtime.mutableStateOf(false) }
+            if (series.cover.isBlank() || unavailable) TvPosterPlaceholder(series.title)
+            else AsyncImage(series.cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, onError = { unavailable = true })
             HomeFmt.progress(series)?.let { TvPosterBadge(it, Modifier.align(Alignment.BottomStart).padding(5.dp)) }
             if (rank > 0) TvRankBadge(rank, Modifier.align(Alignment.TopStart).padding(4.dp))
         }
-        TvCardTitle(series.title, focus.focused)
-        TvEllipsis(meta ?: HomeFmt.meta(series), color = IdjThemeColors.secondary, fontSize = TvDimens.textSmall, modifier = Modifier.padding(top = 1.dp))
+        Column(Modifier.padding(horizontal = TvDimens.spaceXs).padding(bottom = TvDimens.spaceXs)) {
+            TvCardTitle(series.title, focus.focused)
+            TvEllipsis(meta ?: HomeFmt.meta(series), color = IdjThemeColors.secondary, fontSize = TvDimens.textSmall, modifier = Modifier.padding(top = 1.dp))
+        }
     }
 }
 
 /** 没有封面时的占位：玻璃底 + 居中剧名首两字。 */
 @Composable
-private fun TvPosterPlaceholder(title: String, modifier: Modifier = Modifier) {
+internal fun TvPosterPlaceholder(title: String, modifier: Modifier = Modifier) {
     Box(modifier.fillMaxSize().background(IdjThemeColors.elevated), contentAlignment = Alignment.Center) {
         Text(title.take(2), color = IdjThemeColors.secondary, fontSize = TvDimens.textTitle, fontWeight = FontWeight.Bold)
     }
@@ -79,12 +88,12 @@ private fun TvPosterPlaceholder(title: String, modifier: Modifier = Modifier) {
 @Composable
 fun TvPosterBadge(text: String, modifier: Modifier = Modifier) {
     Text(
-        text, color = Color.White, fontSize = TvDimens.textSmall, fontWeight = FontWeight.SemiBold, maxLines = 1,
+        text, color = Color.White, fontSize = TvDimens.textSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
         modifier = modifier.clip(RoundedCornerShape(4.dp)).background(Color.Black.copy(alpha = 0.62f)).padding(horizontal = 5.dp, vertical = 1.dp),
     )
 }
 
-/** 排名徽标：前三名用奖牌色，第 1 名带皇冠。 */
+/** 排名徽标：前三名用奖牌色。 */
 @Composable
 fun TvRankBadge(rank: Int, modifier: Modifier = Modifier) {
     val c = IdjThemeColors
@@ -93,8 +102,7 @@ fun TvRankBadge(rank: Int, modifier: Modifier = Modifier) {
         modifier.size(26.dp).background(Color.Black.copy(alpha = 0.68f), CircleShape).border(1.5.dp, medal, CircleShape),
         contentAlignment = Alignment.Center,
     ) {
-        if (rank == 1) Text("♛", color = c.gold, fontSize = TvDimens.textSmall, modifier = Modifier.align(Alignment.TopCenter))
-        Text(rank.toString(), color = medal, fontSize = TvDimens.textMeta, fontWeight = FontWeight.ExtraBold)
+        Text(rank.toString(), color = medal, fontSize = TvDimens.textSmall, fontWeight = FontWeight.ExtraBold, maxLines = 1)
     }
 }
 
@@ -115,12 +123,12 @@ fun TvContinueCard(progress: WatchProgress, key: String, onClick: () -> Unit, mo
     val c = IdjThemeColors
     val focus = tvFocus(key = key, onClick = onClick, shape = WideShape, zone = zone)
     val ratio = progress.fraction
-    Box(focus.modifier.then(modifier).width(TvDimens.wideCardWidth).aspectRatio(16f / 9f).clip(WideShape).background(c.elevated).border(1.dp, CardBorder, WideShape)) {
+    Box(focus.modifier.then(modifier).width(TvDimens.wideCardWidth).aspectRatio(16f / 9f).clip(WideShape).background(c.elevated).border(1.dp, c.cardBorder, WideShape)) {
         val cover = progress.cover.ifEmpty { Catalog.peekCover(progress.seriesId) }
         AsyncImage(cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.62f)), startY = 120f)))
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.25f to Color.Transparent, 1f to Color.Black.copy(alpha = 0.88f))))
         Column(Modifier.align(Alignment.BottomStart).fillMaxSize().padding(horizontal = TvDimens.spaceLg, vertical = TvDimens.spaceMd), verticalArrangement = Arrangement.Bottom) {
-            TvEllipsis(progress.title, color = c.text, fontSize = TvDimens.textBody, fontWeight = FontWeight.Bold)
+            TvEllipsis(progress.title, color = Color.White, fontSize = TvDimens.textBody, fontWeight = FontWeight.Bold)
             TvEllipsis("看到第${progress.episodeNumber}集 · ${app.iduanju.ui.tv.formatSeconds(progress.seconds)}", color = Color.White.copy(alpha = 0.8f), fontSize = TvDimens.textSmall, modifier = Modifier.padding(top = 2.dp))
             TvProgressBar(ratio, Modifier.padding(top = 3.dp))
         }
@@ -134,21 +142,28 @@ fun TvContinueCard(progress: WatchProgress, key: String, onClick: () -> Unit, mo
 
 /** 行尾的「全部」卡片（原型 .shelf-more）。 */
 @Composable
-fun TvShelfMoreTile(key: String, label: String, onClick: () -> Unit, modifier: Modifier = Modifier, zone: String? = null) {
+fun TvShelfMoreTile(
+    key: String,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    zone: String? = null,
+    tileHeight: Dp = TvDimens.posterWidth * 4f / 3f,
+) {
     val c = IdjThemeColors
     val focus = tvFocus(key = key, onClick = onClick, shape = PosterShape, zone = zone)
-    val bg = if (focus.focused) c.text else Color.White.copy(alpha = 0.055f)
-    val tint = if (focus.focused) c.bg else c.secondary
+    val bg = if (focus.focused) c.text else c.elevated
+    val tint = if (focus.focused) c.bg else c.text
     Column(
-        focus.modifier.then(modifier).width(TvDimens.shelfMoreWidth).height(TvDimens.posterWidth * 4f / 3f)
-            .background(bg, PosterShape).border(1.dp, if (focus.focused) c.text else CardBorder, PosterShape),
+        focus.modifier.then(modifier).width(TvDimens.shelfMoreWidth).height(tileHeight)
+            .background(bg, PosterShape).border(1.dp, if (focus.focused) c.text else c.glassBorder, PosterShape),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Box(Modifier.size(32.dp).background(if (focus.focused) c.bg.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.07f), CircleShape), contentAlignment = Alignment.Center) {
-            TvIconView(TvIcon.ChevronRight, tint = tint, size = 18.dp)
+        Box(Modifier.size(32.dp).background(if (focus.focused) c.bg.copy(alpha = 0.12f) else c.accentSoft, CircleShape), contentAlignment = Alignment.Center) {
+            TvIconView(TvIcon.ChevronRight, tint = if (focus.focused) tint else c.accent, size = 18.dp)
         }
         Spacer(Modifier.height(TvDimens.spaceSm))
-        Text(label, color = tint, fontSize = TvDimens.textMeta)
+        TvEllipsis(label, color = tint, fontSize = TvDimens.textBody, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = TvDimens.spaceXs))
     }
 }

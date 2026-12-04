@@ -31,11 +31,18 @@ class TvPlayerKeys(private val session: PlayerSession, private val registry: TvF
     var actionTick by mutableIntStateOf(0)
         private set
 
+    var lastChromeFocus: String? = null
+        private set
+    private var nextChromeFocus: String? = null
+
+    fun takeChromeFocus(): String? = nextChromeFocus.also { nextChromeFocus = null }
+
     fun showChrome() {
         isChromeVisible = true
     }
 
     fun hideChrome() {
+        if (isChromeVisible) lastChromeFocus = registry.currentKey
         isChromeVisible = false
     }
 
@@ -43,8 +50,9 @@ class TvPlayerKeys(private val session: PlayerSession, private val registry: TvF
     fun handleKey(event: KeyEvent): Boolean {
         val key = TvKeys.from(event) ?: return false
         if (!TvKeys.isKeyDown(event)) return key != TvKey.Back
-        if (handleMediaKey(key)) return true
         if (key == TvKey.Back) return false
+        if (session.error != null) return false
+        if (handleMediaKey(key)) return true
         val wasHidden = !isChromeVisible
         actionTick++
         showChrome()
@@ -65,10 +73,12 @@ class TvPlayerKeys(private val session: PlayerSession, private val registry: TvF
             val step = when (key.direction) {
                 TvKey.Direction.Right -> SEEK_STEP_MS
                 TvKey.Direction.Left -> -SEEK_STEP_MS
-                else -> return true
+                else -> 0L
             }
-            registry.requestFocus(SEEK_KEY)
-            seekBy(step)
+            if (step != 0L) {
+                nextChromeFocus = SEEK_KEY
+                seekBy(step)
+            }
             true
         }
         TvKey.Ok -> { session.togglePlay(); true }
@@ -86,13 +96,13 @@ class TvPlayerKeys(private val session: PlayerSession, private val registry: TvF
     }
 
     private fun seekBy(deltaMs: Long) {
-        session.seekBy(deltaMs)
+        if (session.clock.dur > 0L) session.seekBy(deltaMs)
         showChrome()
     }
 
     /** 返回键：控件可见时先收起，再按一次才退出播放器。 */
     fun handleBack(): Boolean {
-        if (!isChromeVisible) return false
+        if (!isChromeVisible || session.error != null) return false
         hideChrome()
         return true
     }

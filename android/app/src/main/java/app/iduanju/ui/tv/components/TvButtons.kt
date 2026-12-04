@@ -2,6 +2,7 @@ package app.iduanju.ui.tv.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -14,6 +15,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.iduanju.ui.theme.IdjColors
 import app.iduanju.ui.theme.IdjThemeColors
@@ -44,25 +46,29 @@ fun TvButton(
     zone: String? = null,
     nav: Map<TvKey.Direction, String> = emptyMap(),
     icon: (@Composable () -> Unit)? = null,
+    retainFocusWhenDisabled: Boolean = false,
 ) {
-    val focus = tvFocus(key = key, onClick = onClick, shape = PillShape, zone = zone, nav = nav, enabled = enabled)
+    val focus = tvFocus(key = key, onClick = onClick, shape = PillShape, zone = zone, nav = nav, enabled = enabled, retainFocusWhenDisabled = retainFocusWhenDisabled)
     val colors = buttonColors(tone, focus.focused, IdjThemeColors)
     val stroke = if (tone == TvButtonTone.Glass && !focus.focused) Modifier.border(1.dp, IdjThemeColors.glassBorder, PillShape) else Modifier
     Row(
-        focus.modifier.then(modifier).height(TvDimens.controlHeight)
+        modifier.then(focus.modifier).height(TvDimens.controlHeight)
             .background(colors.background, PillShape).then(stroke)
             .padding(horizontal = TvDimens.spaceXl),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
     ) {
         icon?.invoke()
-        Text(text, color = colors.content, fontSize = TvDimens.textBody, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(text, color = colors.content, fontSize = TvDimens.textBody, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
 private fun buttonColors(tone: TvButtonTone, isFocused: Boolean, c: IdjColors): TvButtonColors = when (tone) {
-        TvButtonTone.Primary -> TvButtonColors(Brush.horizontalGradient(listOf(c.accent, AccentDeep)), c.onAccent)
+        TvButtonTone.Primary -> if (isFocused) TvButtonColors(SolidColor(Color.White), c.bg)
+        else TvButtonColors(Brush.horizontalGradient(listOf(c.accent, AccentDeep)), c.onAccent)
         TvButtonTone.Light -> TvButtonColors(SolidColor(c.text), c.bg)
-        TvButtonTone.Danger -> TvButtonColors(SolidColor(c.danger), c.onAccent)
+        TvButtonTone.Danger -> if (isFocused) TvButtonColors(SolidColor(Color.White), c.danger)
+        else TvButtonColors(SolidColor(c.danger), c.onAccent)
         TvButtonTone.Glass -> if (isFocused) TvButtonColors(SolidColor(c.text), c.bg)
         else TvButtonColors(SolidColor(Color.White.copy(alpha = 0.07f)), c.text)
     }

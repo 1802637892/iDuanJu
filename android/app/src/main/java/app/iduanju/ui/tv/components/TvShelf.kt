@@ -14,6 +14,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.iduanju.ui.tv.focus.LocalTvClipId
 import app.iduanju.ui.tv.focus.LocalTvRegistry
@@ -47,6 +48,7 @@ fun TvClipRow(
  * 区块标题由调用方用 HomeShelfTitle 绘制；[title] 只作货架的滚动记忆标识。
  * @param cards 卡片内容，每张自带焦点 key
  * @param action 行尾「全部」：label、key、回调
+ * @param actionHeight 行尾操作块与货架封面同高
  */
 @Composable
 fun TvShelf(
@@ -54,12 +56,13 @@ fun TvShelf(
     scroll: androidx.compose.foundation.ScrollState,
     modifier: Modifier = Modifier,
     action: Triple<String, String, () -> Unit>? = null,
+    actionHeight: Dp = TvDimens.posterWidth * 4f / 3f,
     cards: @Composable () -> Unit,
 ) {
     Column(modifier.padding(top = TvDimens.spaceLg)) {
         TvClipRow(scroll, Modifier, PaddingValues(horizontal = TvDimens.spaceXl, vertical = TvDimens.spaceMd)) {
             cards()
-            action?.let { (label, key, onClick) -> TvShelfMoreTile(key = key, label = label, onClick = onClick) }
+            action?.let { (label, key, onClick) -> TvShelfMoreTile(key = key, label = label, onClick = onClick, tileHeight = actionHeight) }
         }
     }
 }

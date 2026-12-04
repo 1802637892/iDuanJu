@@ -1,6 +1,7 @@
 package app.iduanju.ui.tv
 
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -29,6 +30,19 @@ private const val AUTO_SYNC_START_DELAY_MS = 2_200L
  * 自动多端同步：启动时与切到后台时各触发一次（需在 WebDAV 页开启）。
  */
 class TvActivity : ComponentActivity() {
+    internal var onBackKey: ((androidx.compose.ui.input.key.KeyEvent) -> Unit)? = null
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val handleBackKey = onBackKey
+        if (handleBackKey == null) return super.dispatchKeyEvent(event)
+        if (event.keyCode != KeyEvent.KEYCODE_BACK && event.keyCode != KeyEvent.KEYCODE_ESCAPE) {
+            return super.dispatchKeyEvent(event)
+        }
+        // 完整消费返回按键序列，避免松键后又触发系统返回。
+        handleBackKey(androidx.compose.ui.input.key.KeyEvent(event))
+        return true
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -44,7 +58,7 @@ class TvActivity : ComponentActivity() {
 
 @Composable
 private fun TvRoot() {
-    val activity = LocalContext.current as? ComponentActivity ?: return
+    val activity = LocalContext.current as? TvActivity ?: return
     TvAutoSync()
     TvApp(activity)
 }

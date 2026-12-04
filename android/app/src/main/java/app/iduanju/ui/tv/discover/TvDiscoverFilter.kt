@@ -19,6 +19,7 @@ import app.iduanju.core.hongguo.HGFilterRow
 import app.iduanju.core.hongguo.HGSeries
 import app.iduanju.ui.theme.IdjThemeColors
 import app.iduanju.ui.tv.TvKey
+import app.iduanju.ui.tv.components.rememberTvResultReveal
 import app.iduanju.ui.tv.components.TvButton
 import app.iduanju.ui.tv.components.TvChip
 import app.iduanju.ui.tv.components.TvChipRow
@@ -26,7 +27,9 @@ import app.iduanju.ui.tv.components.TvEmptyState
 import app.iduanju.ui.tv.components.TvIcon
 import app.iduanju.ui.tv.components.TvIconView
 import app.iduanju.ui.tv.components.TvPosterCard
+import app.iduanju.ui.tv.components.TvPosterSkeletonRow
 import app.iduanju.ui.tv.theme.TvDimens
+import app.iduanju.ui.tv.source.TvSource
 
 private const val GRID_COLUMNS = 8
 private val LABEL_WIDTH = 40.dp
@@ -34,16 +37,33 @@ private val CardBorder = Color.White.copy(alpha = 0.11f)
 
 /** 筛选找片模式：维度行、「已选 · 共 N 部」汇总与结果网格（原型 filterPanel）。 */
 @Composable
-fun DiscoverFilterPanel(state: TvDiscoverState, onReset: () -> Unit, onOpen: (String) -> Unit) {
+fun DiscoverFilterPanel(state: TvDiscoverState, source: TvSource, onReset: () -> Unit, onOpen: (String) -> Unit, onMore: () -> Unit) {
+    val current = state.filterIsCurrent(source)
+    val ready = current && (state.filterItems.isNotEmpty() || (!state.filterLoading && state.filterError == null))
+    val reveal = rememberTvResultReveal(source to state.filterRevision, ready)
     Column(verticalArrangement = Arrangement.spacedBy(TvDimens.spaceSm)) {
-        FilterCard(state, onReset)
-        FilterGrid(state.filterItems, state.filterError, onOpen)
+        FilterCard(state, source, onReset)
+        if (!current || (state.filterLoading && state.filterItems.isEmpty())) {
+            TvPosterSkeletonRow(modifier = Modifier.padding(top = TvDimens.spaceLg), maxColumns = GRID_COLUMNS)
+        } else {
+            FilterGrid(state.filterItems, state.filterError, onOpen,
+                modifier = if (state.filterError != null && state.filterItems.isEmpty()) Modifier else reveal)
+            if (state.filterItems.isNotEmpty()) state.filterError?.let {
+                Text(it, color = IdjThemeColors.danger, fontSize = TvDimens.textMeta)
+            }
+            if (state.filterHasMore) TvChip("discover:filter:more", when {
+                state.filterLoading -> "加载中…"
+                state.filterError != null -> "重试"
+                else -> "加载更多"
+            }, onMore, zone = "discover:grid")
+        }
     }
 }
 
 @Composable
-private fun FilterCard(state: TvDiscoverState, onReset: () -> Unit) {
-    val rows = state.rows()
+private fun FilterCard(state: TvDiscoverState, source: TvSource, onReset: () -> Unit) {
+    val current = state.panelIsCurrent(source)
+    val rows = if (current) state.rows() else emptyList()
     Column(
         Modifier.fillMaxWidth().background(Color.White.copy(alpha = 0.055f), RoundedCornerShape(TvDimens.cardRadius))
             .border(1.dp, CardBorder, RoundedCornerShape(TvDimens.cardRadius))
@@ -51,8 +71,11 @@ private fun FilterCard(state: TvDiscoverState, onReset: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(TvDimens.spaceSm),
     ) {
         rows.forEachIndexed { index, row -> DimensionLine(row, state, isLast = index == rows.lastIndex) }
-        if (rows.isEmpty()) PanelStateText(state.panelError)
-        SummaryRow(state, onReset)
+        if (rows.isEmpty()) {
+            if (!current || state.panelLoading) Text("加载筛选条件…", color = IdjThemeColors.secondary, fontSize = TvDimens.textMeta)
+            else PanelStateText(state.panelError)
+        }
+        SummaryRow(state, rows, state.filterIsCurrent(source), onReset)
     }
 }
 
@@ -81,9 +104,9 @@ private fun DimensionLine(row: HGFilterRow, state: TvDiscoverState, isLast: Bool
 
 /** 「已选：… · 共 N 部」+ 重置（原型 summaryLine）。 */
 @Composable
-private fun SummaryRow(state: TvDiscoverState, onReset: () -> Unit) {
+private fun SummaryRow(state: TvDiscoverState, rows: List<HGFilterRow>, current: Boolean, onReset: () -> Unit) {
     val c = IdjThemeColors
-    val picks = state.rows().mapNotNull { row ->
+    val picks = rows.mapNotNull { row ->
         state.filters[row.type]?.let { value -> row.items.firstOrNull { it.id == value }?.name ?: value }
     }
     val summary = if (picks.isEmpty()) "全部剧集" else picks.joinToString(" · ")
@@ -91,21 +114,24 @@ private fun SummaryRow(state: TvDiscoverState, onReset: () -> Unit) {
         Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
             Text("已选：", color = c.secondary, fontSize = TvDimens.textMeta)
             Text(summary, color = c.accent, fontSize = TvDimens.textMeta)
-            Text(" · 共 ${state.filterItems.size} 部", color = c.secondary, fontSize = TvDimens.textMeta)
+            if (current && !state.filterLoading && state.filterError == null) {
+                val count = if (state.filterHasMore) "已加载" else "共 "
+                Text(" · $count${state.filterItems.size} 部", color = c.secondary, fontSize = TvDimens.textMeta)
+            }
         }
         TvButton(key = DISCOVER_FILTER_RESET_KEY, text = "重置", onClick = onReset, icon = { TvIconView(TvIcon.Refresh, tint = c.secondary) })
     }
 }
 
 @Composable
-private fun FilterGrid(items: List<HGSeries>, error: String?, onOpen: (String) -> Unit) {
+private fun FilterGrid(items: List<HGSeries>, error: String?, onOpen: (String) -> Unit, modifier: Modifier) {
     if (items.isEmpty()) {
         val title = if (error != null) "加载失败" else "没有符合条件的剧集"
         val message = error ?: "放宽一个条件，或按「重置」重新挑选"
-        TvEmptyState(title = title, message = message)
+        TvEmptyState(title = title, message = message, modifier = modifier)
         return
     }
-    Column(Modifier.padding(top = TvDimens.spaceLg), verticalArrangement = Arrangement.spacedBy(TvDimens.spaceXl)) {
+    Column(modifier.padding(top = TvDimens.spaceLg), verticalArrangement = Arrangement.spacedBy(TvDimens.spaceXl)) {
         items.chunked(GRID_COLUMNS).forEach { rowItems ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceLg)) {
                 rowItems.forEach { s -> TvPosterCard(s, key = "discover:grid:${s.seriesId}", onClick = { onOpen(s.seriesId) }, zone = "discover:grid") }

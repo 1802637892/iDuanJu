@@ -1,5 +1,8 @@
 package app.iduanju.ui.tv.components
 
+import android.os.Handler
+import android.os.Looper
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -10,18 +13,26 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.iduanju.music.LocalQrCode
 import app.iduanju.ui.theme.IdjThemeColors
 import app.iduanju.ui.tv.focus.tvFocus
 import app.iduanju.ui.tv.theme.TvDimens
@@ -33,8 +44,10 @@ private const val KEY_PREFIX = "text:key:"
 private const val AUTOFOCUS_CHARACTER = 'a'
 private const val SECRET_DOT = "•"
 private const val REVEAL_LAST_MS = 1_200L
-private const val HINT = "方向键选字、OK 输入；返回键取消"
+private const val HINT = "方向键选字、OK 输入，或手机连同一 Wi-Fi 扫码粘贴；返回键取消"
 private val KeyShape = RoundedCornerShape(TvDimens.cellRadius)
+private val TextEntrySheetWidth = 536.dp
+private val QrCardWidth = 138.dp
 
 /** 屏幕文字输入弹层的参数。 */
 data class TvTextEntrySpec(
@@ -56,15 +69,98 @@ class TvTextEntrySession(val spec: TvTextEntrySpec, initial: String) {
 /** 打开文字输入弹层：「完成」先关闭弹层再回调 onSubmit，返回键取消时不回调。可在按键回调里直接调用。 */
 fun openTextEntry(host: TvOverlayHost, spec: TvTextEntrySpec) {
     val session = TvTextEntrySession(spec, spec.value)
-    host.open(TvOverlaySpec(spec.title, HINT, TvOverlayVariant.Center, autofocusKey = KEY_PREFIX + AUTOFOCUS_CHARACTER) { TvTextEntryBody(session, host) })
+    host.open(
+        TvOverlaySpec(
+            title = spec.title,
+            subtitle = HINT,
+            variant = TvOverlayVariant.Center,
+            autofocusKey = KEY_PREFIX + AUTOFOCUS_CHARACTER,
+            centerWidth = TextEntrySheetWidth,
+        ) { TvTextEntryBody(session, host) },
+    )
 }
 
 @Composable
 private fun TvTextEntryBody(session: TvTextEntrySession, host: TvOverlayHost) {
-    Column(verticalArrangement = Arrangement.spacedBy(TvDimens.spaceMd)) {
-        EntryField(session)
-        SnippetRow(session)
-        EntryKeyboard(session, host)
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    var qrUrl by remember(session) { mutableStateOf<String?>(null) }
+    var lanEndpoint by remember(session) { mutableStateOf<String?>(null) }
+
+    DisposableEffect(session) {
+        val srv = runCatching {
+            TvLanInputServer(
+                fieldTitle = session.spec.title,
+                placeholder = session.spec.placeholder,
+                isSecret = session.spec.isSecret,
+                initialValueProvider = { session.value },
+                onReceive = { pushed, submitNow ->
+                    mainHandler.post {
+                        session.value = pushed
+                        session.isRevealing = false
+                        if (submitNow && pushed.isNotEmpty()) {
+                            host.closeTop()
+                            session.spec.onSubmit(pushed)
+                        }
+                    }
+                },
+            )
+        }.getOrNull()
+        qrUrl = srv?.qrUrl
+        lanEndpoint = srv?.lanIp?.let { "$it:${srv.port}" }
+        onDispose { srv?.close() }
+    }
+
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceLg),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(TvDimens.spaceMd)) {
+            EntryField(session)
+            SnippetRow(session)
+            EntryKeyboard(session, host)
+        }
+        QrInputCard(qrUrl = qrUrl, lanEndpoint = lanEndpoint)
+    }
+}
+
+@Composable
+private fun QrInputCard(qrUrl: String?, lanEndpoint: String?) {
+    val c = IdjThemeColors
+    val qrBitmap = remember(qrUrl) { qrUrl?.let { LocalQrCode.encode(it, pixelSize = 320) } }
+    Column(
+        Modifier.width(QrCardWidth)
+            .background(Color.White.copy(alpha = 0.055f), RoundedCornerShape(TvDimens.cardRadius))
+            .border(1.dp, c.glassBorder, RoundedCornerShape(TvDimens.cardRadius))
+            .padding(TvDimens.spaceMd),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(TvDimens.spaceSm),
+    ) {
+        Text("手机扫码快输", color = c.accent, fontSize = TvDimens.textMeta, fontWeight = FontWeight.Bold)
+        if (qrBitmap != null) {
+            Image(
+                bitmap = qrBitmap,
+                contentDescription = "手机扫码输入",
+                modifier = Modifier.size(110.dp).clip(RoundedCornerShape(8.dp)).background(Color.White),
+            )
+            Text(
+                lanEndpoint ?: "",
+                color = c.secondary,
+                fontSize = TvDimens.textSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+            )
+        } else {
+            Box(
+                Modifier.size(110.dp)
+                    .background(Color.White.copy(alpha = 0.04f), RoundedCornerShape(8.dp))
+                    .padding(TvDimens.spaceSm),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("连接局域网 Wi-Fi 后可扫码粘贴", color = c.secondary, fontSize = TvDimens.textSmall, textAlign = TextAlign.Center)
+            }
+        }
     }
 }
 

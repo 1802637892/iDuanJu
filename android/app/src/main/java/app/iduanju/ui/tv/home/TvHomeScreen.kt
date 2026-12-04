@@ -1,15 +1,18 @@
 package app.iduanju.ui.tv.home
 
 import androidx.compose.foundation.ScrollState
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import app.iduanju.IdjApp
+import app.iduanju.ui.tv.discover.TvActorRankPanel
+import app.iduanju.ui.tv.discover.DiscoverChipLine
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.iduanju.core.hongguo.HGSeries
-import app.iduanju.data.WatchProgress
 import app.iduanju.ui.Routes
 import app.iduanju.ui.home.BoardCache
 import app.iduanju.ui.home.HomeFeedState
@@ -40,38 +43,78 @@ private const val RANKED_COUNT = 3
 fun TvHomeScreen(state: TvHomeState = viewModel(), feed: HomeFeedState = viewModel()) {
     val entries = rememberTvHomeEntries(feed)
     val context = state.resolve(feed, entries)
-    val overlays = remember { TvHomeOverlays() }
+    val host = LocalTvOverlayHost.current
+    val windowInfo = LocalWindowInfo.current
     val registry = LocalTvRegistry.current
-    HomeBoardLoaders(feed, context)
-    val picks = context.tab?.boards?.firstOrNull()?.let { BoardCache.items[it.id]?.take(HERO_PICKS) }.orEmpty()
-    TvPage(routeKey = TvRoutes.HOME, initialFocus = { HERO_KEY_DETAIL }) {
-        TvPageKeys { event -> handleHeroKey(event, state, registry, picks.size) }
-        HeroAutoplay(state, registry, picks.size, isPaused = overlays.channelsOpen)
-        TvPageShell { HomeBody(context, state, picks, overlays) }
-        HomeChannelsOverlay(overlays, context, state)
+    val isContentLoading = HomeBoardLoaders(feed, context)
+    val picks = context.boards.firstOrNull()?.let { BoardCache.items[it.id]?.take(HERO_PICKS) }.orEmpty()
+    val sourceKey = context.selectedSourceKey?.let(::homeTabKey)
+    TvPage(routeKey = TvRoutes.HOME, initialFocus = {
+        if (picks.isNotEmpty()) HERO_KEY_DETAIL else sourceKey ?: "home:empty:install"
+    }) {
+        TvPageKeys { event -> !host.isShowing && handleHeroKey(event, state, registry, picks.size) }
+        HeroAutoplay(state, registry, picks.size, isPaused = host.isShowing || !windowInfo.isWindowFocused, contentKey = context.page?.key to context.boards.firstOrNull()?.id)
+        TvPageShell { HomeBody(context, state, picks, isContentLoading) }
     }
 }
 
 /** 页面主体：顶栏、子榜、Hero、继续观看、货架；无片源时为空状态。 */
 @Composable
-private fun HomeBody(context: TvHomeContext, state: TvHomeState, picks: List<HGSeries>, overlays: TvHomeOverlays) {
+private fun HomeBody(context: TvHomeContext, state: TvHomeState, picks: List<HGSeries>, isContentLoading: Boolean) {
     val navigate = LocalTvNavigate.current
     val page = context.page ?: return HomeEmptyState(onInstall = { navigate(TvRoutes.SOURCES) })
-    val tab = context.tab ?: return
-    HomeTopBar(context, state) { overlays.channelsOpen = true }
-    HomeBoardRow(context, state, homeTabKey(page.key), hasHero = picks.isNotEmpty())
-    if (page.isUnsupported) { HomeUnsupportedPage(page.label); return }
-    if (picks.isNotEmpty()) {
-        TvHomeHero(picks, state.heroIndex, tab.boards.first().title, homeBoardKey(tab.id), onOpen = { navigate(Routes.detail(it)) }, onPlay = { sid, ep -> navigate(Routes.player(sid, ep)) })
+    val sourceKey = homeTabKey(context.selectedSourceKey ?: page.key)
+    val host = LocalTvOverlayHost.current
+    val registry = LocalTvRegistry.current
+    HomeTopBar(context, state, hasHero = picks.isNotEmpty()) {
+        val options = context.entries.flatMap { entry ->
+            entry.pages.map { source ->
+                TvMenuOption(source.key, source.label, detail = entry.label.takeIf { entry.isFolder }, isSelected = source.key == page.key) {
+                    state.selectPage(source.key)
+                    registry.requestFocus(homeTabKey(entry.pages.first().key))
+                }
+            }
+        }
+        host.menu(title = "频道", subtitle = "选择首页片源", options = options)
     }
-    val scroll = shelfScroll()
-    ContinueShelf(scroll)
-    BoardShelves(scroll, page, tab)
+    if (page.isUnsupported) HomeUnsupportedPage(page.label)
+    HomeBoardRow(context, state, sourceKey, hasHero = picks.isNotEmpty())
+    val tab = context.tab
+    if (tab?.isActorRank == true) {
+        HomeActorRank(tab.actorPluginId)
+        return
+    }
+    if (picks.isNotEmpty()) {
+        val navUp = context.tab?.id?.let(::homeBoardKey) ?: sourceKey
+        val board = context.boards.first()
+        TvHomeHero(picks, state.heroIndex, state.heroMotion, page.key to board.id, board.title, navUp,
+            onOpen = { navigate(Routes.detail(it)) }, onPlay = { sid, ep -> navigate(Routes.player(sid, ep)) })
+    } else if (isContentLoading) {
+        HomeHeroSkeleton()
+    }
+    ContinueShelf(shelfScroll("continue"))
+    BoardShelves(page, context.boards)
+}
+
+@Composable
+private fun HomeActorRank(pluginId: String?) {
+    val app = IdjApp.instance
+    val sources = remember(app.plugins.plugins.toList(), app.cms.adultUnlocked) {
+        TvSourceRepo.actorSources()
+    }
+    var selected by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf<String?>(null) }
+    val source = if (pluginId != null) sources.firstOrNull { it.id == pluginId }
+        else sources.firstOrNull { it.id == selected } ?: sources.firstOrNull()
+    if (pluginId == null && sources.size > 1) {
+        DiscoverChipLine("片源", "home:actors:sources", source?.id?.let { "home:actors:source:$it" },
+            sources.map { item -> Triple("home:actors:source:${item.id}", item.name) { selected = item.id } })
+    }
+    TvActorRankPanel(source, "home:actors")
 }
 
 /** 货架横向滚动状态按页面记忆，返回首页时保持位置。 */
 @Composable
-private fun shelfScroll(): ScrollState = TvMemory.stateOf(LocalTvPageMemory.current, "shelf-scroll") { ScrollState(0) }
+private fun shelfScroll(id: String): ScrollState = TvMemory.stateOf(LocalTvPageMemory.current, "shelf-scroll:$id") { ScrollState(0) }
 
 /** 继续观看：只保留属于已启用片源的记录；没有记录时不显示。 */
 @Composable
@@ -81,43 +124,33 @@ private fun ContinueShelf(scroll: ScrollState) {
     val records = library.continueWatching.filter { TvSourceRepo.isShowVisible(it.seriesId) }.take(CONTINUE_LIMIT)
     if (records.isEmpty()) return
     HomeShelfTitle("继续观看")
-    TvShelf("继续观看", scroll, Modifier.padding(top = TvDimens.spaceSm), action = Triple("全部", "home:continue:all", { navigate(TvRoutes.HISTORY) })) {
+    TvShelf("继续观看", scroll, Modifier.padding(top = TvDimens.spaceSm),
+        action = Triple("全部", "home:continue:all", { navigate(TvRoutes.HISTORY) }),
+        actionHeight = TvDimens.wideCardWidth * 9f / 16f) {
         records.forEach { p -> TvContinueCard(p, key = "home:continue:${p.seriesId}", onClick = { navigate(Routes.resume(p)) }) }
     }
 }
 
 /** 榜单货架：首榜前三名（Hero 之后的名次）带排名徽标，「全部」进入通用网格页。 */
 @Composable
-private fun BoardShelves(scroll: ScrollState, page: TvHomePage, tab: TvHomeTab) {
+private fun BoardShelves(page: TvHomePage, boards: List<TvHomeBoard>) {
     val navigate = LocalTvNavigate.current
-    tab.boards.forEachIndexed { index, board ->
+    boards.forEachIndexed { index, board ->
         val items = BoardCache.items[board.id] ?: return@forEachIndexed
         val ranked = index == 0
-        val cards = items.drop(if (ranked) HERO_PICKS else 0)
+        val heroOffset = if (ranked && items.size > HERO_PICKS) HERO_PICKS else 0
+        val cards = items.drop(heroOffset)
         if (cards.isEmpty()) return@forEachIndexed
         HomeShelfTitle(board.title)
-        TvShelf(board.title, scroll, Modifier.padding(top = TvDimens.spaceSm),
-            action = Triple("全部", "home:shelf:${board.id}:all", { navigate(TvRoutes.collection("${page.label} · ${board.title}", items.map { it.seriesId })) })) {
+        TvShelf(board.title, shelfScroll("${page.key}:${board.id}"), Modifier.padding(top = TvDimens.spaceSm),
+            action = Triple("全部", "home:shelf:${board.id}:all", {
+                items.forEach { app.iduanju.data.Catalog.rememberPreview(it.seriesId, it.title, it.cover) }
+                navigate(TvRoutes.collection("${page.label} · ${board.title}", items.map { it.seriesId }))
+            })) {
             cards.forEachIndexed { i, s ->
-                val rank = if (ranked && i < RANKED_COUNT) HERO_PICKS + i + 1 else 0
+                val rank = if (ranked && i < RANKED_COUNT) heroOffset + i + 1 else 0
                 TvPosterCard(s, key = "home:shelf:${board.id}:${s.seriesId}", onClick = { navigate(Routes.detail(s.seriesId)) }, rank = rank)
             }
         }
-    }
-}
-
-/** 「频道」弹层：列出已启用片源，选中后跳到对应 Tab 并把焦点放在该 Tab 上。 */
-@Composable
-private fun HomeChannelsOverlay(overlays: TvHomeOverlays, context: TvHomeContext, state: TvHomeState) {
-    val host = LocalTvOverlayHost.current
-    LaunchedEffect(overlays.channelsOpen) {
-        if (!overlays.channelsOpen) return@LaunchedEffect
-        overlays.channelsOpen = false
-        val options = context.entries.map { entry ->
-            TvMenuOption(key = entry.token, label = entry.label, detail = "${entry.pages.size} 个片源", isSelected = entry.pages.any { it.key == context.page?.key }) {
-                state.selectPage(entry.pages.first().key)
-            }
-        }
-        host.menu(title = "频道", subtitle = "选择片源，直接跳到对应的 Tab", options = options)
     }
 }

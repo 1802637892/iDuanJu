@@ -11,7 +11,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -30,6 +34,7 @@ import app.iduanju.ui.tv.components.TvListRow
 import app.iduanju.ui.tv.components.TvListGroup
 import app.iduanju.ui.tv.components.TvPosterCard
 import app.iduanju.ui.tv.components.TvShelf
+import app.iduanju.ui.tv.components.TvShelfMoreTile
 import app.iduanju.ui.tv.components.TvTag
 import app.iduanju.ui.tv.focus.LocalTvNavigate
 import app.iduanju.ui.tv.focus.LocalTvToast
@@ -50,13 +55,15 @@ fun TvMineScreen() {
     val navigate = LocalTvNavigate.current
     val toast = LocalTvToast.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
-    TvPage(routeKey = TvRoutes.MINE, initialFocus = { initialMineKey() }) {
-        val scroll = app.iduanju.ui.tv.focus.TvMemory.stateOf(app.iduanju.ui.tv.focus.LocalTvPageMemory.current, "shelf-scroll") { androidx.compose.foundation.ScrollState(0) }
+    val backup = rememberMineBackupActions()
+    TvPage(routeKey = TvRoutes.MINE, initialFocus = { initialMineKey() }) { memory ->
+        val continueScroll = app.iduanju.ui.tv.focus.TvMemory.stateOf(memory, "shelf-scroll:continue") { androidx.compose.foundation.ScrollState(0) }
+        val favoritesScroll = app.iduanju.ui.tv.focus.TvMemory.stateOf(memory, "shelf-scroll:favorites") { androidx.compose.foundation.ScrollState(0) }
         TvPageShell {
             AccountCard()
-            ContinueShelf(scroll, onAll = { navigate(TvRoutes.HISTORY) }, onPlay = { navigate(app.iduanju.ui.Routes.resume(it)) })
-            FavoritesShelf(scroll, onOpen = { navigate(TvRoutes.FAVORITES) })
-            MineGroups(mineActions(navigate, scope, toast))
+            ContinueShelf(continueScroll, onAll = { navigate(TvRoutes.HISTORY) }, onPlay = { navigate(app.iduanju.ui.Routes.resume(it)) })
+            FavoritesShelf(favoritesScroll, onOpen = { navigate(TvRoutes.FAVORITES) })
+            MineGroups(mineActions(navigate, scope, toast), backup)
             Text(FOOTNOTE + " i短剧 " + BuildConfig.VERSION_NAME, color = IdjThemeColors.secondary, fontSize = TvDimens.textSmall, modifier = Modifier.padding(top = TvDimens.spaceXl))
         }
     }
@@ -66,7 +73,7 @@ fun TvMineScreen() {
 private fun initialMineKey(): String {
     val lib = IdjApp.instance.library
     lib.continueWatching.firstOrNull { TvSourceRepo.isShowVisible(it.seriesId) }?.let { return "mine:continue:${it.seriesId}" }
-    lib.favorites.keys.firstOrNull()?.let { return "mine:fav:$it" }
+    visibleTvFavorites(lib).firstOrNull()?.let { return "mine:fav:${it.seriesId}" }
     return "mine:fav:all"
 }
 
@@ -104,7 +111,7 @@ private fun ContinueShelf(scroll: androidx.compose.foundation.ScrollState, onAll
     val records = IdjApp.instance.library.continueWatching.filter { TvSourceRepo.isShowVisible(it.seriesId) }.take(CONTINUE_LIMIT)
     if (records.isEmpty()) return
     HomeShelfTitle("继续观看")
-    TvShelf("继续观看", scroll, Modifier.padding(top = TvDimens.spaceSm), action = Triple("全部", "mine:continue:all", onAll)) {
+    TvShelf("继续观看", scroll, Modifier.padding(top = TvDimens.spaceSm), action = Triple("全部", "mine:continue:all", onAll), actionHeight = TvDimens.wideCardWidth * 9f / 16f) {
         records.forEach { p -> TvContinueCard(p, key = "mine:continue:${p.seriesId}", onClick = { onPlay(p) }) }
     }
 }
@@ -113,41 +120,76 @@ private fun ContinueShelf(scroll: androidx.compose.foundation.ScrollState, onAll
 @Composable
 private fun FavoritesShelf(scroll: androidx.compose.foundation.ScrollState, onOpen: () -> Unit) {
     val lib = IdjApp.instance.library
-    val shows = remember(lib.favorites.size) { lib.favorites.entries.sortedByDescending { it.value.third }.filter { TvSourceRepo.isShowVisible(it.key) } }
+    val shows = visibleTvFavorites(lib)
+    val host = app.iduanju.ui.tv.components.LocalTvOverlayHost.current
+    val navigate = LocalTvNavigate.current
+    val toast = LocalTvToast.current
+    var focusTarget by remember { mutableStateOf<String?>(null) }
+    var deletion by remember { mutableStateOf(0) }
+    LibraryFocusAfterChange(focusTarget) { focusTarget = null }
     HomeShelfTitle("我的收藏")
-    val action = Triple(if (shows.isEmpty()) "全部 0" else "管理 · 全部 ${shows.size}", "mine:fav:all", onOpen)
-    TvShelf("我的收藏", scroll, Modifier.padding(top = TvDimens.spaceSm), action = action) {
-        if (shows.isEmpty()) TvTag("在详情页或播放页按 ♥ 收藏，喜欢的剧会出现在这里", Modifier.padding(TvDimens.spaceMd))
-        shows.take(FAVORITES_LIMIT).forEach { (sid, v) ->
-            TvPosterCard(app.iduanju.core.hongguo.HGSeries(seriesId = sid, title = v.first, cover = v.second, episodeCount = 0), key = "mine:fav:$sid", onClick = onOpen)
+    val actionLabel = if (shows.isEmpty()) "全部 0" else "管理 · 全部 ${shows.size}"
+    TvShelf("我的收藏", scroll, Modifier.padding(top = TvDimens.spaceSm)) {
+        if (shows.isEmpty()) {
+            LibraryEmptyFade(deletion) {
+                TvTag("在详情页或播放页按 ♥ 收藏，喜欢的剧会出现在这里", Modifier.padding(TvDimens.spaceMd))
+            }
         }
+        val shelfShows = shows.take(FAVORITES_LIMIT)
+        shelfShows.forEach { show ->
+            val sid = show.seriesId
+            key(sid) {
+                LibraryDeletionItem(deletion) {
+                    TvPosterCard(show, key = "mine:fav:$sid", onClick = {
+                        openTvFavoriteMenu(host, navigate, show) {
+                            val neighbor = neighborKey(shelfShows.map { it.seriesId }, sid)
+                            lib.removeFavorite(sid)
+                            deletion++
+                            toast.show("已移出收藏")
+                            focusTarget = neighbor?.let { "mine:fav:$it" } ?: "mine:fav:all"
+                        }
+                    })
+                }
+            }
+        }
+        LibraryDeletionItem(deletion) { TvShelfMoreTile("mine:fav:all", actionLabel, onOpen) }
     }
 }
 
 /** 「我的」页各入口的动作，避免分组组件参数过多。 */
-private class MineActions(val onHistory: () -> Unit, val onFavorites: () -> Unit, val onSources: () -> Unit, val onUpdate: () -> Unit, val onWebdav: () -> Unit, val onExport: () -> Unit, val onRestore: () -> Unit)
+private class MineActions(
+    val onHistory: () -> Unit,
+    val onFavorites: () -> Unit,
+    val onSources: () -> Unit,
+    val onUpdate: () -> Unit,
+    val onSwitchMobile: () -> Unit,
+    val onWebdav: () -> Unit,
+)
 
 @Composable
 private fun mineActions(navigate: (String) -> Unit, scope: kotlinx.coroutines.CoroutineScope, toast: app.iduanju.ui.tv.focus.TvToast): MineActions {
-    val migrationHint = { toast.show("电视上请用 WebDAV 多端同步迁移数据") }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
     val onUpdate: () -> Unit = { scope.launch { toast.show(IdjApp.instance.updater.manualCheck() ?: "已是最新版本") } }
     return MineActions(
-        onHistory = { navigate(TvRoutes.HISTORY) }, onFavorites = { navigate(TvRoutes.FAVORITES) },
-        onSources = { navigate(TvRoutes.SOURCES) }, onUpdate = onUpdate, onWebdav = { navigate(TvRoutes.SYNC) },
-        onExport = migrationHint, onRestore = migrationHint,
+        onHistory = { navigate(TvRoutes.HISTORY) },
+        onFavorites = { navigate(TvRoutes.FAVORITES) },
+        onSources = { navigate(TvRoutes.SOURCES) },
+        onUpdate = onUpdate,
+        onSwitchMobile = { app.iduanju.ui.tv.TvModePrefs.switchToMobileUi(ctx) },
+        onWebdav = { navigate(TvRoutes.SYNC) },
     )
 }
 
 /** 原版分组卡：资料库 / 片源与更新 / 数据备份与迁移，两列排布。 */
 @Composable
-private fun MineGroups(actions: MineActions) {
+private fun MineGroups(actions: MineActions, backup: MineBackupActions) {
     val lib = IdjApp.instance.library
     Row(Modifier.fillMaxWidth().padding(top = TvDimens.spaceLg), horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceLg)) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(TvDimens.spaceLg)) {
             LibraryGroup(lib, actions)
             SourcesUpdateGroup(actions)
         }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(TvDimens.spaceLg)) { BackupGroup(actions) }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(TvDimens.spaceLg)) { BackupGroup(actions, backup) }
     }
 }
 
@@ -162,17 +204,18 @@ private fun LibraryGroup(lib: app.iduanju.data.LibraryStore, actions: MineAction
 @Composable
 private fun SourcesUpdateGroup(actions: MineActions) {
     MineGroup("片源与更新") {
-        TvListRow("mine:row:sources", "片源管理", actions.onSources, icon = TvIcon.Extension, subtitle = "开关片源、添加插件", trailing = { CountTrailing(IdjApp.instance.plugins.plugins.size, suffix = " 个片源") })
+        TvListRow("mine:row:sources", "片源管理", actions.onSources, icon = TvIcon.Extension, subtitle = "开关片源、扫码或输入网址添加订阅", trailing = { CountTrailing(IdjApp.instance.plugins.plugins.size, suffix = " 个片源") })
         TvListRow("mine:row:update", "检查更新", actions.onUpdate, icon = TvIcon.Refresh, subtitle = "当前版本", trailing = { TextTrailing(BuildConfig.VERSION_NAME) })
+        TvListRow("mine:row:mobile-ui", "切换为触屏手机界面", actions.onSwitchMobile, icon = TvIcon.Grid, subtitle = "返回常规竖屏触控模式")
     }
 }
 
 @Composable
-private fun BackupGroup(actions: MineActions) {
+private fun BackupGroup(actions: MineActions, backup: MineBackupActions) {
     MineGroup("数据备份与迁移") {
         TvListRow("mine:row:webdav", "WebDAV 多端同步", actions.onWebdav, icon = TvIcon.CloudUpload, subtitle = "iOS / Android 双向合并进度、收藏与已装插件", trailing = { TextTrailing(IdjApp.instance.webdav.statusBadge ?: "未配置") })
-        TvListRow("mine:row:export", "导出完整备份（.idjbackup）", actions.onExport, icon = TvIcon.File, subtitle = "打包观看进度、收藏与删除记录")
-        TvListRow("mine:row:restore", "从备份文件恢复", actions.onRestore, icon = TvIcon.Restore, subtitle = "智能合并导入，不覆盖本机更新的观看进度")
+        TvListRow("mine:row:export", "导出完整备份（.idjbackup）", backup.export, icon = TvIcon.File, subtitle = "打包观看进度、收藏与删除记录")
+        TvListRow("mine:row:restore", "从备份文件恢复", backup.restore, icon = TvIcon.Restore, subtitle = "智能合并导入，不覆盖本机更新的观看进度")
     }
 }
 

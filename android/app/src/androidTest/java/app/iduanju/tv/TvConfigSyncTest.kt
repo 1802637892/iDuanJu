@@ -4,6 +4,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.iduanju.IdjApp
 import app.iduanju.core.cms.CMSSite
 import app.iduanju.core.hls.HLSAdFilter
+import app.iduanju.core.sync.SyncV2Manifest
 import app.iduanju.data.AppBackup
 import app.iduanju.data.WebDAVSync
 import app.iduanju.tv.support.MockWebDav
@@ -29,9 +30,9 @@ private const val REMOTE_NAME = "另一台设备改的名字"
 private const val MAX_ROUNDS = 3
 
 /**
- * WebDAV 配置三方合并（shared/sync/README.md）在电视端的端到端场景：
- * a 单设备复现「旧配置覆盖新配置」；b 云端改了配置时本机采用；c 云端删除记录生效；d If-Match 与 412 重试。
- * 直接调用 WebDAVSync，服务器用进程内的 MockWebDav。
+ * WebDAV 配置三方合并（shared/sync/README.md）在电视端的端到端场景，v2 分片传输（shared/sync/sync-v2.md）：
+ * a 单设备复现「旧配置覆盖新配置」；b 云端改了配置时本机采用；c 云端删除记录生效；d 412 重试与无变化零 PUT。
+ * 直接调用 WebDAVSync，服务器用进程内的 MockWebDav（v1 与 sync2/ 都可写）。
  */
 @RunWith(AndroidJUnit4::class)
 class TvConfigSyncTest {
@@ -102,14 +103,27 @@ class TvConfigSyncTest {
         assertEquals(deletedAt, cloud.getJSONObject("configTombstones").getJSONObject("cmsSites").getLong(SITE_B))
     }
 
-    /** d. GET 拿到 ETag 后 PUT 带 If-Match；遇到 412 整轮重来；连续 412 给出中文提示。 */
-    @Test fun uploadUsesIfMatchAndRetriesOn412() = runBlocking {
+    /** d. 无变化零 PUT；有变化时提交 manifest 带 If-Match；412 整轮重来；连续 412 给出中文提示。 */
+    @Test fun uploadUsesConditionalManifestAndRetriesOn412() = runBlocking {
         sync.syncNow()
-        assertEquals(listOf("If-Match=\"v1\" -> 204"), dav.putConditions)
+        assertTrue(
+            "首次创建 manifest 应带 If-None-Match: *，实际 ${dav.putLog}",
+            dav.putLog.any { it.path.endsWith(SyncV2Manifest.MANIFEST_PATH) && it.condition == "If-None-Match=*" && it.code == 204 },
+        )
+        val afterFirst = dav.putLog.size
+        sync.syncNow()
+        assertEquals("无变化不得有任何 PUT", afterFirst, dav.putLog.size)
+
+        app.settings.adStripEnabled = !app.settings.adStripEnabled
         dav.failNextPuts(1)
         sync.syncNow()
-        assertEquals(listOf("If-Match=\"v2\" -> 412", "If-Match=\"v2\" -> 204"), dav.putConditions.drop(1))
-        assertEquals("412 后应重新 GET", 2, dav.requests.drop(dav.requests.size - 4).count { it.startsWith("GET") })
+        val attempts = dav.putLog.drop(afterFirst)
+        assertTrue("第一轮应以 412 结束，实际 $attempts", attempts.any { it.code == 412 })
+        val success = attempts.last { it.path.endsWith(SyncV2Manifest.MANIFEST_PATH) }
+        assertEquals("重试后应提交成功", 204, success.code)
+        assertTrue("有变化时提交 manifest 必须带 If-Match，实际 ${success.condition}", success.condition.startsWith("If-Match="))
+
+        app.settings.adStripEnabled = !app.settings.adStripEnabled
         dav.failNextPuts(MAX_ROUNDS)
         try {
             sync.syncNow()
@@ -119,15 +133,17 @@ class TvConfigSyncTest {
         }
     }
 
-    /** 云端还没有文件：上传时带 If-None-Match: *。 */
-    @Test fun firstUploadUsesIfNoneMatch() = runBlocking {
+    /** e. 云端根本没有文件：六段全传并创建 manifest，v1 文件不生成。 */
+    @Test fun firstUploadCreatesV2ManifestOnly() = runBlocking {
         val fresh = MockWebDav(USERNAME, PASSWORD).apply { seedFolder() }
         try {
             sync.serverURL = fresh.start()
             sync.saveConfig()
             assertTrue(sync.syncNow().startsWith("首次上传完成"))
-            assertEquals(listOf("If-None-Match=* -> 204"), fresh.putConditions)
-            assertNotNull(fresh.cloudFile())
+            val manifestPut = fresh.putLog.single { it.path.endsWith(SyncV2Manifest.MANIFEST_PATH) }
+            assertEquals("If-None-Match=*", manifestPut.condition)
+            assertEquals("首次上传应写六段", 6, fresh.putLog.count { it.path.contains("/sync2/blobs/") })
+            assertNull("v2 同步不得写 v1 文件", fresh.cloudFile())
         } finally {
             fresh.shutdown()
         }
@@ -139,7 +155,7 @@ class TvConfigSyncTest {
 
     private fun site(key: String): JSONObject = CMSSite(key, key.uppercase(), "http://127.0.0.1:9/$key", origin = "sync-test").toJSON()
 
-    /** 云端初始文件：只有两个采集站和去广告开关的便携段。 */
+    /** 云端初始文件：只有两个采集站和去广告开关的便携段（v1 形态，验证只读回退与迁移）。 */
     private fun cloudArchive(): ByteArray {
         val portable = JSONObject()
             .put("cmsSites", JSONArray().put(site(SITE_A)).put(site(SITE_B)))
@@ -147,19 +163,26 @@ class TvConfigSyncTest {
         return encode(JSONObject().put("magic", AppBackup.MAGIC_STRING).put("portable", portable))
     }
 
-    /** 模拟另一台设备：解开云端文件、改便携段、重新上传（ETag 随之变化）。 */
+    /** 模拟另一台设备：优先改云端 v2（已迁移过），否则改 v1 文件。 */
     private fun editCloud(change: (JSONObject) -> Unit) {
+        val v2 = dav.v2Archive()
+        if (v2 != null) {
+            change(v2.getJSONObject("portable"))
+            dav.writeV2(v2)
+            return
+        }
         val root = decodeCloud()
         change(root.getJSONObject("portable"))
         dav.replaceCloudFile(encode(root))
     }
 
     private fun decodeCloud(): JSONObject {
-        val bytes = requireNotNull(dav.cloudFile()) { "云端没有同步文件" }
+        val bytes = requireNotNull(dav.cloudFile()) { "云端没有 v1 同步文件" }
         return JSONObject(String(AppBackup.decodeArchive(bytes), Charsets.UTF_8))
     }
 
-    private fun cloudPortable(): JSONObject = decodeCloud().getJSONObject("portable")
+    private fun cloudPortable(): JSONObject =
+        (dav.v2Archive() ?: decodeCloud()).getJSONObject("portable")
 
     private fun cloudSite(portable: JSONObject, key: String): JSONObject? {
         val sites = portable.optJSONArray("cmsSites") ?: return null

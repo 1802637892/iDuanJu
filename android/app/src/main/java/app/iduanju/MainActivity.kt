@@ -21,6 +21,10 @@ object PipHost {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (app.iduanju.ui.tv.TvModePrefs.shouldRedirectToTv(this, intent)) {
+            app.iduanju.ui.tv.TvModePrefs.openTvActivity(this)
+            return
+        }
         enableEdgeToEdge()
         if(BuildConfig.DEBUG) {
             app.iduanju.ui.UiEvidence.keepChrome=intent?.getBooleanExtra("qaKeepChrome",false) ?: false

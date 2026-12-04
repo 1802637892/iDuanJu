@@ -6,6 +6,7 @@ import app.iduanju.core.hongguo.HGFilterOption
 import app.iduanju.core.hongguo.HGFilterRow
 import app.iduanju.core.hongguo.HGPage
 import app.iduanju.core.hongguo.HGPanel
+import app.iduanju.core.hongguo.HGPlayLine
 import app.iduanju.core.hongguo.HGSeries
 import app.iduanju.core.hongguo.HGSeriesDetail
 import app.iduanju.ui.player.PlayerFixture
@@ -15,12 +16,15 @@ import app.iduanju.ui.tv.source.TvSourceRepo
 
 /**
  * Debug-only 电视端夹具片源「本地样例」：没有任何已安装插件时出现在首页、搜索与找剧，
- * 榜单、筛选、搜索全部固定；详情 48 集，播放走 PlayerSession 已有的本地彩条分支。不依赖线上片源。
+ * 榜单、筛选、搜索全部固定；主线路 48 集，备用线路含独有集数，均播放本地彩条。不依赖线上片源。
  */
 object TvFixture {
     const val SOURCE_ID = "ui-tv"
     const val SOURCE_NAME = "本地样例"
     const val EPISODE_COUNT = 48
+    const val PRIMARY_LINE_ID = "fixture-main"
+    const val BACKUP_LINE_ID = "fixture-backup"
+    const val BACKUP_ONLY_EPISODE = 49
     private const val ALL_OPTION = "all"
     private const val BASELINE_VIDEO_ASSET = "player_landscape_baseline.mp4"
 
@@ -39,10 +43,15 @@ object TvFixture {
 
     fun detail(sid: String): HGSeriesDetail {
         val index = sid.removePrefix(PlayerFixture.TV_PREFIX).toIntOrNull()?.minus(1)?.coerceIn(0, titles.lastIndex) ?: 0
+        val episodes = (1..EPISODE_COUNT).map { HGEpisode(it, "fixture-$it", 60, "第 $it 集") }
+        // Keep the usual first range intact. A short, sparse backup has visibly different
+        // episode numbers, so playing the default line by mistake cannot pass the regression.
+        val backup = listOf(3, BACKUP_ONLY_EPISODE).map { HGEpisode(it, "fixture-backup-$it", 60, "第 $it 集") }
         return HGSeriesDetail(
             seriesId = sid, title = titles[index], desc = "本地样例简介：用于检查电视端详情、选集与续播的固定数据，不代表真实片源。",
-            author = SOURCE_NAME, totalEps = EPISODE_COUNT, tags = listOf(genres[index], "本地样例"), source = SOURCE_NAME,
-            episodes = (1..EPISODE_COUNT).map { HGEpisode(it, "fixture-$it", 60, "第 $it 集") },
+            author = SOURCE_NAME, totalEps = BACKUP_ONLY_EPISODE, tags = listOf(genres[index], "本地样例"), source = SOURCE_NAME,
+            episodes = episodes,
+            lines = listOf(HGPlayLine(PRIMARY_LINE_ID, "主线路", episodes), HGPlayLine(BACKUP_LINE_ID, "备用线路", backup)),
         )
     }
 

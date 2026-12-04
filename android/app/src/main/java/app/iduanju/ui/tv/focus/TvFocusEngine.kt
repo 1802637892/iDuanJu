@@ -24,7 +24,7 @@ object TvFocusEngine {
     fun focusContent(registry: TvFocusRegistry): Boolean {
         val remembered = registry.contentFocusKey?.takeIf { registry.requestFocus(it) }
         if (remembered != null) return true
-        return registry.requestFocus(registry.liveNodes().firstOrNull()?.key)
+        return registry.requestFocus(registry.liveNodes().firstOrNull { it.catchAll !== RAIL_CATCH_ALL }?.key)
     }
 
     /** 在 [direction] 上移动焦点；返回是否发生了移动。 */

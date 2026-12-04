@@ -4,7 +4,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -36,15 +35,17 @@ fun TvToastView(toast: TvToast, modifier: Modifier = Modifier) {
             toast.show(null)
         }
     }
-    val text = message ?: return
-    Box(modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
-        Text(
-            text, color = IdjThemeColors.text, fontSize = TvDimens.textBody,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = TvDimens.spaceXxl)
-                .widthIn(max = 480.dp).background(ToastBackground, RoundedCornerShape(TvDimens.heroRadius))
-                .border(1.dp, IdjThemeColors.glassBorder, RoundedCornerShape(TvDimens.heroRadius))
-                .padding(horizontal = TvDimens.spaceXl, vertical = TvDimens.spaceSm)
-                .testTag("toast"),
-        )
+    TvTransientLayer(message != null, enterMs = 100, exitMs = 150, modifier = modifier.fillMaxSize()) {
+        val text = message ?: return@TvTransientLayer
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+            Text(
+                text, color = IdjThemeColors.text, fontSize = TvDimens.textBody,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = TvDimens.spaceXxl)
+                    .widthIn(max = 480.dp).background(ToastBackground, RoundedCornerShape(TvDimens.heroRadius))
+                    .border(1.dp, IdjThemeColors.glassBorder, RoundedCornerShape(TvDimens.heroRadius))
+                    .padding(horizontal = TvDimens.spaceXl, vertical = TvDimens.spaceSm)
+                    .testTag("toast"),
+            )
+        }
     }
 }

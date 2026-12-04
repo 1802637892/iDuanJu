@@ -4,6 +4,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
@@ -26,11 +30,12 @@ import androidx.compose.ui.unit.dp
 import app.iduanju.core.hongguo.HGSeries
 import app.iduanju.ui.home.HomeFmt
 import app.iduanju.ui.theme.IdjThemeColors
+import app.iduanju.ui.tv.components.rememberTvResultReveal
 import app.iduanju.ui.tv.components.TvChip
-import app.iduanju.ui.tv.components.TvChipRow
 import app.iduanju.ui.tv.components.TvEmptyState
-import app.iduanju.ui.tv.components.TvIconView
+import app.iduanju.ui.tv.components.TvEllipsis
 import app.iduanju.ui.tv.components.TvPosterCard
+import app.iduanju.ui.tv.components.TvPosterSkeletonRow
 import app.iduanju.ui.tv.components.TvRankBadge
 import app.iduanju.ui.tv.components.TvSectionTitle
 import app.iduanju.ui.tv.discover.heatLabel
@@ -38,6 +43,7 @@ import app.iduanju.ui.tv.focus.tvFocus
 import app.iduanju.ui.tv.theme.TvDimens
 import coil.compose.AsyncImage
 import java.util.Random
+import kotlin.math.floor
 
 const val ALL_SOURCES_LABEL = "全站并发"
 private const val TOP_RANK_COUNT = 3
@@ -45,7 +51,7 @@ private const val DISCOVER_LIMIT = 8
 private const val DISCOVER_SKIP = 3
 private const val RESULT_COLUMNS = 8
 private const val SEED_SALT = 1L
-private const val MEDAL_ALPHA = 0.55f
+private const val RANK_SCRIM_ALPHA = 0.80f
 
 fun searchSourceKey(id: String?) = "search:source:${id ?: "all"}"
 
@@ -55,11 +61,22 @@ fun SearchSourceStrip(vm: TvSearchState, sources: List<app.iduanju.ui.tv.source.
     if (sources.size < 2) return
     Row(Modifier.fillMaxWidth().padding(bottom = TvDimens.spaceMd), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceMd)) {
         Text("秒选片源", color = IdjThemeColors.text.copy(alpha = 0.64f), fontSize = TvDimens.textMeta)
-        TvChipRow(Modifier.weight(1f)) {
-            TvChip(searchSourceKey(null), ALL_SOURCES_LABEL, { vm.selectSource(null) }, isSelected = vm.sourceId == null, zone = "search:sources")
+        SearchChipRow(Modifier.weight(1f)) {
+            TvChip(searchSourceKey(null), ALL_SOURCES_LABEL, { vm.selectSource(null) }, isSelected = vm.activeSource(sources) == null, zone = "search:sources")
             sources.forEach { s -> TvChip(searchSourceKey(s.id), s.name, { vm.selectSource(s.id) }, isSelected = vm.sourceId == s.id, zone = "search:sources") }
         }
     }
+}
+
+/** Keep every chip reachable on narrow TV viewports instead of collapsing the row tail. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SearchChipRow(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    FlowRow(
+        modifier,
+        horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceSm),
+        verticalArrangement = Arrangement.spacedBy(TvDimens.spaceSm),
+    ) { content() }
 }
 
 /** 落地页（查询串为空）：历史搜索、搜索发现、搜索实时排行。 */
@@ -68,12 +85,12 @@ fun SearchLanding(vm: TvSearchState, onPick: (String) -> Unit, onOpen: (String) 
     val history = app.iduanju.IdjApp.instance.library.searchHistory
     val discover = rememberDiscover(vm.hot)
     if (history.isNotEmpty()) TvSectionTitle("历史搜索", Modifier.padding(top = TvDimens.spaceSm))
-    if (history.isNotEmpty()) TvChipRow(Modifier.fillMaxWidth()) {
+    if (history.isNotEmpty()) SearchChipRow(Modifier.fillMaxWidth()) {
         history.forEach { term -> TvChip("search:history:$term", term, { onPick(term) }, zone = "search:history") }
-        TvChip("search:history:clear", "全部删除", onClearHistory, zone = "search:history", modifier = Modifier.padding(start = TvDimens.spaceLg))
+        TvChip("search:history:clear", "全部删除", onClearHistory, zone = "search:history", modifier = Modifier.padding(start = TvDimens.spaceSm))
     }
     if (discover.isNotEmpty()) TvSectionTitle("搜索发现", Modifier.padding(top = TvDimens.spaceXl))
-    if (discover.isNotEmpty()) TvChipRow(Modifier.fillMaxWidth()) {
+    if (discover.isNotEmpty()) SearchChipRow(Modifier.fillMaxWidth()) {
         discover.forEachIndexed { index, item -> TvChip("search:discovery:$index", item.first + (item.second?.let { " ·$it" } ?: ""), { onPick(item.first) }, zone = "search:discovery") }
     }
     Ranking(vm.hot, onOpen)
@@ -91,18 +108,26 @@ private fun Ranking(hot: List<HGSeries>, onOpen: (String) -> Unit) {
     if (hot.isEmpty()) return
     TvSectionTitle("搜索实时排行", Modifier.padding(top = TvDimens.spaceXl))
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceLg)) {
-        hot.take(TOP_RANK_COUNT).forEachIndexed { index, s -> TopRankCard(s, index + 1, onOpen, Modifier.weight(1f)) }
+        val top = hot.take(TOP_RANK_COUNT)
+        top.forEachIndexed { index, s -> TopRankCard(s, index + 1, onOpen, Modifier.weight(1f)) }
+        repeat(TOP_RANK_COUNT - top.size) { Spacer(Modifier.weight(1f)) }
     }
     Column(Modifier.padding(top = TvDimens.spaceMd), verticalArrangement = Arrangement.spacedBy(TvDimens.spaceXs)) {
         hot.drop(TOP_RANK_COUNT).chunked(2).forEach { pair ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceXl)) {
                 pair.forEach { s -> CompactRankRow(s, hot.indexOf(s) + 1, onOpen, Modifier.weight(1f)) }
+                if (pair.size == 1) Spacer(Modifier.weight(1f))
             }
         }
     }
 }
 
-/** 原版 TopRankCard：海报 + 底部奖牌色渐变 + TOPn / 剧名 / 集数与热度。 */
+private fun rankMetadata(show: HGSeries): String = listOfNotNull(
+    HomeFmt.progress(show),
+    heatLabel(show).takeUnless { it == "0热度" || it == "0 热度" },
+).joinToString(" · ")
+
+/** 原版 TopRankCard：海报 + 底部暗色渐变 + TOPn / 剧名 / 集数与热度。 */
 @Composable
 private fun TopRankCard(show: HGSeries, rank: Int, onOpen: (String) -> Unit, modifier: Modifier) {
     val focus = tvFocus(key = "search:rank:${show.seriesId}", onClick = { onOpen(show.seriesId) }, shape = RoundedCornerShape(TvDimens.posterRadius), zone = "search:top")
@@ -113,11 +138,11 @@ private fun TopRankCard(show: HGSeries, rank: Int, onOpen: (String) -> Unit, mod
             .then(if (focus.focused) Modifier.border(TvDimens.focusRing, c.accent, RoundedCornerShape(TvDimens.posterRadius)) else Modifier),
     ) {
         if (show.cover.isNotBlank()) AsyncImage(show.cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, medal.copy(alpha = MEDAL_ALPHA)), startY = 400f)))
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.35f to Color.Transparent, 1f to Color.Black.copy(alpha = RANK_SCRIM_ALPHA))))
         Column(Modifier.align(Alignment.BottomStart).padding(TvDimens.spaceMd), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text("TOP$rank", color = medal, fontSize = TvDimens.textSmall, fontWeight = FontWeight.ExtraBold)
-            Text(show.title, color = c.text, fontSize = TvDimens.textTitle, fontWeight = FontWeight.Bold, maxLines = 1)
-            Text("${show.episodeCount} 集 · ${heatLabel(show)}", color = c.text.copy(alpha = 0.8f), fontSize = TvDimens.textSmall)
+            TvEllipsis(show.title, color = Color.White, fontSize = TvDimens.textTitle, fontWeight = FontWeight.Bold)
+            TvEllipsis(rankMetadata(show), color = Color.White.copy(alpha = 0.85f), fontSize = TvDimens.textSmall)
         }
     }
 }
@@ -132,11 +157,11 @@ private fun CompactRankRow(show: HGSeries, rank: Int, onOpen: (String) -> Unit, 
     Row(focus.modifier.then(modifier).background(bg, RoundedCornerShape(TvDimens.cardRadius)).padding(TvDimens.spaceSm), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceMd)) {
         Box(Modifier.width(36.dp).aspectRatio(3f / 4f).clip(RoundedCornerShape(TvDimens.cellRadius)).background(c.elevated)) {
             if (show.cover.isNotBlank()) AsyncImage(show.cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            TvRankBadge(rank, Modifier.align(Alignment.TopEnd).padding(2.dp).size(16.dp))
+            TvRankBadge(rank, Modifier.align(Alignment.TopEnd).padding(2.dp).size(22.dp))
         }
-        Column {
-            Text(show.title, color = tint, fontSize = TvDimens.textBody, fontWeight = FontWeight.SemiBold, maxLines = 1)
-            Text("${heatLabel(show)} · ${show.episodeCount}集", color = if (focus.focused) c.elevated else c.secondary, fontSize = TvDimens.textSmall)
+        Column(Modifier.weight(1f)) {
+            TvEllipsis(show.title, color = tint, fontSize = TvDimens.textBody, fontWeight = FontWeight.SemiBold)
+            TvEllipsis(rankMetadata(show), color = if (focus.focused) c.elevated else c.secondary, fontSize = TvDimens.textSmall)
         }
     }
 }
@@ -146,18 +171,49 @@ private fun medalColor(rank: Int): Color = when (rank) { 1 -> IdjThemeColors.gol
 
 /** 结果页：标题「搜索「q」」+ 当前片源 + 海报网格；无结果时显示空状态。 */
 @Composable
-fun SearchResults(vm: TvSearchState, sources: List<app.iduanju.ui.tv.source.TvSource>, onOpen: (String) -> Unit) {
-    val sourceLabel = vm.activeSource(sources)?.name ?: ALL_SOURCES_LABEL
-    TvSectionTitle("搜索「${vm.query}」", Modifier.padding(top = TvDimens.spaceSm), trailing = { Text("当前片源：$sourceLabel", color = IdjThemeColors.secondary, fontSize = TvDimens.textMeta) })
+fun SearchResults(vm: TvSearchState, sources: List<app.iduanju.ui.tv.source.TvSource>, onOpen: (String) -> Unit, onMore: () -> Unit) {
+    val activeSource = vm.activeSource(sources)
+    val sourceLabel = activeSource?.name ?: ALL_SOURCES_LABEL
+    val ready = vm.isCurrent(sources) && (vm.items.isNotEmpty() || (!vm.loading && vm.error == null && !vm.hasMore))
+    val reveal = rememberTvResultReveal(Triple(vm.query.trim(), activeSource?.let(::listOf) ?: sources, vm.submitVersion), ready)
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = TvDimens.spaceSm),
+        horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceMd),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TvEllipsis("搜索「${vm.query}」", IdjThemeColors.text, TvDimens.textTitle, FontWeight.ExtraBold, Modifier.weight(2f))
+        TvEllipsis("当前片源：$sourceLabel", IdjThemeColors.secondary, TvDimens.textMeta, modifier = Modifier.weight(1f, fill = false))
+    }
+    if (!vm.isCurrent(sources) || (vm.loading && vm.items.isEmpty())) {
+        TvPosterSkeletonRow(Modifier.padding(top = TvDimens.spaceMd), maxColumns = RESULT_COLUMNS)
+        return
+    }
     val items = vm.items
-    if (vm.loading && items.isEmpty()) { Text("搜索中…", color = IdjThemeColors.secondary, fontSize = TvDimens.textMeta); return }
-    if (vm.error != null && items.isEmpty()) { TvEmptyState(title = "搜索失败", message = vm.error); return }
-    if (items.isEmpty()) { TvEmptyState(title = "无搜索结果", message = "换个关键词，或切换到其他片源试试"); return }
-    Column(Modifier.padding(top = TvDimens.spaceMd), verticalArrangement = Arrangement.spacedBy(TvDimens.spaceXl)) {
-        items.chunked(RESULT_COLUMNS).forEach { rowItems ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceLg)) {
-                rowItems.forEach { s -> TvPosterCard(s, key = "search:result:${s.seriesId}", onClick = { onOpen(s.seriesId) }, meta = HomeFmt.meta(s), zone = "search:results") }
+    if (items.isEmpty()) {
+        if (vm.error != null) TvEmptyState(title = "搜索失败", message = vm.error)
+        else if (!vm.hasMore) TvEmptyState(title = "无搜索结果", message = "换个关键词，或切换到其他片源试试", modifier = reveal)
+    }
+    Column((if (items.isNotEmpty()) reveal else Modifier).padding(top = TvDimens.spaceMd), verticalArrangement = Arrangement.spacedBy(TvDimens.spaceXl)) {
+        if (items.isNotEmpty()) BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val gap = TvDimens.spaceLg
+            val columns = floor((maxWidth + gap) / (TvDimens.posterWidth + gap)).toInt().coerceIn(1, RESULT_COLUMNS)
+            val slotWidth = minOf(TvDimens.posterWidth, (maxWidth - gap * (columns - 1)) / columns)
+            Column(verticalArrangement = Arrangement.spacedBy(TvDimens.spaceXl)) {
+                items.chunked(columns).forEach { rowItems ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                        rowItems.forEach { s ->
+                            TvPosterCard(s, key = "search:result:${s.seriesId}", onClick = { onOpen(s.seriesId) },
+                                modifier = Modifier.width(slotWidth), meta = HomeFmt.meta(s), zone = "search:results")
+                        }
+                    }
+                }
             }
         }
+        if (items.isNotEmpty()) vm.error?.let { Text(it, color = IdjThemeColors.danger, fontSize = TvDimens.textMeta) }
+        if (vm.hasMore) TvChip("search:more", when {
+            vm.loading -> "搜索中…"
+            vm.error != null -> "重试 / 加载更多"
+            else -> "加载更多"
+        }, onMore, zone = "search:results")
     }
 }

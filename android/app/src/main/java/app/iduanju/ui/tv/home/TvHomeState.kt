@@ -18,10 +18,10 @@ import app.iduanju.ui.tv.source.TvSource
 import app.iduanju.ui.tv.source.TvSourceRepo
 
 /** 电视首页的一个榜单货架：手机端 BoardSpec（走 BoardCache）或夹具片源的榜单。 */
-internal data class TvHomeBoard(val id: String, val title: String, val spec: BoardSpec? = null)
+internal data class TvHomeBoard(val id: String, val title: String, val spec: BoardSpec? = null, val fixtureId: String? = null)
 
 /** 电视首页的一个子榜 Tab。 */
-internal data class TvHomeTab(val id: String, val label: String, val boards: List<TvHomeBoard>)
+internal data class TvHomeTab(val id: String, val label: String, val boards: List<TvHomeBoard>, val isActorRank: Boolean = false, val actorPluginId: String? = null)
 
 /** 电视首页的一个片源页：内置源、视频插件或夹具片源；采集站 / 黄果暂只在找剧与搜索中提供。 */
 internal data class TvHomePage(
@@ -31,19 +31,32 @@ internal data class TvHomePage(
     val ref: HomePageRef? = null,
     val fixture: TvSource? = null,
     val isUnsupported: Boolean = false,
+    val standaloneBoards: List<TvHomeBoard> = emptyList(),
 )
 
 /** 顶栏条目：片源或 TG 文件夹（文件夹只读展示，不提供编辑）。 */
 internal data class TvHomeEntry(val token: String, val label: String, val pages: List<TvHomePage>, val isFolder: Boolean)
 
 /** 解析后的首页上下文（原型 resolveContext 的结果）。 */
-internal data class TvHomeContext(val entries: List<TvHomeEntry>, val page: TvHomePage?, val tabs: List<TvHomeTab>, val tab: TvHomeTab?)
+internal data class TvHomeContext(val entries: List<TvHomeEntry>, val page: TvHomePage?, val tabs: List<TvHomeTab>, val tab: TvHomeTab?) {
+    val boards get() = tab?.boards ?: page?.standaloneBoards.orEmpty()
+    val selectedSourceKey get() = entries.firstOrNull { entry -> entry.pages.any { it.key == page?.key } }?.pages?.first()?.key
+}
 
 /** 页内状态：当前片源、子榜与 Hero 序号；Tab 切换与返回时保留。 */
 class TvHomeState : ViewModel() {
     var pageKey by mutableStateOf<String?>(null)
     var tabId by mutableStateOf<String?>(null)
     var heroIndex by mutableIntStateOf(0)
+        private set
+    internal var heroMotion by mutableStateOf(HeroMotion.Auto)
+        private set
+
+    internal fun moveHero(count: Int, motion: HeroMotion) {
+        heroMotion = motion
+        val offset = if (motion == HeroMotion.Previous) -1 else 1
+        heroIndex = (heroIndex.coerceIn(0, count - 1) + offset + count) % count
+    }
 
     /** 当前片源与子榜；片源被停用或子榜不存在时回落到第一个。 */
     internal fun resolve(feed: HomeFeedState, entries: List<TvHomeEntry>): TvHomeContext {
@@ -71,7 +84,7 @@ class TvHomeState : ViewModel() {
 /** 顶栏条目随插件、站点与设置变化而刷新。 */
 @Composable
 internal fun rememberTvHomeEntries(feed: HomeFeedState): List<TvHomeEntry> {
-    val entries by derivedStateOf { buildTvHomeEntries(feed) }
+    val entries by androidx.compose.runtime.remember(feed) { derivedStateOf { buildTvHomeEntries(feed) } }
     return entries
 }
 
@@ -97,16 +110,26 @@ private fun pageOf(ref: HomePageRef, feed: HomeFeedState): TvHomePage? {
     val target = ref.target
     return when (target) {
         is CMSSite -> TvHomePage(ref.key, ref.label, emptyList(), ref = ref, isUnsupported = true)
-        is HomeSource, is PluginStore.Installed -> TvHomePage(ref.key, ref.label, tabsOf(ref, feed), ref = ref)
+        is PluginStore.Installed -> {
+            val tabs = tabsOf(ref, feed)
+            val categories = app.iduanju.ui.home.PluginEditorialCache.categories[target.id]
+            val standalone = if (tabs.isNotEmpty() || categories == null) emptyList() else {
+                val specs = categories.map { BoardSpec.Plugin(target.id, it.id, it.name, it.isRank) }
+                    .ifEmpty { listOf(BoardSpec.Plugin(target.id, "", "推荐")) }
+                specs.map { TvHomeBoard(it.id, it.title, it) }
+            }
+            TvHomePage(ref.key, ref.label, tabs, ref = ref, standaloneBoards = standalone)
+        }
+        is HomeSource -> TvHomePage(ref.key, ref.label, tabsOf(ref, feed), ref = ref)
         else -> null
     }
 }
 
 private fun tabsOf(ref: HomePageRef, feed: HomeFeedState): List<TvHomeTab> =
-    feed.tabs(ref).map { t -> TvHomeTab(t.id, t.label, t.boards.map { b -> TvHomeBoard(b.id, b.title, b) }) }
+    feed.tabs(ref).map { t -> TvHomeTab(t.id, t.label, t.boards.map { b -> TvHomeBoard(b.id, b.title, b) }, t.isActorRank, t.pluginId) }
 
 /** 没有任何内容片源时（debug 夹具）：每个夹具片源一页，子榜即它的榜单。 */
 private fun fixtureEntries(): List<TvHomeEntry> = TvSourceRepo.enabled().map { source ->
-    val tab = TvHomeTab("${source.id}:boards", "榜单", source.boards.map { TvHomeBoard(it.id, it.name) })
+    val tab = TvHomeTab("${source.id}:boards", "榜单", source.boards.map { TvHomeBoard("fixture:${source.id}:${it.id}", it.name, fixtureId = it.id) })
     TvHomeEntry(source.id, source.name, listOf(TvHomePage(source.id, source.name, listOf(tab), fixture = source)), isFolder = false)
 }

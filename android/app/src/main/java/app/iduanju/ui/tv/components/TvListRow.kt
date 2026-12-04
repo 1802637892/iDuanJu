@@ -1,5 +1,8 @@
 package app.iduanju.ui.tv.components
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +20,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -86,16 +90,18 @@ fun TvListGroup(modifier: Modifier = Modifier, content: @Composable () -> Unit) 
 @Composable
 fun TvToggleSwitch(isOn: Boolean, modifier: Modifier = Modifier, isHighlighted: Boolean = false) {
     val c = IdjThemeColors
-    val track = when {
+    val track by animateColorAsState(when {
         isOn -> c.accent
         isHighlighted -> c.text.copy(alpha = 0.64f)
         else -> c.glassBorder
-    }
+    }, tween(120), label = "tvSwitchTrack")
+    val thumbOffset by animateDpAsState(if (isOn) 17.dp else 0.dp, tween(120), label = "tvSwitchOffset")
+    val thumb by animateColorAsState(if (isOn) c.onAccent else c.text, tween(120), label = "tvSwitchThumb")
     Box(
         modifier.width(38.dp).height(22.dp).background(track, CircleShape).padding(2.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
-        Box(Modifier.size(17.dp).offset(x = if (isOn) 17.dp else 0.dp).background(if (isOn) c.onAccent else c.text, CircleShape))
+        Box(Modifier.size(17.dp).offset(x = thumbOffset).background(thumb, CircleShape))
     }
 }
 

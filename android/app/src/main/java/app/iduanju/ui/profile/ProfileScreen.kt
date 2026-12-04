@@ -9,6 +9,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.LiveTv
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -519,21 +520,32 @@ internal fun CoverCell(title: String, cover: String, modifier: Modifier = Modifi
     }
 }
 
-/** 玻璃质感 + 通透度; its own scope so dragging the slider recomposes only these rows. */
+/** 玻璃质感 + 通透度 + 电视端模式切换; its own scope so dragging the slider recomposes only these rows. */
 @Composable
 private fun AppearanceRows() {
     val c = IdjThemeColors
-    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("玻璃质感", color = c.text, fontSize = 16.sp)
-        SegmentedTabs(GlassStyle.entries, GlassStylePref.style, { it.label }, { GlassStylePref.update(it) })
-        if (GlassStylePref.style == GlassStyle.LIQUID) {
-            val strength = GlassStylePref.strength
-            Row(Modifier.fillMaxWidth().padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("通透度", color = c.text, fontSize = 15.sp, modifier = Modifier.weight(1f))
-                Text("${(strength * 100).roundToInt()}%", color = c.secondary, fontSize = 13.sp)
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    Column(Modifier.fillMaxWidth()) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("玻璃质感", color = c.text, fontSize = 16.sp)
+            SegmentedTabs(GlassStyle.entries, GlassStylePref.style, { it.label }, { GlassStylePref.update(it) })
+            if (GlassStylePref.style == GlassStyle.LIQUID) {
+                val strength = GlassStylePref.strength
+                Row(Modifier.fillMaxWidth().padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("通透度", color = c.text, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                    Text("${(strength * 100).roundToInt()}%", color = c.secondary, fontSize = 13.sp)
+                }
+                GlassSlider(strength, { GlassStylePref.updateStrength(it) }, Modifier.testTag("profile.glass.strength"),
+                    label = "通透度", valueText = { "${(it * 100).roundToInt()}%" })
             }
-            GlassSlider(strength, { GlassStylePref.updateStrength(it) }, Modifier.testTag("profile.glass.strength"),
-                label = "通透度", valueText = { "${(it * 100).roundToInt()}%" })
+        }
+        RowDivider()
+        LinkRow(
+            "切换为电视版界面",
+            Icons.Outlined.LiveTv,
+            sub = "横屏大字高对比焦点，适配电视与机顶盒遥控器",
+        ) {
+            app.iduanju.ui.tv.TvModePrefs.switchToTvUi(ctx)
         }
     }
 }

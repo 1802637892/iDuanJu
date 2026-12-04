@@ -35,7 +35,7 @@ object TvDimens {
     val iconSize = 16.dp
     val controlIconSize = 18.dp
 
-    val focusRing = 2.dp
+    val focusRing = 3.dp
     const val FOCUS_SCALE = 1.08f
 
     val textDisplay = 28.sp

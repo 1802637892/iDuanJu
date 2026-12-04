@@ -36,6 +36,7 @@ private const val PLAYBACK_TIMEOUT_MS = 15_000L
 private const val USERNAME = "demo@tv.com"
 private const val PASSWORD = "pass"
 private const val SYNC_TIMEOUT_MS = 6_000L
+private const val CONNECTED_STATUS = "WebDAV 连接正常"
 /** 另一台设备的记录须比本机清空历史留下的删除墓碑新，否则按「删除不回流」规则不会合并（§4 第 14 条）。 */
 private const val PEER_CLOCK_SKEW_MS = 1_000L
 
@@ -124,9 +125,20 @@ class TvSyncFlowTest {
         ui.navigateTo("sync:test")
         ui.press(Key.DirectionCenter)
         waitForToast("WebDAV 连接正常")
+        // 测试连接结束才允许点同步：否则按钮仍处于 busy 禁用态，点击会被吞掉
+        ui.waitUntil(SYNC_TIMEOUT_MS) { sync.busy == null }
+        assertTrue("测试连接后应已是已配置状态", sync.isConfigured)
         ui.navigateTo("sync:now")
+        assertEquals("点同步前焦点应在主按钮", "sync:now", ui.focusedTag())
         ui.press(Key.DirectionCenter)
-        waitForToast("双向合并完成")
+        // 先等状态改写：UI 会因 busy 禁用按钮而丢焦点，用 toast 计时不可靠
+        val changed = runCatching { ui.waitUntil(SYNC_TIMEOUT_MS) { sync.lastStatus != CONNECTED_STATUS } }
+        println("SYNC_V2_FLOW lastStatus=${sync.lastStatus} busy=${sync.busy} changed=${changed.isSuccess} focus=${ui.focusedTag()}")
+        assertTrue(
+            "同步未开始或未完成：lastStatus=${sync.lastStatus}，busy=${sync.busy}，result=${ui.textOf("sync:result")}，requests=${dav.requests}",
+            changed.isSuccess,
+        )
+        assertTrue("同步结果异常：${sync.lastStatus}", sync.lastStatus.orEmpty().contains("双向合并完成"))
         val progress = library.progress(PEER_SHOW_ID)
         assertEquals("拉下来的进度应是第 $PEER_EPISODE 集", PEER_EPISODE, progress?.episodeNumber)
         assertTrue("「最近一次从云端合并」应列出另一台设备的进度", hasFocusable("sync:pulled:$PEER_SHOW_ID"))
@@ -168,7 +180,13 @@ class TvSyncFlowTest {
 
     private fun waitForToast(pattern: String) {
         val regex = Regex(pattern)
-        ui.waitUntil(SYNC_TIMEOUT_MS) { ui.textOf("toast")?.let { regex.containsMatchIn(it) } == true }
+        try {
+            ui.waitUntil(SYNC_TIMEOUT_MS) { ui.textOf("toast")?.let { regex.containsMatchIn(it) } == true }
+        } catch (e: androidx.compose.ui.test.ComposeTimeoutException) {
+            val status = sync.lastStatus
+            val busy = sync.busy
+            throw AssertionError("等待提示 /$pattern/ 超时，当前提示=${ui.textOf("toast")}，结果=${ui.textOf("sync:result")}，lastStatus=$status，busy=$busy", e)
+        }
     }
 
     private fun hasFocusable(key: String): Boolean = ui.hasTag(key)
@@ -182,10 +200,12 @@ class TvSyncFlowTest {
         return AppBackup.encodeArchive(json)
     }
 
-    /** 云端文件里该剧的进度记录（解压后按 .idjbackup 的便携 JSON 读取）。 */
+    /** 云端文件里该剧的进度记录：v2 分片优先，未迁移时回退 v1 文件。 */
     private fun cloudProgress(): JSONObject? {
-        val bytes = dav.cloudFile() ?: return null
-        val root = JSONObject(String(AppBackup.decodeArchive(bytes), Charsets.UTF_8))
+        val root = dav.v2Archive() ?: run {
+            val bytes = dav.cloudFile() ?: return null
+            JSONObject(String(AppBackup.decodeArchive(bytes), Charsets.UTF_8))
+        }
         val arr = root.optJSONObject("portable")?.optJSONArray("progress") ?: return null
         return (0 until arr.length()).map(arr::getJSONObject).firstOrNull { it.optString("sid") == PEER_SHOW_ID }
     }

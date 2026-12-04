@@ -14,6 +14,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** 一个页面（或路由实例）的记忆：最后停留的焦点、各分区的停留位置、页面级状态对象。 */
 @Stable
@@ -26,19 +27,17 @@ class TvPageMemory(val routeKey: String) {
 }
 
 /** Activity 作用域的页面记忆；一级 Tab 切换与二级页返回都从这里恢复。 */
-object TvMemory {
+internal class TvMemory {
     private val pages = LinkedHashMap<String, TvPageMemory>()
 
     fun page(key: String): TvPageMemory = pages.getOrPut(key) { TvPageMemory(key) }
 
-    fun forget(key: String) { pages.remove(key) }
-
-    fun clearAll() = pages.clear()
-
-    /** 页面级状态：不存在时用 [create] 创建并记住。 */
-    @Suppress("UNCHECKED_CAST")
-    fun <T : Any> stateOf(memory: TvPageMemory, key: String, create: () -> T): T =
-        memory.states.getOrPut(key) { create() } as T
+    companion object {
+        /** 页面级状态：不存在时用 [create] 创建并记住。 */
+        @Suppress("UNCHECKED_CAST")
+        fun <T : Any> stateOf(memory: TvPageMemory, key: String, create: () -> T): T =
+            memory.states.getOrPut(key) { create() } as T
+    }
 }
 
 /** 全局轻提示（原型 Toast）。 */
@@ -66,17 +65,18 @@ fun TvPage(
     content: @Composable (TvPageMemory) -> Unit,
 ) {
     val registry = LocalTvRegistry.current
-    val memory = remember(routeKey) { TvMemory.page(routeKey) }
+    val memory = remember(registry, routeKey) { registry.memory.page(routeKey) }
     val scope = remember(routeKey) { TvFocusScope() }
     DisposableEffect(scope) {
         registry.pageScope = scope
         registry.activeScope = scope
         registry.zoneMemory = memory.zones
+        // 侧栏保留焦点时，仍记录右键或 OK 进入内容区应使用的默认位置。
+        registry.contentFocusKey = memory.focusKey ?: if (registry.skipInitialFocus) initialFocus() else null
         registry.onPageFocus = { key ->
-            if (key != null) {
+            if (key != null && registry.find(key)?.let { it.scope === scope && it.catchAll !== RAIL_CATCH_ALL } == true) {
                 memory.focusKey = key
-                // 侧栏不算内容区：从侧栏按右键要回到内容区上次停留的位置
-                if (registry.find(key)?.catchAll !== RAIL_CATCH_ALL) registry.contentFocusKey = key
+                registry.contentFocusKey = key
             }
         }
         onDispose {
@@ -88,7 +88,8 @@ fun TvPage(
             if (registry.activeScope === scope) registry.activeScope = null
         }
     }
-    LaunchedEffect(scope) {
+    LaunchedEffect(scope, scope.isPageFocusRestoreCancelled) {
+        if (scope.isPageFocusRestoreCancelled) return@LaunchedEffect
         val visitedBefore = memory.visited
         memory.visited = true
         if (registry.skipInitialFocus) {
@@ -96,8 +97,12 @@ fun TvPage(
             return@LaunchedEffect
         }
         val wanted = memory.focusKey?.takeIf { visitedBefore } ?: initialFocus()
-        val target = waitForTarget(registry, wanted)
-        if (target != null) registry.requestFocus(target)
+        val target = waitForTarget(registry, scope, wanted, initialFocus)
+        if (scope.isPageFocusRestoreCancelled) return@LaunchedEffect
+        val current = registry.current
+        if (registry.activeScope === scope && (current?.scope !== scope || current.catchAll === RAIL_CATCH_ALL)) {
+            registry.requestFocus(target)
+        }
     }
     CompositionLocalProvider(LocalTvFocusScope provides scope, LocalTvPageMemory provides memory) {
         Box(modifier, content = { content(memory) })
@@ -105,10 +110,19 @@ fun TvPage(
 }
 
 /** 等待目标节点附加；目标不存在或从未出现时退回作用域内第一个可见节点。 */
-private suspend fun waitForTarget(registry: TvFocusRegistry, wanted: String?): String? {
+private suspend fun waitForTarget(registry: TvFocusRegistry, scope: TvFocusScope, wanted: String?, initialFocus: () -> String?): String {
+    fun attachedContent(key: String?): String? = registry.find(key)
+        ?.takeIf { it.isAttached && it.scope === scope && it.catchAll !== RAIL_CATCH_ALL }
+        ?.key
+
     if (wanted != null) {
-        val attached = snapshotFlow { registry.nodesVersion; registry.find(wanted)?.takeIf { it.isAttached } }.filterNotNull().first()
-        return attached.key
+        withTimeoutOrNull(1_000L) {
+            snapshotFlow { registry.nodesVersion; attachedContent(wanted) }.filterNotNull().first()
+        }?.let { return it }
     }
-    return snapshotFlow { registry.nodesVersion; registry.liveNodes().firstOrNull()?.key }.filterNotNull().first()
+    return snapshotFlow {
+        registry.nodesVersion
+        attachedContent(initialFocus())
+            ?: registry.liveNodes().firstOrNull { it.scope === scope && it.catchAll !== RAIL_CATCH_ALL }?.key
+    }.filterNotNull().first()
 }

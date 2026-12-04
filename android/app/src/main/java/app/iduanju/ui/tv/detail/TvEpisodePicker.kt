@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -62,11 +63,13 @@ fun tvEpisodeLines(detail: HGSeriesDetail): List<TvEpisodeLine> {
 }
 
 /** 默认选集状态：区间定位到当前集所在分组。 */
-fun defaultPickerState(detail: HGSeriesDetail, currentEpisode: Int): TvEpisodePickerState {
-    val eps = detail.episodes
+fun defaultPickerState(detail: HGSeriesDetail, currentEpisode: Int, lineId: String? = null): TvEpisodePickerState {
+    val lines = tvEpisodeLines(detail)
+    val line = lines.firstOrNull { it.id == lineId } ?: lines.firstOrNull()
+    val eps = line?.episodes.orEmpty()
     val ranges = EpisodeGroups.ranges(eps.size)
     val index = ranges.indexOfFirst { r -> eps.subList(r.first, r.last + 1).any { it.ep == currentEpisode } }.coerceAtLeast(0)
-    return TvEpisodePickerState(rangeIndex = index)
+    return TvEpisodePickerState(lineId = line?.id, rangeIndex = index)
 }
 
 /**
@@ -80,7 +83,7 @@ fun TvEpisodePicker(
     keyPrefix: String,
     currentEpisode: Int,
     onChange: (TvEpisodePickerState) -> Unit,
-    onPick: (HGEpisode) -> Unit,
+    onPick: (TvEpisodeLine, HGEpisode) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val line = lines.firstOrNull { it.id == state.lineId } ?: lines.firstOrNull()
@@ -88,11 +91,11 @@ fun TvEpisodePicker(
     Column(modifier, verticalArrangement = Arrangement.spacedBy(TvDimens.spaceMd)) {
         if (lines.size > 1) PickerRow("线路 · 共 ${lines.size} 条") {
             lines.forEach { l ->
-                TvChip("${keyPrefix}:line:${l.id}", l.name, { onChange(state.updated(lineId = l.id)) }, isSelected = l.id == line?.id, count = l.episodes.size, zone = "$keyPrefix:lines")
+                TvChip("${keyPrefix}:line:${l.id}", l.name, { onChange(state.updated(lineId = l.id, rangeIndex = 0)) }, isSelected = l.id == line?.id, count = l.episodes.size, zone = "$keyPrefix:lines")
             }
         }
         PickerRow("") { RangeChips(keyPrefix, eps, state, onChange) }
-        EpisodeCells(keyPrefix, eps, state, currentEpisode, onPick)
+        if (line != null) EpisodeCells(keyPrefix, eps, state, currentEpisode) { onPick(line, it) }
     }
 }
 
@@ -109,9 +112,10 @@ private fun PickerRow(label: String, content: @Composable () -> Unit) {
 private fun RangeChips(keyPrefix: String, eps: List<HGEpisode>, state: TvEpisodePickerState, onChange: (TvEpisodePickerState) -> Unit) {
     val zone = "$keyPrefix:ranges"
     val ranges = EpisodeGroups.ranges(eps.size)
+    val selected = state.rangeIndex.coerceIn(0, ranges.lastIndex.coerceAtLeast(0))
     val ordered = if (state.isDescending) ranges.indices.reversed() else ranges.indices.toList()
     ordered.forEach { index ->
-        TvChip("$keyPrefix:range:$index", EpisodeGroups.label(ranges[index], eps), { onChange(state.updated(rangeIndex = index)) }, isSelected = index == state.rangeIndex, zone = zone)
+        TvChip("$keyPrefix:range:$index", EpisodeGroups.label(ranges[index], eps), { onChange(state.updated(rangeIndex = index)) }, isSelected = index == selected, zone = zone)
     }
     TvChip("$keyPrefix:order", if (state.isDescending) "倒序" else "正序", { onChange(state.updated(isDescending = !state.isDescending)) }, zone = zone)
 }
@@ -127,6 +131,7 @@ private fun EpisodeCells(keyPrefix: String, eps: List<HGEpisode>, state: TvEpiso
         shown.chunked(GRID_COLUMNS).forEach { rowEpisodes ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceSm)) {
                 rowEpisodes.forEach { ep -> EpisodeCell("$keyPrefix:ep:${ep.ep}", ep.ep, ep.ep == currentEpisode, zone, Modifier.weight(1f)) { onPick(ep) } }
+                repeat(GRID_COLUMNS - rowEpisodes.size) { Spacer(Modifier.weight(1f)) }
             }
         }
     }

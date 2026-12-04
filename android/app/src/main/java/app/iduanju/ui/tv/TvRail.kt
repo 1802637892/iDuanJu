@@ -1,7 +1,10 @@
 package app.iduanju.ui.tv
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,6 +41,8 @@ import app.iduanju.ui.tv.focus.LocalTvCatchAll
 import app.iduanju.ui.tv.focus.LocalTvFocusScope
 import app.iduanju.ui.tv.focus.LocalTvRegistry
 import app.iduanju.ui.tv.focus.RAIL_CATCH_ALL
+import app.iduanju.ui.tv.focus.TvFocusEngine
+import app.iduanju.ui.tv.focus.TvFocusRegistry
 import app.iduanju.ui.tv.focus.tvFocus
 import app.iduanju.ui.tv.theme.TvDimens
 
@@ -55,7 +60,7 @@ private val RailTabs = listOf(
 
 /**
  * 左侧导航栏（原型 js/ui/rail.js）：搜索 / 首页 / 找剧 / 我的。
- * 只能从左边进入，进入时落在当前 Tab；内部上下移动不越界；按右键回到内容区上次停留的位置。
+ * 从左边进来时落在当前 Tab。上下移动会切换 Tab，按右键或 OK 回到内容区。
  */
 @Composable
 fun TvRail(currentTab: String, onSelect: (String) -> Unit) {
@@ -64,7 +69,7 @@ fun TvRail(currentTab: String, onSelect: (String) -> Unit) {
     val latestOnSelect by rememberUpdatedState(onSelect)
     // 当前 Tab 即侧栏的记忆位置：从内容区左移进入时落在当前 Tab（须在页面挂好各自的分区记忆之后写入）
     SideEffect { registry.zoneMemory[RAIL_ZONE] = railKey(currentTab) }
-    RailPendingFocus(registry, railKey(currentTab))
+    RailPendingFocus(registry, currentTab)
     CompositionLocalProvider(LocalTvFocusScope provides pageScope, LocalTvCatchAll provides RAIL_CATCH_ALL) {
         Column(
             Modifier.fillMaxHeight().padding(start = TvDimens.railLeft, top = TvDimens.safeY, bottom = TvDimens.safeY),
@@ -77,14 +82,22 @@ fun TvRail(currentTab: String, onSelect: (String) -> Unit) {
 
 /** 切回首页后焦点停在侧栏目标 Tab：等节点附加后聚焦一次。 */
 @Composable
-private fun RailPendingFocus(registry: app.iduanju.ui.tv.focus.TvFocusRegistry, key: String) {
-    LaunchedEffect(key, registry.pendingRailFocus) {
+private fun RailPendingFocus(registry: TvFocusRegistry, route: String) {
+    LaunchedEffect(route, registry.pendingRailFocus) {
         val pending = registry.pendingRailFocus ?: return@LaunchedEffect
-        if (pending != key) return@LaunchedEffect
+        if (pending != railKey(route)) return@LaunchedEffect
+        val zones = registry.memory.page(route).zones
         val node = withTimeoutOrNull(RAIL_FOCUS_WAIT_MS) {
-            androidx.compose.runtime.snapshotFlow { registry.nodesVersion; registry.find(pending)?.takeIf { it.isAttached } }.filterNotNull().first()
+            snapshotFlow {
+                registry.nodesVersion
+                val scope = registry.pageScope
+                registry.find(pending)?.takeIf { it.isAttached && it.scope === scope && registry.zoneMemory === zones }
+            }.filterNotNull().first()
         }
-        if (node != null && registry.requestFocus(pending)) registry.pendingRailFocus = null
+        if (node == null || !registry.requestFocus(pending)) return@LaunchedEffect
+        // 节点切换作用域时可能保持 Compose 焦点，此时不会再收到焦点变化回调。
+        if (registry.currentKey != pending) registry.noteFocused(pending)
+        registry.pendingRailFocus = null
     }
 }
 
@@ -93,7 +106,7 @@ private fun RailBody(currentTab: String, onSelect: (String) -> Unit) {
     val c = IdjThemeColors
     val shape = RoundedCornerShape(50)
     Column(
-        Modifier.width(TvDimens.railWidth).background(Color(0xE60E0E12), shape).border(1.dp, Color.White.copy(alpha = 0.1f), shape)
+        Modifier.width(TvDimens.railWidth).background(Color(0xE60E0E12), shape)
             .padding(vertical = TvDimens.spaceLg),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(TvDimens.spaceLg),
@@ -110,14 +123,27 @@ private fun RailBody(currentTab: String, onSelect: (String) -> Unit) {
 @Composable
 private fun RailItem(tab: RailTab, isCurrent: Boolean, onSelect: (String) -> Unit) {
     val key = railKey(tab.route)
-    val focus = tvFocus(key = key, onClick = { onSelect(tab.route) }, shape = RoundedCornerShape(TvDimens.cardRadius), zone = RAIL_ZONE)
+    val registry = LocalTvRegistry.current
+    val focus = tvFocus(
+        key = key,
+        onClick = { if (isCurrent) TvFocusEngine.focusContent(registry) else registry.requestFocus(key) },
+        shape = RoundedCornerShape(TvDimens.cardRadius),
+        zone = RAIL_ZONE, showFocusRing = false, scaleOnFocus = false,
+    )
+    LaunchedEffect(focus.focused) {
+        if (focus.focused && !isCurrent) onSelect(tab.route)
+    }
+    val background by animateColorAsState(railBackground(focus.focused, isCurrent), tween(105), label = "railBackground")
+    // Switch foreground polarity against the actual animated background, not the target focus state.
+    val bright = background.compositeOver(Color(0xFF0E0E12)).luminance() > 0.18f
+    val tint = railTint(bright, isCurrent, transitioning = bright != focus.focused || background != railBackground(focus.focused, isCurrent))
     Column(
-        focus.modifier.width(TvDimens.railItemWidth).padding(vertical = TvDimens.spaceSm).background(railBackground(focus.focused, isCurrent), RoundedCornerShape(TvDimens.cardRadius)),
+        focus.modifier.width(TvDimens.railItemWidth).padding(vertical = TvDimens.spaceSm).background(background, RoundedCornerShape(TvDimens.cardRadius)),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        TvIconView(tab.icon, tint = railTint(focus.focused, isCurrent), size = 18.dp)
+        TvIconView(tab.icon, tint = tint, size = 18.dp)
         Spacer(Modifier.height(2.dp))
-        Text(tab.label, color = railTint(focus.focused, isCurrent), fontSize = TvDimens.textSmall, fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal)
+        Text(tab.label, color = tint, fontSize = TvDimens.textSmall, fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal)
     }
 }
 
@@ -129,8 +155,9 @@ private fun railBackground(isFocused: Boolean, isCurrent: Boolean): Color = when
 }
 
 @Composable
-private fun railTint(isFocused: Boolean, isCurrent: Boolean): Color = when {
-    isFocused -> IdjThemeColors.bg
+private fun railTint(bright: Boolean, isCurrent: Boolean, transitioning: Boolean): Color = when {
+    bright -> Color.Black
+    transitioning -> Color.White
     isCurrent -> IdjThemeColors.accent
     else -> IdjThemeColors.text.copy(alpha = 0.62f)
 }

@@ -23,20 +23,27 @@ import app.iduanju.ui.tv.search.TvSearchScreen
 import app.iduanju.ui.tv.sources.TvSourcesScreen
 import app.iduanju.ui.tv.sync.TvSyncScreen
 
+private const val PLAYER_LINE_ARG = "line"
+
+internal fun tvPlayerRoute(seriesId: String, episode: Int, lineId: String?): String =
+    app.iduanju.ui.Routes.player(seriesId, episode) +
+        (lineId?.let { "?$PLAYER_LINE_ARG=${android.net.Uri.encode(it)}" } ?: "")
+
 private const val TRANSITION_MS = 160
 
 /** 电视端独立 NavHost：一级 Tab 保存 / 恢复状态，二级页压栈；detail / player 复用 ui/Routes.kt 的路由格式。 */
 @Composable
 fun TvNavHost(nav: NavHostController, modifier: Modifier = Modifier) {
+    val legacy = android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.M
     androidx.compose.runtime.CompositionLocalProvider(app.iduanju.ui.tv.focus.LocalTvNavigate provides { nav.navigate(it) }) {
     NavHost(
         navController = nav,
         startDestination = TvRoutes.HOME,
         modifier = modifier,
-        enterTransition = { fadeIn(tween(TRANSITION_MS)) },
-        exitTransition = { fadeOut(tween(TRANSITION_MS)) },
-        popEnterTransition = { fadeIn(tween(TRANSITION_MS)) },
-        popExitTransition = { fadeOut(tween(TRANSITION_MS)) },
+        enterTransition = { if (legacy) androidx.compose.animation.EnterTransition.None else fadeIn(tween(TRANSITION_MS)) },
+        exitTransition = { if (legacy) androidx.compose.animation.ExitTransition.None else fadeOut(tween(TRANSITION_MS)) },
+        popEnterTransition = { if (legacy) androidx.compose.animation.EnterTransition.None else fadeIn(tween(TRANSITION_MS)) },
+        popExitTransition = { if (legacy) androidx.compose.animation.ExitTransition.None else fadeOut(tween(TRANSITION_MS)) },
     ) {
         composable(TvRoutes.HOME) { TvHomeScreen() }
         composable(TvRoutes.SEARCH) { TvSearchScreen() }
@@ -55,10 +62,18 @@ fun TvNavHost(nav: NavHostController, modifier: Modifier = Modifier) {
             TvDetailScreen(seriesId = entry.arguments?.getString("sid").orEmpty())
         }
         composable(
-            TvRoutes.PLAYER,
-            arguments = listOf(navArgument("sid") { type = NavType.StringType }, navArgument("ep") { type = NavType.IntType }),
+            "${TvRoutes.PLAYER}?$PLAYER_LINE_ARG={$PLAYER_LINE_ARG}",
+            arguments = listOf(
+                navArgument("sid") { type = NavType.StringType },
+                navArgument("ep") { type = NavType.IntType },
+                navArgument(PLAYER_LINE_ARG) { type = NavType.StringType; nullable = true; defaultValue = null },
+            ),
         ) { entry ->
-            TvPlayerScreen(seriesId = entry.arguments?.getString("sid").orEmpty(), startEp = entry.arguments?.getInt("ep") ?: 0)
+            TvPlayerScreen(
+                seriesId = entry.arguments?.getString("sid").orEmpty(),
+                startEp = entry.arguments?.getInt("ep") ?: 0,
+                lineId = entry.arguments?.getString(PLAYER_LINE_ARG),
+            )
         }
     }
     }

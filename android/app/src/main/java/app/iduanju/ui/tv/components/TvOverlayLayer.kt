@@ -1,5 +1,7 @@
 package app.iduanju.ui.tv.components
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -18,14 +20,21 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import app.iduanju.ui.components.LocalReduceMotion
 import app.iduanju.ui.theme.IdjThemeColors
 import app.iduanju.ui.tv.focus.LocalTvFocusScope
 import app.iduanju.ui.tv.focus.LocalTvRegistry
@@ -45,20 +54,104 @@ private val CenterSheetWidth = 368.dp
 /** 渲染最上层弹层：右侧抽屉或居中面板；打开后焦点只在弹层内移动。 */
 @Composable
 fun TvOverlayLayer(host: TvOverlayHost) {
-    val layer = host.top ?: return
-    val registry = LocalTvRegistry.current
-    LaunchedEffect(layer) {
-        registry.activeScope = layer.scope
-        val target = waitForFocusable(registry, layer.scope, layer.spec.autofocusKey)
-        if (target != null) registry.requestFocus(target)
+    val pending = host.pendingFocusRestore
+    LaunchedEffect(pending) {
+        if (pending != null) {
+            androidx.compose.runtime.withFrameNanos { }
+            host.restorePendingFocus(pending)
+        }
     }
-    Box(Modifier.fillMaxSize().background(Scrim)) {
-        CompositionLocalProvider(LocalTvFocusScope provides layer.scope) {
-            when (layer.spec.variant) {
-                TvOverlayVariant.Side -> TvSideSheet(layer.spec, Modifier.align(Alignment.CenterEnd))
-                TvOverlayVariant.Center -> TvCenterSheet(layer.spec, Modifier.align(Alignment.Center))
+    val active = host.top
+    val layer = active ?: host.lastClosed ?: return
+    val registry = LocalTvRegistry.current
+    val side = layer.spec.variant == TvOverlayVariant.Side
+    key(layer) {
+        TvTransientLayer(
+            visible = active != null,
+            enterMs = 150,
+            exitMs = 150,
+            modifier = Modifier.fillMaxSize(),
+            onHidden = { host.clearClosed(layer) },
+            backdrop = Scrim,
+            slideFromEnd = side,
+            animateTransitions = layer.spec.animateTransitions,
+        ) {
+            LaunchedEffect(layer) {
+                if (layer.spec.managesOwnFocus || host.top !== layer || registry.activeScope !== layer.scope) {
+                    return@LaunchedEffect
+                }
+                val target = waitForFocusable(registry, layer.scope, layer.spec.autofocusKey)
+                androidx.compose.runtime.withFrameNanos { }
+                if (host.top === layer && registry.activeScope === layer.scope) {
+                    registry.requestFocus(target)
+                }
+            }
+            CompositionLocalProvider(LocalTvFocusScope provides layer.scope) {
+                Box(Modifier.fillMaxSize()) {
+                    when (layer.spec.variant) {
+                        TvOverlayVariant.Side -> TvSideSheet(layer.spec, Modifier.align(Alignment.CenterEnd))
+                        TvOverlayVariant.Center -> TvCenterSheet(layer.spec, Modifier.align(Alignment.Center))
+                    }
+                }
             }
         }
+    }
+}
+
+/** Retain only the recorded drawing during exit, not the live focus/semantics subtree. */
+@Composable
+internal fun TvTransientLayer(
+    visible: Boolean,
+    enterMs: Int,
+    exitMs: Int,
+    modifier: Modifier = Modifier,
+    onHidden: () -> Unit = {},
+    backdrop: Color = Color.Transparent,
+    slideFromEnd: Boolean = false,
+    animateTransitions: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    if (!animateTransitions || android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.M) {
+        LaunchedEffect(visible) { if (!visible) onHidden() }
+        if (visible) Box(modifier.drawWithContent {
+            if (backdrop != Color.Transparent) drawRect(backdrop)
+            drawContent()
+        }) { content() }
+        return
+    }
+    val drawing = rememberGraphicsLayer()
+    val opacity = remember { Animatable(0f) }
+    val reduceMotion = LocalReduceMotion.current
+    LaunchedEffect(visible, reduceMotion, enterMs, exitMs) {
+        val target = if (visible) 1f else 0f
+        if (reduceMotion) {
+            val start = opacity.value
+            val startNs = System.nanoTime()
+            while (opacity.value != target) {
+                val progress = androidx.compose.runtime.withFrameNanos {
+                    ((System.nanoTime() - startNs) / 150_000_000f).coerceIn(0f, 1f)
+                }
+                opacity.snapTo(if (progress == 1f) target else start + (target - start) * progress)
+            }
+        } else {
+            opacity.animateTo(target, tween(if (visible) enterMs else exitMs))
+        }
+        if (!visible) onHidden()
+    }
+    Box(modifier.drawWithContent {
+        if (visible) drawing.record { this@drawWithContent.drawContent() }
+        val alpha = opacity.value
+        if (alpha > 0f) {
+            if (backdrop != Color.Transparent) drawRect(backdrop.copy(alpha = backdrop.alpha * alpha))
+            drawing.alpha = alpha
+            drawing.translationX = if (slideFromEnd && !reduceMotion) {
+                val sign = if (layoutDirection == LayoutDirection.Ltr) 1f else -1f
+                sign * 24.dp.toPx() * (1f - alpha)
+            } else 0f
+            drawLayer(drawing)
+        }
+    }) {
+        if (visible) content()
     }
 }
 
@@ -73,7 +166,10 @@ private suspend fun waitForFocusable(registry: TvFocusRegistry, scope: TvFocusSc
         if (hit != null) return hit
     }
     return kotlinx.coroutines.withTimeoutOrNull(FOCUS_WAIT_MS) {
-        androidx.compose.runtime.snapshotFlow { registry.nodesVersion; registry.liveNodes().firstOrNull()?.key }.filterNotNull().first()
+        androidx.compose.runtime.snapshotFlow {
+            registry.nodesVersion
+            registry.liveNodes().firstOrNull { it.scope === scope }?.key
+        }.filterNotNull().first()
     }
 }
 
@@ -102,7 +198,7 @@ private fun TvSideSheet(spec: TvOverlaySpec, modifier: Modifier) {
 @Composable
 private fun TvCenterSheet(spec: TvOverlaySpec, modifier: Modifier) {
     Column(
-        modifier.width(CenterSheetWidth).background(SheetBackground, RoundedCornerShape(TvDimens.sheetRadius))
+        modifier.width(spec.centerWidth ?: CenterSheetWidth).background(SheetBackground, RoundedCornerShape(TvDimens.sheetRadius))
             .border(1.dp, IdjThemeColors.glassBorder, RoundedCornerShape(TvDimens.sheetRadius))
             .padding(TvDimens.spaceXl),
         verticalArrangement = Arrangement.spacedBy(TvDimens.spaceLg),
@@ -118,21 +214,31 @@ fun TvMenuList(title: String, options: List<TvMenuOption>) {
     val host = LocalTvOverlayHost.current
     Column(verticalArrangement = Arrangement.spacedBy(TvDimens.spaceXs)) {
         options.forEach { option ->
-            val onClick = { host.closeTop(); option.onSelect() }
-            val focus = tvFocus(key = "menu:${option.key}", onClick = onClick, shape = RoundedCornerShape(11.dp))
-            val bg = if (focus.focused) IdjThemeColors.text else if (option.isSelected) Color.White.copy(alpha = 0.07f) else Color.Transparent
-            val label = if (focus.focused) IdjThemeColors.bg else IdjThemeColors.text
-            val detail = if (focus.focused) IdjThemeColors.elevated else IdjThemeColors.secondary
-            Row(
-                focus.modifier.fillMaxWidth().background(bg, RoundedCornerShape(11.dp)).padding(horizontal = TvDimens.spaceLg, vertical = TvDimens.spaceMd),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceSm),
-            ) {
-                Text(if (option.isSelected) "✓" else " ", color = IdjThemeColors.accent, fontSize = TvDimens.textBody, fontWeight = FontWeight.ExtraBold)
-                Text(option.label, color = label, fontSize = TvDimens.textBody, modifier = Modifier.weight(1f))
-                option.detail?.let { Text(it, color = detail, fontSize = TvDimens.textMeta) }
+            key(option.key) {
+                val focus = tvFocus("menu:${option.key}", { host.closeTop(); option.onSelect() }, shape = MenuRowShape)
+                TvMenuRow(option, focus.focused, focus.modifier)
             }
         }
+    }
+}
+
+private val MenuRowShape = RoundedCornerShape(11.dp)
+
+@Composable
+internal fun TvMenuRow(option: TvMenuOption, highlighted: Boolean, modifier: Modifier) {
+    val bg = if (highlighted) IdjThemeColors.text else if (option.isSelected) Color.White.copy(alpha = 0.07f) else Color.Transparent
+    val label = if (highlighted) IdjThemeColors.bg else IdjThemeColors.text
+    val detail = if (highlighted) IdjThemeColors.elevated else IdjThemeColors.secondary
+    Row(
+        modifier.fillMaxWidth().background(bg, MenuRowShape).padding(horizontal = TvDimens.spaceLg, vertical = TvDimens.spaceMd),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(TvDimens.spaceSm),
+    ) {
+        Box(Modifier.width(16.dp)) {
+            if (option.isSelected) TvIconView(TvIcon.Check, tint = if (highlighted) IdjThemeColors.bg else IdjThemeColors.accent)
+        }
+        Text(option.label, color = label, fontSize = TvDimens.textBody, modifier = Modifier.weight(1f))
+        option.detail?.let { Text(it, color = detail, fontSize = TvDimens.textMeta) }
     }
 }
 
