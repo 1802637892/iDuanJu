@@ -55,6 +55,10 @@ internal object SyncPrefKeys {
 
     fun isDeviceLocal(prefName: String, key: String): Boolean = matches(prefName, key, deviceLocalKeys, deviceLocalPrefixes)
 
+    /** 同一份配置在 portable 段有权威副本、原生段只是重复的键（插件索引除外：超便携上限的插件只存在原生索引里）。 */
+    fun isPortableOwned(prefName: String, key: String): Boolean =
+        key in portableOwnedKeys[prefName].orEmpty() && !(prefName == PREFS_IDJ && key == PluginStore.KEY)
+
     fun isTimestampMerged(prefName: String, key: String): Boolean = matches(prefName, key, timestampKeys, timestampPrefixes)
 
     /** 参与三方合并的普通设置键。 */

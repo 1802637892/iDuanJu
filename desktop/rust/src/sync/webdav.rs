@@ -1,12 +1,20 @@
 //! WebDAV 读写：GET 记下强 ETag，PUT 带 `If-Match` / `If-None-Match: *`，412 交给上层整轮重来。
+//!
+//! 所有路径都相对配置的 WebDAV 根目录；同步 v2 还会用到 MKCOL 建目录和 DELETE 清理旧 blob。
 
 use crate::models::WebDavConfig;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use reqwest::{header, Client, StatusCode};
+use reqwest::{
+    header,
+    Method,
+    StatusCode,
+    Client,
+};
 use std::time::Duration;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
 const WEAK_ETAG_PREFIX: &str = "W/";
+const MKCOL_METHOD: &[u8] = b"MKCOL";
 
 pub struct RemoteFile {
     pub bytes: Vec<u8>,
@@ -33,7 +41,7 @@ pub enum PutOutcome {
 
 pub struct WebDavRemote {
     client: Client,
-    target: String,
+    base: String,
     authorization: String,
 }
 
@@ -59,16 +67,25 @@ impl WebDavRemote {
             .map_err(|e| format!("创建 WebDAV 客户端失败：{}", e))?;
         Ok(Self {
             client,
-            target: format!("{}/{}", cfg.url.trim_end_matches('/'), cfg.remote_path.trim_start_matches('/')),
+            base: cfg.url.trim().trim_end_matches('/').to_string(),
             authorization: format!("Basic {}", B64.encode(format!("{}:{}", cfg.username, cfg.password))),
         })
     }
 
-    /// 拉取云端文件；404 返回 `None`。
-    pub async fn fetch(&self) -> Result<Option<RemoteFile>, String> {
+    fn url(&self, relative: &str) -> String {
+        let relative = relative.trim_start_matches('/');
+        if relative.is_empty() {
+            format!("{}/", self.base)
+        } else {
+            format!("{}/{}", self.base, relative)
+        }
+    }
+
+    /// 拉取相对路径上的文件；404 返回 `None`。
+    pub async fn fetch_at(&self, relative: &str) -> Result<Option<RemoteFile>, String> {
         let resp = self
             .client
-            .get(&self.target)
+            .get(self.url(relative))
             .header(header::AUTHORIZATION, &self.authorization)
             .send()
             .await
@@ -84,11 +101,16 @@ impl WebDavRemote {
         Ok(Some(RemoteFile { bytes: bytes.to_vec(), etag }))
     }
 
-    /// 上传；前置条件不满足时返回 `Conflict`。
-    pub async fn store(&self, payload: Vec<u8>, precondition: &WritePrecondition) -> Result<PutOutcome, String> {
+    /// 上传到相对路径；前置条件不满足时返回 `Conflict`。
+    pub async fn store_at(
+        &self,
+        relative: &str,
+        payload: Vec<u8>,
+        precondition: &WritePrecondition,
+    ) -> Result<PutOutcome, String> {
         let mut req = self
             .client
-            .put(&self.target)
+            .put(self.url(relative))
             .header(header::AUTHORIZATION, &self.authorization)
             .header(header::CONTENT_TYPE, "application/octet-stream");
         req = match precondition {
@@ -104,5 +126,43 @@ impl WebDavRemote {
             return Err(format!("WebDAV 上传返回 HTTP {}", resp.status()));
         }
         Ok(PutOutcome::Stored)
+    }
+
+    /// 创建目录；统一补齐末尾 `/` 避免 Apache/Nginx/坚果云等 WebDAV 将无斜杠 MKCOL 301 重定向为 GET，已存在（405/301/302）视为成功。
+    pub async fn mkcol(&self, relative: &str) -> Result<(), String> {
+        let method = Method::from_bytes(MKCOL_METHOD).map_err(|e| format!("构造 MKCOL 请求失败：{}", e))?;
+        let col_url = format!("{}/", self.url(relative).trim_end_matches('/'));
+        let resp = self
+            .client
+            .request(method, col_url)
+            .header(header::AUTHORIZATION, &self.authorization)
+            .send()
+            .await
+            .map_err(|e| format!("WebDAV 创建目录失败：{}", e))?;
+        let status = resp.status();
+        if status.is_success()
+            || status == StatusCode::METHOD_NOT_ALLOWED
+            || status == StatusCode::MOVED_PERMANENTLY
+            || status == StatusCode::FOUND
+        {
+            return Ok(());
+        }
+        Err(format!("WebDAV 创建目录 {relative} 返回 HTTP {status}"))
+    }
+
+    /// 删除文件；404 视为成功。
+    pub async fn delete_at(&self, relative: &str) -> Result<(), String> {
+        let resp = self
+            .client
+            .delete(self.url(relative))
+            .header(header::AUTHORIZATION, &self.authorization)
+            .send()
+            .await
+            .map_err(|e| format!("WebDAV 删除失败：{}", e))?;
+        let status = resp.status();
+        if status.is_success() || status == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        Err(format!("WebDAV 删除 {relative} 返回 HTTP {status}"))
     }
 }

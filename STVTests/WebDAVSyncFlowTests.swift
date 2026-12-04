@@ -11,6 +11,7 @@ final class WebDAVSyncFlowTests: XCTestCase {
 
     private var savedTransport: (any WebDAVTransport)?
     private var savedBaseStore: SyncBaseStore?
+    private var savedCache: Sync2Cache?
     private var savedConfig: (url: String, user: String, password: String, folder: String, auto: Bool)?
     private var savedCMS: Data?
     private var savedTG: Data?
@@ -19,6 +20,7 @@ final class WebDAVSyncFlowTests: XCTestCase {
         let sync = WebDAVSync.shared
         savedTransport = sync.transport
         savedBaseStore = sync.baseStore
+        savedCache = sync.sync2Cache
         savedConfig = (sync.serverURL, sync.username, sync.password, sync.remoteFolder, sync.autoSync)
         savedCMS = UserDefaults.standard.data(forKey: Self.cmsKey)
         savedTG = UserDefaults.standard.data(forKey: Self.tgKey)
@@ -27,11 +29,14 @@ final class WebDAVSyncFlowTests: XCTestCase {
         sync.password = "secret"
         sync.remoteFolder = "iDuanJu-test"
         sync.baseStore = SyncBaseStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent("sync-base-\(UUID().uuidString).json"))
+        sync.sync2Cache = Sync2Cache(directory: FileManager.default.temporaryDirectory.appendingPathComponent("sync2-\(UUID().uuidString)"))
     }
 
     override func tearDown() async throws {
         let sync = WebDAVSync.shared
         sync.baseStore.remove()
+        try? FileManager.default.removeItem(at: sync.sync2Cache.directory)
+        if let savedCache { sync.sync2Cache = savedCache }
         if let savedTransport { sync.transport = savedTransport }
         if let savedBaseStore { sync.baseStore = savedBaseStore }
         if let savedConfig {
@@ -111,11 +116,14 @@ final class WebDAVSyncFlowTests: XCTestCase {
         let server = InMemoryWebDAV()
         WebDAVSync.shared.transport = server
         _ = try await WebDAVSync.shared.syncNow()
+        // v2 无变化时不做任何 PUT，必须制造一次真实改动才会触发 manifest 写入。
+        UserDefaults.standard.set("v-next", forKey: Self.localKey)
         await server.failNextPuts(1)
         _ = try await WebDAVSync.shared.syncNow()
         let attempts = await server.putAttempts
         XCTAssertEqual(attempts, 3, "首次上传 1 次 + 412 后整轮重来 2 次")
 
+        UserDefaults.standard.set("v-conflict", forKey: Self.localKey)
         await server.failNextPuts(WebDAVSync.maxConflictAttempts)
         do {
             _ = try await WebDAVSync.shared.syncNow()
@@ -135,58 +143,5 @@ final class WebDAVSyncFlowTests: XCTestCase {
 
     private func remoteDefaults(_ server: InMemoryWebDAV) async throws -> [String: Any] {
         SyncArchiveDoc.defaultsPlist(try await server.archive()) ?? [:]
-    }
-}
-
-/// 内存 WebDAV：按 If-Match / If-None-Match 校验，前 N 次 PUT 模拟其他设备抢先上传（HTTP 412）。
-private actor InMemoryWebDAV: WebDAVTransport {
-    private var stored: WebDAVRemoteFile?
-    private var version = 0
-    private var pendingFailures = 0
-    private(set) var putAttempts = 0
-    private(set) var lastCondition: WebDAVPutCondition?
-
-    func ensureFolder(_ target: WebDAVSync.Target) async throws -> Int { 200 }
-
-    func get(_ target: WebDAVSync.Target) async throws -> WebDAVRemoteFile? { stored }
-
-    func put(_ target: WebDAVSync.Target, data: Data, condition: WebDAVPutCondition) async throws {
-        putAttempts += 1
-        lastCondition = condition
-        if pendingFailures > 0 {
-            pendingFailures -= 1
-            bumpVersion(stored?.data)
-            throw WebDAVSync.SyncError.preconditionFailed
-        }
-        switch condition {
-        case .ifNoneMatch where stored != nil: throw WebDAVSync.SyncError.preconditionFailed
-        case .ifMatch(let etag) where etag != stored?.etag: throw WebDAVSync.SyncError.preconditionFailed
-        default: bumpVersion(data)
-        }
-    }
-
-    func failNextPuts(_ count: Int) { pendingFailures = count }
-
-    func archive() throws -> AppBackup.Archive {
-        try AppBackup.decodeArchive(stored?.data ?? Data())
-    }
-
-    func editArchive(_ change: (inout AppBackup.Archive) -> Void) throws {
-        var archive = try archive()
-        change(&archive)
-        bumpVersion(try AppBackup.encodeArchive(archive))
-    }
-
-    func editDefaults(_ change: (inout [String: Any]) -> Void) throws {
-        try editArchive { archive in
-            var plist = SyncArchiveDoc.defaultsPlist(archive) ?? [:]
-            change(&plist)
-            archive.defaultsPlistBase64 = (try? PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0))?.base64EncodedString()
-        }
-    }
-
-    private func bumpVersion(_ data: Data?) {
-        version += 1
-        stored = data.map { WebDAVRemoteFile(data: $0, etag: "\"v\(version)\"") }
     }
 }

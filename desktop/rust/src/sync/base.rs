@@ -9,11 +9,14 @@ use std::path::{Path, PathBuf};
 
 pub const BASE_FILE_NAME: &str = "sync-base.json";
 const BASE_VERSION: u32 = 1;
+const SYNC_FORMAT_V2: u32 = 2;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct BaseFile {
     version: u32,
     target: String,
+    #[serde(default)]
+    sync_format: u32,
     #[serde(flatten)]
     doc: SyncDoc,
 }
@@ -34,14 +37,30 @@ pub fn base_path(data_dir: &Path) -> PathBuf {
 
 /// 读取哈希化基线；`target` 不一致时返回 `None`。
 pub fn load_base(data_dir: &Path, target: &str) -> Option<SyncDoc> {
+    load_base_for_mode(data_dir, target, false)
+}
+
+/// 按同步代数读取基线：`require_v2` 为真时忽略旧版 v1 客户端写入的基线。
+pub fn load_base_for_mode(data_dir: &Path, target: &str, require_v2: bool) -> Option<SyncDoc> {
     let bytes = std::fs::read(base_path(data_dir)).ok()?;
     let file: BaseFile = serde_json::from_slice(&bytes).ok()?;
-    (file.version == BASE_VERSION && file.target == target).then_some(file.doc)
+    if file.version != BASE_VERSION || file.target != target {
+        return None;
+    }
+    if require_v2 && file.sync_format < SYNC_FORMAT_V2 {
+        return None;
+    }
+    Some(file.doc)
 }
 
 /// 原子写入哈希化基线。
 pub fn save_base(data_dir: &Path, target: &str, doc: &SyncDoc) -> Result<(), String> {
-    let file = BaseFile { version: BASE_VERSION, target: target.to_string(), doc: doc.clone() };
+    let file = BaseFile {
+        version: BASE_VERSION,
+        target: target.to_string(),
+        sync_format: SYNC_FORMAT_V2,
+        doc: doc.clone(),
+    };
     let bytes = serde_json::to_vec(&file).map_err(|e| format!("序列化同步基线失败：{}", e))?;
     let path = base_path(data_dir);
     let tmp = path.with_extension("json.tmp");

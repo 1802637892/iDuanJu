@@ -8,6 +8,9 @@ use crate::models::MacCmsSite;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+/// 同步守卫是进程级的，集成测试之间串行执行。
+pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub struct TempStore {
     pub store: LibraryStore,
     dir: PathBuf,

@@ -10,7 +10,7 @@ import Security
 final class WebDAVSync: ObservableObject {
     static let shared = WebDAVSync()
 
-    static let syncFileName = "sync.idjbackup"
+    nonisolated static let syncFileName = "sync.idjbackup"
     private static let urlKey = "stv.webdav.url"
     private static let userKey = "stv.webdav.user"
     private static let folderKey = "stv.webdav.folder"
@@ -34,6 +34,8 @@ final class WebDAVSync: ObservableObject {
     /// 可替换的传输层与基线存储（测试注入用）。
     var transport: any WebDAVTransport = LiveWebDAVTransport()
     var baseStore = SyncBaseStore()
+    /// 同步 v2 的段缓存（测试注入用）。
+    var sync2Cache = Sync2Cache()
 
     private init() {
         serverURL = d.string(forKey: Self.urlKey) ?? ""
@@ -302,10 +304,17 @@ final class WebDAVSync: ObservableObject {
         return lastCode
     }
 
-    nonisolated static func getFile(_ t: Target) async throws -> WebDAVRemoteFile? {
+    /// 相对用户配置目录的对象 URL；`path` 以 `/` 分段。
+    nonisolated static func objectURL(_ t: Target, path: String) -> URL {
+        path.split(separator: "/").reduce(t.folderURL) { url, segment in
+            url.appendingPathComponent(String(segment), isDirectory: false)
+        }
+    }
+
+    nonisolated static func getFile(_ t: Target, url: URL? = nil) async throws -> WebDAVRemoteFile? {
         let session = makeSession()
         defer { session.finishTasksAndInvalidate() }
-        let req = request(t.fileURL, method: "GET", auth: t.authHeader)
+        let req = request(url ?? t.fileURL, method: "GET", auth: t.authHeader)
         let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse else { throw SyncError.serverError(0, "无响应") }
         if http.statusCode == 401 || http.statusCode == 403 { throw SyncError.unauthorized }
@@ -318,11 +327,11 @@ final class WebDAVSync: ObservableObject {
         return WebDAVRemoteFile(data: data, etag: etag)
     }
 
-    nonisolated static func putFile(_ t: Target, data: Data, headers: [String: String] = [:]) async throws {
+    nonisolated static func putFile(_ t: Target, data: Data, headers: [String: String] = [:], url: URL? = nil) async throws {
         let session = makeSession()
         defer { session.finishTasksAndInvalidate() }
         let allHeaders = headers.merging(["Content-Type": "application/octet-stream"]) { current, _ in current }
-        let req = request(t.fileURL, method: "PUT", auth: t.authHeader, body: data, headers: allHeaders)
+        let req = request(url ?? t.fileURL, method: "PUT", auth: t.authHeader, body: data, headers: allHeaders)
         let (_, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse else { throw SyncError.serverError(0, "无响应") }
         if http.statusCode == 401 || http.statusCode == 403 { throw SyncError.unauthorized }
@@ -330,6 +339,51 @@ final class WebDAVSync: ObservableObject {
         guard (200...299).contains(http.statusCode) else {
             throw SyncError.serverError(http.statusCode, "写入云端文件失败")
         }
+    }
+
+    /// 删除同步 v2 的孤儿 blob；文件已不存在时视为成功。
+    nonisolated static func deleteFile(_ t: Target, url: URL) async throws {
+        let session = makeSession()
+        defer { session.finishTasksAndInvalidate() }
+        let req = request(url, method: "DELETE", auth: t.authHeader)
+        let (_, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw SyncError.serverError(0, "无响应") }
+        if http.statusCode == 401 || http.statusCode == 403 { throw SyncError.unauthorized }
+        guard (200...299).contains(http.statusCode) || http.statusCode == 404 else {
+            throw SyncError.serverError(http.statusCode, "删除云端文件失败")
+        }
+    }
+
+    nonisolated private static let mkcolAcceptable: Set<Int> = [301, 302, 405]
+
+    /// 逐级确保子目录存在（同步 v2 的 `sync2/` 与 `sync2/blobs/`）。
+    nonisolated static func probeAndEnsureSubfolder(_ t: Target, path: String) async throws -> Int {
+        let session = makeSession()
+        defer { session.finishTasksAndInvalidate() }
+        var current = t.folderURL
+        var lastCode = 0
+        for segment in path.split(separator: "/").map(String.init) {
+            current = current.appendingPathComponent(segment, isDirectory: true)
+            lastCode = try await ensureFolderStep(session, current, auth: t.authHeader, lastCode: lastCode)
+        }
+        return lastCode
+    }
+
+    private nonisolated static func ensureFolderStep(_ session: URLSession, _ url: URL,
+                                                     auth: String, lastCode: Int) async throws -> Int {
+        let prop = request(url, method: "PROPFIND", auth: auth, headers: ["Depth": "0"])
+        let (_, resp) = try await session.data(for: prop)
+        guard let http = resp as? HTTPURLResponse else { throw SyncError.serverError(0, "无响应") }
+        if http.statusCode == 401 || http.statusCode == 403 { throw SyncError.unauthorized }
+        if (200...299).contains(http.statusCode) { return http.statusCode }
+        let mk = request(url, method: "MKCOL", auth: auth)
+        let (_, mkResp) = try await session.data(for: mk)
+        guard let mkHTTP = mkResp as? HTTPURLResponse else { return lastCode }
+        if mkHTTP.statusCode == 401 || mkHTTP.statusCode == 403 { throw SyncError.unauthorized }
+        if !(200...299).contains(mkHTTP.statusCode) && !mkcolAcceptable.contains(mkHTTP.statusCode) {
+            throw SyncError.serverError(mkHTTP.statusCode, "创建目录失败")
+        }
+        return mkHTTP.statusCode
     }
 
     // MARK: Keychain

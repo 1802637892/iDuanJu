@@ -10,6 +10,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import app.iduanju.IdjApp
+import app.iduanju.core.sync.SyncV2BlobCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
@@ -94,7 +95,7 @@ class WebDAVSync(private val ctx: Context) {
     class SyncException(message: String) : Exception(message)
 
     /** WebDAV 响应：状态码、正文、ETag 头；解构只取前两项，与旧的 Pair 返回值兼容。 */
-    private class DavResponse(val code: Int, val body: ByteArray, val etag: String?) {
+    internal class DavResponse(val code: Int, val body: ByteArray, val etag: String?) {
         operator fun component1(): Int = code
         operator fun component2(): ByteArray = body
     }
@@ -122,7 +123,7 @@ class WebDAVSync(private val ctx: Context) {
         }
     }
 
-    /** 双向同步：配置按基线三方合并，进度等按时间戳合并，再带 If-Match 上传（见 [ConfigSyncFlow]）。 */
+    /** 双向同步：v2 清单 + 内容寻址 blob 增量传输，配置仍按基线三方合并（见 [SyncV2Flow]）。 */
     suspend fun syncNow(): String {
         saveConfig()
         val target = makeTarget()
@@ -131,7 +132,7 @@ class WebDAVSync(private val ctx: Context) {
         return try {
             withContext(Dispatchers.IO) { probeAndEnsureFolder(target) }
 
-            val outcome = configFlow(target).syncNow()
+            val outcome = withContext(Dispatchers.IO) { v2Flow(target).syncNow() }
             val mergedRemote = outcome.hasMergedRemote
             val booksCount = outcome.books
             if (mergedRemote) lastPulled = outcome.pulled
@@ -148,6 +149,9 @@ class WebDAVSync(private val ctx: Context) {
                 " · 插件 ${ia.plugins.plugins.size} · 进度 ${ia.library.history.size} · 收藏 ${ia.library.favorites.size}$bookPart$mfPart"
             recordStatus(msg, stampDate = true)
             msg
+        } catch (e: Exception) {
+            recordFailure(e)
+            throw e
         } finally {
             busy = null
         }
@@ -160,11 +164,14 @@ class WebDAVSync(private val ctx: Context) {
         busy = "上传中…"
         return try {
             withContext(Dispatchers.IO) { probeAndEnsureFolder(target) }
-            val size = configFlow(target).pushOnly()
+            val size = withContext(Dispatchers.IO) { v2Flow(target).pushOnly() }
             val kb = maxOf(1, size / 1024)
             val msg = "已上传到云端（$kb KB）"
             recordStatus(msg, stampDate = true)
             msg
+        } catch (e: Exception) {
+            recordFailure(e)
+            throw e
         } finally {
             busy = null
         }
@@ -176,11 +183,14 @@ class WebDAVSync(private val ctx: Context) {
         if (busy != null) return "同步进行中"
         busy = "拉取中…"
         return try {
-            val summary = configFlow(target).pullOnly()
+            val summary = withContext(Dispatchers.IO) { v2Flow(target).pullOnly() }
             lastPulled = summary.pulled
             val msg = "云端拉取成功 · ${summary.toastText}"
             recordStatus(msg, stampDate = true)
             msg
+        } catch (e: Exception) {
+            recordFailure(e)
+            throw e
         } finally {
             busy = null
         }
@@ -192,6 +202,12 @@ class WebDAVSync(private val ctx: Context) {
         if (now - lastAutoAt < minIntervalMs) return
         lastAutoAt = now
         runCatching { syncNow() }
+    }
+
+    /** 失败也落到 `lastStatus`：UI 只显示「操作失败」，这里保留异常类型与信息便于排查。 */
+    private fun recordFailure(error: Exception) {
+        val detail = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+        recordStatus("同步失败：$detail", stampDate = false)
     }
 
     private fun recordStatus(msg: String, stampDate: Boolean) {
@@ -211,12 +227,11 @@ class WebDAVSync(private val ctx: Context) {
     }
 
     /** 基线按「服务器 + 远程目录 + 账号」区分，不含密码。 */
-    private fun configFlow(t: Target): ConfigSyncFlow {
-        val transport = object : SyncTransport {
-            override fun get(): RemoteSnapshot? = getFile(t)
-            override fun put(data: ByteArray, precondition: UploadPrecondition): Boolean = putFile(t, data, precondition)
-        }
-        return ConfigSyncFlow(ctx, transport, baseStore, "${t.folderUrl}|$username")
+    private fun v2Flow(t: Target): SyncV2Flow {
+        val target = "${t.folderUrl}|$username"
+        val merges = SyncMergeSession(ctx, baseStore, target)
+        val cache = SyncV2BlobCache(java.io.File(ctx.cacheDir, BLOB_CACHE_DIR))
+        return SyncV2Flow(WebDavSyncV2Transport(t), merges, cache)
     }
 
     // ── Password storage (Android Keystore AES-GCM, fallback Base64) ────────────────────────────────────
@@ -290,7 +305,7 @@ class WebDAVSync(private val ctx: Context) {
         private const val KEY_PASS_IV = "stv.webdav.passIv"
         private const val KEY_PASS_FALLBACK = "stv.webdav.passFb"
         private const val KEYSTORE_ALIAS = "iduanju_webdav_aes"
-        private const val HTTP_PRECONDITION_FAILED = 412
+        private const val BLOB_CACHE_DIR = "sync2/blobs"
 
         private val http = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
@@ -339,7 +354,7 @@ class WebDAVSync(private val ctx: Context) {
         }
 
         /** Executes a WebDAV HTTP request preserving Basic Auth ONLY across same-host redirects. */
-        private fun executeSameHost(
+        internal fun executeSameHost(
             url: HttpUrl,
             method: String,
             auth: String,
@@ -395,7 +410,7 @@ class WebDAVSync(private val ctx: Context) {
             return lastCode
         }
 
-        private fun getFile(t: Target): RemoteSnapshot? {
+        internal fun getFile(t: Target): RemoteSnapshot? {
             val resp = executeSameHost(t.fileUrl, "GET", t.authHeader)
             val code = resp.code
             if (code == 401 || code == 403) throw SyncException("WebDAV 鉴权失败（$code），请检查账号与应用专用密码")
@@ -405,19 +420,5 @@ class WebDAVSync(private val ctx: Context) {
             return RemoteSnapshot(resp.body, resp.etag?.takeUnless { it.startsWith("W/") })
         }
 
-        /** 412 表示云端在 GET 之后被改过，返回 false 由调用方整轮重来。 */
-        private fun putFile(t: Target, data: ByteArray, precondition: UploadPrecondition): Boolean {
-            val headers = linkedMapOf("Content-Type" to "application/octet-stream")
-            when (precondition) {
-                is UploadPrecondition.IfMatch -> headers["If-Match"] = precondition.etag
-                UploadPrecondition.IfAbsent -> headers["If-None-Match"] = "*"
-                UploadPrecondition.None -> Unit
-            }
-            val (code, _) = executeSameHost(t.fileUrl, "PUT", t.authHeader, bodyBytes = data, headers = headers)
-            if (code == HTTP_PRECONDITION_FAILED) return false
-            if (code == 401 || code == 403) throw SyncException("WebDAV 鉴权失败（$code），请检查账号与应用专用密码")
-            if (code !in 200..299) throw SyncException("写入云端同步文件失败（HTTP $code）")
-            return true
-        }
     }
 }

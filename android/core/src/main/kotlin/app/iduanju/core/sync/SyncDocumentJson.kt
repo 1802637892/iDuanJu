@@ -98,8 +98,10 @@ object SyncDocumentJson {
 /** 本地基线 `sync-base.json`：值替换成规范化 JSON 的 SHA-256，带版本和同步目标。 */
 object SyncBaseline {
     const val VERSION = 1
+    const val SYNC_FORMAT_V2 = 2
     private const val KEY_VERSION = "version"
     private const val KEY_TARGET = "target"
+    private const val KEY_SYNC_FORMAT = "syncFormat"
     private const val KEY_DOCUMENT = "document"
     private val codec = DocumentCodec(PlainValues)
 
@@ -110,12 +112,18 @@ object SyncBaseline {
     )
 
     fun encode(hashed: SyncDocument, target: String): String =
-        JSONObject().put(KEY_VERSION, VERSION).put(KEY_TARGET, target).put(KEY_DOCUMENT, codec.write(hashed)).toString()
+        JSONObject()
+            .put(KEY_VERSION, VERSION)
+            .put(KEY_TARGET, target)
+            .put(KEY_SYNC_FORMAT, SYNC_FORMAT_V2)
+            .put(KEY_DOCUMENT, codec.write(hashed))
+            .toString()
 
-    /** 版本或目标不一致、内容损坏时返回 null，即视为没有基线。 */
-    fun decode(text: String, target: String): SyncDocument? {
+    /** 版本或目标不一致、内容损坏时返回 null，即视为没有基线；`requireV2` 为真时忽略旧版 v1 客户端写入的基线。 */
+    fun decode(text: String, target: String, requireV2: Boolean = false): SyncDocument? {
         val root = runCatching { JSONObject(text) }.getOrNull() ?: return null
         if (root.optInt(KEY_VERSION) != VERSION || root.optString(KEY_TARGET) != target) return null
+        if (requireV2 && root.optInt(KEY_SYNC_FORMAT, 1) < SYNC_FORMAT_V2) return null
         return root.optJSONObject(KEY_DOCUMENT)?.let(codec::read)
     }
 

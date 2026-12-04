@@ -4,10 +4,12 @@ import Foundation
 struct SyncBaseStore {
     static let fileName = "sync-base.json"
     static let currentVersion = 1
+    static let syncFormatV2 = 2
 
     private struct Stored: Codable {
         var version: Int
         var target: String
+        var syncFormat: Int?
         var base: SyncBase
     }
 
@@ -27,16 +29,19 @@ struct SyncBaseStore {
         [serverURL, folder, username].joined(separator: "\n")
     }
 
-    func load(target: String) -> SyncBase? {
+    func load(target: String, requireV2: Bool = false) -> SyncBase? {
         guard let data = try? Data(contentsOf: fileURL),
               let stored = try? JSONDecoder().decode(Stored.self, from: data),
               stored.version == Self.currentVersion,
               stored.target == target else { return nil }
+        if requireV2, (stored.syncFormat ?? 1) < Self.syncFormatV2 {
+            return nil
+        }
         return stored.base
     }
 
     func save(_ base: SyncBase, target: String) throws {
-        let data = try JSONEncoder().encode(Stored(version: Self.currentVersion, target: target, base: base))
+        let data = try JSONEncoder().encode(Stored(version: Self.currentVersion, target: target, syncFormat: Self.syncFormatV2, base: base))
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: fileURL, options: .atomic)
     }

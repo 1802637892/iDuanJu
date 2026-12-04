@@ -12,8 +12,6 @@ enum SyncValue: Equatable, Sendable {
     case array([SyncValue])
     case object([String: SyncValue])
 
-    /// 整数化输出的上限：超过它的浮点数保留原样输出，避免 Int64 转换溢出。
-    private static let integralDoubleLimit = 1e15
     private static let firstPrintableScalar: UInt32 = 0x20
 
     // MARK: Foundation 互转
@@ -110,10 +108,32 @@ enum SyncValue: Equatable, Sendable {
         }
     }
 
+    /// 规范化数值：整数不带 `.0`，其余用最短往返十进制，并把指数形式展开成普通十进制
+    /// （`1e-7` → `0.0000001`、`1e20` → `100000000000000000000`），避免跨端 ping-pong。
     private static func format(_ number: Double) -> String {
         guard number.isFinite else { return "null" }
-        if number == number.rounded(), abs(number) < integralDoubleLimit { return String(Int64(number)) }
-        return "\(number)"
+        if number == 0 { return "0" }
+        let text = plainDecimal("\(number)")
+        return text.hasSuffix(".0") ? String(text.dropLast(2)) : text
+    }
+
+    private static func plainDecimal(_ text: String) -> String {
+        guard let mark = text.firstIndex(where: { $0 == "e" || $0 == "E" }),
+              let exponent = Int(text[text.index(after: mark)...]) else { return text }
+        let mantissa = String(text[text.startIndex..<mark])
+        let negative = mantissa.hasPrefix("-")
+        let body = negative ? String(mantissa.dropFirst()) : mantissa
+        let digits = body.filter { $0.isNumber }
+        let point = body.firstIndex(of: ".").map { body.distance(from: body.startIndex, to: $0) } ?? digits.count
+        let expanded = expand(digits: digits, point: point + exponent)
+        return negative ? "-" + expanded : expanded
+    }
+
+    private static func expand(digits: String, point: Int) -> String {
+        if point <= 0 { return "0." + String(repeating: "0", count: -point) + digits }
+        if point >= digits.count { return digits + String(repeating: "0", count: point - digits.count) }
+        let cut = digits.index(digits.startIndex, offsetBy: point)
+        return String(digits[digits.startIndex..<cut]) + "." + String(digits[cut...])
     }
 
     private static func writeArray(_ list: [SyncValue], to out: inout String) {
@@ -146,6 +166,8 @@ enum SyncValue: Equatable, Sendable {
             case "\n": out += "\\n"
             case "\r": out += "\\r"
             case "\t": out += "\\t"
+            case "\u{08}": out += "\\b"
+            case "\u{0C}": out += "\\f"
             default: out += escapeControl(scalar)
             }
         }

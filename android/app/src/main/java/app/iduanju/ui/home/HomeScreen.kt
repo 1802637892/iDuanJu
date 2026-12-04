@@ -187,7 +187,9 @@ object BoardCache {
         failed.keys.filter { it.startsWith(prefix) }.forEach { failed.remove(it) }
     }
 
+    /** 清空缓存并把「加载中」标记一起复位；重建后由调用方推进 [HomeCacheRevision] 触发首页重载。 */
     fun clearAll() {
+        synchronized(loading) { loading.clear() }
         items.clear()
         failed.clear()
     }
@@ -2061,7 +2063,8 @@ private fun FeedPage(source: HomeSource, onOpen: (String) -> Unit) {
     val boards = remember(tab) { (tab as? HomeTab.Hongguo)?.g?.let { g -> g.subs.map { BoardSpec.Hongguo(g, it) } } ?: emptyList() }
     val list = rememberSaveable(tab.subLabel, saver = LazyListState.Saver) { LazyListState() }
     ReportScrolled(list)
-    LaunchedEffect(tab) { boards.firstOrNull()?.let { BoardCache.load(it) } }
+    // 修订号参与 key：同步重建了首页缓存后必须重新拉取，否则会一直停在骨架屏。
+    LaunchedEffect(tab, HomeCacheRevision.value) { boards.firstOrNull()?.let { BoardCache.load(it) } }
 
     val subTabs: @Composable (Modifier) -> Unit = { m ->
         ContinuityCapsuleTabs(subs, tab, { it.subLabel }, { HomeSubSel.map[source.label] = subs.indexOf(it) }, m)
@@ -2162,7 +2165,7 @@ private fun PluginEditorialPage(p: PluginStore.Installed, isPrimary: Boolean, on
     }
 
     val boards = (active as PluginSubTab.Group).boards
-    LaunchedEffect(p.id, active.id) { boards.firstOrNull()?.let { BoardCache.load(it) } }
+    LaunchedEffect(p.id, active.id, HomeCacheRevision.value) { boards.firstOrNull()?.let { BoardCache.load(it) } }
     val metrics = LocalLayoutMetrics.current
     val library = IdjApp.instance.library
     val watching by remember { derivedStateOf { library.continueWatching.take(10) } }
@@ -2447,7 +2450,7 @@ fun HomeBadge(text: String, modifier: Modifier = Modifier) {
 private fun BoardShelf(b: BoardSpec, first: Boolean, onOpen: (String) -> Unit) {
     val go = app.iduanju.ui.LocalNavigate.current
     val metrics = LocalLayoutMetrics.current
-    LaunchedEffect(b.id) { BoardCache.load(b) }
+    LaunchedEffect(b.id, HomeCacheRevision.value) { BoardCache.load(b) }
     val items = BoardCache.items[b.id]
     val failed = items == null && BoardCache.failed.containsKey(b.id)
     val useTabletMatrix = first && metrics.tier != SizeTier.Compact

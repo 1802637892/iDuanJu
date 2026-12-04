@@ -13,6 +13,7 @@ import app.iduanju.core.novel.LegadoReplaceStore
 import app.iduanju.core.novel.NovelCache
 import app.iduanju.core.novel.NovelChapter
 import app.iduanju.core.novel.NovelHit
+import app.iduanju.core.plugin.DomainRule
 import app.iduanju.core.plugin.PluginBundle
 import app.iduanju.core.plugin.PluginSubscription
 import app.iduanju.core.tg.TGChannel
@@ -35,7 +36,13 @@ import app.iduanju.novel.NovelProgressStore
 import app.iduanju.novel.NovelSyncBus
 import app.iduanju.plugin.PluginStore
 import app.iduanju.ui.home.BoardCache
+import app.iduanju.ui.home.HomeCacheRevision
+import app.iduanju.ui.home.HomeFingerprint
+import app.iduanju.ui.home.HomeStateSnapshot
 import app.iduanju.ui.home.PluginEditorialCache
+import app.iduanju.ui.home.applyRestore
+import app.iduanju.ui.home.homeRefreshGate
+import app.iduanju.ui.home.toFingerprint
 import app.iduanju.ui.profile.invalidateActorRanking
 import app.iduanju.ui.search.clearSearchHotCache
 import com.google.gson.Gson
@@ -87,12 +94,15 @@ object AppBackup {
     /** Peer-platform (iOS) native blobs preserved across mixed-OS WebDAV two-way syncs. */
     data class RemoteCarryover(
         val defaultsPlistBase64: String? = null,
+        val pluginsIndexBase64: String? = null,
         val extraNovelFiles: Map<String, String> = emptyMap(),
+        val extraPluginFiles: Map<String, Map<String, String>> = emptyMap(),
     )
 
     fun extractCarryover(rawData: ByteArray): RemoteCarryover? = runCatching {
         val obj = JSONObject(String(decodeArchive(rawData), Charsets.UTF_8))
         val plist = obj.optString("defaultsPlistBase64", "").takeIf { it.isNotEmpty() }
+        val pluginsIndex = obj.optString("pluginsIndexBase64", "").takeIf { it.isNotEmpty() }
         val extraNovels = LinkedHashMap<String, String>()
         obj.optJSONObject("novelFiles")?.let { nf ->
             nf.keys().forEach { k ->
@@ -102,7 +112,27 @@ object AppBackup {
                 }
             }
         }
-        RemoteCarryover(defaultsPlistBase64 = plist, extraNovelFiles = extraNovels)
+        val extraPlugins = LinkedHashMap<String, Map<String, String>>()
+        obj.optJSONObject("pluginFiles")?.let { pf ->
+            pf.keys().forEach { dir ->
+                if (!isSafeSingleName(dir)) return@forEach
+                val filesObj = pf.optJSONObject(dir) ?: return@forEach
+                val fileMap = LinkedHashMap<String, String>()
+                filesObj.keys().forEach { name ->
+                    if (isSafeSingleName(name)) {
+                        val v = filesObj.optString(name, "")
+                        if (v.isNotEmpty()) fileMap[name] = v
+                    }
+                }
+                if (fileMap.isNotEmpty()) extraPlugins[dir] = fileMap
+            }
+        }
+        RemoteCarryover(
+            defaultsPlistBase64 = plist,
+            pluginsIndexBase64 = pluginsIndex,
+            extraNovelFiles = extraNovels,
+            extraPluginFiles = extraPlugins,
+        )
     }.getOrNull()
 
     private val gson = Gson()
@@ -143,17 +173,21 @@ object AppBackup {
             root.put("appVersion", ver)
             root.put("portable", portable)
             preserving?.defaultsPlistBase64?.takeIf { it.isNotEmpty() }?.let { root.put("defaultsPlistBase64", it) }
+            preserving?.pluginsIndexBase64?.takeIf { it.isNotEmpty() }?.let { root.put("pluginsIndexBase64", it) }
 
             // 1. Android SharedPreferences lossless snapshot (strictly excluding WebDAV & Hongguo web credentials).
             val prefsObj = exportAndroidPrefs(ctx)
             root.put("androidPrefsBase64", b64(prefsObj.toString().toByteArray(Charsets.UTF_8)))
 
-            // 2. Installed plugin files (bundle.idjplugin, storage.json, plus manifest.json + entry.js for cross-platform)
+            // 2. Installed plugin files (bundle.idjplugin, storage.json, plus peer unpacked files for cross-platform stability)
             val pluginsRoot = File(ctx.filesDir, "plugins")
             val pluginFiles = JSONObject()
-            pluginsRoot.listFiles()?.filter { it.isDirectory && isSafeSingleName(it.name) }?.forEach { dir ->
+            pluginsRoot.listFiles()?.filter { it.isDirectory && isSafeSingleName(it.name) }?.sortedBy { it.name }?.forEach { dir ->
                 val filesMap = JSONObject()
-                dir.listFiles()?.filter { it.isFile && it.name != "plugin.log" && isSafeSingleName(it.name) && it.length() <= (4 shl 20) }?.forEach { f ->
+                preserving?.extraPluginFiles?.get(dir.name)?.entries?.sortedBy { it.key }?.forEach { (k, v) ->
+                    if (isSafeSingleName(k) && k != "plugin.log") filesMap.put(k, v)
+                }
+                dir.listFiles()?.filter { it.isFile && it.name != "plugin.log" && isSafeSingleName(it.name) && it.length() <= (4 shl 20) }?.sortedBy { it.name }?.forEach { f ->
                     runCatching { filesMap.put(f.name, b64(f.readBytes())) }
                 }
                 if (filesMap.length() > 0) pluginFiles.put(dir.name, filesMap)
@@ -342,6 +376,7 @@ object AppBackup {
                     .put("enabled", p.enabled)
                     .put("origin", p.origin)
                     .put("bundleText", text)
+                    .put("extraDomains", JSONArray(p.extraDomains))
                     .apply {
                         if (storage != null) put("storageJson", storage)
                         if (cookiesArr != null && cookiesArr.length() > 0) put("cookies", cookiesArr)
@@ -642,6 +677,8 @@ object AppBackup {
     /** 恢复已解析的归档；WebDAV 同步传入写回了合并结果的 R'。 */
     internal suspend fun restore(ctx: Context, parsed: JSONObject): RestoreSummary {
         val app = IdjApp.instance
+        // 恢复前的首页结构：收尾时比对，只有真的变了才重建首页缓存。主线程只读状态，文件摘要走 IO。
+        homeRefreshGate.begin(homeFingerprint(app))
         withContext(Dispatchers.Main.immediate) { app.library.flush() }
         app.tvbox.flushForBackup()
 
@@ -809,14 +846,19 @@ object AppBackup {
                         bObj.optJSONArray("cookies")?.takeIf { it.length() > 0 }?.let { incCookies ->
                             mergePluginCookiesFile(File(dir, "cookies.json"), incCookies)
                         }
-                        upsertPluginIndex(ctx, parsed, enabled, origin)
+                        val incExtraDomains = bObj.optJSONArray("extraDomains")?.let { arr ->
+                            (0 until arr.length()).mapNotNull { idx ->
+                                DomainRule.parse(arr.optString(idx))?.text
+                            }.distinct()
+                        }
+                        upsertPluginIndex(ctx, parsed, enabled, origin, incExtraDomains)
                     }
                 }
             }
             for ((_, bundleText, _) in reconstructedBundles) {
                 runCatching {
                     val parsed = PluginBundle.parse(bundleText)
-                    upsertPluginIndex(ctx, parsed, true, "同步")
+                    upsertPluginIndex(ctx, parsed, true, "同步", null)
                 }
             }
 
@@ -837,13 +879,10 @@ object AppBackup {
             app.musicFreeStore.reloadFromDisk()
             app.contentFilter.reloadFromPrefs()
             root.optJSONObject("portable")?.let { pulled.addAll(mergePortable(ctx, app, it)) }
-            BoardCache.clearAll()
-            PluginEditorialCache.categories.clear()
-            PluginEditorialCache.selectedTab.clear()
-            clearSearchHotCache()
-            invalidateActorRanking()
             NovelSyncBus.notifySynced()
         }
+        // 首页结构没变就什么都不清：否则榜单被清空、而首页的加载副作用不会重跑，会一直卡在加载态。
+        applyHomeRestore(app)
         app.tvbox.reloadFromDisk()
 
         val bookSourcesCount = runCatching {
@@ -865,6 +904,27 @@ object AppBackup {
                 pulled = pulled.toList(),
             )
         }
+    }
+
+    /** 首页结构指纹：状态快照在主线程读，插件脚本摘要交给 IO 线程，主线程不做文件 I/O。 */
+    private suspend fun homeFingerprint(app: IdjApp): HomeFingerprint =
+        withContext(Dispatchers.Main.immediate) { HomeStateSnapshot.of(app) }.toFingerprint(app.filesDir)
+
+    /** 恢复收尾：首页结构真的变了才重建缓存并通知首页重载；没有实际变更时首页完全不动。 */
+    private suspend fun applyHomeRestore(app: IdjApp) {
+        homeRefreshGate.applyRestore(homeFingerprint(app)) {
+            withContext(Dispatchers.Main.immediate) { resetHomeCaches() }
+        }
+    }
+
+    /** 一起清掉依赖首页结构的派生缓存（榜单、插件首页分类、搜索热词、剧星榜），最后推进修订号让首页重载。 */
+    private fun resetHomeCaches() {
+        BoardCache.clearAll()
+        PluginEditorialCache.categories.clear()
+        PluginEditorialCache.selectedTab.clear()
+        clearSearchHotCache()
+        invalidateActorRanking()
+        HomeCacheRevision.bump()
     }
 
     private fun mergePluginCookiesFile(file: File, incArr: JSONArray) {
@@ -902,14 +962,22 @@ object AppBackup {
         }
     }
 
-    private fun upsertPluginIndex(ctx: Context, bundle: PluginBundle, enabled: Boolean, origin: String) {
+    private fun upsertPluginIndex(
+        ctx: Context,
+        bundle: PluginBundle,
+        enabled: Boolean,
+        origin: String,
+        incomingExtraDomains: List<String>? = null,
+    ) {
         val sp = ctx.getSharedPreferences("idj", Context.MODE_PRIVATE)
         val arr = runCatching { JSONArray(sp.getString(PluginStore.KEY, "[]")) }.getOrDefault(JSONArray())
         val list = ArrayList<PluginStore.Installed>()
         for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { list += PluginStore.Installed.of(it) }
         val m = bundle.manifest
-        val rec = PluginStore.Installed(m.id, m.name, m.typeRaw, m.adult, m.version, enabled, origin)
         val idx = list.indexOfFirst { it.id == m.id }
+        val prevExtra = if (idx >= 0) list[idx].extraDomains else emptyList()
+        val mergedExtra = incomingExtraDomains ?: prevExtra
+        val rec = PluginStore.Installed(m.id, m.name, m.typeRaw, m.adult, m.version, enabled, origin, mergedExtra)
         if (idx >= 0) list[idx] = rec else list += rec
         sp.edit().putString(PluginStore.KEY, JSONArray(list.map { it.toJSON() }).toString()).commit()
     }
@@ -1468,7 +1536,9 @@ object AppBackup {
         for (name in BACKUP_PREFS) {
             val sp = ctx.getSharedPreferences(name, Context.MODE_PRIVATE)
             val entries = JSONObject()
-            for ((k, v) in sp.all) {
+            val all = sp.all
+            for (k in all.keys.sorted()) {
+                val v = all[k]
                 if (!shouldBackupPrefKey(name, k) || v == null) continue
                 val entry = JSONObject()
                 when (v) {
@@ -1477,7 +1547,7 @@ object AppBackup {
                     is Long -> entry.put("t", "l").put("v", v)
                     is Float -> entry.put("t", "f").put("v", v.toDouble())
                     is String -> entry.put("t", "s").put("v", v)
-                    is Set<*> -> entry.put("t", "ss").put("v", JSONArray(v.filterIsInstance<String>()))
+                    is Set<*> -> entry.put("t", "ss").put("v", JSONArray(v.filterIsInstance<String>().sorted()))
                     else -> continue
                 }
                 entries.put(k, entry)

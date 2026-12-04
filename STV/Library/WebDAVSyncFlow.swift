@@ -17,6 +17,9 @@ extension WebDAVSync {
 
     // MARK: 双向同步
 
+    /// 同步 v2 的传输层：只在 `sync2/` 下做增量读写，v1 文件只读（规格见 `shared/sync/sync-v2.md`）。
+    var sync2: Sync2Flow { Sync2Flow(transport: transport, cache: sync2Cache) }
+
     /// 返回是否合并了云端内容（云端没有文件时为 false）。412 时整轮重来，最多 `maxConflictAttempts` 次。
     func runThreeWaySync(_ target: Target) async throws -> Bool {
         for _ in 0..<Self.maxConflictAttempts {
@@ -30,24 +33,25 @@ extension WebDAVSync {
     }
 
     private func syncRound(_ target: Target) async throws -> Bool {
-        let remote = try await transport.get(target)
-        guard let remote, AppBackup.isBackupData(remote.data) else {
-            let condition = remote.map(WebDAVPutCondition.replacing) ?? .ifNoneMatch
+        let remote = try await sync2.read(target)
+        guard let remoteArchive = remote.archive else {
             let data = try await AppBackup.createBackupData()
-            try await upload(data, to: target, condition: condition)
+            let committed = try await sync2.write(target, remote: remote, archive: data)
+            await recordBase(fromArchive: committed, target: target)
             return false
         }
-        let carryover = AppBackup.extractCarryover(from: remote.data)
+        let carryover = AppBackup.extractCarryover(from: remoteArchive)
         let localData = try await AppBackup.createBackupData(preserving: carryover)
-        let base = baseStore.load(target: baseTarget(target))
+        let base = baseStore.load(target: baseTarget(target), requireV2: remote.source == .v2)
         let nowMs = Self.currentMs()
         let plan = try await Task.detached(priority: .userInitiated) {
-            try Self.makePlan(local: localData, remote: remote.data, base: base, nowMs: nowMs)
+            try Self.makePlan(local: localData, remote: remoteArchive, base: base, nowMs: nowMs)
         }.value
         _ = try await AppBackup.restore(from: plan.restoreData, removing: plan.removals)
         storeBase(plan.interimBase, target: target)
         let merged = try await AppBackup.createBackupData(preserving: carryover, tombstones: plan.tombstones)
-        try await upload(merged, to: target, condition: .replacing(remote))
+        let committed = try await sync2.write(target, remote: remote, archive: merged)
+        await recordBase(fromArchive: committed, target: target)
         return true
     }
 
@@ -77,10 +81,24 @@ extension WebDAVSync {
 
     // MARK: 仅上传 / 仅拉取
 
-    /// 仅上传：`M = merge(L, B, L)` 只用来生成本机删除对应的删除记录，然后上传。返回上传的字节。
+    /// 仅上传：`M = merge(L, B, L)` 只用来生成本机删除对应的删除记录，然后上传。返回上传的归档字节。
     func pushLocalSnapshot(_ target: Target) async throws -> Data {
-        let localData = try await AppBackup.createBackupData()
-        let base = baseStore.load(target: baseTarget(target))
+        for _ in 0..<Self.maxConflictAttempts {
+            do {
+                return try await pushRound(target)
+            } catch SyncError.preconditionFailed {
+                continue
+            }
+        }
+        throw SyncError.conflictRetriesExhausted(Self.maxConflictAttempts)
+    }
+
+    private func pushRound(_ target: Target) async throws -> Data {
+        // 复用同步 v2 的缓存读取，保留对端原生段（Android 偏好、Android 小说文件）。
+        let remote = try await sync2.read(target)
+        let carryover = remote.archive.flatMap { AppBackup.extractCarryover(from: $0) }
+        let localData = try await AppBackup.createBackupData(preserving: carryover)
+        let base = baseStore.load(target: baseTarget(target), requireV2: remote.source == .v2)
         let nowMs = Self.currentMs()
         let data = try await Task.detached(priority: .userInitiated) {
             var archive = try AppBackup.decodeArchive(localData)
@@ -91,24 +109,21 @@ extension WebDAVSync {
             archive.portable = portable
             return try AppBackup.encodeArchive(archive)
         }.value
-        try await upload(data, to: target, condition: .unconditional)
-        return data
+        let committed = try await sync2.write(target, remote: remote, archive: data)
+        await recordBase(fromArchive: committed, target: target)
+        return committed
     }
 
-    /// 仅拉取：保持「云端优先」恢复，恢复后以云端内容写基线。
+    /// 仅拉取：保持「云端优先」恢复，恢复后以云端内容写基线；不执行任何 PUT。
     func pullRemoteSnapshot(_ target: Target) async throws -> AppBackup.RestoreSummary {
-        guard let remote = try await transport.get(target) else { throw SyncError.noRemoteBackup }
-        let summary = try await AppBackup.restore(from: remote.data)
-        await recordBase(fromArchive: remote.data, target: target)
+        let remote = try await sync2.read(target)
+        guard let archive = remote.archive else { throw SyncError.noRemoteBackup }
+        let summary = try await AppBackup.restore(from: archive)
+        await recordBase(fromArchive: archive, target: target)
         return summary
     }
 
     // MARK: 基线
-
-    private func upload(_ data: Data, to target: Target, condition: WebDAVPutCondition) async throws {
-        try await transport.put(target, data: data, condition: condition)
-        await recordBase(fromArchive: data, target: target)
-    }
 
     /// 以给定归档的内容写基线。
     private func recordBase(fromArchive data: Data, target: Target) async {

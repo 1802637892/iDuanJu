@@ -247,23 +247,50 @@ final class BoardFeed: ObservableObject {
 }
 
 /// Keeps the board feeds alive across page switches and re-entries.
+///
+/// 榜单页面拿到的是 `BoardFeed` 对象本身，只清字典清不掉视图手里的旧对象（旧内容与旧的失败状态会一直显示），
+/// 所以缓存失效时还要推进修订号：首页观察它，据此重建榜单视图并重新加载。
 @MainActor
-final class BoardCache {
+final class BoardCache: ObservableObject {
     static let shared = BoardCache()
+    /// 榜单缓存版本：失效一次加一。
+    @Published private(set) var revision = 0
     private var feeds: [String: BoardFeed] = [:]
+
     func feed(_ b: BoardSpec) -> BoardFeed {
         if let f = feeds[b.id] { return f }
         let f = BoardFeed(b)
         feeds[b.id] = f
         return f
     }
+
     func invalidate(pluginID: String) {
         let prefix = "site-plugin:\(pluginID)-"
-        feeds = feeds.filter { !$0.key.hasPrefix(prefix) }
+        let stale = feeds.keys.filter { $0.hasPrefix(prefix) }
+        guard !stale.isEmpty else { return }
+        stale.forEach { feeds.removeValue(forKey: $0) }
+        bump()
     }
+
     func clearAll() {
         feeds.removeAll()
+        bump()
     }
+
+    /// 同步恢复只在真改动了本机数据时清缓存：没有变化就保持首页现有榜单与加载状态。
+    func reloadIfChanged(_ changed: Bool) {
+        guard changed else { return }
+        feeds.removeAll()
+        bump()
+    }
+
+    /// 仅测试用：清空缓存并把修订号归零，避免用例之间互相推进刷新信号。
+    func resetForTests() {
+        feeds.removeAll()
+        revision = 0
+    }
+
+    private func bump() { revision += 1 }
 }
 
 // MARK: - Floating header plumbing
@@ -2045,8 +2072,11 @@ private struct HomeFeedPage: View {
     let source: HomeSource
     let isPrimary: Bool
     @Binding var tab: HomeTab
+    @ObservedObject private var boardCache = BoardCache.shared
     @State private var legacyChannels: [HuangguoChannel] = []
     @State private var legacyError: Error?
+    /// 现在的频道列表是在哪个榜单缓存版本下拉到的；版本变了就要重取。
+    @State private var legacyRevision = -1
     @Environment(\.layoutMetrics) private var layout
     private var gutter: CGFloat { layout.pagePadding }
     /// DEBUG `STV_HOME_SCROLL=bottom` opens the feed scrolled to the end (simulator screenshots).
@@ -2085,6 +2115,7 @@ private struct HomeFeedPage: View {
                         if source == .hongguo { HomeContinueSection() }
                         sections(boards)
                     }
+                    .id(boardCache.revision)
                 }
             }
             .padding(.bottom, 24)
@@ -2097,7 +2128,7 @@ private struct HomeFeedPage: View {
         .refreshable {
             if tab == .actorRank { await ActorRankStore.shared.reload() } else { boards.forEach { BoardCache.shared.feed($0).load(force: true) } }
         }
-        .task(id: tab) { if case .huangguo(.legacy) = tab, legacyChannels.isEmpty { await loadLegacy() } }
+        .task(id: legacyReloadKey) { await reloadLegacyIfStale() }
     }
 
     /// ui-redesign 10: secondary boards are the same segmented control as 找剧.
@@ -2150,6 +2181,17 @@ private struct HomeFeedPage: View {
                 .padding(.top, 24)
             }
         }
+    }
+
+    /// 榜单缓存版本一变（例如同步恢复改了本机数据），已缓存的频道列表和错误状态都必须作废。
+    private var legacyReloadKey: String { "\(tab)-\(boardCache.revision)" }
+
+    private func reloadLegacyIfStale() async {
+        guard case .huangguo(.legacy) = tab else { return }
+        guard legacyChannels.isEmpty || legacyRevision != boardCache.revision else { return }
+        legacyError = nil
+        await loadLegacy()
+        legacyRevision = boardCache.revision
     }
 
     private func loadLegacy() async {
@@ -2348,6 +2390,7 @@ private struct PluginEditorialFeed: View {
     let pluginID: String
     let isPrimary: Bool
     @ObservedObject private var pluginStore = PluginStore.shared
+    @ObservedObject private var boardCache = BoardCache.shared
     @State private var selectedTabID = ""
     @State private var bootstrapped = false
     @State private var bootstrapError: Error?
@@ -2383,9 +2426,16 @@ private struct PluginEditorialFeed: View {
                 DynamicSiteFeed(source: source, isPrimary: isPrimary)
             }
         }
-        .task(id: "\(pluginID):\(pluginStore.plugin(pluginID)?.manifest.version ?? ""):\(pluginStore.plugin(pluginID)?.updatedAt.timeIntervalSince1970 ?? 0)") {
+        .task(id: bootstrapTaskKey) {
             await bootstrap(force: cachedCategories.isEmpty)
         }
+    }
+
+    /// 插件版本或榜单缓存版本变化时重新走一遍首屏引导：同步恢复换了插件内容也要重取。
+    private var bootstrapTaskKey: String {
+        let version = pluginStore.plugin(pluginID)?.manifest.version ?? ""
+        let updatedAt = pluginStore.plugin(pluginID)?.updatedAt.timeIntervalSince1970 ?? 0
+        return "\(pluginID):\(version):\(updatedAt):\(boardCache.revision)"
     }
 
     private var bootstrapSkeleton: some View {
@@ -2445,6 +2495,7 @@ private struct PluginEditorialFeed: View {
                             .padding(.top, 24)
                         }
                     }
+                    .id(boardCache.revision)
                 }
             }
             .padding(.bottom, 24)
@@ -2491,6 +2542,7 @@ private struct FeedScrollTopOffsetKey: PreferenceKey {
 private struct DynamicSiteFeed: View {
     let source: DramaSource
     var isPrimary: Bool = false
+    @ObservedObject private var boardCache = BoardCache.shared
     @State private var categories: [SiteCategory] = []
     @State private var selected = ""
     @State private var heroIndex = 0
@@ -2551,6 +2603,8 @@ private struct DynamicSiteFeed: View {
             .scrollIndicators(.hidden)
             .accessibilityIdentifier("home.page.\(source.label)")
             .refreshable { await refresh() }
+            // 同步恢复改了本机数据：重新拉分类并重置分页（清空旧列表、错误与加载中标记）。
+            .compatOnChange(of: boardCache.revision) { _ in Task { await refresh() } }
             .overlay(alignment: .bottomTrailing) {
                 VStack(spacing: 10) {
                     if showBackToTop {

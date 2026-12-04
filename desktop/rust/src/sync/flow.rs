@@ -1,15 +1,15 @@
-//! 「立即双向同步」流程（规格见 `shared/sync/README.md` 的「同步流程」）。
+//! 「立即双向同步」流程（规格见 `shared/sync/README.md` 与 `shared/sync/sync-v2.md`）。
 //!
-//! GET（记 ETag）→ 本机 / 基线 / 云端三方合并 → 写回本机 → 导出并 PUT（带前置条件）
-//! → 412 整轮重来 → 成功后写基线。
+//! 传输层由 `v2_flow` 负责：读取 manifest（404 回退 v1）→ 三方合并 → 写回本机 → 只上传变化的段
+//! → 412 整轮重来 → 成功后写基线。合并语义与 v1 完全一致。
 
-use super::base::{delete_base, load_base, save_base, sync_target};
+use super::base::{load_base, save_base, sync_target};
 use super::doc::{hash_doc, SyncDoc};
-use super::fragment::{desktop_fragment, local_view};
+use super::fragment::desktop_fragment;
 use super::merge::merge;
+use super::v2_flow;
 use super::view::project_portable;
-use super::webdav::{precondition_for, PutOutcome, RemoteFile, WebDavRemote, WritePrecondition};
-use crate::library::{decode_idjbackup, encode_idjbackup, LibraryStore};
+use crate::library::LibraryStore;
 use crate::models::WebDavConfig;
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
@@ -47,62 +47,15 @@ impl SyncError {
     }
 }
 
-/// 一轮同步准备好的上传内容。
-struct Round {
-    payload: Vec<u8>,
-    precondition: WritePrecondition,
-    /// 恢复完成、上传之前先落盘的过渡基线（云端 R + 合并后的删除记录）；无云端文件时为 None。
-    interim_base: Option<SyncDoc>,
-    /// 上传成功后写入的哈希化基线。
-    base: SyncDoc,
-    pulled: Value,
-}
-
 /// 执行一次双向同步，返回从云端合并进来的条目统计。
 pub async fn run_webdav_sync(store: &RwLock<LibraryStore>, cfg: &WebDavConfig) -> Result<Value, SyncError> {
     let _guard = SYNC_GUARD.try_lock().map_err(|_| SyncError::Busy)?;
-    let remote_store = WebDavRemote::new(cfg).map_err(SyncError::Network)?;
     let target = sync_target(cfg);
     let data_dir = store.read().data_dir.clone();
     let base = load_base(&data_dir, &target);
-    // 412 重来时沿用第一轮的本机文档，避免把上一轮拉下来的云端改动误当成本机改动
-    let mut local_snapshot: Option<SyncDoc> = None;
-    for _ in 0..MAX_SYNC_ATTEMPTS {
-        let remote = remote_store.fetch().await.map_err(SyncError::Network)?;
-        let round = prepare_round(&mut store.write(), remote.as_ref(), base.as_ref(), &mut local_snapshot)?;
-        // 已经修改本机状态，若后续 PUT 遭遇网络失败或 412 耗尽，先落盘过渡基线避免下次同步把 R 误判为本机改动
-        if let Some(interim) = &round.interim_base {
-            if save_base(&data_dir, &target, interim).is_err() {
-                let _ = delete_base(&data_dir);
-            }
-        }
-        let outcome = remote_store.store(round.payload, &round.precondition).await.map_err(SyncError::Network)?;
-        if outcome == PutOutcome::Stored {
-            save_base(&data_dir, &target, &round.base).map_err(SyncError::Internal)?;
-            return Ok(round.pulled);
-        }
-    }
-    Err(SyncError::Conflict(MAX_SYNC_ATTEMPTS))
-}
-
-/// 在写锁内完成合并、写回和导出，保证与 `settings.update` 等调用互斥。
-fn prepare_round(
-    store: &mut LibraryStore,
-    remote: Option<&RemoteFile>,
-    base: Option<&SyncDoc>,
-    local_snapshot: &mut Option<SyncDoc>,
-) -> Result<Round, SyncError> {
-    let local = local_snapshot.get_or_insert_with(|| local_view(store)).clone();
-    let archive = remote.map(|f| decode_idjbackup(&f.bytes)).transpose().map_err(SyncError::Parse)?;
-    let merged = merge_round(store, archive.as_ref(), base, &local).map_err(SyncError::Internal)?;
-    let payload = encode_idjbackup(&merged.upload).map_err(SyncError::Internal)?;
-    Ok(Round {
-        payload,
-        precondition: precondition_for(remote),
-        interim_base: merged.interim_base,
-        base: merged.base,
-        pulled: merged.pulled,
-    })
+    let outcome = v2_flow::run(store, cfg, &data_dir, base.as_ref()).await?;
+    save_base(&data_dir, &target, &outcome.base).map_err(SyncError::Internal)?;
+    Ok(outcome.pulled)
 }
 
 /// 一轮合并的产物。

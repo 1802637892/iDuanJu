@@ -466,7 +466,7 @@ class HongguoWebAccount(ctx: Context) {
         }
     }
 
-    private fun parseCloudHistoryItems(raw: String): List<WatchProgress> {
+    internal fun parseCloudHistoryItems(raw: String): List<WatchProgress> {
         val root = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyList()
         val dataObj = root.optJSONObject("data")
         val arr = root.optJSONArray("items")
@@ -476,8 +476,9 @@ class HongguoWebAccount(ctx: Context) {
             ?: dataObj?.optJSONArray("list")
             ?: dataObj?.optJSONArray("history")
             ?: return emptyList()
+        val total = minOf(arr.length(), 200)
         val out = ArrayList<WatchProgress>()
-        for (i in 0 until arr.length()) {
+        for (i in 0 until total) {
             val o = arr.optJSONObject(i) ?: continue
             val sid = listOf("seriesId", "series_id", "book_id", "bookId").firstNotNullOfOrNull { o.optString(it).trim().takeIf { v -> v.isNotEmpty() } } ?: continue
             if (!sid.all { it.isDigit() }) continue
@@ -489,11 +490,7 @@ class HongguoWebAccount(ctx: Context) {
             val updRaw = listOf("updatedAtMs", "read_timestamp_ms", "update_time_ms", "read_time").firstNotNullOfOrNull { o.optString(it).toLongOrNull() } ?: 0L
             val sec = if (posRaw > 1000.0) posRaw / 1000.0 else posRaw
             val dur = if (durRaw > 1000.0) durRaw / 1000.0 else durRaw
-            val updatedAt = when {
-                updRaw > 1_000_000_000_000L -> updRaw
-                updRaw > 1_000_000_000L -> updRaw * 1000L
-                else -> System.currentTimeMillis()
-            }
+            val updatedAt = LibraryStore.cloudHistoryTimestampMs(updRaw, i, total)
             out += WatchProgress(sid, title, cover, (ep - 1).coerceAtLeast(0), ep, sec.coerceAtLeast(0.0), dur.coerceAtLeast(0.0), updatedAt)
         }
         return out

@@ -42,6 +42,14 @@ final class SyncThreeWayCaseTests: XCTestCase {
         XCTAssertEqual(value.sha256.count, 64)
     }
 
+    func testCanonicalJSONExpandsExponentsToPlainDecimal() {
+        XCTAssertEqual(SyncValue.double(1e-7).canonicalJSON, "0.0000001")
+        XCTAssertEqual(SyncValue.double(-1e-7).canonicalJSON, "-0.0000001")
+        XCTAssertEqual(SyncValue.double(1e20).canonicalJSON, "100000000000000000000")
+        XCTAssertEqual(SyncValue.double(1.5e-8).canonicalJSON, "0.000000015")
+        XCTAssertEqual(SyncValue.double(2.5e16).canonicalJSON, "25000000000000000")
+    }
+
     func testTombstoneLimitKeepsNewest() {
         let engine = SyncThreeWay(nowMs: 1_000, tombstoneTtlMs: 1_000, tombstoneLimit: 2)
         var remote = SyncDoc()

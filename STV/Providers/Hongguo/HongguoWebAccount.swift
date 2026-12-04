@@ -833,8 +833,9 @@ final class HongguoWebAccount: ObservableObject {
             ?? (dataObj?["list"] as? [[String: Any]])
             ?? (dataObj?["history"] as? [[String: Any]])
         guard let list, !list.isEmpty else { return nil }
+        let capped = Array(list.prefix(200))
         var out: [WatchProgress] = []
-        for item in list {
+        for (idx, item) in capped.enumerated() {
             let sid = stringField(item, keys: ["seriesId", "series_id", "book_id", "bookId"])
             guard !sid.isEmpty, sid.allSatisfy(\.isNumber) else { continue }
             let title = stringField(item, keys: ["seriesTitle", "series_name", "book_name", "title"])
@@ -846,9 +847,7 @@ final class HongguoWebAccount: ObservableObject {
             let updatedMs = doubleField(item, keys: ["updatedAtMs", "read_timestamp_ms", "update_time_ms", "read_time"])
             let sec = posMs > 1000 ? posMs / 1000.0 : posMs
             let dur = durMs > 1000 ? durMs / 1000.0 : durMs
-            let updatedAt: Date = updatedMs > 1_000_000_000_000
-                ? Date(timeIntervalSince1970: updatedMs / 1000.0)
-                : (updatedMs > 1_000_000_000 ? Date(timeIntervalSince1970: updatedMs) : Date())
+            let updatedAt = LibraryStore.cloudHistoryDate(rawUpdatedAtMs: updatedMs, index: idx, total: capped.count)
             let series = HGSeries(source: .hongguo, seriesId: sid, title: title, cover: cover, episodeCount: epCount)
             out.append(WatchProgress(series: series, episodeIndex: max(0, ep - 1), episodeNumber: ep, seconds: max(0, sec), duration: max(0, dur), updatedAt: updatedAt))
         }

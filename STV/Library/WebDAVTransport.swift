@@ -27,10 +27,29 @@ enum WebDAVPutCondition: Sendable, Equatable {
 }
 
 /// WebDAV 传输层，测试中可替换为内存实现。PUT 遇到 HTTP 412 时抛出 `WebDAVSync.SyncError.preconditionFailed`。
+///
+/// `path` 是相对用户配置目录的相对路径（v1 文件名或 `sync2/...`）。
 protocol WebDAVTransport: Sendable {
     func ensureFolder(_ target: WebDAVSync.Target) async throws -> Int
-    func get(_ target: WebDAVSync.Target) async throws -> WebDAVRemoteFile?
-    func put(_ target: WebDAVSync.Target, data: Data, condition: WebDAVPutCondition) async throws
+    func ensureCollection(_ target: WebDAVSync.Target, path: String) async throws -> Int
+    func get(_ target: WebDAVSync.Target, path: String) async throws -> WebDAVRemoteFile?
+    func put(_ target: WebDAVSync.Target, path: String, data: Data, condition: WebDAVPutCondition) async throws
+    func delete(_ target: WebDAVSync.Target, path: String) async throws
+}
+
+extension WebDAVTransport {
+    /// 子目录默认复用根目录探测：内存实现可以不关心目录结构。
+    func ensureCollection(_ target: WebDAVSync.Target, path: String) async throws -> Int {
+        try await ensureFolder(target)
+    }
+
+    func get(_ target: WebDAVSync.Target) async throws -> WebDAVRemoteFile? {
+        try await get(target, path: WebDAVSync.syncFileName)
+    }
+
+    func put(_ target: WebDAVSync.Target, data: Data, condition: WebDAVPutCondition) async throws {
+        try await put(target, path: WebDAVSync.syncFileName, data: data, condition: condition)
+    }
 }
 
 struct LiveWebDAVTransport: WebDAVTransport {
@@ -38,11 +57,20 @@ struct LiveWebDAVTransport: WebDAVTransport {
         try await WebDAVSync.probeAndEnsureFolder(target)
     }
 
-    func get(_ target: WebDAVSync.Target) async throws -> WebDAVRemoteFile? {
-        try await WebDAVSync.getFile(target)
+    func ensureCollection(_ target: WebDAVSync.Target, path: String) async throws -> Int {
+        try await WebDAVSync.probeAndEnsureSubfolder(target, path: path)
     }
 
-    func put(_ target: WebDAVSync.Target, data: Data, condition: WebDAVPutCondition) async throws {
-        try await WebDAVSync.putFile(target, data: data, headers: condition.headers)
+    func get(_ target: WebDAVSync.Target, path: String) async throws -> WebDAVRemoteFile? {
+        try await WebDAVSync.getFile(target, url: WebDAVSync.objectURL(target, path: path))
+    }
+
+    func put(_ target: WebDAVSync.Target, path: String, data: Data, condition: WebDAVPutCondition) async throws {
+        let url = WebDAVSync.objectURL(target, path: path)
+        try await WebDAVSync.putFile(target, data: data, headers: condition.headers, url: url)
+    }
+
+    func delete(_ target: WebDAVSync.Target, path: String) async throws {
+        try await WebDAVSync.deleteFile(target, url: WebDAVSync.objectURL(target, path: path))
     }
 }
