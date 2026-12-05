@@ -1620,16 +1620,6 @@ private fun SwitchSourceSheet(
     var searchedCount by remember(currentSid, currentTitle) { mutableIntStateOf(0) }
     var candidates by remember(currentSid, currentTitle) { mutableStateOf<List<SwitchSourceCandidate>>(emptyList()) }
 
-    fun matchTier(itemTitle: String, targetNorm: String): Int {
-        if (targetNorm.isEmpty()) return 2
-        val candNorm = app.iduanju.core.util.SearchResultGrouper.normalizeTitle(itemTitle)
-        if (candNorm == targetNorm) return 0
-        if (minOf(candNorm.length, targetNorm.length) >= 2 &&
-            (candNorm.contains(targetNorm) || targetNorm.contains(candNorm))
-        ) return 1
-        return 2
-    }
-
     LaunchedEffect(currentSid, currentTitle, sources) {
         val q = currentTitle.trim()
         if (q.isEmpty() || sources.isEmpty()) {
@@ -1639,7 +1629,6 @@ private fun SwitchSourceSheet(
         }
         loading = true
         searchedCount = 0
-        val targetNorm = app.iduanju.core.util.SearchResultGrouper.normalizeTitle(q)
         val collected = java.util.Collections.synchronizedList(ArrayList<SwitchSourceCandidate>())
         val seen = java.util.Collections.synchronizedSet(HashSet<String>())
 
@@ -1672,18 +1661,20 @@ private fun SwitchSourceSheet(
 
                         for (it in items) {
                             if (it.seriesId != currentSid && seen.add(it.seriesId)) {
-                                collected += SwitchSourceCandidate(
-                                    sourceKey = srcKey,
-                                    sourceLabel = srcLabel,
-                                    series = it,
-                                    tier = matchTier(it.title, targetNorm),
-                                )
+                                val tier = app.iduanju.core.util.SearchResultGrouper.switchSourceMatchTier(it.title, q)
+                                if (tier <= 2) {
+                                    collected += SwitchSourceCandidate(
+                                        sourceKey = srcKey,
+                                        sourceLabel = srcLabel,
+                                        series = it,
+                                        tier = tier,
+                                    )
+                                }
                             }
                         }
                         val snap = synchronized(collected) { collected.toList() }
                             .sortedWith(compareBy<SwitchSourceCandidate> { it.tier }.thenByDescending { it.series.episodeCount })
-                        val exactOrSub = snap.filter { it.tier <= 1 }
-                        val display = (if (exactOrSub.isNotEmpty()) exactOrSub else snap).take(24)
+                        val display = snap.take(24)
                         withContext(Dispatchers.Main) {
                             searchedCount += 1
                             candidates = display
@@ -1722,7 +1713,7 @@ private fun SwitchSourceSheet(
                 }
             } else if (candidates.isEmpty()) {
                 Box(Modifier.fillMaxWidth().padding(vertical = 32.dp), contentAlignment = Alignment.Center) {
-                    Text("已搜索 ${sources.size} 个已启用片源，未找到「$currentTitle」的其他源", color = c.secondary, fontSize = 13.sp)
+                    Text("已搜索 ${sources.size} 个已启用片源，未找到「$currentTitle」的相关片源", color = c.secondary, fontSize = 13.sp)
                 }
             } else {
                 candidates.forEach { cand ->

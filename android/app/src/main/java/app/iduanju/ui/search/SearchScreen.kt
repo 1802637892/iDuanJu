@@ -350,10 +350,12 @@ fun SearchScreen(
                                 srcPairs += it.seriesId to tid
                             }
                         }
-                        Triple(app.iduanju.core.hongguo.HGPage(merged, anyMore && merged.isNotEmpty()), srcPairs, src)
+                        val ranked = SearchResultGrouper.rankByQuery(merged, q)
+                        Triple(app.iduanju.core.hongguo.HGPage(ranked, anyMore && ranked.isNotEmpty()), srcPairs, src)
                     } else {
                         val single = searchSingle(src)
-                        Triple(single, single.items.map { it.seriesId to src }, src)
+                        val rankedItems = if (reset) SearchResultGrouper.rankByQuery(single.items, q) else single.items
+                        Triple(single.copy(items = rankedItems), rankedItems.map { it.seriesId to src }, src)
                     }
                 }
                 if (myGen != searchGen) return@launch
@@ -505,6 +507,7 @@ fun SearchScreen(
                                 items = items.toList(),
                                 sourceOf = { vm.itemSources[it.seriesId] ?: SearchResultGrouper.inferSourceId(it.seriesId) },
                                 pinnedSourceIds = pinnedSet,
+                                query = submitted,
                             )
                         } else emptyList()
                     }

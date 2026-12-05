@@ -72,10 +72,81 @@ object SearchResultGrouper {
         return cleaned.ifEmpty { base.lowercase() }
     }
 
+    private fun bigramDice(a: String, b: String): Double {
+        if (a.isEmpty() || b.isEmpty()) return 0.0
+        if (a == b) return 1.0
+        if (a.length < 2 || b.length < 2) return 0.0
+        val countsA = HashMap<String, Int>()
+        for (i in 0 until a.length - 1) {
+            val bg = a.substring(i, i + 2)
+            countsA[bg] = (countsA[bg] ?: 0) + 1
+        }
+        var overlap = 0
+        for (i in 0 until b.length - 1) {
+            val bg = b.substring(i, i + 2)
+            val rem = countsA[bg] ?: 0
+            if (rem > 0) {
+                overlap++
+                countsA[bg] = rem - 1
+            }
+        }
+        return (2.0 * overlap) / ((a.length - 1) + (b.length - 1))
+    }
+
+    /**
+     * Title match tier for 换源 (switch-source):
+     * 0 = exact normalized title match, 1 = containment match,
+     * 2 = strong bigram similarity (>= 0.55), 3 = unrelated (excluded).
+     */
+    fun switchSourceMatchTier(candidateTitle: String, targetTitle: String): Int {
+        val targetNorm = normalizeTitle(targetTitle)
+        val candNorm = normalizeTitle(candidateTitle)
+        if (targetNorm.isEmpty() || candNorm.isEmpty()) return 3
+        if (candNorm == targetNorm) return 0
+        if (minOf(candNorm.length, targetNorm.length) >= 2 &&
+            (candNorm.contains(targetNorm) || targetNorm.contains(candNorm))
+        ) return 1
+        if (minOf(candNorm.length, targetNorm.length) >= 3 &&
+            bigramDice(candNorm, targetNorm) >= 0.55
+        ) return 2
+        return 3
+    }
+
+    /**
+     * Relevance tier for search results against the user's query (lower is more relevant).
+     */
+    fun searchRelevanceTier(item: HGSeries, query: String): Int {
+        val qRaw = query.trim().lowercase()
+        val qNorm = normalizeTitle(query)
+        if (qRaw.isEmpty() && qNorm.isEmpty()) return 0
+        val candNorm = normalizeTitle(item.title)
+        if (qNorm.isNotEmpty() && candNorm == qNorm) return 0
+        if (qNorm.isNotEmpty() && candNorm.startsWith(qNorm)) return 1
+        if (qNorm.isNotEmpty() &&
+            (candNorm.contains(qNorm) || (candNorm.length >= 2 && qNorm.contains(candNorm)))
+        ) return 2
+        if (qRaw.isNotEmpty() && (
+                item.author?.lowercase()?.contains(qRaw) == true ||
+                    item.subtitle?.lowercase()?.contains(qRaw) == true ||
+                    item.tags.any { it.lowercase().contains(qRaw) }
+                )
+        ) return 3
+        if (qNorm.length >= 2 && candNorm.length >= 2 && bigramDice(candNorm, qNorm) >= 0.40) return 4
+        return 5
+    }
+
+    fun rankByQuery(items: List<HGSeries>, query: String): List<HGSeries> {
+        if (query.isBlank() || items.size <= 1) return items
+        return items.withIndex()
+            .sortedWith(compareBy<IndexedValue<HGSeries>> { searchRelevanceTier(it.value, query) }.thenBy { it.index })
+            .map { it.value }
+    }
+
     fun group(
         items: List<HGSeries>,
         sourceOf: (HGSeries) -> String = { inferSourceId(it.seriesId) },
         pinnedSourceIds: Set<String> = emptySet(),
+        query: String = "",
     ): List<Group> {
         val order = ArrayList<String>()
         val buckets = LinkedHashMap<String, MutableList<HGSeries>>()
@@ -93,7 +164,7 @@ object SearchResultGrouper {
             }
         }
 
-        return order.mapNotNull { key ->
+        val groups = order.mapNotNull { key ->
             val list = buckets[key] ?: return@mapNotNull null
             if (list.isEmpty()) return@mapNotNull null
             val ranked = list.withIndex().sortedWith(
@@ -104,6 +175,13 @@ object SearchResultGrouper {
             ).map { it.value }
             Group(key = key, items = ranked)
         }
+        if (query.isBlank() || groups.size <= 1) return groups
+        return groups.withIndex()
+            .sortedWith(
+                compareBy<IndexedValue<Group>> { g -> g.value.items.minOf { searchRelevanceTier(it, query) } }
+                    .thenBy { it.index },
+            )
+            .map { it.value }
     }
 
     fun inferSourceId(seriesId: String): String = when {
