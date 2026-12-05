@@ -3,6 +3,19 @@ import AVFoundation
 import AVKit
 import UIKit
 
+/// Idle-timer policy for video playback so active long-video watching prevents screen auto-lock.
+enum PlaybackIdleTimerPolicy {
+    static func shouldKeepScreenAwake(
+        paused: Bool,
+        pipActive: Bool,
+        backgrounded: Bool,
+        sceneActive: Bool,
+        isAudioOnly: Bool
+    ) -> Bool {
+        !paused && !pipActive && !backgrounded && sceneActive && !isAudioOnly
+    }
+}
+
 /// Route entry. Hosts one `PlayerScreen` per series so switching season (多季) rebuilds the coordinator cleanly.
 struct VerticalPlayerView: View {
     let series: HGSeries
@@ -62,8 +75,19 @@ struct PlayerScreen: View {
     @State private var seekRun: (total: Int, at: Date)?
     @Environment(\.verticalSizeClass) private var vClass
     @Environment(\.layoutMetrics) private var layoutMetrics
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var library = LibraryStore.shared
+
+    private var keepScreenAwake: Bool {
+        PlaybackIdleTimerPolicy.shouldKeepScreenAwake(
+            paused: co.paused,
+            pipActive: co.pipActive,
+            backgrounded: co.backgrounded,
+            sceneActive: scenePhase == .active,
+            isAudioOnly: co.openedContainer == .audio
+        )
+    }
 
     private var landscape: Bool { vClass == .compact || (layoutMetrics.isPad && layoutMetrics.isLandscape) }
     private var canShowPadSplit: Bool {
@@ -313,11 +337,16 @@ struct PlayerScreen: View {
         .onAppear {
             MusicPlayerEngine.shared.enterImmersive("video")
             StatusBarGate.shared.setHidden(landscape || !controlsVisible || panel == .danmaku, animated: false)
+            UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
+        }
+        .compatOnChange(of: keepScreenAwake) { awake in
+            UIApplication.shared.isIdleTimerDisabled = awake
         }
         .compatOnChange(of: landscape || !controlsVisible || panel == .danmaku) { hideBar in
             StatusBarGate.shared.setHidden(hideBar)
         }
         .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
             MusicPlayerEngine.shared.leaveImmersive("video")
             StatusBarGate.shared.setHidden(false)
             co.teardown()
@@ -677,6 +706,7 @@ struct PlayerScreen: View {
     }
 
     private func exitPlayer() {
+        UIApplication.shared.isIdleTimerDisabled = false
         StatusBarGate.shared.setHidden(false)
         co.teardown()
         adjuster.restoreBrightness()

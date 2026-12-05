@@ -153,4 +153,65 @@ final class PlayerEngineTests: XCTestCase {
         let json = "{\"danmuku\":[[3,\"right\",\"#00FF00\",\"u\",\"绿\"]]}"
         XCTAssertEqual(DanmakuFile.parse(Data(json.utf8)).first?.color, "#00FF00")
     }
+
+    func testPlaybackIdleTimerPolicyKeepsScreenAwakeOnlyWhileActivelyPlayingVideo() {
+        XCTAssertTrue(PlaybackIdleTimerPolicy.shouldKeepScreenAwake(
+            paused: false, pipActive: false, backgrounded: false, sceneActive: true, isAudioOnly: false
+        ))
+        XCTAssertFalse(PlaybackIdleTimerPolicy.shouldKeepScreenAwake(
+            paused: true, pipActive: false, backgrounded: false, sceneActive: true, isAudioOnly: false
+        ))
+        XCTAssertFalse(PlaybackIdleTimerPolicy.shouldKeepScreenAwake(
+            paused: false, pipActive: true, backgrounded: false, sceneActive: true, isAudioOnly: false
+        ))
+        XCTAssertFalse(PlaybackIdleTimerPolicy.shouldKeepScreenAwake(
+            paused: false, pipActive: false, backgrounded: true, sceneActive: true, isAudioOnly: false
+        ))
+        XCTAssertFalse(PlaybackIdleTimerPolicy.shouldKeepScreenAwake(
+            paused: false, pipActive: false, backgrounded: false, sceneActive: false, isAudioOnly: false
+        ))
+        XCTAssertFalse(PlaybackIdleTimerPolicy.shouldKeepScreenAwake(
+            paused: false, pipActive: false, backgrounded: false, sceneActive: true, isAudioOnly: true
+        ))
+    }
+
+    func testEpisodeFeedSyncMathIgnoresRotationHeightChangesAndSelectsUserSwipe() {
+        let now = Date()
+        // Rotation changed pageHeight from 852 -> 393 before sync completed: must NOT select a new episode.
+        XCTAssertNil(EpisodeFeedSyncMath.shouldSelectOnSettle(
+            alignedOnce: true,
+            userInitiatedScroll: false,
+            now: now,
+            programmaticScrollUntil: now.addingTimeInterval(-1),
+            pageHeight: 393,
+            syncedPageHeight: 852,
+            count: 20,
+            lastOffsetY: 5 * 852,
+            current: 5
+        ))
+        // Even if scroll phase fired without user drag, stale height mismatch is rejected.
+        XCTAssertNil(EpisodeFeedSyncMath.shouldSelectOnSettle(
+            alignedOnce: true,
+            userInitiatedScroll: true,
+            now: now,
+            programmaticScrollUntil: now.addingTimeInterval(-1),
+            pageHeight: 393,
+            syncedPageHeight: 852,
+            count: 20,
+            lastOffsetY: 5 * 852,
+            current: 5
+        ))
+        // Genuine user swipe at matched pageHeight selects the landed episode.
+        XCTAssertEqual(EpisodeFeedSyncMath.shouldSelectOnSettle(
+            alignedOnce: true,
+            userInitiatedScroll: true,
+            now: now,
+            programmaticScrollUntil: now.addingTimeInterval(-1),
+            pageHeight: 393,
+            syncedPageHeight: 393,
+            count: 20,
+            lastOffsetY: 6 * 393,
+            current: 5
+        ), 6)
+    }
 }

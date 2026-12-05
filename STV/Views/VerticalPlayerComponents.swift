@@ -411,6 +411,8 @@ struct EpisodeFeed18<Stage: View>: View {
     @State private var lastOffsetY: CGFloat = 0
     @State private var alignedOnce = false
     @State private var programmaticScrollUntil: Date = .distantPast
+    @State private var userScrollActive = false
+    @State private var syncedPageHeight: CGFloat = 0
 
     init(
         count: Int,
@@ -461,33 +463,49 @@ struct EpisodeFeed18<Stage: View>: View {
                 feed.y = y
             }
         }
-        .onScrollPhaseChange { _, phase in
+        .onScrollPhaseChange { oldPhase, phase in
+            if oldPhase == .interacting || phase == .interacting || oldPhase == .decelerating || phase == .decelerating {
+                userScrollActive = true
+            }
             let settled = phase == .idle
             feedSettled = settled
             if settled {
-                if alignedOnce, Date() >= programmaticScrollUntil, pageH > 1, count > 0 {
-                    let landed = max(0, min(count - 1, Int((lastOffsetY / pageH).rounded())))
-                    if landed != current { onSelect(landed) }
+                if let landed = EpisodeFeedSyncMath.shouldSelectOnSettle(
+                    alignedOnce: alignedOnce,
+                    userInitiatedScroll: userScrollActive,
+                    now: Date(),
+                    programmaticScrollUntil: programmaticScrollUntil,
+                    pageHeight: pageH,
+                    syncedPageHeight: syncedPageHeight,
+                    count: count,
+                    lastOffsetY: lastOffsetY,
+                    current: current
+                ) {
+                    onSelect(landed)
                 }
+                userScrollActive = false
                 onSettledCheck()
             }
         }
         .onChange(of: position.viewID(type: Int.self)) { _, newID in
-            guard alignedOnce, Date() >= programmaticScrollUntil, !feedSettled, let newID, newID != current else { return }
+            guard alignedOnce, userScrollActive, abs(pageH - syncedPageHeight) <= 1,
+                  Date() >= programmaticScrollUntil, !feedSettled, let newID, newID != current else { return }
             onSelect(newID)
         }
         .task(id: syncKey) {
             guard let target = current, count > 0, pageSize.height > 1 else { return }
+            userScrollActive = false
+            syncedPageHeight = pageH
             let expectedY = CGFloat(target) * pageH
             feed.y = expectedY
             if abs(lastOffsetY - expectedY) > 2 || position.viewID(type: Int.self) != target {
-                programmaticScrollUntil = Date().addingTimeInterval(0.30)
+                programmaticScrollUntil = Date().addingTimeInterval(0.45)
                 position.scrollTo(y: expectedY)
                 for delayMs in [16, 60, 140] {
                     try? await Task.sleep(for: .milliseconds(delayMs))
                     guard !Task.isCancelled else { return }
                     if abs(lastOffsetY - expectedY) > 2 {
-                        programmaticScrollUntil = Date().addingTimeInterval(0.25)
+                        programmaticScrollUntil = Date().addingTimeInterval(0.35)
                         position.scrollTo(y: expectedY)
                     } else {
                         break
@@ -496,12 +514,33 @@ struct EpisodeFeed18<Stage: View>: View {
             }
             if !Task.isCancelled {
                 feed.y = expectedY
+                syncedPageHeight = pageH
                 alignedOnce = true
             }
         }
         .accessibilityIdentifier("player.feed")
         .accessibilityValue(feedSettled ? "idle" : "scrolling")
         .scrollDisabled(isScrollDisabled)
+    }
+}
+
+/// Pure settle-selection guard for `EpisodeFeed18`, exposed for unit testing.
+enum EpisodeFeedSyncMath {
+    static func shouldSelectOnSettle(
+        alignedOnce: Bool,
+        userInitiatedScroll: Bool,
+        now: Date,
+        programmaticScrollUntil: Date,
+        pageHeight: CGFloat,
+        syncedPageHeight: CGFloat,
+        count: Int,
+        lastOffsetY: CGFloat,
+        current: Int?
+    ) -> Int? {
+        guard alignedOnce, userInitiatedScroll, now >= programmaticScrollUntil,
+              pageHeight > 1, abs(pageHeight - syncedPageHeight) <= 1, count > 0 else { return nil }
+        let landed = max(0, min(count - 1, Int((lastOffsetY / pageHeight).rounded())))
+        return landed != current ? landed : nil
     }
 }
 

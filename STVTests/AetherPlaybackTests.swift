@@ -58,4 +58,49 @@ final class MPVPlaybackTests: XCTestCase {
         print("AETHER remote: \(route) t=\(t)")
         XCTAssertGreaterThanOrEqual(t, 2)
     }
+
+    func testResizeDoesNotSeekOrBuffer() async throws {
+        let data = try TDLibStreamTests.fixture("player_landscape.mp4")
+        let src = MockTDFileSource(data, block: 16_384)
+        let s = try XCTUnwrap(LocalHLSProxy.shared.tdURL(TDFileRef(id: 4245, size: data.count), budget: 4 * 1_048_576, source: src, chunk: 65_536))
+        defer { if let t = LocalHLSProxy.token(of: s) { LocalHLSProxy.shared.release(t) } }
+        let u = try XCTUnwrap(URL(string: s))
+
+        let e = try MPVPlayerEngine()
+        defer { e.stop() }
+        let win = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        win.isHidden = false
+        e.surface.frame = win.bounds
+        win.addSubview(e.surface)
+        e.surface.setNeedsLayout()
+        e.surface.layoutIfNeeded()
+
+        try await e.load(.direct(u), stream: nil, start: nil, title: "resize-regression")
+        e.muted = true
+        e.play(rate: 1)
+
+        let startDeadline = Date().addingTimeInterval(15)
+        while (!e.hasRenderedFrame || e.isWaiting) && Date() < startDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(e.hasRenderedFrame)
+        let seeksBefore = e.debugSeekCount
+        let cacheBefore = e.debugPausedForCacheTransitions
+
+        // Simulate portrait -> landscape rotation.
+        win.frame = CGRect(x: 0, y: 0, width: 852, height: 393)
+        e.surface.frame = win.bounds
+        e.surface.setNeedsLayout()
+        e.surface.layoutIfNeeded()
+
+        var waitingSamples = 0
+        for _ in 0..<50 {
+            try await Task.sleep(for: .milliseconds(15))
+            if e.isWaiting { waitingSamples += 1 }
+        }
+        XCTAssertGreaterThan(e.debugOutputSize.width, e.debugOutputSize.height)
+        XCTAssertEqual(e.debugSeekCount, seeksBefore)
+        XCTAssertEqual(e.debugPausedForCacheTransitions, cacheBefore)
+        XCTAssertEqual(waitingSamples, 0)
+    }
 }
