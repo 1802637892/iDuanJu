@@ -71,6 +71,10 @@ import app.iduanju.data.WatchProgress
 import app.iduanju.ui.components.*
 import app.iduanju.ui.theme.IdjThemeColors
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.size.Dimension
+import coil.size.Scale
+import coil.size.Size
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -1188,15 +1192,35 @@ private fun RichDetailBlocksSection(
                     )
                 }
                 is HGDetailBlock.Image -> {
+                    val context = LocalContext.current
+                    // URL-scoped: a reused block must not inherit the previous image's height.
+                    var imageAspectRatio by remember(block.url) { mutableFloatStateOf(1f) }
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Box(
-                            Modifier.fillMaxWidth().aspectRatio(16f / 10f)
+                        BoxWithConstraints(
+                            Modifier.fillMaxWidth().aspectRatio(imageAspectRatio)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(c.glass)
                                 .border(0.6.dp, c.hairline, RoundedCornerShape(12.dp))
                                 .pressClick(0.99f, label = block.caption ?: "查看大图") { lightboxUrl = block.url },
                         ) {
-                            AsyncImage(block.url, block.caption, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                            val widthPx = with(LocalDensity.current) { maxWidth.roundToPx() }.coerceAtLeast(1)
+                            val request = remember(context, block.url, widthPx) {
+                                // Bound decode width, not height, so tall images keep their detail.
+                                ImageRequest.Builder(context).data(block.url)
+                                    .size(Size(Dimension.Pixels(widthPx), Dimension.Undefined))
+                                    .scale(Scale.FIT)
+                                    .build()
+                            }
+                            AsyncImage(
+                                request, block.caption, Modifier.fillMaxSize(), contentScale = ContentScale.Fit,
+                                onSuccess = { state ->
+                                    val size = state.painter.intrinsicSize
+                                    if (size.width > 0f && size.height > 0f) {
+                                        val ratio = size.width / size.height
+                                        if (ratio.isFinite() && ratio > 0f) imageAspectRatio = ratio
+                                    }
+                                },
+                            )
                         }
                         if (!block.caption.isNullOrBlank()) {
                             Text(block.caption!!, color = c.tertiary, fontSize = 12.sp)

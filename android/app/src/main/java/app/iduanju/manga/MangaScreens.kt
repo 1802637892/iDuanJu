@@ -167,29 +167,32 @@ fun MangaHomePage(onOpen: (String) -> Unit) {
         return
     }
 
-    var source by remember { mutableStateOf(providers[0].source) }
-    LaunchedEffect(providers) { if (providers.none { it.source == source }) source = providers[0].source }
+    val vm: MangaHomeState = androidx.lifecycle.viewmodel.compose.viewModel()
+    val source = vm.source.value.takeIf { id -> providers.any { it.source == id } } ?: providers[0].source
+    LaunchedEffect(source) { vm.selectSource(source) }
     val p = store.providerOrNull(source) ?: providers[0]
-    var cat by remember(source) { mutableStateOf(p.categories.firstOrNull() ?: MangaCategory("home", "首页")) }
-    var query by remember { mutableStateOf("") }
-    var searching by remember { mutableStateOf<String?>(null) }
-    val items = remember(source, cat, searching) { mutableStateListOf<MangaItem>() }
-    var page by remember(source, cat, searching) { mutableIntStateOf(0) }
-    var hasMore by remember(source, cat, searching) { mutableStateOf(true) }
-    var loading by remember(source, cat, searching) { mutableStateOf(false) }
-    var error by remember(source, cat, searching) { mutableStateOf<String?>(null) }
-    suspend fun more() {
-        if (loading || !hasMore) return
-        loading = true
-        try {
-            val r = withContext(Dispatchers.IO) { searching?.let { p.search(it, page + 1) } ?: p.list(cat, page + 1) }
-            val seen = items.map { it.id }.toHashSet(); items.addAll(r.items.filter { seen.add(it.id) }); page += 1; hasMore = r.hasMore; error = null
-        } catch (e: Exception) { error = e.message ?: "加载失败"; hasMore = false } finally { loading = false }
+    // Only reuse a selected category for its own provider, including during source fallback.
+    var cat by vm.category
+    val activeCat = cat.takeIf { vm.source.value == source } ?: p.categories.firstOrNull() ?: MangaCategory("home", "首页")
+    var query by vm.query
+    var searching by vm.searching
+    val feed = vm.feed(source, activeCat, searching)
+    val items = feed.items
+    var hasMore by feed.hasMore
+    val loading by feed.loading
+    var error by feed.error
+    fun more() = vm.loadMore(feed, p, activeCat, searching)
+    // Returning from detail must not fetch page N+1 simply because this composition was recreated.
+    LaunchedEffect(feed) { if (feed.page.intValue == 0) more() }
+    val grid = feed.grid
+    val nearEnd by remember(grid) {
+        derivedStateOf {
+            val layout = grid.layoutInfo
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index
+            lastVisible != null && layout.totalItemsCount > 0 && lastVisible >= layout.totalItemsCount - 6
+        }
     }
-    LaunchedEffect(source, cat, searching) { more() }
-    val grid = rememberLazyGridState()
-    val nearEnd by remember { derivedStateOf { (grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= grid.layoutInfo.totalItemsCount - 6 } }
-    LaunchedEffect(nearEnd, items.size) { if (nearEnd && items.isNotEmpty()) more() }
+    LaunchedEffect(feed, nearEnd, items.size) { if (nearEnd && items.isNotEmpty()) more() }
     val scope = rememberCoroutineScope()
     val cols = LocalLayoutMetrics.current.posterCols
     val showBackToTop by remember(grid, cols) {
@@ -203,14 +206,12 @@ fun MangaHomePage(onOpen: (String) -> Unit) {
             horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         item(key = "header", span = { GridItemSpan(maxLineSpan) }, contentType = "header") {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(top = 6.dp)) {
-                MangaSourceStrip(providers.map { it.source to it.label }, source, { next ->
-                    if (next != source) { source = next; searching = null; query = "" }
-                })
+                MangaSourceStrip(providers.map { it.source to it.label }, source, vm::selectSource)
                 GlassTextField(query, { query = it }, placeholder = "搜索${p.label}", icon = Icons.Rounded.Search, capsule = true, minHeight = 44.dp,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions(onSearch = { searching = query.trim().ifEmpty { null } }),
                     trailing = if (searching == null) null else ({ MiniButton("取消") { query = ""; searching = null } }))
                 if (searching == null) LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(p.categories, contentType = { "category" }) { k -> OptionChip(k.title, k.id == cat.id, minHeight = 36.dp) { cat = k } }
+                    items(p.categories, contentType = { "category" }) { k -> OptionChip(k.title, k.id == activeCat.id, minHeight = 36.dp) { cat = k } }
                 }
                 if (recent.isNotEmpty() && searching == null) {
                     MangaContinueSection(recent = recent, totalCount = recentAll.size, allIds = recentAll.map { it.item.id }, store = store, onOpen = onOpen)
