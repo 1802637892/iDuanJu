@@ -168,20 +168,24 @@ final class LibraryStore: ObservableObject {
         saveProgress()
     }
 
-    /// Merges cloud watch history (e.g. from Hongguo account) while respecting local LWW deletion tombstones.
-    func mergeCloudWatchHistory(_ items: [WatchProgress]) {
-        guard !items.isEmpty else { return }
+    /// Merges cloud watch history (e.g. from Hongguo account); manual sync (`restoreCleared: true`) restores cleared/deleted cloud entries.
+    @discardableResult
+    func mergeCloudWatchHistory(_ items: [WatchProgress], restoreCleared: Bool = false) -> Int {
+        guard !items.isEmpty else { return 0 }
         publish()
+        let incomingIds = Set(items.map { $0.series.id })
         let (merged, mergedMeta) = Self.mergeWatchHistory(
             localItems: progress,
             localMeta: progressMeta,
             incomingItems: Dictionary(items.map { ($0.series.id, $0) }, uniquingKeysWith: { a, b in b.updatedAt >= a.updatedAt ? b : a }),
             incomingMeta: WatchHistoryMeta(),
-            preferIncomingSyntheticOrder: true
+            preferIncomingSyntheticOrder: true,
+            restoreCleared: restoreCleared
         )
         progress = merged
         progressMeta = mergedMeta
         saveProgress()
+        return merged.keys.filter { incomingIds.contains($0) }.count
     }
 
     func isFavorite(_ s: HGSeries) -> Bool { allFavorites.contains { $0.id == s.id } }
@@ -515,7 +519,8 @@ final class LibraryStore: ObservableObject {
         localMeta: WatchHistoryMeta,
         incomingItems: [String: WatchProgress],
         incomingMeta: WatchHistoryMeta,
-        preferIncomingSyntheticOrder: Bool = false
+        preferIncomingSyntheticOrder: Bool = false,
+        restoreCleared: Bool = false
     ) -> ([String: WatchProgress], WatchHistoryMeta) {
         let clearedAt = max(localMeta.clearedAt, incomingMeta.clearedAt)
         var deleted: [String: Int64] = [:]
@@ -548,8 +553,10 @@ final class LibraryStore: ObservableObject {
         }
 
         var combinedByCanonical: [String: WatchProgress] = [:]
+        var aliveLocalCanonical: Set<String> = []
         for item in localItems.values {
             let ck = portableSid(for: item.series)
+            aliveLocalCanonical.insert(ck)
             if let prev = combinedByCanonical[ck] {
                 combinedByCanonical[ck] = item.updatedAt > prev.updatedAt
                     ? mergeProgressMetadata(item, fallback: prev)
@@ -558,11 +565,19 @@ final class LibraryStore: ObservableObject {
                 combinedByCanonical[ck] = item
             }
         }
+        var suppressedRestores: [(String, WatchProgress)] = []
+        var restoreFloor = clearedAt
         for item in incomingItems.values {
             let ck = portableSid(for: item.series)
+            let itemMs = Int64((item.updatedAt.timeIntervalSince1970 * 1000.0).rounded())
+            let delTs = max(deleted[ck] ?? 0, clearedAt)
+            if restoreCleared && combinedByCanonical[ck] == nil && delTs > 0 && itemMs <= delTs {
+                suppressedRestores.append((ck, item))
+                if delTs > restoreFloor { restoreFloor = delTs }
+                continue
+            }
             if let prev = combinedByCanonical[ck] {
                 let prevMs = Int64((prev.updatedAt.timeIntervalSince1970 * 1000.0).rounded())
-                let itemMs = Int64((item.updatedAt.timeIntervalSince1970 * 1000.0).rounded())
                 let incomingWins = (preferIncomingSyntheticOrder &&
                     (1...syntheticCloudTimestampMaxMs).contains(prevMs) &&
                     (1...syntheticCloudTimestampMaxMs).contains(itemMs))
@@ -573,6 +588,33 @@ final class LibraryStore: ObservableObject {
                     : mergeProgressMetadata(prev, fallback: item)
             } else {
                 combinedByCanonical[ck] = item
+            }
+        }
+        if !suppressedRestores.isEmpty {
+            let ordered = suppressedRestores.sorted { a, b in
+                if a.1.updatedAt != b.1.updatedAt { return a.1.updatedAt > b.1.updatedAt }
+                return a.0 < b.0
+            }
+            let count = Int64(ordered.count)
+            let maxLifted = restoreFloor + count
+            for ck in aliveLocalCanonical {
+                guard var cur = combinedByCanonical[ck] else { continue }
+                let curMs = Int64((cur.updatedAt.timeIntervalSince1970 * 1000.0).rounded())
+                if curMs > clearedAt && curMs <= maxLifted {
+                    cur.updatedAt = Date(timeIntervalSince1970: Double(curMs + count) / 1000.0)
+                    combinedByCanonical[ck] = cur
+                }
+            }
+            for (idx, pair) in ordered.enumerated() {
+                var lifted = pair.1
+                let liftedMs = restoreFloor + (count - Int64(idx))
+                lifted.updatedAt = Date(timeIntervalSince1970: Double(liftedMs) / 1000.0)
+                if let prev = combinedByCanonical[pair.0] {
+                    combinedByCanonical[pair.0] = mergeProgressMetadata(lifted, fallback: prev)
+                } else {
+                    combinedByCanonical[pair.0] = lifted
+                }
+                deleted.removeValue(forKey: pair.0)
             }
         }
 

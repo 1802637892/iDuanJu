@@ -461,7 +461,7 @@ class HongguoWebAccount(ctx: Context) {
         }.getOrDefault(emptyList())
         if (parsed.isNotEmpty()) {
             withContext(Dispatchers.Main + NonCancellable) {
-                app.iduanju.IdjApp.instance.library.mergeCloudWatchHistory(parsed)
+                app.iduanju.IdjApp.instance.library.mergeCloudWatchHistory(parsed, restoreCleared = force)
             }
         }
     }
@@ -480,14 +480,58 @@ class HongguoWebAccount(ctx: Context) {
         val out = ArrayList<WatchProgress>()
         for (i in 0 until total) {
             val o = arr.optJSONObject(i) ?: continue
-            val sid = listOf("seriesId", "series_id", "book_id", "bookId").firstNotNullOfOrNull { o.optString(it).trim().takeIf { v -> v.isNotEmpty() } } ?: continue
+            val detail = o.optJSONObject("series_detail")
+            val sid = listOf("seriesId", "series_id", "book_id", "bookId")
+                .firstNotNullOfOrNull { o.optString(it).trim().takeIf { v -> v.isNotEmpty() } }
+                ?: detail?.optString("series_id")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: continue
             if (!sid.all { it.isDigit() }) continue
-            val title = listOf("seriesTitle", "series_name", "book_name", "title").firstNotNullOfOrNull { o.optString(it).trim().takeIf { v -> v.isNotEmpty() } }.orEmpty()
-            val cover = listOf("seriesCover", "series_cover", "thumb_url", "cover").firstNotNullOfOrNull { o.optString(it).trim().takeIf { v -> v.isNotEmpty() } }.orEmpty()
-            val ep = listOf("episode", "vid_index", "episode_number", "ep").firstNotNullOfOrNull { o.optString(it).toIntOrNull() }?.coerceAtLeast(1) ?: 1
+            val title = listOf(
+                detail?.optString("series_name"),
+                detail?.optString("series_title"),
+                o.optString("seriesTitle"),
+                o.optString("series_name"),
+                o.optString("book_name"),
+                o.optString("title"),
+            ).firstNotNullOfOrNull { it?.trim()?.takeIf { v -> v.isNotEmpty() } }.orEmpty()
+            val cover = listOf(
+                detail?.optString("series_cover"),
+                detail?.optString("series_cover_url"),
+                o.optString("seriesCover"),
+                o.optString("series_cover"),
+                o.optString("thumb_url"),
+                o.optString("cover"),
+            ).firstNotNullOfOrNull { it?.trim()?.takeIf { v -> v.isNotEmpty() } }.orEmpty().let { c ->
+                when {
+                    c.startsWith("//") -> "https:$c"
+                    c.startsWith("http://", ignoreCase = true) -> "https://${c.substring(7)}"
+                    else -> c
+                }
+            }
+            val itemId = listOf("item_id", "vid")
+                .firstNotNullOfOrNull { o.optString(it).trim().takeIf { v -> v.isNotEmpty() } }
+                .orEmpty()
+            val vidList = detail?.optJSONArray("vid_list")
+            var epFromVidList = 0
+            if (itemId.isNotEmpty() && vidList != null) {
+                for (j in 0 until vidList.length()) {
+                    if (vidList.optString(j).trim() == itemId) {
+                        epFromVidList = j + 1
+                        break
+                    }
+                }
+            }
+            val clamped = o.optBoolean("clamped_to_max_episode", false)
+            val explicitEp = listOf("watched_episode", "episode", "vid_index", "episode_number", "ep")
+                .firstNotNullOfOrNull { o.optString(it).toIntOrNull()?.takeIf { n -> n > 0 } } ?: 0
+            val ep = maxOf(
+                1,
+                if (clamped) (if (explicitEp > 0) explicitEp else epFromVidList)
+                else (if (epFromVidList > 0) epFromVidList else explicitEp),
+            )
             val posRaw = listOf("positionMs", "current_play_position", "play_position", "progress_ms").firstNotNullOfOrNull { o.optString(it).toDoubleOrNull() } ?: 0.0
-            val durRaw = listOf("durationMs", "duration_ms", "duration").firstNotNullOfOrNull { o.optString(it).toDoubleOrNull() } ?: 0.0
-            val updRaw = listOf("updatedAtMs", "read_timestamp_ms", "update_time_ms", "read_time").firstNotNullOfOrNull { o.optString(it).toLongOrNull() } ?: 0L
+            val durRaw = listOf("durationMs", "current_total_time", "duration_ms", "duration").firstNotNullOfOrNull { o.optString(it).toDoubleOrNull() } ?: 0.0
+            val updRaw = listOf("updatedAtMs", "read_timestamp_ms", "read_timestamp", "update_time_ms", "read_time").firstNotNullOfOrNull { o.optString(it).toLongOrNull() } ?: 0L
             val sec = if (posRaw > 1000.0) posRaw / 1000.0 else posRaw
             val dur = if (durRaw > 1000.0) durRaw / 1000.0 else durRaw
             val updatedAt = LibraryStore.cloudHistoryTimestampMs(updRaw, i, total)

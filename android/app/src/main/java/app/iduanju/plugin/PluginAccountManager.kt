@@ -294,8 +294,9 @@ class PluginAccountManager(ctx: Context) {
                         )
                     }
                     if (list.isNotEmpty()) {
-                        withContext(Dispatchers.Main) { ia.library.mergeCloudWatchHistory(list) }
-                        syncedHist = list.size
+                        syncedHist = withContext(Dispatchers.Main) {
+                            ia.library.mergeCloudWatchHistory(list, restoreCleared = force)
+                        }
                     }
                 } catch (e: Exception) {
                     firstErr = (e as? PluginException)?.friendly ?: e.message

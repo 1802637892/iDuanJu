@@ -981,8 +981,7 @@ final class PluginAccountManager: ObservableObject {
                                                        seconds: max(0, posMs / 1000.0), duration: max(0, durMs / 1000.0), updatedAt: updatedAt))
                 }
                 if !cloudProgress.isEmpty {
-                    LibraryStore.shared.mergeCloudWatchHistory(cloudProgress)
-                    syncedHist = cloudProgress.count
+                    syncedHist = LibraryStore.shared.mergeCloudWatchHistory(cloudProgress, restoreCleared: force)
                 }
             } catch {
                 firstErr = error.localizedDescription

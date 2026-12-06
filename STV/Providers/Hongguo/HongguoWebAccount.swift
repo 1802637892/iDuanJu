@@ -819,7 +819,7 @@ final class HongguoWebAccount: ObservableObject {
         }
         guard let data = rawData,
               let parsed = Self.parseCloudHistoryItems(data), !parsed.isEmpty else { return }
-        LibraryStore.shared.mergeCloudWatchHistory(parsed)
+        LibraryStore.shared.mergeCloudWatchHistory(parsed, restoreCleared: force)
     }
 
     private nonisolated static func parseCloudHistoryItems(_ data: Data) -> [WatchProgress]? {
@@ -836,15 +836,34 @@ final class HongguoWebAccount: ObservableObject {
         let capped = Array(list.prefix(200))
         var out: [WatchProgress] = []
         for (idx, item) in capped.enumerated() {
-            let sid = stringField(item, keys: ["seriesId", "series_id", "book_id", "bookId"])
+            let detail = item["series_detail"] as? [String: Any]
+            var sid = stringField(item, keys: ["seriesId", "series_id", "book_id", "bookId"])
+            if sid.isEmpty, let detail { sid = stringField(detail, keys: ["series_id", "book_id"]) }
             guard !sid.isEmpty, sid.allSatisfy(\.isNumber) else { continue }
-            let title = stringField(item, keys: ["seriesTitle", "series_name", "book_name", "title"])
-            let cover = stringField(item, keys: ["seriesCover", "series_cover", "thumb_url", "cover"])
-            let ep = max(1, intField(item, keys: ["episode", "vid_index", "episode_number", "ep"]))
-            let epCount = intField(item, keys: ["episodeCount", "episode_cnt", "serial_count"])
+            var title = detail.map { stringField($0, keys: ["series_name", "series_title"]) } ?? ""
+            if title.isEmpty { title = stringField(item, keys: ["seriesTitle", "series_name", "book_name", "title"]) }
+            var cover = detail.map { stringField($0, keys: ["series_cover", "series_cover_url"]) } ?? ""
+            if cover.isEmpty { cover = stringField(item, keys: ["seriesCover", "series_cover", "thumb_url", "cover"]) }
+            if cover.hasPrefix("//") { cover = "https:" + cover }
+            else if cover.lowercased().hasPrefix("http://") { cover = "https://" + cover.dropFirst(7) }
+            let itemId = stringField(item, keys: ["item_id", "vid"])
+            let vidList: [String] = (detail?["vid_list"] as? [Any])?.compactMap { v in
+                if let s = v as? String { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
+                if let n = v as? NSNumber { return n.stringValue }
+                return nil
+            }.filter { !$0.isEmpty } ?? []
+            let epFromVidList = (!itemId.isEmpty ? vidList.firstIndex(of: itemId).map { $0 + 1 } : nil) ?? 0
+            let clamped = (item["clamped_to_max_episode"] as? Bool) ?? false
+            let explicitEp = intField(item, keys: ["watched_episode", "episode", "vid_index", "episode_number", "ep"])
+            let resolvedEp = clamped ? (explicitEp > 0 ? explicitEp : epFromVidList) : (epFromVidList > 0 ? epFromVidList : explicitEp)
+            let ep = max(1, resolvedEp)
+            let epCount = max(
+                detail.map { intField($0, keys: ["episode_cnt", "accessible_episode_cnt"]) } ?? 0,
+                max(intField(item, keys: ["episodeCount", "episode_cnt", "serial_count"]), vidList.count)
+            )
             let posMs = doubleField(item, keys: ["positionMs", "current_play_position", "play_position", "progress_ms"])
-            let durMs = doubleField(item, keys: ["durationMs", "duration_ms", "duration"])
-            let updatedMs = doubleField(item, keys: ["updatedAtMs", "read_timestamp_ms", "update_time_ms", "read_time"])
+            let durMs = doubleField(item, keys: ["durationMs", "current_total_time", "duration_ms", "duration"])
+            let updatedMs = doubleField(item, keys: ["updatedAtMs", "read_timestamp_ms", "read_timestamp", "update_time_ms", "read_time"])
             let sec = posMs > 1000 ? posMs / 1000.0 : posMs
             let dur = durMs > 1000 ? durMs / 1000.0 : durMs
             let updatedAt = LibraryStore.cloudHistoryDate(rawUpdatedAtMs: updatedMs, index: idx, total: capped.count)

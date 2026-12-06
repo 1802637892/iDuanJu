@@ -152,6 +152,59 @@ final class HomeSyncRefreshTests: XCTestCase {
         XCTAssertEqual(Array(ordered.dropFirst()), expectedCloud, "无时间戳云端历史不得发生顺序反转")
     }
 
+    func testManualCloudSyncRestoresClearedHistoryAndSurvivesWebDavMerge() {
+        let src = DramaSource.plugin("com.iduanju.hongguo")
+        let clearTs: Int64 = 1_765_001_000_000
+        let s1 = HGSeries(source: src, seriesId: "71001", title: "剧甲", cover: "https://img.example.com/1.jpg")
+        let s2 = HGSeries(source: src, seriesId: "71002", title: "剧乙", cover: "https://img.example.com/2.jpg")
+        let clearedMeta = WatchHistoryMeta(
+            deleted: [
+                LibraryStore.portableSid(for: s1): clearTs,
+                LibraryStore.portableSid(for: s2): clearTs,
+            ],
+            clearedAt: clearTs
+        )
+        let incoming: [String: WatchProgress] = [
+            s1.id: WatchProgress(series: s1, episodeIndex: 35, episodeNumber: 36, seconds: 18, duration: 60, updatedAt: Date(timeIntervalSince1970: 1_765_000_800)),
+            s2.id: WatchProgress(series: s2, episodeIndex: 46, episodeNumber: 47, seconds: 25, duration: 60, updatedAt: Date(timeIntervalSince1970: 1_765_000_500)),
+        ]
+
+        // Passive sync keeps local clear tombstone
+        let (passive, _) = LibraryStore.mergeWatchHistory(
+            localItems: [:],
+            localMeta: clearedMeta,
+            incomingItems: incoming,
+            incomingMeta: WatchHistoryMeta(),
+            preferIncomingSyntheticOrder: true,
+            restoreCleared: false
+        )
+        XCTAssertTrue(passive.isEmpty)
+
+        // Manual sync restores cleared cloud items with exact episode numbers & order
+        let (restored, restoredMeta) = LibraryStore.mergeWatchHistory(
+            localItems: [:],
+            localMeta: clearedMeta,
+            incomingItems: incoming,
+            incomingMeta: WatchHistoryMeta(),
+            preferIncomingSyntheticOrder: true,
+            restoreCleared: true
+        )
+        let ordered = restored.values.sorted { $0.updatedAt > $1.updatedAt }
+        XCTAssertEqual(ordered.map { $0.series.seriesId }, ["71001", "71002"])
+        XCTAssertEqual(ordered.map { $0.episodeNumber }, [36, 47])
+
+        // Subsequent WebDAV merge with old clearTs must NOT wipe restored records
+        let (afterWebDav, _) = LibraryStore.mergeWatchHistory(
+            localItems: restored,
+            localMeta: restoredMeta,
+            incomingItems: [:],
+            incomingMeta: WatchHistoryMeta(clearedAt: clearTs)
+        )
+        XCTAssertEqual(afterWebDav.count, 2)
+        XCTAssertEqual(afterWebDav[s1.id]?.episodeNumber, 36)
+        XCTAssertEqual(afterWebDav[s2.id]?.episodeNumber, 47)
+    }
+
     private var pluginIndexURL: URL {
         PluginPaths.root.appendingPathComponent("index.json")
     }

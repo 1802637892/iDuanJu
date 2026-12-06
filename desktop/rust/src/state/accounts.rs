@@ -1,8 +1,8 @@
+use super::helpers::str_field;
+use super::CoreEngine;
 use crate::models::{FavoriteMedia, PluginAccountProfile, WatchProgress};
 use crate::plugin_runtime::{clear_plugin_cookies, import_raw_cookies, invoke_idj1, load_plugin_cookies};
 use serde_json::{json, Value};
-use super::helpers::str_field;
-use super::CoreEngine;
 
 impl CoreEngine {
     // ==================== Generic Plugin Accounts & QR Auth ====================
@@ -117,7 +117,11 @@ impl CoreEngine {
                 .map(|n| n as usize)
                 .or_else(|| existing.as_ref().and_then(|e| e.playlist_count));
             let prof = PluginAccountProfile {
-                id: str_field(raw.get("id").or_else(|| raw.get("uid")).or_else(|| raw.get("userId"))),
+                id: str_field(
+                    raw.get("id")
+                        .or_else(|| raw.get("uid"))
+                        .or_else(|| raw.get("userId")),
+                ),
                 nickname: nick,
                 avatar_url,
                 subtitle,
@@ -126,7 +130,10 @@ impl CoreEngine {
                 playlist_count,
                 cookie_count,
                 last_synced_at_ms: existing.as_ref().and_then(|e| e.last_synced_at_ms),
-                last_sync_note: existing.as_ref().map(|e| e.last_sync_note.clone()).unwrap_or_default(),
+                last_sync_note: existing
+                    .as_ref()
+                    .map(|e| e.last_sync_note.clone())
+                    .unwrap_or_default(),
             };
             {
                 let mut s = self.store.write();
@@ -159,13 +166,8 @@ impl CoreEngine {
         } else {
             String::new()
         };
-        let imported = import_raw_cookies(
-            &dir,
-            &target_url,
-            cookies,
-            &plugin.manifest.permissions.http,
-        )
-        .map_err(|e| ("E_PARSE".into(), e))?;
+        let imported = import_raw_cookies(&dir, &target_url, cookies, &plugin.manifest.permissions.http)
+            .map_err(|e| ("E_PARSE".into(), e))?;
         self.push_log(pid, "OK", &format!("已手动导入 {} 条登录 Cookie", imported));
 
         // Verify login status via plugin's `accountProfile` if supported
@@ -212,6 +214,38 @@ impl CoreEngine {
     }
 
     pub(super) async fn run_account_sync(&self, pid: &str) -> Result<Value, (String, String)> {
+        fn parse_usize_field(v: Option<&Value>) -> Option<usize> {
+            match v? {
+                Value::Number(n) => n
+                    .as_u64()
+                    .or_else(|| n.as_i64().filter(|&x| x >= 0).map(|x| x as u64))
+                    .or_else(|| {
+                        n.as_f64()
+                            .filter(|x| x.is_finite() && *x >= 0.0)
+                            .map(|x| x as u64)
+                    })
+                    .map(|x| x as usize),
+                Value::String(s) => s.trim().parse::<usize>().ok(),
+                _ => None,
+            }
+        }
+        fn parse_f64_field(v: Option<&Value>) -> Option<f64> {
+            match v? {
+                Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+                Value::String(s) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
+                _ => None,
+            }
+        }
+        fn parse_i64_field(v: Option<&Value>) -> Option<i64> {
+            match v? {
+                Value::Number(n) => n
+                    .as_i64()
+                    .or_else(|| n.as_u64().map(|x| x as i64))
+                    .or_else(|| n.as_f64().filter(|x| x.is_finite()).map(|x| x as i64)),
+                Value::String(s) => s.trim().parse::<i64>().ok(),
+                _ => None,
+            }
+        }
         let (plugin, script, dir) = self.load_plugin_bundle(pid)?;
         let mut synced_hist = 0usize;
         let mut synced_fav = 0usize;
@@ -239,11 +273,18 @@ impl CoreEngine {
                             continue;
                         }
                         let full_sid = format!("{}:{}", pid, sid_raw);
-                        let cover = self.proxy_image_if_needed(&plugin, &str_field(it.get("cover")), None, None);
-                        let ep = it.get("episodeNumber").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
-                        let sec = it.get("positionMs").and_then(|v| v.as_f64()).unwrap_or(0.0) / 1000.0;
-                        let dur = it.get("durationMs").and_then(|v| v.as_f64()).unwrap_or(0.0) / 1000.0;
-                        let raw_upd = it.get("updatedAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let cover =
+                            self.proxy_image_if_needed(&plugin, &str_field(it.get("cover")), None, None);
+                        let ep = parse_usize_field(
+                            it.get("episodeNumber")
+                                .or_else(|| it.get("episode"))
+                                .or_else(|| it.get("ep")),
+                        )
+                        .unwrap_or(1)
+                        .max(1);
+                        let sec = (parse_f64_field(it.get("positionMs")).unwrap_or(0.0) / 1000.0).max(0.0);
+                        let dur = (parse_f64_field(it.get("durationMs")).unwrap_or(0.0) / 1000.0).max(0.0);
+                        let raw_upd = parse_i64_field(it.get("updatedAtMs")).unwrap_or(0);
                         let upd = if raw_upd > 1_000_000_000_000 {
                             raw_upd
                         } else if raw_upd > 1_000_000_000 {
@@ -303,14 +344,21 @@ impl CoreEngine {
                         }
                         synced_hist += 1;
                     }
-                    s.state.history.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+                    s.state
+                        .history
+                        .sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
                     s.state.history.truncate(200);
                     let _ = s.save();
                 }
             }
         }
 
-        if plugin.manifest.capabilities.iter().any(|c| c == "accountFavorites") {
+        if plugin
+            .manifest
+            .capabilities
+            .iter()
+            .any(|c| c == "accountFavorites")
+        {
             if let Ok(raw) = invoke_idj1(
                 plugin.clone(),
                 script,
@@ -331,7 +379,8 @@ impl CoreEngine {
                             continue;
                         }
                         let full_sid = format!("{}:{}", pid, sid_raw);
-                        let cover = self.proxy_image_if_needed(&plugin, &str_field(it.get("cover")), None, None);
+                        let cover =
+                            self.proxy_image_if_needed(&plugin, &str_field(it.get("cover")), None, None);
                         let raw_upd = it.get("updatedAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
                         let upd = if raw_upd > 1_000_000_000_000 {
                             raw_upd
@@ -366,7 +415,12 @@ impl CoreEngine {
             }
         }
         let mut synced_playlists = 0usize;
-        if plugin.manifest.capabilities.iter().any(|c| c == "accountPlaylists") {
+        if plugin
+            .manifest
+            .capabilities
+            .iter()
+            .any(|c| c == "accountPlaylists")
+        {
             if let Ok((_, script_p, dir_p)) = self.load_plugin_bundle(pid) {
                 if let Ok(raw) = invoke_idj1(
                     plugin.clone(),
@@ -440,16 +494,63 @@ impl CoreEngine {
         {
             return Ok(json!({ "skipped": true }));
         }
-        let _ = invoke_idj1(
+        let ep_num = arg
+            .get("episodeNumber")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .unwrap_or(0);
+        let sink = self.log_sink();
+        match invoke_idj1(
             plugin,
             script,
             dir,
             "accountReportProgress".into(),
             arg,
-            self.log_sink(),
+            sink.clone(),
         )
-        .await;
-        Ok(json!({ "ok": true }))
+        .await
+        {
+            Ok(val) => {
+                let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                let msg = str_field(val.get("message"));
+                let note = if ok {
+                    if msg.is_empty() && ep_num > 0 {
+                        format!("已同步第 {} 集", ep_num)
+                    } else {
+                        msg.clone()
+                    }
+                } else if !msg.is_empty() {
+                    format!("同步未生效（{}）", msg)
+                } else {
+                    String::new()
+                };
+                if !ok {
+                    (sink)(
+                        pid,
+                        "WARN",
+                        &format!(
+                            "上报播放进度未生效：{}",
+                            if msg.is_empty() { "ok=false" } else { msg.as_str() }
+                        ),
+                    );
+                }
+                if !note.is_empty() {
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let mut s = self.store.write();
+                    if let Some(prof) = s.state.account_profiles.get_mut(pid) {
+                        prof.last_sync_note = note.clone();
+                        if ok {
+                            prof.last_synced_at_ms = Some(now_ms);
+                        }
+                    }
+                    let _ = s.save();
+                }
+                Ok(json!({ "ok": ok, "message": msg, "note": note }))
+            }
+            Err((code, err)) => {
+                (sink)(pid, "WARN", &format!("上报播放进度失败：{} {}", code, err));
+                Ok(json!({ "ok": false, "code": code, "message": err }))
+            }
+        }
     }
 
     pub(super) async fn run_account_set_favorite(
@@ -501,5 +602,4 @@ impl CoreEngine {
         s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
         Ok(json!(true))
     }
-
 }
