@@ -1042,17 +1042,20 @@ class TvChannel {
 class LivePlaylistSource {
   final String id;
   final String name;
+  final String? url;
   final List<TvChannel> channels;
 
   const LivePlaylistSource({
     required this.id,
     required this.name,
+    this.url,
     required this.channels,
   });
 
   factory LivePlaylistSource.fromJson(Map<String, dynamic> j) => LivePlaylistSource(
         id: (j['id'] ?? '').toString(),
         name: (j['name'] ?? '').toString(),
+        url: j['url']?.toString(),
         channels: ((j['channels'] as List?) ?? const [])
             .map((e) => TvChannel.fromJson(Map<String, dynamic>.from(e as Map)))
             .toList(),

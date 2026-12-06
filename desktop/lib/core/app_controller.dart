@@ -267,7 +267,13 @@ class AppController extends ChangeNotifier {
   bool musicMuted = false;
   DateTime? _musicInterruptedAt;
   bool _musicWasPlayingBeforeVideo = false;
-  DateTime? _lastCloudReportAt;
+  final Map<String, DateTime> _lastCloudReportByKey = {};
+  String _lastForcedReportSig = '';
+  DateTime? _lastForcedReportAt;
+  DateTime? _lastProgressSaveAt;
+  DateTime? _episodeWatchTickAt;
+  int _episodeWatchedMs = 0;
+  bool _wasVideoPlaying = false;
 
   // Global Search + Cursor Paging + Source Scope + Hot Search
   String searchQuery = '';
@@ -387,11 +393,35 @@ class AppController extends ChangeNotifier {
     _subs.add(
       videoPlayer.stream.playing.listen((playing) {
         if (_disposed) return;
-        if (playing && musicPlaying) {
-          _interruptMusicForVideo();
-        }
+        final wasPlaying = _wasVideoPlaying;
+        _wasVideoPlaying = playing;
         if (playing) {
+          _episodeWatchTickAt = DateTime.now();
+          if (musicPlaying) {
+            _interruptMusicForVideo();
+          }
           _checkMarkFirstFrameReady();
+        } else {
+          if (_episodeWatchTickAt != null) {
+            final delta = DateTime.now().difference(_episodeWatchTickAt!).inMilliseconds;
+            if (delta > 0 && delta < 5000) {
+              _episodeWatchedMs += delta;
+            }
+            _episodeWatchTickAt = null;
+          }
+          if (wasPlaying &&
+              !_openingVideo &&
+              !floatingVideoActive &&
+              activeDetail != null &&
+              activeDetail!.pluginId != 'local' &&
+              activeLiveChannelTitle == null) {
+            unawaited(
+              _saveCurrentProgress(
+                videoPlayer.state.position,
+                forceCloudReport: true,
+              ),
+            );
+          }
         }
         notifyListeners();
       }),
@@ -444,14 +474,18 @@ class AppController extends ChangeNotifier {
         if (_disposed) return;
         if (done &&
             !_openingVideo &&
-            settings.autoNextEpisode &&
             activeDetail != null &&
             activeLiveChannelTitle == null) {
-          final eps =
-              activeDetail!.lines.elementAtOrNull(activeLineIndex)?.episodes ??
-              const [];
-          if (activeEpisodeIndex + 1 < eps.length) {
-            playEpisode(activeLineIndex, activeEpisodeIndex + 1);
+          final dur = videoPlayer.state.duration;
+          final pos = dur > Duration.zero ? dur : videoPlayer.state.position;
+          unawaited(_saveCurrentProgress(pos, forceCloudReport: true));
+          if (settings.autoNextEpisode) {
+            final eps =
+                activeDetail!.lines.elementAtOrNull(activeLineIndex)?.episodes ??
+                const [];
+            if (activeEpisodeIndex + 1 < eps.length) {
+              playEpisode(activeLineIndex, activeEpisodeIndex + 1);
+            }
           }
         }
       }),
@@ -463,9 +497,24 @@ class AppController extends ChangeNotifier {
           _checkMarkFirstFrameReady();
         }
         if (activeDetail != null &&
-            pos.inSeconds > 0 &&
-            pos.inSeconds % 10 == 0) {
-          _saveCurrentProgress(pos);
+            !_openingVideo &&
+            activeLiveChannelTitle == null) {
+          final now = DateTime.now();
+          if (videoPlayer.state.playing) {
+            if (_episodeWatchTickAt != null) {
+              final delta = now.difference(_episodeWatchTickAt!).inMilliseconds;
+              if (delta > 0 && delta < 3000) {
+                _episodeWatchedMs += delta;
+              }
+            }
+            _episodeWatchTickAt = now;
+          }
+          if (pos.inMilliseconds > 0 &&
+              (_lastProgressSaveAt == null ||
+                  now.difference(_lastProgressSaveAt!).inSeconds >= 5)) {
+            _lastProgressSaveAt = now;
+            unawaited(_saveCurrentProgress(pos));
+          }
         }
       }),
     );
@@ -482,6 +531,13 @@ class AppController extends ChangeNotifier {
         // `auto-copy` keeps GPU hardware decode active while safely copying decoded frames
         // to Flutter's ANGLE/OpenGL surface — eliminating intermittent D3D11/VideoToolbox black screens.
         await platform.setProperty('hwdec', useHardware ? 'auto-copy' : 'no');
+        // Keep A/V locked over multi-hour playback / HLS discontinuities / speed changes.
+        await platform.setProperty('video-sync', 'audio');
+        await platform.setProperty('framedrop', 'vo');
+        await platform.setProperty('autosync', '30');
+        await platform.setProperty('audio-pitch-correction', 'yes');
+        await platform.setProperty('hr-seek', 'yes');
+        await platform.setProperty('audio-stream-silence', 'yes');
         await platform.setProperty('keep-open', 'no');
         await platform.setProperty('cache', 'yes');
         await platform.setProperty('demuxer-max-bytes', '67108864');
@@ -665,9 +721,22 @@ class AppController extends ChangeNotifier {
   Future<void> _resetVideoStageForNewPlayback({
     bool clearPlayCache = false,
   }) async {
+    if (!_openingVideo &&
+        activeDetail != null &&
+        activeDetail!.pluginId != 'local' &&
+        activeLiveChannelTitle == null) {
+      await _saveCurrentProgress(
+        videoPlayer.state.position,
+        forceCloudReport: true,
+      );
+    }
     _playGen++;
     _blackScreenWatchdog?.cancel();
     _openingVideo = true;
+    _episodeWatchedMs = 0;
+    _episodeWatchTickAt = null;
+    _lastProgressSaveAt = null;
+    _wasVideoPlaying = false;
     videoFirstFrameReady = false;
     playerBuffering = true;
     usingSoftwareFallback = false;
@@ -755,7 +824,10 @@ class AppController extends ChangeNotifier {
         final posMs = (args['positionMs'] as num?)?.toInt() ?? 0;
         floatingVideoActive = false;
         if (posMs > 0) {
-          await _saveCurrentProgress(Duration(milliseconds: posMs));
+          await _saveCurrentProgress(
+            Duration(milliseconds: posMs),
+            forceCloudReport: true,
+          );
         }
         _maybeResumeMusicAfterVideo();
         notifyListeners();
@@ -895,6 +967,17 @@ class AppController extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (!_openingVideo &&
+        activeDetail != null &&
+        activeDetail!.pluginId != 'local' &&
+        activeLiveChannelTitle == null) {
+      unawaited(
+        _saveCurrentProgress(
+          videoPlayer.state.position,
+          forceCloudReport: true,
+        ),
+      );
+    }
     _disposed = true;
     _toastTimer?.cancel();
     _blackScreenWatchdog?.cancel();

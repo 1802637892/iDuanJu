@@ -402,6 +402,82 @@ extension AppControllerComicMusicExt on AppController {
     }
   }
 
+  Future<List<Map<String, dynamic>>> fetchMusicAlternatives(MusicTrack track) async {
+    if (core == null) return const [];
+    try {
+      final res = await core!.invoke('music.alternatives', {
+        'pluginId': track.pluginId,
+        'track': track.toJson(),
+        'quality': 'high',
+      }) as Map<String, dynamic>;
+      return ((res['alternatives'] as List?) ?? const [])
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<void> switchMusicToAlternative(Map<String, dynamic> alt) async {
+    final url = (alt['proxiedUrl'] ?? alt['url'] ?? '').toString();
+    if (url.isEmpty) return;
+    final lxId = (alt['lxSourceId'] ?? '').toString();
+    if (lxId.isNotEmpty && core != null) {
+      try {
+        await core!.invoke('music.promote_source', {'id': lxId});
+        await refreshSnapshot();
+      } catch (_) {}
+    }
+    final resumePos = musicPosition;
+    currentAudioQuality = (alt['quality'] ?? '').toString();
+    currentAudioSource = (alt['sourceLabel'] ?? currentAudioSource).toString();
+    await videoPlayer.pause();
+    await _applyMusicEqPreset(settings.musicEqPreset);
+    await musicPlayer.open(Media(url));
+    if (resumePos.inMilliseconds > 1500) {
+      await Future.delayed(const Duration(milliseconds: 220));
+      await musicPlayer.seek(resumePos);
+    }
+    notifyListeners();
+    showToast('已切换音源：$currentAudioSource');
+  }
+
+  Future<void> promoteAndResolveMusicSource(String sourceId, String sourceName) async {
+    if (core == null) return;
+    try {
+      await core!.invoke('music.promote_source', {'id': sourceId});
+      await refreshSnapshot();
+      final track = currentTrack;
+      if (track != null) {
+        final resumePos = musicPosition;
+        final res = await core!.invoke('music.resolve', {
+          'pluginId': track.pluginId,
+          'track': track.toJson(),
+          'quality': 'high',
+        }) as Map<String, dynamic>;
+        final url = (res['proxiedUrl'] ?? res['url'] ?? '').toString();
+        if (url.isNotEmpty) {
+          currentAudioQuality = (res['quality'] ?? '').toString();
+          currentAudioSource = (res['actualSource'] ?? sourceName).toString();
+          await videoPlayer.pause();
+          await _applyMusicEqPreset(settings.musicEqPreset);
+          await musicPlayer.open(Media(url));
+          if (resumePos.inMilliseconds > 1500) {
+            await Future.delayed(const Duration(milliseconds: 220));
+            await musicPlayer.seek(resumePos);
+          }
+          notifyListeners();
+          showToast('已置顶并切换至「$sourceName」');
+          return;
+        }
+      }
+      showToast('已将「$sourceName」设为优先音源');
+    } catch (e) {
+      showToast('切换音源失败：$e');
+    }
+  }
+
   String _findFallbackCoverForTrack(MusicTrack target) {
     for (final list in [
       musicFavorites,

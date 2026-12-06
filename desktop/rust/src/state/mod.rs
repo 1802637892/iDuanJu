@@ -1,6 +1,13 @@
 use crate::library::{read_file_bytes, LibraryStore};
-use crate::maccms_tvbox::{normalize_maccms_api, parse_m3u, parse_tvbox_json, probe_stream_latency};
-use crate::models::{CoreLogEntry, FavoriteMedia, LivePlaylistSource, MacCmsSite, MusicPluginConfig, MusicTrack, NasMusicConfig, NovelShelfEntry, PluginType, RpcResponse, WatchProgress, WebDavConfig, APP_VERSION, PLUGIN_COMPAT_VERSION};
+use crate::maccms_tvbox::{
+    extract_tvbox_depot_urls, normalize_maccms_api, parse_live_channels, parse_tvbox_json_with_base,
+    probe_stream_latency,
+};
+use crate::models::{
+    CoreLogEntry, FavoriteMedia, LivePlaylistSource, MacCmsSite, MusicPluginConfig, MusicTrack,
+    NasMusicConfig, NovelShelfEntry, PluginType, RpcResponse, WatchProgress, WebDavConfig, APP_VERSION,
+    PLUGIN_COMPAT_VERSION,
+};
 use crate::music_runtime::nas_fetch_tracks;
 use crate::plugin_runtime::{clear_plugin_cookies, LogSink};
 use crate::proxy::ProxyServer;
@@ -100,13 +107,8 @@ impl CoreEngine {
     }
 
     async fn dispatch(&self, method: &str, p: Value) -> Result<Value, (String, String)> {
-        let str_p = |k: &str| -> String {
-            p.get(k)
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string()
-        };
+        let str_p =
+            |k: &str| -> String { p.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string() };
 
         match method {
             "core.status" => {
@@ -201,8 +203,8 @@ impl CoreEngine {
                 }))
             }
             "history.upsert" => {
-                let item: WatchProgress = serde_json::from_value(p)
-                    .map_err(|e| ("E_PARSE".into(), e.to_string()))?;
+                let item: WatchProgress =
+                    serde_json::from_value(p).map_err(|e| ("E_PARSE".into(), e.to_string()))?;
                 let mut s = self.store.write();
                 s.state.history.retain(|h| h.sid != item.sid);
                 s.state.history.insert(0, item);
@@ -224,8 +226,8 @@ impl CoreEngine {
                 Ok(json!(true))
             }
             "favorite.toggle" => {
-                let item: FavoriteMedia = serde_json::from_value(p)
-                    .map_err(|e| ("E_PARSE".into(), e.to_string()))?;
+                let item: FavoriteMedia =
+                    serde_json::from_value(p).map_err(|e| ("E_PARSE".into(), e.to_string()))?;
                 let mut s = self.store.write();
                 let existed = s.state.favorites.iter().any(|f| f.sid == item.sid);
                 if existed {
@@ -332,7 +334,11 @@ impl CoreEngine {
             }
             "plugin.update_settings" => {
                 let id = str_p("id");
-                let map = p.get("settings").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                let map = p
+                    .get("settings")
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
                 let mut s = self.store.write();
                 let Some(pl) = s.state.plugins.iter_mut().find(|x| x.id == id) else {
                     return Err(("E_NOT_FOUND".into(), "插件不存在".into()));
@@ -350,7 +356,10 @@ impl CoreEngine {
                 let id = str_p("id");
                 let dom = str_p("domain").trim().to_ascii_lowercase();
                 if dom.is_empty() || dom.contains('/') || dom.contains(' ') || !dom.contains('.') {
-                    return Err(("E_PARSE".into(), "域名格式无效（示例：example.com 或 *.example.com）".into()));
+                    return Err((
+                        "E_PARSE".into(),
+                        "域名格式无效（示例：example.com 或 *.example.com）".into(),
+                    ));
                 }
                 let mut s = self.store.write();
                 let Some(pl) = s.state.plugins.iter_mut().find(|x| x.id == id) else {
@@ -519,8 +528,7 @@ impl CoreEngine {
                 let book_id = str_p("bookId");
                 let chapter_id = str_p("chapterId");
                 let tone_id = p.get("toneId").and_then(|v| v.as_str()).map(|s| s.to_string());
-                self.run_novel_audio(&pid, &book_id, &chapter_id, tone_id)
-                    .await
+                self.run_novel_audio(&pid, &book_id, &chapter_id, tone_id).await
             }
             "novel.bookshelf" => {
                 let pid = str_p("pluginId");
@@ -537,7 +545,12 @@ impl CoreEngine {
                     .await
             }
             "novel.clear_cache" => {
-                let pid = p.get("pluginId").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let pid = p
+                    .get("pluginId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 self.novel_clear_cache(if pid.is_empty() { None } else { Some(pid.as_str()) })
             }
             "novel.shelf" => Ok(self.novel_shelf_list()),
@@ -570,10 +583,7 @@ impl CoreEngine {
                 let book_id = str_p("bookId");
                 let chapter_id = str_p("chapterId");
                 let chapter_index = p.get("chapterIndex").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                let progress_ratio = p
-                    .get("progressRatio")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
+                let progress_ratio = p.get("progressRatio").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let read_at_ms = p
                     .get("readAtMs")
                     .and_then(|v| v.as_i64())
@@ -693,10 +703,9 @@ impl CoreEngine {
             }
             "music.add_nas" => {
                 let name = str_p("name");
-                let cfg: NasMusicConfig = serde_json::from_value(
-                    p.get("config").cloned().unwrap_or(Value::Null),
-                )
-                .map_err(|e| ("E_PARSE".into(), e.to_string()))?;
+                let cfg: NasMusicConfig =
+                    serde_json::from_value(p.get("config").cloned().unwrap_or(Value::Null))
+                        .map_err(|e| ("E_PARSE".into(), e.to_string()))?;
                 let kind_label = match cfg.kind.to_ascii_lowercase().as_str() {
                     "emby" => "Emby",
                     "jellyfin" => "Jellyfin",
@@ -706,13 +715,21 @@ impl CoreEngine {
                 let item = MusicPluginConfig {
                     id: format!("nas_{}", uuid::Uuid::new_v4().simple()),
                     protocol: "nas".to_string(),
-                    name: if name.is_empty() { kind_label.to_string() } else { name },
+                    name: if name.is_empty() {
+                        kind_label.to_string()
+                    } else {
+                        name
+                    },
                     version: "1.0.0".to_string(),
                     author: format!("个人 NAS · {}", kind_label),
                     source_url: Some(cfg.server_url.clone()),
                     script: String::new(),
                     enabled: true,
-                    capabilities: vec!["search".into(), "mediaSource".into(), cfg.kind.to_ascii_lowercase()],
+                    capabilities: vec![
+                        "search".into(),
+                        "mediaSource".into(),
+                        cfg.kind.to_ascii_lowercase(),
+                    ],
                     nas_config: Some(cfg),
                     added_at_ms: chrono::Utc::now().timestamp_millis(),
                     last_error: None,
@@ -723,10 +740,9 @@ impl CoreEngine {
                 Ok(json!(item))
             }
             "music.test_nas" => {
-                let cfg: NasMusicConfig = serde_json::from_value(
-                    p.get("config").cloned().unwrap_or(Value::Null),
-                )
-                .map_err(|e| ("E_PARSE".into(), e.to_string()))?;
+                let cfg: NasMusicConfig =
+                    serde_json::from_value(p.get("config").cloned().unwrap_or(Value::Null))
+                        .map_err(|e| ("E_PARSE".into(), e.to_string()))?;
                 let started = std::time::Instant::now();
                 let tracks = nas_fetch_tracks(&cfg, None, "test")
                     .await
@@ -840,9 +856,41 @@ impl CoreEngine {
                 self.resolve_music(
                     &plugin_id,
                     track,
-                    if quality.is_empty() { "high".into() } else { quality },
+                    if quality.is_empty() {
+                        "high".into()
+                    } else {
+                        quality
+                    },
                 )
                 .await
+            }
+            "music.alternatives" => {
+                let plugin_id = str_p("pluginId");
+                let track = p.get("track").cloned().unwrap_or(json!({}));
+                let quality = str_p("quality");
+                self.music_alternatives(
+                    &plugin_id,
+                    track,
+                    if quality.is_empty() {
+                        "high".into()
+                    } else {
+                        quality
+                    },
+                )
+                .await
+            }
+            "music.promote_source" => {
+                let id = str_p("id");
+                let mut s = self.store.write();
+                if let Some(pos) = s.state.music_plugins.iter().position(|m| m.id == id) {
+                    let mut item = s.state.music_plugins.remove(pos);
+                    item.enabled = true;
+                    s.state.music_plugins.insert(0, item);
+                    s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                    Ok(json!(true))
+                } else {
+                    Err(("E_NOT_FOUND".into(), "音源不存在".into()))
+                }
             }
             "music.lyrics" => {
                 let plugin_id = str_p("pluginId");
@@ -854,8 +902,8 @@ impl CoreEngine {
                     .await
             }
             "music.favorite_toggle" => {
-                let track: MusicTrack = serde_json::from_value(p)
-                    .map_err(|e| ("E_PARSE".into(), e.to_string()))?;
+                let track: MusicTrack =
+                    serde_json::from_value(p).map_err(|e| ("E_PARSE".into(), e.to_string()))?;
                 let mut s = self.store.write();
                 let key = format!("{}:{}", track.plugin_id, track.id);
                 let existed = s
@@ -932,86 +980,155 @@ impl CoreEngine {
             }
             "tvbox.import_m3u" => {
                 let name = str_p("name");
-                let content = if !str_p("url").is_empty() {
-                    let u = str_p("url");
-                    reqwest::get(&u)
-                        .await
-                        .map_err(|e| ("E_NETWORK".into(), e.to_string()))?
-                        .text()
-                        .await
-                        .map_err(|e| ("E_NETWORK".into(), e.to_string()))?
+                let raw_url = str_p("url");
+                let content = if !raw_url.is_empty() {
+                    fetch_tvbox_text(&raw_url).await?
                 } else {
                     str_p("content")
                 };
-                let channels = parse_m3u(&content);
-                if channels.is_empty() {
+                let channels = parse_live_channels(&content);
+                if !channels.is_empty() {
+                    let src = LivePlaylistSource {
+                        id: format!("live_{}", uuid::Uuid::new_v4().simple()),
+                        name: if name.is_empty() {
+                            live_title_from_url(&raw_url, "自定义直播列表")
+                        } else {
+                            name
+                        },
+                        url: if raw_url.is_empty() { None } else { Some(raw_url) },
+                        channels,
+                        updated_at_ms: chrono::Utc::now().timestamp_millis(),
+                    };
+                    let mut s = self.store.write();
+                    if let Some(ref u) = src.url {
+                        s.state
+                            .live_sources
+                            .retain(|x| x.url.as_deref() != Some(u.as_str()));
+                    }
+                    s.state.live_sources.push(src.clone());
+                    s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                    return Ok(json!(src));
+                }
+                let base = if raw_url.is_empty() {
+                    None
+                } else {
+                    Some(raw_url.as_str())
+                };
+                let (sites, live_urls) = parse_tvbox_json_with_base(&content, base)
+                    .map_err(|_| ("E_PARSE".into(), "未解析到有效直播频道".into()))?;
+                if sites.is_empty() && live_urls.is_empty() {
                     return Err(("E_PARSE".into(), "未解析到有效直播频道".into()));
                 }
-                let src = LivePlaylistSource {
-                    id: format!("live_{}", uuid::Uuid::new_v4().simple()),
-                    name: if name.is_empty() {
-                        "自定义直播列表".into()
-                    } else {
-                        name
-                    },
-                    url: if str_p("url").is_empty() {
-                        None
-                    } else {
-                        Some(str_p("url"))
-                    },
-                    channels,
-                    updated_at_ms: chrono::Utc::now().timestamp_millis(),
-                };
-                let mut s = self.store.write();
-                s.state.live_sources.push(src.clone());
-                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
-                Ok(json!(src))
+                let (added_sites, added_lives) = self.register_tvbox_entries(sites, live_urls).await?;
+                Ok(json!({ "addedSites": added_sites, "addedLives": added_lives }))
             }
             "tvbox.import_json" => {
-                let content = if !str_p("url").is_empty() {
-                    reqwest::get(&str_p("url"))
-                        .await
-                        .map_err(|e| ("E_NETWORK".into(), e.to_string()))?
-                        .text()
-                        .await
-                        .map_err(|e| ("E_NETWORK".into(), e.to_string()))?
+                let name = str_p("name");
+                let raw_url = str_p("url");
+                let content = if !raw_url.is_empty() {
+                    fetch_tvbox_text(&raw_url).await?
                 } else {
                     str_p("content")
                 };
-                let (sites, live_urls) =
-                    parse_tvbox_json(&content).map_err(|e| ("E_PARSE".into(), e))?;
-                let mut added_sites = 0usize;
-                let mut added_lives = 0usize;
-                {
+                let direct_channels = parse_live_channels(&content);
+                if !direct_channels.is_empty() {
+                    let src = LivePlaylistSource {
+                        id: format!("live_{}", uuid::Uuid::new_v4().simple()),
+                        name: if name.is_empty() {
+                            live_title_from_url(&raw_url, "自定义直播列表")
+                        } else {
+                            name
+                        },
+                        url: if raw_url.is_empty() { None } else { Some(raw_url) },
+                        channels: direct_channels,
+                        updated_at_ms: chrono::Utc::now().timestamp_millis(),
+                    };
                     let mut s = self.store.write();
-                    for site in sites {
-                        if !s.state.maccms_sites.iter().any(|x| x.api == site.api) {
-                            s.state.maccms_sites.push(site);
-                            added_sites += 1;
-                        }
+                    if let Some(ref u) = src.url {
+                        s.state
+                            .live_sources
+                            .retain(|x| x.url.as_deref() != Some(u.as_str()));
                     }
+                    s.state.live_sources.push(src);
                     s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                    return Ok(json!({ "addedSites": 0, "addedLives": 1 }));
                 }
-                for (lname, lurl) in live_urls.into_iter().take(3) {
-                    if let Ok(resp) = reqwest::get(&lurl).await {
-                        if let Ok(text) = resp.text().await {
-                            let chs = parse_m3u(&text);
-                            if !chs.is_empty() {
-                                let mut s = self.store.write();
-                                s.state.live_sources.push(LivePlaylistSource {
+                let base = if raw_url.is_empty() {
+                    None
+                } else {
+                    Some(raw_url.as_str())
+                };
+                let (mut sites, mut live_urls) =
+                    parse_tvbox_json_with_base(&content, base).map_err(|e| ("E_PARSE".into(), e))?;
+                if sites.is_empty() && live_urls.is_empty() {
+                    let depot_urls = extract_tvbox_depot_urls(&content, base);
+                    for (_, sub_url) in depot_urls.into_iter().take(3) {
+                        if let Ok(sub_text) = fetch_tvbox_text(&sub_url).await {
+                            let sub_chs = parse_live_channels(&sub_text);
+                            if !sub_chs.is_empty() {
+                                let src = LivePlaylistSource {
                                     id: format!("live_{}", uuid::Uuid::new_v4().simple()),
-                                    name: lname,
-                                    url: Some(lurl),
-                                    channels: chs,
+                                    name: live_title_from_url(&sub_url, "多仓直播源"),
+                                    url: Some(sub_url),
+                                    channels: sub_chs,
                                     updated_at_ms: chrono::Utc::now().timestamp_millis(),
-                                });
-                                let _ = s.save();
-                                added_lives += 1;
+                                };
+                                let mut s = self.store.write();
+                                if let Some(ref u) = src.url {
+                                    s.state
+                                        .live_sources
+                                        .retain(|x| x.url.as_deref() != Some(u.as_str()));
+                                }
+                                s.state.live_sources.push(src);
+                                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                                return Ok(json!({ "addedSites": 0, "addedLives": 1 }));
+                            }
+                            if let Ok((sub_sites, sub_lives)) =
+                                parse_tvbox_json_with_base(&sub_text, Some(sub_url.as_str()))
+                            {
+                                if !sub_sites.is_empty() || !sub_lives.is_empty() {
+                                    sites = sub_sites;
+                                    live_urls = sub_lives;
+                                    break;
+                                }
                             }
                         }
                     }
                 }
+                if sites.is_empty() && live_urls.is_empty() {
+                    return Err(("E_PARSE".into(), "配置里没有可导入的站点或直播源".into()));
+                }
+                let (added_sites, added_lives) = self.register_tvbox_entries(sites, live_urls).await?;
                 Ok(json!({ "addedSites": added_sites, "addedLives": added_lives }))
+            }
+            "tvbox.load_live" => {
+                let id = str_p("id");
+                let target_url = {
+                    let s = self.store.read();
+                    s.state
+                        .live_sources
+                        .iter()
+                        .find(|x| x.id == id)
+                        .and_then(|x| x.url.clone())
+                };
+                let Some(url) = target_url.filter(|u| !u.trim().is_empty()) else {
+                    return Err(("E_INVALID".into(), "该直播源没有在线订阅地址".into()));
+                };
+                let text = fetch_tvbox_text(&url).await?;
+                let channels = parse_live_channels(&text);
+                if channels.is_empty() {
+                    return Err(("E_PARSE".into(), "该直播源暂未解析到有效频道".into()));
+                }
+                let now = chrono::Utc::now().timestamp_millis();
+                let mut s = self.store.write();
+                let Some(src) = s.state.live_sources.iter_mut().find(|x| x.id == id) else {
+                    return Err(("E_INVALID".into(), "直播源不存在".into()));
+                };
+                src.channels = channels;
+                src.updated_at_ms = now;
+                let updated = src.clone();
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(updated))
             }
             "tvbox.probe_channel" => {
                 let url = str_p("url");
@@ -1043,8 +1160,9 @@ impl CoreEngine {
             }
             "webdav.sync" => {
                 let cfg: WebDavConfig = match p.get("config") {
-                    Some(v) if !v.is_null() => serde_json::from_value(v.clone())
-                        .map_err(|e| ("E_PARSE".into(), e.to_string()))?,
+                    Some(v) if !v.is_null() => {
+                        serde_json::from_value(v.clone()).map_err(|e| ("E_PARSE".into(), e.to_string()))?
+                    }
                     _ => self
                         .store
                         .read()
@@ -1072,4 +1190,108 @@ impl CoreEngine {
         }
     }
 
+    async fn register_tvbox_entries(
+        &self,
+        sites: Vec<MacCmsSite>,
+        live_urls: Vec<(String, String)>,
+    ) -> Result<(usize, usize), (String, String)> {
+        let mut added_sites = 0usize;
+        let existing_live_urls: std::collections::HashSet<String> = {
+            let mut s = self.store.write();
+            for site in sites {
+                if !s.state.maccms_sites.iter().any(|x| x.api == site.api) {
+                    s.state.maccms_sites.push(site);
+                    added_sites += 1;
+                }
+            }
+            if added_sites > 0 {
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+            }
+            s.state
+                .live_sources
+                .iter()
+                .filter_map(|x| x.url.clone())
+                .collect()
+        };
+
+        let pending: Vec<(String, String)> = live_urls
+            .into_iter()
+            .filter(|(_, u)| !existing_live_urls.contains(u))
+            .take(200)
+            .collect();
+
+        let mut eager_loaded: std::collections::HashMap<String, Vec<crate::models::TvChannel>> =
+            std::collections::HashMap::new();
+        for (_, lurl) in pending.iter().take(2) {
+            if let Ok(text) = fetch_tvbox_text(lurl).await {
+                let chs = parse_live_channels(&text);
+                if !chs.is_empty() {
+                    eager_loaded.insert(lurl.clone(), chs);
+                    break;
+                }
+            }
+        }
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut added_lives = 0usize;
+        if !pending.is_empty() {
+            let mut s = self.store.write();
+            for (lname, lurl) in pending {
+                let chs = eager_loaded.remove(&lurl).unwrap_or_default();
+                let updated_at_ms = if chs.is_empty() { 0 } else { now };
+                s.state.live_sources.push(LivePlaylistSource {
+                    id: format!("live_{}", uuid::Uuid::new_v4().simple()),
+                    name: lname,
+                    url: Some(lurl),
+                    channels: chs,
+                    updated_at_ms,
+                });
+                added_lives += 1;
+            }
+            s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+        }
+        Ok((added_sites, added_lives))
+    }
+}
+
+fn live_title_from_url(url: &str, fallback: &str) -> String {
+    if let Ok(u) = Url::parse(url.trim()) {
+        if let Some(seg) = u.path_segments().and_then(|mut s| s.next_back()) {
+            let stem = seg.split('.').next().unwrap_or("").trim();
+            if !stem.is_empty() && !stem.eq_ignore_ascii_case("json") && !stem.eq_ignore_ascii_case("index") {
+                return stem.to_string();
+            }
+        }
+        if let Some(host) = u.host_str() {
+            if !host.is_empty() {
+                return host.to_string();
+            }
+        }
+    }
+    fallback.to_string()
+}
+
+async fn fetch_tvbox_text(raw_url: &str) -> Result<String, (String, String)> {
+    let url = raw_url.trim();
+    let parsed = Url::parse(url).map_err(|e| ("E_INVALID".into(), format!("链接格式无效：{}", e)))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(("E_INVALID".into(), "仅支持 http(s) 直播/配置链接".into()));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .build()
+        .map_err(|e| ("E_NETWORK".into(), e.to_string()))?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| ("E_NETWORK".into(), e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err((
+            "E_NETWORK".into(),
+            format!("请求失败 HTTP {}", resp.status().as_u16()),
+        ));
+    }
+    resp.text().await.map_err(|e| ("E_NETWORK".into(), e.to_string()))
 }

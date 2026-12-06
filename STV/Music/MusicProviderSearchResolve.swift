@@ -324,8 +324,30 @@ extension MusicProviderHub {
         for rec in orderedPlugins {
             let prov = JSMusicProvider(pluginID: rec.id)
             let hits = await prov.search(q, limit: 6)
+            guard let best = Self.bestMatch(in: hits, target: track) else { continue }
+            if preferLX, !lxSources.isEmpty,
+               let lxRes = await LXMusicRuntime.resolveAudio(for: best, preferredQuality: preferredQuality, sources: lxSources) {
+                return lxRes
+            }
+            let resolved = await prov.play(track: best, quality: preferredQuality)
+            if let resolved, resolved.entitlement == .full {
+                return resolved
+            }
+            if !preferLX, !lxSources.isEmpty,
+               let lxRes = await LXMusicRuntime.resolveAudio(for: best, preferredQuality: preferredQuality, sources: lxSources) {
+                return lxRes
+            }
+            if let resolved, primary == nil {
+                return resolved
+            }
+        }
+
+        // 4) Cross-MusicFree automatic fallback
+        let mfPlugins = MusicFreePluginStore.enabledPluginsSync(capability: "search").filter { $0.pluginID != track.pluginId }
+        for mf in mfPlugins {
+            let hits = await MusicFreeRuntime.search(cfg: mf, query: q, page: 1, limit: 6)
             if let best = Self.bestMatch(in: hits, target: track),
-               let resolved = await prov.play(track: best, quality: preferredQuality),
+               let resolved = await MusicFreeRuntime.resolveAudio(cfg: mf, track: best, preferredQuality: preferredQuality),
                resolved.entitlement == .full || primary == nil {
                 return resolved
             }
@@ -341,37 +363,121 @@ extension MusicProviderHub {
         nasConfigs: [MusicNASConfig]
     ) async -> [MusicAlternative] {
         let q = "\(track.title) \(track.primaryArtistName)"
-        var out: [MusicAlternative] = []
+        let (lxSources, prefQ) = await MainActor.run {
+            (LXMusicSourceStore.shared.snapshotForResolver().sources, MusicStore.shared.settings.preferredQuality)
+        }
+        let idjPlugins = PluginStore.musicPlugins(capability: "search")
+        let mfPlugins = MusicFreePluginStore.enabledPluginsSync(capability: "search")
 
-        // NAS matches
-        for nas in nasConfigs where nas.enabled {
-            let s0 = Date()
-            let hits = await searchNAS(config: nas, query: track.title)
-            if let m = Self.bestMatch(in: hits, target: track) {
-                let ms = Int(Date().timeIntervalSince(s0) * 1000)
-                out.append(MusicAlternative(id: m.id, track: m, latencyMs: max(8, ms), qualityLabel: m.qualityLabel, entitlement: .full, resolvedURL: m.streamURL, headers: m.streamHeaders))
+        let gathered: [MusicAlternative] = await withTaskGroup(of: MusicAlternative?.self) { group in
+            // 1) NAS matches
+            for nas in nasConfigs where nas.enabled {
+                group.addTask {
+                    let s0 = Date()
+                    let hits = await self.searchNAS(config: nas, query: track.title)
+                    guard let m = Self.bestMatch(in: hits, target: track), let u = m.streamURL, !u.isEmpty else { return nil }
+                    let ms = Int(Date().timeIntervalSince(s0) * 1000)
+                    return MusicAlternative(
+                        id: "alt-nas-\(nas.id)-\(m.id)",
+                        track: m,
+                        latencyMs: max(8, ms),
+                        qualityLabel: "NAS 原声 · \(m.qualityLabel)",
+                        entitlement: .full,
+                        resolvedURL: u,
+                        headers: m.streamHeaders,
+                        sourceLabel: nas.name.isEmpty ? "个人 NAS" : nas.name
+                    )
+                }
+            }
+
+            // 2) Each enabled LX Music custom source probed individually in parallel
+            for cfg in lxSources {
+                group.addTask {
+                    let s0 = Date()
+                    guard let res = await LXMusicRuntime.resolveFromSource(cfg, for: track, preferredQuality: prefQ, requireEnabled: true) else { return nil }
+                    let ms = Int(Date().timeIntervalSince(s0) * 1000)
+                    return MusicAlternative(
+                        id: "alt-lx-\(cfg.id)-\(track.id)",
+                        track: track,
+                        latencyMs: max(10, ms),
+                        qualityLabel: res.qualityLabel,
+                        entitlement: res.entitlement,
+                        resolvedURL: res.url.absoluteString,
+                        headers: res.headers,
+                        sourceLabel: "洛雪 · \(cfg.name)",
+                        lxSourceId: cfg.id
+                    )
+                }
+            }
+
+            // 3) Installed idj1 music plugins in parallel
+            for rec in idjPlugins {
+                group.addTask {
+                    let s0 = Date()
+                    let prov = JSMusicProvider(pluginID: rec.id)
+                    let cand: MusicTrack? = (track.pluginId == rec.id) ? track : Self.bestMatch(in: await prov.search(q, limit: 6), target: track)
+                    guard let cand else { return nil }
+                    let res = await prov.play(track: cand, quality: prefQ)
+                    let ms = Int(Date().timeIntervalSince(s0) * 1000)
+                    return MusicAlternative(
+                        id: "alt-plg-\(rec.id)-\(cand.id)",
+                        track: cand,
+                        latencyMs: max(15, ms),
+                        qualityLabel: res?.qualityLabel ?? "需登录或暂无可用直链",
+                        entitlement: res?.entitlement ?? .unavailable,
+                        resolvedURL: res?.url.absoluteString,
+                        headers: res?.headers,
+                        sourceLabel: rec.manifest.name
+                    )
+                }
+            }
+
+            // 4) Enabled MusicFree plugins in parallel
+            for mf in mfPlugins {
+                group.addTask {
+                    let s0 = Date()
+                    let cand: MusicTrack? = (track.pluginId == mf.pluginID) ? track : Self.bestMatch(in: await MusicFreeRuntime.search(cfg: mf, query: q, page: 1, limit: 6), target: track)
+                    guard let cand,
+                          let res = await MusicFreeRuntime.resolveAudio(cfg: mf, track: cand, preferredQuality: prefQ) else { return nil }
+                    let ms = Int(Date().timeIntervalSince(s0) * 1000)
+                    return MusicAlternative(
+                        id: "alt-mf-\(mf.id)-\(cand.id)",
+                        track: cand,
+                        latencyMs: max(15, ms),
+                        qualityLabel: res.qualityLabel,
+                        entitlement: res.entitlement,
+                        resolvedURL: res.url.absoluteString,
+                        headers: res.headers,
+                        sourceLabel: "MusicFree · \(mf.name)"
+                    )
+                }
+            }
+
+            var items: [MusicAlternative] = []
+            for await item in group {
+                if let item { items.append(item) }
+            }
+            return items
+        }
+
+        var seenURLs = Set<String>()
+        var out: [MusicAlternative] = []
+        for alt in gathered {
+            if let u = alt.resolvedURL, !u.isEmpty {
+                if seenURLs.insert(u).inserted { out.append(alt) }
+            } else {
+                out.append(alt)
             }
         }
-        // Installed music plugins
-        for rec in PluginStore.musicPlugins(capability: "search") {
-            let s0 = Date()
-            let prov = JSMusicProvider(pluginID: rec.id)
-            let cand: MusicTrack? = (track.pluginId == rec.id) ? track : Self.bestMatch(in: await prov.search(q, limit: 6), target: track)
-            if let cand {
-                let res = await prov.play(track: cand, quality: .lossless)
-                let ms = Int(Date().timeIntervalSince(s0) * 1000)
-                out.append(MusicAlternative(
-                    id: cand.id,
-                    track: cand,
-                    latencyMs: max(15, ms),
-                    qualityLabel: res?.qualityLabel ?? "需登录或暂无可用直链",
-                    entitlement: res?.entitlement ?? .unavailable,
-                    resolvedURL: res?.url.absoluteString,
-                    headers: res?.headers
-                ))
-            }
+        return out.sorted { a, b in
+            let ra = (a.resolvedURL != nil ? (a.entitlement == .full ? 0 : 1) : 2)
+            let rb = (b.resolvedURL != nil ? (b.entitlement == .full ? 0 : 1) : 2)
+            if ra != rb { return ra < rb }
+            let pa = a.track.source.isNAS ? 0 : (a.lxSourceId != nil ? 1 : 2)
+            let pb = b.track.source.isNAS ? 0 : (b.lxSourceId != nil ? 1 : 2)
+            if pa != pb { return pa < pb }
+            return a.latencyMs < b.latencyMs
         }
-        return out
     }
 
     func resolveFallbackStream(
@@ -379,9 +485,15 @@ extension MusicProviderHub {
         excludingURL: URL,
         cookies: [MusicSourceKind: String],
         enabledSources: [MusicSourceKind],
-        nasConfigs: [MusicNASConfig]
+        nasConfigs: [MusicNASConfig],
+        requireFull: Bool = false
     ) async -> ResolvedAudio? {
         let q = "\(track.title) \(track.primaryArtistName)"
+        let (lxSources, prefQ) = await MainActor.run {
+            (LXMusicSourceStore.shared.snapshotForResolver().sources, MusicStore.shared.settings.preferredQuality)
+        }
+
+        // 1) Personal NAS
         for nas in nasConfigs where nas.enabled {
             let hits = await searchNAS(config: nas, query: track.title)
             if let best = Self.bestMatch(in: hits, target: track),
@@ -389,10 +501,43 @@ extension MusicProviderHub {
                 return ResolvedAudio(url: u, headers: best.streamHeaders ?? [:], qualityLabel: best.qualityLabel, entitlement: .full, actualSource: nas.kind, isCached: false)
             }
         }
-        for rec in PluginStore.musicPlugins(capability: "search") {
+
+        // 2) Remaining enabled LX Music custom sources (skipping excludingURL)
+        if !lxSources.isEmpty,
+           let lxRes = await LXMusicRuntime.resolveAudio(for: track, preferredQuality: prefQ, sources: lxSources, excludingURL: excludingURL),
+           !requireFull || lxRes.entitlement == .full {
+            return lxRes
+        }
+
+        // 3) Enabled idj1 music plugins (logged-in first)
+        let loggedInSet: Set<String> = await MainActor.run {
+            Set(PluginStore.musicPlugins(capability: "search").filter { PluginAccountManager.shared.isLoggedIn($0.id) }.map(\.id))
+        }
+        let orderedPlugins = PluginStore.musicPlugins(capability: "search")
+            .sorted { (loggedInSet.contains($0.id) ? 0 : 1) < (loggedInSet.contains($1.id) ? 0 : 1) }
+        for rec in orderedPlugins {
             let prov = JSMusicProvider(pluginID: rec.id)
             let cand: MusicTrack? = (track.pluginId == rec.id) ? track : Self.bestMatch(in: await prov.search(q, limit: 5), target: track)
-            if let cand, let res = await prov.play(track: cand, quality: .exhigh), res.url != excludingURL {
+            guard let cand else { continue }
+            if let res = await prov.play(track: cand, quality: prefQ),
+               res.url != excludingURL,
+               !requireFull || res.entitlement == .full {
+                return res
+            }
+            if cand.id != track.id, !lxSources.isEmpty,
+               let lxRes = await LXMusicRuntime.resolveAudio(for: cand, preferredQuality: prefQ, sources: lxSources, excludingURL: excludingURL),
+               !requireFull || lxRes.entitlement == .full {
+                return lxRes
+            }
+        }
+
+        // 4) Enabled MusicFree plugins
+        for mf in MusicFreePluginStore.enabledPluginsSync(capability: "search") {
+            let cand: MusicTrack? = (track.pluginId == mf.pluginID) ? track : Self.bestMatch(in: await MusicFreeRuntime.search(cfg: mf, query: q, page: 1, limit: 5), target: track)
+            if let cand,
+               let res = await MusicFreeRuntime.resolveAudio(cfg: mf, track: cand, preferredQuality: prefQ),
+               res.url != excludingURL,
+               !requireFull || res.entitlement == .full {
                 return res
             }
         }

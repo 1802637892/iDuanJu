@@ -298,6 +298,20 @@ class _MusicNowPlayingBodyState extends State<MusicNowPlayingBody>
     }
   }
 
+  void _openSwitchSourceDialog(BuildContext context, AppController ctrl, MusicTrack track) {
+    final c = context.idj;
+    final lxSources = ctrl.musicPlugins.where((m) => m.protocol == 'lx').toList();
+    showDialog<void>(
+      context: context,
+      builder: (_) => _DesktopMusicAlternativesDialog(
+        ctrl: ctrl,
+        track: track,
+        lxSources: lxSources,
+        colors: c,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.idj;
@@ -625,6 +639,31 @@ class _MusicNowPlayingBodyState extends State<MusicNowPlayingBody>
                         ),
                       ),
                       const SizedBox(width: 6),
+                      if (track != null) ...[
+                        YMControlSurface(
+                          radius: 999,
+                          height: 28,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          tooltip: '并行探测可用音源或置顶洛雪音源',
+                          onTap: () => _openSwitchSourceDialog(context, ctrl, track),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.swap_horiz_rounded, size: 14, color: c.accent),
+                              const SizedBox(width: 4),
+                              Text(
+                                '换源',
+                                style: TextStyle(
+                                  color: c.accent,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                      ],
                       YMControlSurface(
                         radius: 999,
                         height: 28,
@@ -1758,4 +1797,216 @@ class _StudioTonearmPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _StudioTonearmPainter old) =>
       old.playing != playing || old.color != color;
+}
+
+class _DesktopMusicAlternativesDialog extends StatefulWidget {
+  final AppController ctrl;
+  final MusicTrack track;
+  final List<MusicPluginConfig> lxSources;
+  final IdjColors colors;
+
+  const _DesktopMusicAlternativesDialog({
+    required this.ctrl,
+    required this.track,
+    required this.lxSources,
+    required this.colors,
+  });
+
+  @override
+  State<_DesktopMusicAlternativesDialog> createState() =>
+      _DesktopMusicAlternativesDialogState();
+}
+
+class _DesktopMusicAlternativesDialogState
+    extends State<_DesktopMusicAlternativesDialog> {
+  bool _loading = true;
+  List<Map<String, dynamic>> _alts = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final list = await widget.ctrl.fetchMusicAlternatives(widget.track);
+    if (!mounted) return;
+    setState(() {
+      _alts = list;
+      _loading = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.colors;
+    final topLxId = widget.lxSources.where((m) => m.enabled).firstOrNull?.id;
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      child: YMDockSurface(
+        radius: 22,
+        padding: const EdgeInsets.all(22),
+        child: SizedBox(
+          width: 520,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.swap_horiz_rounded, color: c.accent, size: 20),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '换源 · 音源切换',
+                          style: TextStyle(color: c.text, fontSize: 16, fontWeight: FontWeight.w800),
+                        ),
+                        Text(
+                          '${widget.track.title} — ${widget.track.artist}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: c.secondary, fontSize: 11.5),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: Icon(Icons.close_rounded, color: c.secondary, size: 19),
+                  ),
+                ],
+              ),
+              if (widget.lxSources.isNotEmpty) ...[
+                const SizedBox(height: 14),
+                Text(
+                  '快捷切换洛雪音源（点选即启用并置顶重解）',
+                  style: TextStyle(color: c.secondary, fontSize: 11.5, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: widget.lxSources.map((lx) {
+                    final isTop = lx.id == topLxId;
+                    return YMControlSurface(
+                      radius: 999,
+                      height: 30,
+                      focused: isTop,
+                      padding: const EdgeInsets.symmetric(horizontal: 11),
+                      onTap: () async {
+                        Navigator.of(context).pop();
+                        await widget.ctrl.promoteAndResolveMusicSource(lx.id, lx.name);
+                      },
+                      child: Text(
+                        isTop ? '★ ${lx.name}' : (lx.enabled ? lx.name : '${lx.name}（停用）'),
+                        style: TextStyle(
+                          color: isTop ? c.accent : (lx.enabled ? c.text : c.tertiary),
+                          fontSize: 12,
+                          fontWeight: isTop ? FontWeight.w700 : FontWeight.w500,
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ],
+              const SizedBox(height: 14),
+              Text(
+                '本曲可用直连线路',
+                style: TextStyle(color: c.secondary, fontSize: 11.5, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 8),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 280),
+                child: _loading
+                    ? Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 28),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                            const SizedBox(width: 10),
+                            Text('正在并行检索全部已启用音源…', style: TextStyle(color: c.secondary, fontSize: 13)),
+                          ],
+                        ),
+                      )
+                    : _alts.isEmpty
+                        ? Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 24),
+                            child: Center(
+                              child: Text(
+                                '暂未匹配到其他可播线路，可点上方切换洛雪音源或在「音源」页导入更多插件',
+                                style: TextStyle(color: c.secondary, fontSize: 12.5),
+                              ),
+                            ),
+                          )
+                        : ListView.separated(
+                            shrinkWrap: true,
+                            itemCount: _alts.length,
+                            separatorBuilder: (_, _) => const SizedBox(height: 8),
+                            itemBuilder: (_, idx) {
+                              final alt = _alts[idx];
+                              final label = (alt['sourceLabel'] ?? '').toString();
+                              final quality = (alt['quality'] ?? '').toString();
+                              final ent = (alt['entitlement'] ?? 'full').toString();
+                              return YMControlSurface(
+                                radius: 12,
+                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                                onTap: () async {
+                                  Navigator.of(context).pop();
+                                  await widget.ctrl.switchMusicToAlternative(alt);
+                                },
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            '$label · $quality',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              color: c.text,
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                          Text(
+                                            '${alt['title'] ?? widget.track.title} — ${alt['artist'] ?? widget.track.artist}',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(color: c.secondary, fontSize: 11.5),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Text(
+                                      ent == 'full' ? '完整' : '试听',
+                                      style: TextStyle(
+                                        color: c.accent,
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }

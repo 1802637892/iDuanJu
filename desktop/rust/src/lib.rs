@@ -45,7 +45,9 @@ pub extern "C" fn idj_init(data_dir_ptr: *const c_char) -> *mut c_char {
     };
 
     if let Some(eng) = ENGINE.get() {
-        return to_c_string(serde_json::to_string(&eng.invoke("core.status", serde_json::json!({}))).unwrap());
+        return to_c_string(
+            serde_json::to_string(&eng.invoke("core.status", serde_json::json!({}))).unwrap(),
+        );
     }
     match CoreEngine::init(dir) {
         Ok(eng) => {
@@ -137,10 +139,7 @@ mod tests {
             security::DomainRule::suggested_wildcard("api.911bl2026.xyz").as_deref(),
             Some("*.911bl2026.xyz")
         );
-        assert_eq!(
-            security::DomainRule::suggested_wildcard("demo.pages.dev"),
-            None
-        );
+        assert_eq!(security::DomainRule::suggested_wildcard("demo.pages.dev"), None);
         assert_eq!(
             security::DomainRule::suggested_wildcard("api.demo.pages.dev").as_deref(),
             Some("*.demo.pages.dev")
@@ -167,10 +166,14 @@ mod tests {
         // AES-GCM with AAD (Apple PluginCrypto parity)
         let gcm_iv = b"123456789012";
         let aad = b"auth-header";
-        let ct = crypto_host::aes_crypt_aad(true, "gcm", key, Some(gcm_iv), b"secret-msg", true, Some(aad)).unwrap();
+        let ct = crypto_host::aes_crypt_aad(true, "gcm", key, Some(gcm_iv), b"secret-msg", true, Some(aad))
+            .unwrap();
         let pt = crypto_host::aes_crypt_aad(false, "gcm", key, Some(gcm_iv), &ct, true, Some(aad)).unwrap();
         assert_eq!(pt, b"secret-msg");
-        assert!(crypto_host::aes_crypt_aad(false, "gcm", key, Some(gcm_iv), &ct, true, Some(b"wrong-aad")).is_err());
+        assert!(
+            crypto_host::aes_crypt_aad(false, "gcm", key, Some(gcm_iv), &ct, true, Some(b"wrong-aad"))
+                .is_err()
+        );
 
         // PNG roUd chunk unwrapping (raw 0x00 and zlib 0x01)
         let make_roud_png = |payload: &[u8]| -> Vec<u8> {
@@ -202,8 +205,14 @@ mod tests {
         assert_eq!(&buf, b"hello world!");
 
         // Playback SSRF guard
-        assert!(!security::is_safe_playback_url("http://127.0.0.1/stream.m3u8", true));
-        assert!(!security::is_safe_playback_url("https://user:pass@cdn.example.com/a.mp4", true));
+        assert!(!security::is_safe_playback_url(
+            "http://127.0.0.1/stream.m3u8",
+            true
+        ));
+        assert!(!security::is_safe_playback_url(
+            "https://user:pass@cdn.example.com/a.mp4",
+            true
+        ));
         assert!(!security::is_safe_playback_url("https://1.1.1.1/a.mp4", true));
         assert!(!security::is_safe_playback_url("file:///etc/passwd", false));
 
@@ -283,28 +292,41 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert!(items[0]["title"].as_str().unwrap().starts_with("测试剧集_"));
 
-        let detail = eng.invoke("plugin.detail", json!({ "pluginId": "com.test.demo", "id": "42" }));
+        let detail = eng.invoke(
+            "plugin.detail",
+            json!({ "pluginId": "com.test.demo", "id": "42" }),
+        );
         assert!(detail.ok, "detail failed: {:?}", detail.error);
         assert_eq!(detail.data.unwrap()["desc"], "存储=yes");
 
-        let play = eng.invoke("plugin.play", json!({ "pluginId": "com.test.demo", "id": "42", "episodeId": "ep1", "line": "线路1" }));
+        let play = eng.invoke(
+            "plugin.play",
+            json!({ "pluginId": "com.test.demo", "id": "42", "episodeId": "ep1", "line": "线路1" }),
+        );
         assert!(play.ok, "play failed: {:?}", play.error);
         let play_data = play.data.unwrap();
         assert_eq!(play_data["streams"][0]["url"], "https://example.com/v.mp4");
         let proxied = play_data["streams"][0]["proxiedUrl"].as_str().unwrap_or("");
-        assert!(proxied.starts_with("http://127.0.0.1:"), "expected local proxy URL for prebuffering, got {}", proxied);
+        assert!(
+            proxied.starts_with("http://127.0.0.1:"),
+            "expected local proxy URL for prebuffering, got {}",
+            proxied
+        );
 
         // Verify new AppSettings fields & homePrefs backup round-trip
-        let upd = eng.invoke("settings.update", json!({
-            "darkMode": true,
-            "danmakuFontSize": 22.0,
-            "prebufferEpisodes": 3,
-            "fontPreset": "bundled",
-            "closeToTray": true,
-            "onboardingCompleted": true,
-            "homeSourceOrder": ["com.test.demo", "site.b"],
-            "hiddenHomeSources": ["site.b"]
-        }));
+        let upd = eng.invoke(
+            "settings.update",
+            json!({
+                "darkMode": true,
+                "danmakuFontSize": 22.0,
+                "prebufferEpisodes": 3,
+                "fontPreset": "bundled",
+                "closeToTray": true,
+                "onboardingCompleted": true,
+                "homeSourceOrder": ["com.test.demo", "site.b"],
+                "hiddenHomeSources": ["site.b"]
+            }),
+        );
         assert!(upd.ok, "settings.update failed: {:?}", upd.error);
 
         // Verify .idjbackup round-trip preserves homeOrder + hiddenHomeSources
@@ -429,15 +451,24 @@ mod tests {
         assert_eq!(home["categories"][0]["name"], "武侠");
         assert_eq!(home["items"][0]["title"], "江湖行");
 
-        let cat = eng.invoke("novel.category", json!({ "pluginId": "com.test.novel", "categoryId": "wuxia", "page": 1 }));
+        let cat = eng.invoke(
+            "novel.category",
+            json!({ "pluginId": "com.test.novel", "categoryId": "wuxia", "page": 1 }),
+        );
         assert!(cat.ok, "novel.category failed: {:?}", cat.error);
         assert_eq!(cat.data.unwrap()["items"][0]["id"], "b1");
 
-        let search = eng.invoke("novel.search", json!({ "pluginId": "com.test.novel", "keyword": "江湖", "page": 1 }));
+        let search = eng.invoke(
+            "novel.search",
+            json!({ "pluginId": "com.test.novel", "keyword": "江湖", "page": 1 }),
+        );
         assert!(search.ok, "novel.search failed: {:?}", search.error);
         assert_eq!(search.data.unwrap()["hasMore"], json!(false));
 
-        let detail = eng.invoke("novel.detail", json!({ "pluginId": "com.test.novel", "bookId": "b1" }));
+        let detail = eng.invoke(
+            "novel.detail",
+            json!({ "pluginId": "com.test.novel", "bookId": "b1" }),
+        );
         assert!(detail.ok, "novel.detail failed: {:?}", detail.error);
         let detail = detail.data.unwrap();
         assert_eq!(detail["title"], "江湖行");
@@ -445,13 +476,19 @@ mod tests {
         assert_eq!(detail["chapterCount"], json!(2));
         assert_eq!(detail["supportsAudio"], json!(true));
 
-        let chapters = eng.invoke("novel.chapters", json!({ "pluginId": "com.test.novel", "bookId": "b1" }));
+        let chapters = eng.invoke(
+            "novel.chapters",
+            json!({ "pluginId": "com.test.novel", "bookId": "b1" }),
+        );
         assert!(chapters.ok, "novel.chapters failed: {:?}", chapters.error);
         let chapters = chapters.data.unwrap();
         assert_eq!(chapters["chapters"][1]["id"], "c2");
         assert_eq!(chapters["chapters"][1]["isVip"], json!(true));
 
-        let content = eng.invoke("novel.content", json!({ "pluginId": "com.test.novel", "bookId": "b1", "chapterId": "c1" }));
+        let content = eng.invoke(
+            "novel.content",
+            json!({ "pluginId": "com.test.novel", "bookId": "b1", "chapterId": "c1" }),
+        );
         assert!(content.ok, "novel.content failed: {:?}", content.error);
         let content = content.data.unwrap();
         assert_eq!(content["paragraphs"][0]["text"], "少年提剑下山。");
@@ -461,45 +498,75 @@ mod tests {
         // 章节正文落地到 data_dir/novels，重复打开不再走插件；clear_cache 能按插件清掉。
         let cache_dir = tmp.join("novels");
         let cached = std::fs::read_dir(&cache_dir)
-            .map(|it| it.flatten().filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json")).count())
+            .map(|it| {
+                it.flatten()
+                    .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+                    .count()
+            })
             .unwrap_or(0);
         assert_eq!(cached, 1, "one chapter body should be cached once");
-        let again = eng.invoke("novel.content", json!({ "pluginId": "com.test.novel", "bookId": "b1", "chapterId": "c1" }));
+        let again = eng.invoke(
+            "novel.content",
+            json!({ "pluginId": "com.test.novel", "bookId": "b1", "chapterId": "c1" }),
+        );
         assert!(again.ok);
         assert_eq!(again.data.unwrap()["paragraphs"][0]["text"], "少年提剑下山。");
         let cleared = eng.invoke("novel.clear_cache", json!({ "pluginId": "com.test.novel" }));
         assert!(cleared.ok, "novel.clear_cache failed: {:?}", cleared.error);
         assert_eq!(cleared.data.unwrap()["removed"], json!(1));
         let left = std::fs::read_dir(&cache_dir)
-            .map(|it| it.flatten().filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json")).count())
+            .map(|it| {
+                it.flatten()
+                    .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+                    .count()
+            })
             .unwrap_or(0);
         assert_eq!(left, 0, "clear_cache must remove plugin cache files");
 
-        let reviews = eng.invoke("novel.reviews", json!({ "pluginId": "com.test.novel", "bookId": "b1", "page": 1 }));
+        let reviews = eng.invoke(
+            "novel.reviews",
+            json!({ "pluginId": "com.test.novel", "bookId": "b1", "page": 1 }),
+        );
         assert!(reviews.ok, "novel.reviews failed: {:?}", reviews.error);
         assert_eq!(reviews.data.unwrap()["items"][0]["content"], "好看");
 
-        let comments = eng.invoke("novel.paragraph_comments", json!({
-            "pluginId": "com.test.novel", "bookId": "b1", "chapterId": "c1", "paraIndex": 0
-        }));
-        assert!(comments.ok, "novel.paragraph_comments failed: {:?}", comments.error);
+        let comments = eng.invoke(
+            "novel.paragraph_comments",
+            json!({
+                "pluginId": "com.test.novel", "bookId": "b1", "chapterId": "c1", "paraIndex": 0
+            }),
+        );
+        assert!(
+            comments.ok,
+            "novel.paragraph_comments failed: {:?}",
+            comments.error
+        );
         assert_eq!(comments.data.unwrap()["items"][0]["id"], "p1");
 
         // Cloud shelf + progress reporting
-        let shelf = eng.invoke("novel.bookshelf", json!({ "pluginId": "com.test.novel", "page": 1 }));
+        let shelf = eng.invoke(
+            "novel.bookshelf",
+            json!({ "pluginId": "com.test.novel", "page": 1 }),
+        );
         assert!(shelf.ok, "novel.bookshelf failed: {:?}", shelf.error);
         let shelf = shelf.data.unwrap();
         assert_eq!(shelf["groups"][0]["name"], "在读");
         assert_eq!(shelf["items"][0]["chapterId"], "c2");
         assert_eq!(shelf["items"][0]["pinned"], json!(true));
 
-        let set = eng.invoke("novel.set_bookshelf", json!({ "pluginId": "com.test.novel", "bookId": "b1", "inShelf": false }));
+        let set = eng.invoke(
+            "novel.set_bookshelf",
+            json!({ "pluginId": "com.test.novel", "bookId": "b1", "inShelf": false }),
+        );
         assert!(set.ok, "novel.set_bookshelf failed: {:?}", set.error);
         assert_eq!(set.data.unwrap()["ok"], json!(true));
 
-        let audio = eng.invoke("novel.audio", json!({
-            "pluginId": "com.test.novel", "bookId": "b1", "chapterId": "c1", "toneId": "t2"
-        }));
+        let audio = eng.invoke(
+            "novel.audio",
+            json!({
+                "pluginId": "com.test.novel", "bookId": "b1", "chapterId": "c1", "toneId": "t2"
+            }),
+        );
         assert!(audio.ok, "novel.audio failed: {:?}", audio.error);
         let audio = audio.data.unwrap();
         assert_eq!(audio["url"], "https://cdn.example.com/tts/c1.m4a");
@@ -508,10 +575,13 @@ mod tests {
         assert_eq!(audio["tones"].as_array().unwrap().len(), 2);
         assert_eq!(audio["headers"]["Referer"], "https://books.example.com/");
 
-        let report = eng.invoke("novel.report_progress", json!({
-            "pluginId": "com.test.novel", "bookId": "b1", "chapterId": "c2", "chapterIndex": 1,
-            "progressRatio": 0.42, "readAtMs": 1700000200000i64
-        }));
+        let report = eng.invoke(
+            "novel.report_progress",
+            json!({
+                "pluginId": "com.test.novel", "bookId": "b1", "chapterId": "c2", "chapterIndex": 1,
+                "progressRatio": 0.42, "readAtMs": 1700000200000i64
+            }),
+        );
         assert!(report.ok, "novel.report_progress failed: {:?}", report.error);
         // Plugin-reported ok=false must surface as an error, never a silent success.
         assert_eq!(report.data.unwrap()["message"], "第2章已同步");
@@ -538,7 +608,13 @@ mod tests {
         assert_eq!(rows[0]["chapterIndex"], json!(1));
         assert_eq!(rows[0]["chapterCount"], json!(3));
         // Rejects rows that would be unopenable.
-        assert!(!eng.invoke("novel.shelf_upsert", json!({ "pluginId": "com.test.novel", "bookId": "", "title": "x" })).ok);
+        assert!(
+            !eng.invoke(
+                "novel.shelf_upsert",
+                json!({ "pluginId": "com.test.novel", "bookId": "", "title": "x" })
+            )
+            .ok
+        );
 
         drop(eng);
         let eng2 = CoreEngine::init(tmp.clone()).unwrap();
@@ -546,22 +622,90 @@ mod tests {
         assert_eq!(again.as_array().unwrap().len(), 1, "shelf must survive a restart");
         assert_eq!(again[0]["chapterIndex"], json!(1));
 
-        let removed = eng2.invoke("novel.shelf_remove", json!({ "pluginId": "com.test.novel", "bookId": "b1" }));
+        let removed = eng2.invoke(
+            "novel.shelf_remove",
+            json!({ "pluginId": "com.test.novel", "bookId": "b1" }),
+        );
         assert!(removed.ok);
         assert_eq!(removed.data.unwrap()["removed"], json!(true));
-        assert!(eng2.invoke("novel.shelf", json!({})).data.unwrap().as_array().unwrap().is_empty());
+        assert!(eng2
+            .invoke("novel.shelf", json!({}))
+            .data
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty());
         let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[test]
-    fn test_m3u_and_musicfree_sandbox() {        let m3u = "#EXTM3U\n#EXTINF:-1 group-title=\"央视\" tvg-logo=\"https://a/1.png\",CCTV-4K\nhttps://live.example.com/cctv4k.m3u8\n";
+    fn test_m3u_and_musicfree_sandbox() {
+        let m3u = "#EXTM3U\n#EXTINF:-1 group-title=\"央视\" tvg-logo=\"https://a/1.png\",CCTV-4K\nhttps://live.example.com/cctv4k.m3u8\n";
         let chs = maccms_tvbox::parse_m3u(m3u);
         assert_eq!(chs.len(), 1);
         assert_eq!(chs[0].group, "央视");
         assert_eq!(chs[0].name, "CCTV-4K");
 
+        // Xiuguo multi-repo `pingtai` JSON with relative addresses
+        let pingtai = r#"{
+            "pingtai": [
+                {"address": "jsonkawayi.txt", "xinimg": "http://cdn.example/k.jpg", "Number": "89", "title": "卡哇伊"},
+                {"address": "jsonkawayi.txt", "Number": "10", "title": "重复"},
+                {"address": "https://other.example/live.txt", "Number": 0, "title": "外部源"}
+            ]
+        }"#;
+        let (sites, lives) =
+            maccms_tvbox::parse_tvbox_json_with_base(pingtai, Some("http://api.hclyz.com:81/mf/json.txt"))
+                .unwrap();
+        assert!(sites.is_empty());
+        assert_eq!(lives.len(), 2);
+        assert_eq!(lives[0].0, "卡哇伊 (89)");
+        assert_eq!(lives[0].1, "http://api.hclyz.com:81/mf/jsonkawayi.txt");
+        assert_eq!(lives[1].0, "外部源");
+        assert_eq!(lives[1].1, "https://other.example/live.txt");
+
+        // Xiuguo `zhubo` JSON + TVBox TXT `#genre#` live channel parsing
+        let zhubo = r#"{"zhubo":[{"address":"http://live.example/a.flv#http://live.example/b.flv","img":"https://img.example/1.jpg","title":"熙熙儿"}]}"#;
+        let zchs = maccms_tvbox::parse_live_channels(zhubo);
+        assert_eq!(zchs.len(), 1);
+        assert_eq!(zchs[0].name, "熙熙儿");
+        assert_eq!(zchs[0].url, "http://live.example/a.flv");
+        assert_eq!(zchs[0].logo.as_deref(), Some("https://img.example/1.jpg"));
+
+        let txt_live = "央视_pw,#genre#\nCCTV1,http://a.example/1.m3u8$线路1#http://a.example/2.m3u8\n";
+        let tchs = maccms_tvbox::parse_live_channels(txt_live);
+        assert_eq!(tchs.len(), 1);
+        assert_eq!(tchs[0].group, "央视");
+        assert_eq!(tchs[0].name, "CCTV1");
+        assert_eq!(tchs[0].url, "http://a.example/1.m3u8");
+
+        let depot = maccms_tvbox::extract_tvbox_depot_urls(
+            r#"{"urls":[{"name":"子仓","url":"sub/a.json"}]}"#,
+            Some("https://tv.example/dir/depot.json"),
+        );
+        assert_eq!(
+            depot,
+            vec![(
+                "子仓".to_string(),
+                "https://tv.example/dir/sub/a.json".to_string()
+            )]
+        );
+
         let tmp = std::env::temp_dir().join(format!("idj_mf_{}", uuid::Uuid::new_v4().simple()));
         let eng = CoreEngine::init(tmp.clone()).unwrap();
+        let imp_zhubo = eng.invoke(
+            "tvbox.import_json",
+            json!({ "content": zhubo, "name": "秀果测试" }),
+        );
+        assert!(imp_zhubo.ok, "zhubo import failed: {:?}", imp_zhubo.error);
+        assert_eq!(imp_zhubo.data.unwrap()["addedLives"], json!(1));
+        let snap_live = eng.invoke("library.snapshot", json!({})).data.unwrap()["liveSources"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(snap_live.len(), 1);
+        assert_eq!(snap_live[0]["name"], "秀果测试");
+        assert_eq!(snap_live[0]["channels"].as_array().unwrap().len(), 1);
         let mf_js = r#"
             module.exports = {
               platform: "测试音乐源",
@@ -575,7 +719,10 @@ mod tests {
               }
             };
         "#;
-        let inst = eng.invoke("music.import_script", json!({ "script": mf_js, "protocol": "musicfree" }));
+        let inst = eng.invoke(
+            "music.import_script",
+            json!({ "script": mf_js, "protocol": "musicfree" }),
+        );
         assert!(inst.ok, "mf import failed: {:?}", inst.error);
         let search = eng.invoke("music.search", json!({ "query": "富士山下" }));
         assert!(search.ok, "mf search failed: {:?}", search.error);
@@ -602,23 +749,33 @@ mod tests {
         let jar = plugin_runtime::load_plugin_cookies(&tmp);
         let api_url = url::Url::parse("https://u.y.qq.com/cgi-bin/musicu.fcg").unwrap();
         let hdr = plugin_runtime::cookie_header_for_url(&jar, &api_url, &[]).unwrap();
-        assert!(hdr.contains("qm_keyst=Q_H_L_abc"), "expected sibling domain match: {hdr}");
+        assert!(
+            hdr.contains("qm_keyst=Q_H_L_abc"),
+            "expected sibling domain match: {hdr}"
+        );
 
         // JSON array export from Cookie-Editor
-        let json_ck = r#"[{"name":"MUSIC_U","value":"token_163","domain":".music.163.com","path":"/","secure":true}]"#;
+        let json_ck =
+            r#"[{"name":"MUSIC_U","value":"token_163","domain":".music.163.com","path":"/","secure":true}]"#;
         let n2 = plugin_runtime::import_raw_cookies(&tmp, "https://music.163.com/", json_ck, &[]).unwrap();
         assert_eq!(n2, 1);
         let jar2 = plugin_runtime::load_plugin_cookies(&tmp);
         let wy_url = url::Url::parse("https://interface.music.163.com/api/v1").unwrap();
         let hdr2 = plugin_runtime::cookie_header_for_url(&jar2, &wy_url, &[]).unwrap();
-        assert!(hdr2.contains("MUSIC_U=token_163"), "expected 163 cookie match: {hdr2}");
+        assert!(
+            hdr2.contains("MUSIC_U=token_163"),
+            "expected 163 cookie match: {hdr2}"
+        );
 
         let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[test]
     fn test_mobile_idjbackup_raw_deflate_and_legacy_zlib_interop() {
-        use flate2::{write::{DeflateEncoder, ZlibEncoder}, Compression};
+        use flate2::{
+            write::{DeflateEncoder, ZlibEncoder},
+            Compression,
+        };
         use std::io::{Read, Write};
 
         let tmp = std::env::temp_dir().join(format!("idj_bk_mob_{}", uuid::Uuid::new_v4().simple()));
@@ -659,7 +816,11 @@ mod tests {
         let bk_file = tmp.join("mobile_raw_deflate.idjbackup");
         std::fs::write(&bk_file, &raw_deflate_blob).unwrap();
         let imp = eng.invoke("backup.import_file", json!({ "path": bk_file.to_string_lossy() }));
-        assert!(imp.ok, "mobile raw-deflate .idjbackup must import cleanly: {:?}", imp.error);
+        assert!(
+            imp.ok,
+            "mobile raw-deflate .idjbackup must import cleanly: {:?}",
+            imp.error
+        );
         let snap = eng.invoke("library.snapshot", json!({})).data.unwrap();
         assert_eq!(snap["subscriptions"].as_array().unwrap().len(), 1);
         assert_eq!(snap["musicPlugins"].as_array().unwrap().len(), 2);
@@ -669,16 +830,33 @@ mod tests {
 
         // Verify PC export uses RFC 1951 raw deflate + Double `createdAt` (iOS JSONDecoder compatible!)
         let exp_file = tmp.join("pc_export.idjbackup");
-        assert!(eng.invoke("backup.export_file", json!({ "path": exp_file.to_string_lossy() })).ok);
+        assert!(
+            eng.invoke(
+                "backup.export_file",
+                json!({ "path": exp_file.to_string_lossy() })
+            )
+            .ok
+        );
         let exported = std::fs::read(&exp_file).unwrap();
         assert!(exported.starts_with(b"IDJB\x01"));
         let mut dec_buf = Vec::new();
-        flate2::read::DeflateDecoder::new(&exported[5..]).read_to_end(&mut dec_buf).unwrap();
+        flate2::read::DeflateDecoder::new(&exported[5..])
+            .read_to_end(&mut dec_buf)
+            .unwrap();
         let exported_json: serde_json::Value = serde_json::from_slice(&dec_buf).unwrap();
-        assert!(exported_json["createdAt"].is_f64(), "createdAt must be Apple reference Double");
+        assert!(
+            exported_json["createdAt"].is_f64(),
+            "createdAt must be Apple reference Double"
+        );
         // 手动导出拿不到同一轮同步的云端归档，不能把导入时的旧 iOS 原生段带出去
         assert!(exported_json.get("defaultsPlistBase64").is_none());
-        assert_eq!(exported_json["portable"]["music"]["nasConfigs"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            exported_json["portable"]["music"]["nasConfigs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
 
         // Also verify legacy v1.0.3 Zlib-framed PC backup still imports cleanly via fallback!
         let mut zenc = ZlibEncoder::new(Vec::new(), Compression::default());
@@ -687,7 +865,13 @@ mod tests {
         zlib_blob.extend_from_slice(&zenc.finish().unwrap());
         let legacy_file = tmp.join("legacy_zlib.idjbackup");
         std::fs::write(&legacy_file, &zlib_blob).unwrap();
-        assert!(eng.invoke("backup.import_file", json!({ "path": legacy_file.to_string_lossy() })).ok);
+        assert!(
+            eng.invoke(
+                "backup.import_file",
+                json!({ "path": legacy_file.to_string_lossy() })
+            )
+            .ok
+        );
 
         let _ = std::fs::remove_dir_all(tmp);
     }
@@ -700,7 +884,10 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("idj_bk_first_{}", uuid::Uuid::new_v4().simple()));
         let eng = CoreEngine::init(tmp.clone()).unwrap();
         let path = tmp.join("desktop_first.idjbackup");
-        assert!(eng.invoke("backup.export_file", json!({ "path": path.to_string_lossy() })).ok);
+        assert!(
+            eng.invoke("backup.export_file", json!({ "path": path.to_string_lossy() }))
+                .ok
+        );
 
         let exported = std::fs::read(&path).unwrap();
         assert!(exported.starts_with(b"IDJB\x01"));
@@ -791,10 +978,18 @@ mod tests {
         assert_eq!(cats[0]["isHome"], true);
         assert_eq!(cats[1]["isHome"], false);
 
-        let detail = eng.invoke("plugin.detail", json!({ "pluginId": "com.test.richblocks", "id": "p1" }));
+        let detail = eng.invoke(
+            "plugin.detail",
+            json!({ "pluginId": "com.test.richblocks", "id": "p1" }),
+        );
         assert!(detail.ok, "detail failed: {:?}", detail.error);
         let blocks = detail.data.unwrap()["blocks"].as_array().unwrap().clone();
-        assert_eq!(blocks.len(), 4, "disallowed domain image and local video must be skipped: {:?}", blocks);
+        assert_eq!(
+            blocks.len(),
+            4,
+            "disallowed domain image and local video must be skipped: {:?}",
+            blocks
+        );
         assert_eq!(blocks[0]["type"], "text");
         assert_eq!(blocks[0]["style"], "heading");
         assert_eq!(blocks[1]["text"], "第一段\n第二行");
@@ -802,11 +997,20 @@ mod tests {
         assert_eq!(blocks[2]["caption"], "图1");
         assert_eq!(blocks[3]["type"], "video");
         assert_eq!(blocks[3]["format"], "hls");
-        assert!(blocks[3]["proxiedUrl"].as_str().unwrap_or("").starts_with("http://127.0.0.1:"));
+        assert!(blocks[3]["proxiedUrl"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("http://127.0.0.1:"));
 
-        let list_detail = eng.invoke("plugin.detail", json!({ "pluginId": "com.test.richblocks", "id": "col1" }));
+        let list_detail = eng.invoke(
+            "plugin.detail",
+            json!({ "pluginId": "com.test.richblocks", "id": "col1" }),
+        );
         assert!(list_detail.ok, "list detail failed: {:?}", list_detail.error);
-        let nested = list_detail.data.unwrap()["nestedItems"].as_array().unwrap().clone();
+        let nested = list_detail.data.unwrap()["nestedItems"]
+            .as_array()
+            .unwrap()
+            .clone();
         assert_eq!(nested.len(), 2, "duplicate nested items must be deduped");
         assert_eq!(nested[0]["id"], "p1");
         assert_eq!(nested[1]["id"], "p2");
@@ -889,29 +1093,50 @@ mod tests {
         let inst = eng.invoke("plugin.install_text", json!({ "text": archive.to_string() }));
         assert!(inst.ok, "install failed: {:?}", inst.error);
         // Seed local history for 745001 with real title + cover at an older timestamp.
-        assert!(eng.invoke("history.upsert", json!({
-            "sid": "com.test.syncdeadlock:745001",
-            "pluginId": "com.test.syncdeadlock",
-            "title": "本地已解析的真实剧名",
-            "cover": "https://img.example.com/local.jpg",
-            "epIndex": 1,
-            "ep": 2,
-            "sec": 3.0,
-            "dur": 60.0,
-            "updatedAtMs": 1000000
-        })).ok);
+        assert!(
+            eng.invoke(
+                "history.upsert",
+                json!({
+                    "sid": "com.test.syncdeadlock:745001",
+                    "pluginId": "com.test.syncdeadlock",
+                    "title": "本地已解析的真实剧名",
+                    "cover": "https://img.example.com/local.jpg",
+                    "epIndex": 1,
+                    "ep": 2,
+                    "sec": 3.0,
+                    "dur": 60.0,
+                    "updatedAtMs": 1000000
+                })
+            )
+            .ok
+        );
 
         // Must return cleanly without RwLock deadlock even when cover URLs are valid HTTP(S).
-        let sync = eng.invoke("plugin.account_sync", json!({ "pluginId": "com.test.syncdeadlock" }));
+        let sync = eng.invoke(
+            "plugin.account_sync",
+            json!({ "pluginId": "com.test.syncdeadlock" }),
+        );
         assert!(sync.ok, "account_sync failed: {:?}", sync.error);
 
         let snap = eng.invoke("library.snapshot", json!({})).data.unwrap();
         let hist = snap["history"].as_array().unwrap();
-        let h1 = hist.iter().find(|h| h["sid"] == "com.test.syncdeadlock:745001").expect("745001 present");
+        let h1 = hist
+            .iter()
+            .find(|h| h["sid"] == "com.test.syncdeadlock:745001")
+            .expect("745001 present");
         assert_eq!(h1["ep"], 5, "newer episode progress must be adopted");
-        assert_eq!(h1["title"], "本地已解析的真实剧名", "placeholder numeric title must not overwrite real local title");
-        assert_eq!(h1["cover"], "https://img.example.com/local.jpg", "empty cloud cover must not wipe local cover");
-        let h2 = hist.iter().find(|h| h["sid"] == "com.test.syncdeadlock:745002").expect("745002 present");
+        assert_eq!(
+            h1["title"], "本地已解析的真实剧名",
+            "placeholder numeric title must not overwrite real local title"
+        );
+        assert_eq!(
+            h1["cover"], "https://img.example.com/local.jpg",
+            "empty cloud cover must not wipe local cover"
+        );
+        let h2 = hist
+            .iter()
+            .find(|h| h["sid"] == "com.test.syncdeadlock:745002")
+            .expect("745002 present");
         assert_eq!(h2["title"], "有封面的剧");
         assert!(!h2["cover"].as_str().unwrap_or("").is_empty());
 
@@ -960,20 +1185,32 @@ mod tests {
                 "#
             }
         });
-        assert!(eng.invoke("plugin.install_text", json!({ "text": archive.to_string() })).ok);
-        assert!(eng.invoke("history.upsert", json!({
-            "sid": "com.test.zerots:9999",
-            "pluginId": "com.test.zerots",
-            "title": "本机刚看的剧",
-            "cover": "",
-            "epIndex": 0,
-            "ep": 1,
-            "sec": 12.0,
-            "dur": 60.0,
-            "updatedAtMs": 1_765_000_500_000_i64
-        })).ok);
+        assert!(
+            eng.invoke("plugin.install_text", json!({ "text": archive.to_string() }))
+                .ok
+        );
+        assert!(
+            eng.invoke(
+                "history.upsert",
+                json!({
+                    "sid": "com.test.zerots:9999",
+                    "pluginId": "com.test.zerots",
+                    "title": "本机刚看的剧",
+                    "cover": "",
+                    "epIndex": 0,
+                    "ep": 1,
+                    "sec": 12.0,
+                    "dur": 60.0,
+                    "updatedAtMs": 1_765_000_500_000_i64
+                })
+            )
+            .ok
+        );
 
-        assert!(eng.invoke("plugin.account_sync", json!({ "pluginId": "com.test.zerots" })).ok);
+        assert!(
+            eng.invoke("plugin.account_sync", json!({ "pluginId": "com.test.zerots" }))
+                .ok
+        );
         let snap = eng.invoke("library.snapshot", json!({})).data.unwrap();
         let sids: Vec<&str> = snap["history"]
             .as_array()
@@ -990,6 +1227,105 @@ mod tests {
                 "com.test.zerots:8003"
             ]
         );
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn account_sync_after_clear_preserves_episodes_and_report_progress_updates_note() {
+        let tmp = std::env::temp_dir().join(format!("idj-report-prog-test-{}", uuid::Uuid::new_v4()));
+        let eng = CoreEngine::init(tmp.clone()).expect("init core");
+        let archive = json!({
+            "manifest": {
+                "schema": 1,
+                "id": "com.test.hgsync",
+                "name": "进度回传测试源",
+                "version": "1.0.0",
+                "author": { "name": "QA" },
+                "type": "shortdrama",
+                "adult": false,
+                "minAppVersion": "1.0.0",
+                "entry": "main.js",
+                "permissions": {
+                    "http": ["example.com"],
+                    "media": ["img.example.com"],
+                    "storage": true,
+                    "login": true
+                },
+                "capabilities": ["home", "category", "detail", "play", "accountProfile", "accountHistory", "accountReportProgress"]
+            },
+            "files": {
+                "main.js": r#"
+                    export default {
+                        async home() { return { categories: [], items: [] }; },
+                        async category() { return { items: [], hasMore: false }; },
+                        async detail() { return { title: "x", lines: [] }; },
+                        async play() { return { streams: [] }; },
+                        async accountProfile() {
+                            return { loggedIn: true, id: "10001", nickname: "测试号", avatar: "", subtitle: "已登录" };
+                        },
+                        async accountHistory() {
+                            return {
+                                items: [
+                                    { seriesId: "71001", title: "剧甲", cover: "", episodeNumber: 36, positionMs: 18000, durationMs: 60000, updatedAtMs: 1765000800000 },
+                                    { seriesId: "71002", title: "剧乙", cover: "", episodeNumber: "47", positionMs: "25000", durationMs: "60000", updatedAtMs: "1765000500000" }
+                                ]
+                            };
+                        },
+                        async accountReportProgress(arg) {
+                            host.storage.set("lastReport", JSON.stringify(arg));
+                            if (arg && arg.seriesId === "71002" && arg.episodeId === "99047" && arg.episodeNumber === 47 && arg.accumulatedMs >= 1000) {
+                                return { ok: true, message: "已同步第 47 集到红果" };
+                            }
+                            return { ok: false, message: "参数不完整" };
+                        }
+                    };
+                "#
+            }
+        });
+        assert!(
+            eng.invoke("plugin.install_text", json!({ "text": archive.to_string() }))
+                .ok
+        );
+        assert!(
+            eng.invoke("plugin.account_profile", json!({ "pluginId": "com.test.hgsync" }))
+                .ok
+        );
+
+        // Clear local history and resync: exact episode numbers must be restored (never reset to 1)
+        assert!(eng.invoke("history.clear", json!({})).ok);
+        assert!(
+            eng.invoke("plugin.account_sync", json!({ "pluginId": "com.test.hgsync" }))
+                .ok
+        );
+        let snap = eng.invoke("library.snapshot", json!({})).data.unwrap();
+        let hist = snap["history"].as_array().unwrap();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0]["ep"], 36);
+        assert_eq!(hist[0]["epTitle"], "第36集");
+        assert_eq!(hist[1]["ep"], 47);
+        assert_eq!(hist[1]["epTitle"], "第47集");
+
+        // Report progress with accumulatedMs: returns ok=true and updates account profile lastSyncNote
+        let rep = eng.invoke(
+            "plugin.account_report_progress",
+            json!({
+                "pluginId": "com.test.hgsync",
+                "seriesId": "71002",
+                "episodeId": "99047",
+                "episodeNumber": 47,
+                "positionMs": 12000,
+                "durationMs": 60000,
+                "accumulatedMs": 8500
+            }),
+        );
+        assert!(rep.ok);
+        assert_eq!(rep.data.as_ref().unwrap()["ok"], json!(true));
+        let snap2 = eng.invoke("library.snapshot", json!({})).data.unwrap();
+        assert_eq!(
+            snap2["accountProfiles"]["com.test.hgsync"]["lastSyncNote"],
+            json!("已同步第 47 集到红果")
+        );
+
         let _ = std::fs::remove_dir_all(tmp);
     }
 }

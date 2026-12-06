@@ -108,26 +108,52 @@ struct LivePicker: View {
     let repo: TVBoxRepo
     let lives: [TVBoxLiveRef]
     let current: String?
+    var onConfig: (() -> Void)? = nil
     let onPick: (String) -> Void
+    @State private var query = ""
+
+    private var shown: [TVBoxLiveRef] {
+        let q = query.trimmed
+        if q.isEmpty { return lives }
+        return lives.filter { $0.live.name.containsIgnoringCase(q) || $0.live.url.containsIgnoringCase(q) }
+    }
 
     var body: some View {
-        DSSheet("选择直播源", subtitle: repo.name) {
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(lives) { l in
-                        Button { DS.tick(); onPick(l.uid) } label: {
-                            TVBoxRow(title: l.live.name, note: note(l.live), warn: block(l.live) != nil, selected: l.uid == current) {
-                                if let kind = l.live.kind { TVBoxKindBadge(kind: kind) }
-                            } trailing: { EmptyView() }
-                        }
-                        .buttonStyle(DSRowPress())
-                        .accessibilityAddTraits(l.uid == current ? .isSelected : [])
-                        if l.uid != lives.last?.uid { Hairline().padding(.leading, 16) }
-                    }
-                }
-                .padding(.bottom, 24)
+        let shown = shown
+        DSSheet(title: "选择直播源", subtitle: repo.name, trailing: {
+            if let onConfig {
+                Button { onConfig() } label: { MiniButtonLabel(title: "切换配置") }.buttonStyle(PressScale()).accessibilityIdentifier("tvbox.live.switchConfig")
             }
-        }
+        }, content: {
+            VStack(spacing: 10) {
+                if lives.count > 8 {
+                    DSTextField("搜索 \(lives.count) 个直播源", text: $query, icon: "magnifyingglass", id: "tvbox.live.search")
+                        .autocorrectionDisabled().textInputAutocapitalization(.never)
+                        .padding(.horizontal, 16)
+                }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(shown) { l in
+                                Button { DS.tick(); onPick(l.uid) } label: {
+                                    TVBoxRow(title: l.live.name, note: note(l.live), warn: block(l.live) != nil, selected: l.uid == current) {
+                                        if let kind = l.live.kind { TVBoxKindBadge(kind: kind) }
+                                    } trailing: { EmptyView() }
+                                }
+                                .buttonStyle(DSRowPress())
+                                .accessibilityAddTraits(l.uid == current ? .isSelected : [])
+                                .id(l.uid)
+                                if l.uid != shown.last?.uid { Hairline().padding(.leading, 16) }
+                            }
+                            if shown.isEmpty { DSEmptyState("没有匹配的直播源", systemImage: "magnifyingglass") }
+                        }
+                        .padding(.bottom, 24)
+                    }
+                    .scrollDismissesKeyboard(.immediately)
+                    .onAppear { if let current { proxy.scrollTo(current, anchor: .center) } }
+                }
+            }
+        }, footer: { EmptyView() })
         .dsSheetChrome(lives.count > 6 ? [.medium, .large] : [.height(CGFloat(140 + lives.count * 62)), .large])
     }
 

@@ -289,7 +289,15 @@ enum LXMusicRuntime {
         if let p = track.lxPlatform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !p.isEmpty {
             return p
         }
-        return lxSourceKey(for: track.source)
+        if let k = lxSourceKey(for: track.source) { return k }
+        let hint = [track.pluginId ?? "", track.sourceDisplayLabel].joined(separator: " ").lowercased()
+        if hint.contains("netease") || hint.contains("网易") { return "wy" }
+        if hint.contains("qq") || hint.contains("tx") { return "tx" }
+        if hint.contains("kugou") || hint.contains("酷狗") { return "kg" }
+        if hint.contains("kuwo") || hint.contains("酷我") { return "kw" }
+        if hint.contains("migu") || hint.contains("咪咕") { return "mg" }
+        if hint.contains("qishui") || hint.contains("汽水") { return "qs" }
+        return nil
     }
 
     static func qualityCandidates(for quality: MusicAudioQuality, declared: [String]) -> [String] {
@@ -355,26 +363,43 @@ enum LXMusicRuntime {
         return parsed
     }
 
+    static func resolveFromSource(
+        _ cfg: LXMusicSourceConfig,
+        for track: MusicTrack,
+        preferredQuality: MusicAudioQuality,
+        requireEnabled: Bool = true
+    ) async -> MusicProviderHub.ResolvedAudio? {
+        guard let lxKey = lxSourceKey(for: track) else { return nil }
+        if requireEnabled && !cfg.enabled { return nil }
+        guard cfg.supports(lxKey: lxKey, action: "musicUrl") else { return nil }
+        let declaredQ = cfg.sources[lxKey]?.qualitys ?? []
+        let tiers = qualityCandidates(for: preferredQuality, declared: declaredQ)
+        guard !tiers.isEmpty else { return nil }
+        let meta = LXScriptHeaderMeta(name: cfg.name, description: cfg.description, version: cfg.version, author: cfg.author, homepage: cfg.homepage)
+        let batch: [[String: Any]] = tiers.map { q in
+            ["quality": q, "payload": buildPayload(lxKey: lxKey, action: "musicUrl", track: track, quality: q)]
+        }
+        guard let batchJSON = encodeJSON(batch) else { return nil }
+        if let res = try? await runJS(script: cfg.script, meta: meta, invokeExpr: "globalThis.__lxDispatchFirst(\(batchJSON))", timeout: 22),
+           let dict = res as? [String: Any],
+           let q = dict["quality"] as? String,
+           let rawResult = dict["result"],
+           let resolved = parseMusicURLResult(rawResult, track: track, lxQuality: q, sourceName: cfg.name) {
+            return resolved
+        }
+        return nil
+    }
+
     static func resolveAudio(
         for track: MusicTrack,
         preferredQuality: MusicAudioQuality,
-        sources: [LXMusicSourceConfig]
+        sources: [LXMusicSourceConfig],
+        excludingURL: URL? = nil
     ) async -> MusicProviderHub.ResolvedAudio? {
-        guard let lxKey = lxSourceKey(for: track), !sources.isEmpty else { return nil }
-        for cfg in sources where cfg.enabled && cfg.supports(lxKey: lxKey, action: "musicUrl") {
-            let declaredQ = cfg.sources[lxKey]?.qualitys ?? []
-            let tiers = qualityCandidates(for: preferredQuality, declared: declaredQ)
-            guard !tiers.isEmpty else { continue }
-            let meta = LXScriptHeaderMeta(name: cfg.name, description: cfg.description, version: cfg.version, author: cfg.author, homepage: cfg.homepage)
-            let batch: [[String: Any]] = tiers.map { q in
-                ["quality": q, "payload": buildPayload(lxKey: lxKey, action: "musicUrl", track: track, quality: q)]
-            }
-            guard let batchJSON = encodeJSON(batch) else { continue }
-            if let res = try? await runJS(script: cfg.script, meta: meta, invokeExpr: "globalThis.__lxDispatchFirst(\(batchJSON))", timeout: 22),
-               let dict = res as? [String: Any],
-               let q = dict["quality"] as? String,
-               let rawResult = dict["result"],
-               let resolved = parseMusicURLResult(rawResult, track: track, lxQuality: q, sourceName: cfg.name) {
+        guard !sources.isEmpty else { return nil }
+        for cfg in sources where cfg.enabled {
+            if let resolved = await resolveFromSource(cfg, for: track, preferredQuality: preferredQuality, requireEnabled: true) {
+                if let ex = excludingURL, resolved.url == ex { continue }
                 return resolved
             }
         }

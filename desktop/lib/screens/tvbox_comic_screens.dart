@@ -24,8 +24,11 @@ class TvBoxScreen extends StatefulWidget {
 
 class _TvBoxScreenState extends State<TvBoxScreen> {
   final _focusNode = FocusNode();
+  final _sourceSearchCtrl = TextEditingController();
   int _selectedSourceIdx = 0;
   String? _selectedGroup;
+  String _sourceQuery = '';
+  String? _loadingLiveId;
   TvChannel? _playingChannel;
   bool _immersiveHudVisible = true;
   bool _immersiveChannelDrawer = false;
@@ -34,8 +37,31 @@ class _TvBoxScreenState extends State<TvBoxScreen> {
   @override
   void dispose() {
     _hudTimer?.cancel();
+    _sourceSearchCtrl.dispose();
     _focusNode.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadLiveSource(String id) async {
+    if (_loadingLiveId == id) return;
+    setState(() => _loadingLiveId = id);
+    try {
+      await widget.ctrl.loadLiveSource(id);
+    } finally {
+      if (mounted && _loadingLiveId == id) {
+        setState(() => _loadingLiveId = null);
+      }
+    }
+  }
+
+  void _selectLiveSource(int idx, LivePlaylistSource src) {
+    setState(() {
+      _selectedSourceIdx = idx;
+      _selectedGroup = null;
+    });
+    if (src.channels.isEmpty && (src.url?.isNotEmpty ?? false)) {
+      unawaited(_loadLiveSource(src.id));
+    }
   }
 
   Future<void> _openAddLiveDialog() async {
@@ -558,53 +584,72 @@ class _TvBoxScreenState extends State<TvBoxScreen> {
               ),
             ),
             if (ctrl.liveSources.isNotEmpty) ...[
+              if (ctrl.liveSources.length > 8) ...[
+                const SizedBox(height: 10),
+                SizedBox(
+                  width: 300,
+                  child: YMTextField(
+                    controller: _sourceSearchCtrl,
+                    placeholder: '筛选 ${ctrl.liveSources.length} 个直播源…',
+                    leadingIcon: Icons.search_rounded,
+                    onChanged: (v) => setState(() => _sourceQuery = v.trim().toLowerCase()),
+                  ),
+                ),
+              ],
               const SizedBox(height: 10),
               HorizontalWheelScrollView(
                 height: 34,
                 child: Row(
-                  children: List.generate(ctrl.liveSources.length, (i) {
-                    final src = ctrl.liveSources[i];
-                    final on = i == _selectedSourceIdx.clamp(0, ctrl.liveSources.length - 1);
-                    return Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: YMControlSurface(
-                        radius: 999,
-                        height: 32,
-                        focused: on,
-                        padding: const EdgeInsets.only(left: 12, right: 6),
-                        onTap: () => setState(() {
-                          _selectedSourceIdx = i;
-                          _selectedGroup = null;
-                        }),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              '${src.name} (${src.channels.length})',
-                              style: TextStyle(
-                                color: on ? c.accent : c.text,
-                                fontSize: 12.5,
-                                fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                  children: [
+                    for (int i = 0; i < ctrl.liveSources.length; i++)
+                      if (_sourceQuery.isEmpty ||
+                          ctrl.liveSources[i].name.toLowerCase().contains(_sourceQuery))
+                        Builder(
+                          builder: (_) {
+                            final src = ctrl.liveSources[i];
+                            final on = i == _selectedSourceIdx.clamp(0, ctrl.liveSources.length - 1);
+                            final label = src.channels.isNotEmpty
+                                ? '${src.name} (${src.channels.length})'
+                                : src.name;
+                            return Padding(
+                              padding: const EdgeInsets.only(right: 8),
+                              child: YMControlSurface(
+                                radius: 999,
+                                height: 32,
+                                focused: on,
+                                padding: const EdgeInsets.only(left: 12, right: 6),
+                                onTap: () => _selectLiveSource(i, src),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      label,
+                                      style: TextStyle(
+                                        color: on ? c.accent : c.text,
+                                        fontSize: 12.5,
+                                        fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 4),
+                                    GestureDetector(
+                                      onTap: () async {
+                                        await ctrl.removeLiveSource(src.id);
+                                        if (mounted) {
+                                          setState(() {
+                                            _selectedSourceIdx = 0;
+                                            _selectedGroup = null;
+                                          });
+                                        }
+                                      },
+                                      child: Icon(Icons.close_rounded, size: 14, color: c.tertiary),
+                                    ),
+                                  ],
+                                ),
                               ),
-                            ),
-                            const SizedBox(width: 4),
-                            GestureDetector(
-                              onTap: () async {
-                                await ctrl.removeLiveSource(src.id);
-                                if (mounted) {
-                                  setState(() {
-                                    _selectedSourceIdx = 0;
-                                    _selectedGroup = null;
-                                  });
-                                }
-                              },
-                              child: Icon(Icons.close_rounded, size: 14, color: c.tertiary),
-                            ),
-                          ],
+                            );
+                          },
                         ),
-                      ),
-                    );
-                  }),
+                  ],
                 ),
               ),
             ],
@@ -658,35 +703,72 @@ class _TvBoxScreenState extends State<TvBoxScreen> {
                               ),
                               const SizedBox(height: 12),
                               Expanded(
-                                child: ListView.separated(
-                                  itemCount: filtered.length,
-                                  separatorBuilder: (_, _) => Divider(color: c.hairline, height: 1),
-                                  itemBuilder: (_, i) {
-                                    final ch = filtered[i];
-                                    final on = _playingChannel?.url == ch.url;
-                                    return ListTile(
-                                      dense: true,
-                                      contentPadding: const EdgeInsets.symmetric(horizontal: 8),
-                                      title: Text(
-                                        ch.name,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          color: on ? c.accent : c.text,
-                                          fontSize: 13.5,
-                                          fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                                child: _loadingLiveId == liveSrc.id
+                                    ? Center(
+                                        child: Column(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            const SizedBox(
+                                              width: 22,
+                                              height: 22,
+                                              child: CircularProgressIndicator(strokeWidth: 2),
+                                            ),
+                                            const SizedBox(height: 10),
+                                            Text(
+                                              '正在加载「${liveSrc.name}」频道…',
+                                              style: TextStyle(color: c.secondary, fontSize: 12.5),
+                                            ),
+                                          ],
                                         ),
-                                      ),
-                                      trailing: on
-                                          ? Icon(Icons.equalizer_rounded, color: c.accent, size: 17)
-                                          : null,
-                                      onTap: () {
-                                        setState(() => _playingChannel = ch);
-                                        ctrl.playLiveChannel(ch);
-                                      },
-                                    );
-                                  },
-                                ),
+                                      )
+                                    : filtered.isEmpty && (liveSrc.url?.isNotEmpty ?? false)
+                                        ? Center(
+                                            child: Column(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Text(
+                                                  '尚未加载该直播源频道',
+                                                  style: TextStyle(color: c.secondary, fontSize: 13),
+                                                ),
+                                                const SizedBox(height: 10),
+                                                YMAsyncButton(
+                                                  label: '加载频道列表',
+                                                  icon: Icons.refresh_rounded,
+                                                  height: 34,
+                                                  onPressed: () => _loadLiveSource(liveSrc.id),
+                                                ),
+                                              ],
+                                            ),
+                                          )
+                                        : ListView.separated(
+                                            itemCount: filtered.length,
+                                            separatorBuilder: (_, _) => Divider(color: c.hairline, height: 1),
+                                            itemBuilder: (_, i) {
+                                              final ch = filtered[i];
+                                              final on = _playingChannel?.url == ch.url;
+                                              return ListTile(
+                                                dense: true,
+                                                contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                                                title: Text(
+                                                  ch.name,
+                                                  maxLines: 1,
+                                                  overflow: TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                    color: on ? c.accent : c.text,
+                                                    fontSize: 13.5,
+                                                    fontWeight: on ? FontWeight.w700 : FontWeight.w500,
+                                                  ),
+                                                ),
+                                                trailing: on
+                                                    ? Icon(Icons.equalizer_rounded, color: c.accent, size: 17)
+                                                    : null,
+                                                onTap: () {
+                                                  setState(() => _playingChannel = ch);
+                                                  ctrl.playLiveChannel(ch);
+                                                },
+                                              );
+                                            },
+                                          ),
                               ),
                             ],
                           ),

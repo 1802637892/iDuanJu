@@ -120,10 +120,11 @@ data class TVBoxConfig(
             TVBoxUrl.resolveTree(root, base)
             if (root is JSONArray) return if (LiveParser.isJsonGroups(root)) ParsedConfig.Live(text) else throw LenientJson.Malformed("不是 TVBox 配置")
             val o = root as? JSONObject ?: throw LenientJson.Malformed("不是 TVBox 配置")
-            depot(o)?.let { return ParsedConfig.Depot(it) }
-            val known = listOf("sites", "lives", "spider", "parses").any { o.has(it) }
+            depot(o, base)?.let { return ParsedConfig.Depot(it) }
+            if (LiveParser.isJsonLiveObject(o)) return ParsedConfig.Live(text)
+            val known = listOf("sites", "lives", "spider", "parses", "pingtai").any { o.has(it) }
             if (!known) throw LenientJson.Malformed(J.firstNonEmpty(J.str(o.opt("msg")), J.str(o.opt("message")), J.str(o.opt("error"))).ifEmpty { "不是 TVBox 配置（缺少 sites / lives / spider）" })
-            val config = config(o)
+            val config = config(o, base)
             if (config.sites.isEmpty() && config.lives.isEmpty()) {
                 val msg = J.firstNonEmpty(J.str(o.opt("msg")), J.str(o.opt("warningText")))
                 throw LenientJson.Malformed(msg.ifEmpty { "配置里没有点播站点，也没有直播列表" })
@@ -131,26 +132,49 @@ data class TVBoxConfig(
             return ParsedConfig.Config(config)
         }
 
-        private fun depot(o: JSONObject): List<TVBoxDepotEntry>? {
+        private fun resolveRelative(base: String, raw: String): String =
+            if (raw.isEmpty() || base.isEmpty()) raw else TVBoxUrl.join(base, raw)
+
+        private fun depot(o: JSONObject, base: String): List<TVBoxDepotEntry>? {
             val urls = o.optJSONArray("urls")
             val store = o.optJSONArray("storeHouse")
             if (urls == null && store == null) return null
             val list = buildList {
-                J.arr(store).forEach { e -> (e as? JSONObject)?.let { add(TVBoxDepotEntry(J.str(it.opt("sourceName")).trim(), J.str(it.opt("sourceUrl")).trim())) } }
+                J.arr(store).forEach { e -> (e as? JSONObject)?.let { add(TVBoxDepotEntry(J.str(it.opt("sourceName")).trim(), resolveRelative(base, J.str(it.opt("sourceUrl")).trim()))) } }
                 J.arr(urls).forEach { e ->
                     when (e) {
-                        is JSONObject -> add(TVBoxDepotEntry(J.str(e.opt("name")).trim(), J.str(e.opt("url")).trim()))
-                        is String -> add(TVBoxDepotEntry("", e.trim()))
+                        is JSONObject -> add(TVBoxDepotEntry(J.str(e.opt("name")).trim(), resolveRelative(base, J.str(e.opt("url")).trim())))
+                        is String -> add(TVBoxDepotEntry("", resolveRelative(base, e.trim())))
                     }
                 }
             }.filter { it.url.isNotEmpty() }.distinctBy { it.url }.mapIndexed { i, e -> if (e.name.isEmpty()) e.copy(name = TVBoxUrl.host(e.url).ifEmpty { "线路 ${i + 1}" }) else e }
             return list.takeIf { it.isNotEmpty() && (store != null || !o.has("sites")) }
         }
 
-        private fun config(o: JSONObject): TVBoxConfig {
+        private fun pingtai(o: JSONObject, base: String): List<TVBoxLive> {
+            val arr = o.optJSONArray("pingtai") ?: return emptyList()
+            return buildList {
+                J.arr(arr).forEachIndexed { i, e ->
+                    val item = e as? JSONObject ?: return@forEachIndexed
+                    val rawAddr = J.firstNonEmpty(J.str(item.opt("address")), J.str(item.opt("url"))).trim()
+                    if (rawAddr.isEmpty()) return@forEachIndexed
+                    val url = resolveRelative(base, proxyLive(rawAddr))
+                    if (url.isEmpty()) return@forEachIndexed
+                    val title = J.firstNonEmpty(J.str(item.opt("title")), J.str(item.opt("name"))).trim()
+                        .ifEmpty { TVBoxUrl.fileName(url).substringBeforeLast('.').ifEmpty { "直播 ${i + 1}" } }
+                    val count = J.int(item.opt("Number")).takeIf { it > 0 } ?: J.int(item.opt("number")).takeIf { it > 0 } ?: 0
+                    val displayName = (if (count > 0) "$title ($count)" else title).take(60)
+                    val logo = resolveRelative(base, J.firstNonEmpty(J.str(item.opt("xinimg")), J.str(item.opt("logo")), J.str(item.opt("img"))).trim())
+                    add(TVBoxLive(name = displayName, url = url, logo = logo))
+                }
+            }.distinctBy { it.identity }
+        }
+
+        private fun config(o: JSONObject, base: String): TVBoxConfig {
             val sites = J.arr(o.opt("sites")).mapNotNull { (it as? JSONObject)?.let(::site) }.distinctBy { it.key }
+            val allLives = (lives(J.arr(o.opt("lives")), base) + pingtai(o, base)).distinctBy { it.identity }
             return TVBoxConfig(
-                spider = J.str(o.opt("spider")).trim(), sites = sites, lives = lives(J.arr(o.opt("lives"))),
+                spider = J.str(o.opt("spider")).trim(), sites = sites, lives = allLives,
                 parses = J.arr(o.opt("parses")).mapNotNull { (it as? JSONObject)?.let(::parseEntry) }.distinctBy { it.name },
                 flags = strings(o.opt("flags")), rules = J.arr(o.opt("rules")).mapNotNull { (it as? JSONObject)?.let(::rule) }, ads = strings(o.opt("ads")),
                 headers = J.arr(o.opt("headers")).mapNotNull { h -> (h as? JSONObject)?.let { TVBoxHeaderRule(J.str(it.opt("host")).trim().lowercase(), headerMap(it.opt("header") ?: it.opt("headers"))) } }.filter { it.host.isNotEmpty() },
@@ -223,27 +247,27 @@ data class TVBoxConfig(
         /** Rule texts may contain commas: never split a plain string. */
         private fun strings0(v: Any?): List<String> = when (v) { is JSONArray -> J.arr(v).map { J.str(it) }.filter { it.isNotEmpty() }; is String -> listOf(v).filter { it.isNotEmpty() }; else -> emptyList() }
 
-        private fun lives(list: List<Any?>): List<TVBoxLive> {
+        private fun lives(list: List<Any?>, base: String): List<TVBoxLive> {
             val out = ArrayList<TVBoxLive>()
             val inline = JSONArray()
             for (e in list) {
                 val o = e as? JSONObject ?: continue
                 val channels = o.optJSONArray("channels") ?: o.optJSONArray("channel")
                 when {
-                    channels != null && J.str(o.opt("group")) == "redirect" -> out += redirects(o, channels)
+                    channels != null && J.str(o.opt("group")) == "redirect" -> out += redirects(o, channels, base)
                     channels != null && !o.has("url") && !o.has("api") -> inline.put(o)
-                    else -> live(o)?.let(out::add)
+                    else -> live(o, base)?.let(out::add)
                 }
             }
             if (inline.length() > 0) out.add(0, TVBoxLive(name = "配置直播", groups = LiveParser.json(inline)))
             return out.distinctBy { it.identity }
         }
 
-        private fun redirects(o: JSONObject, channels: JSONArray): List<TVBoxLive> = J.arr(channels).flatMapIndexed { i, c ->
+        private fun redirects(o: JSONObject, channels: JSONArray, base: String): List<TVBoxLive> = J.arr(channels).flatMapIndexed { i, c ->
             val ch = c as? JSONObject ?: return@flatMapIndexed emptyList()
             val urls = strings0(ch.opt("urls"))
             urls.mapIndexedNotNull { j, u ->
-                val real = proxyLive(u)
+                val real = resolveRelative(base, proxyLive(u))
                 if (real.isEmpty()) null
                 else TVBoxLive(name = J.firstNonEmpty(J.str(ch.opt("name")), J.str(o.opt("name"))).ifEmpty { "直播 ${i + 1}" } + if (urls.size > 1) " ${j + 1}" else "", url = real, epg = J.str(o.opt("epg")), ua = J.str(o.opt("ua")))
             }
@@ -259,15 +283,15 @@ data class TVBoxConfig(
             return if (TVBoxUrl.isHttp(plain) || TVBoxUrl.isLocal(plain)) plain else TVBoxUrl.decode(ext).takeIf { TVBoxUrl.isHttp(it) }.orEmpty()
         }
 
-        private fun live(o: JSONObject): TVBoxLive? {
-            val url = proxyLive(J.str(o.opt("url")).trim())
+        private fun live(o: JSONObject, base: String): TVBoxLive? {
+            val url = resolveRelative(base, proxyLive(J.str(o.opt("url")).trim()))
             val api = J.str(o.opt("api")).trim()
             val groups = o.optJSONArray("groups")?.let { LiveParser.json(it) } ?: o.optJSONArray("channels")?.let { LiveParser.json(JSONArray().put(o)) } ?: emptyList()
             if (url.isEmpty() && api.isEmpty() && groups.isEmpty()) return null
             val timeout = J.int64(o.opt("timeout"))
             return TVBoxLive(
                 name = J.str(o.opt("name")).trim().ifEmpty { TVBoxUrl.host(url).ifEmpty { "直播" } }.take(60), type = J.int(o.opt("type")), url = url, api = api, ext = ext(o.opt("ext")),
-                jar = J.str(o.opt("jar")).trim(), epg = J.str(o.opt("epg")).trim(), logo = J.str(o.opt("logo")).trim(), ua = J.str(o.opt("ua")).trim(), referer = J.str(o.opt("referer")).trim(),
+                jar = J.str(o.opt("jar")).trim(), epg = J.str(o.opt("epg")).trim(), logo = resolveRelative(base, J.str(o.opt("logo")).trim()), ua = J.str(o.opt("ua")).trim(), referer = J.str(o.opt("referer")).trim(),
                 origin = J.str(o.opt("origin")).trim(), headers = headerMap(o.opt("header") ?: o.opt("headers")), timeZone = J.str(o.opt("timeZone")).trim(),
                 timeoutMs = when { timeout <= 0 -> TVBoxSite.DEFAULT_TIMEOUT_MS; timeout < 1000 -> timeout * 1000; else -> timeout }.coerceIn(3_000, 60_000),
                 pass = J.bool(o.opt("pass")), catchup = (o.opt("catchup") as? JSONObject)?.let(Catchup::fromJSON), groups = groups,

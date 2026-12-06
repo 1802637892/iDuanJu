@@ -280,8 +280,20 @@ object LXMusicRuntime {
         else -> null
     }
 
-    fun lxSourceKey(track: MusicTrack): String? =
-        track.lxPlatform?.lowercase(Locale.ROOT) ?: lxSourceKey(track.source)
+    fun lxSourceKey(track: MusicTrack): String? {
+        track.lxPlatform?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }?.let { return it }
+        lxSourceKey(track.source)?.let { return it }
+        val hint = listOfNotNull(track.pluginId, track.sourceDisplayLabel).joinToString(" ").lowercase(Locale.ROOT)
+        return when {
+            "netease" in hint || "网易" in hint -> "wy"
+            "qq" in hint || "tx" in hint -> "tx"
+            "kugou" in hint || "酷狗" in hint -> "kg"
+            "kuwo" in hint || "酷我" in hint -> "kw"
+            "migu" in hint || "咪咕" in hint -> "mg"
+            "qishui" in hint || "汽水" in hint -> "qs"
+            else -> null
+        }
+    }
 
     fun qualityCandidates(quality: MusicAudioQuality, declared: List<String>): List<String> {
         val base = when (quality) {
@@ -351,31 +363,45 @@ object LXMusicRuntime {
             parsed
         }
 
+    suspend fun resolveFromSource(
+        cfg: LXMusicSourceConfig,
+        track: MusicTrack,
+        preferredQuality: MusicAudioQuality,
+        requireEnabled: Boolean = true,
+    ): MusicProviderHub.ResolvedAudio? = withContext(Dispatchers.IO) {
+        val lxKey = lxSourceKey(track) ?: return@withContext null
+        if (requireEnabled && !cfg.enabled) return@withContext null
+        if (!cfg.supports(lxKey, "musicUrl")) return@withContext null
+        val declaredQ = cfg.sources[lxKey]?.qualitys.orEmpty()
+        val tiers = qualityCandidates(preferredQuality, declaredQ)
+        if (tiers.isEmpty()) return@withContext null
+        val meta = LXScriptHeaderMeta(cfg.name, cfg.description, cfg.version, cfg.author, cfg.homepage)
+        val batch = org.json.JSONArray()
+        for (q in tiers) {
+            batch.put(JSONObject().put("quality", q).put("payload", JSONObject(buildPayload(lxKey, "musicUrl", track, q))))
+        }
+        val res = runCatching { runJS(cfg.script, meta, "globalThis.__lxDispatchFirst($batch)", timeoutSec = 22) }.getOrNull()
+        if (res is JSONObject) {
+            val q = res.optString("quality")
+            val rawResult = res.opt("result")
+            if (q.isNotBlank() && rawResult != null) {
+                parseMusicUrlResult(rawResult, track, q, cfg.name)?.let { return@withContext it }
+            }
+        }
+        null
+    }
+
     suspend fun resolveAudio(
         track: MusicTrack,
         preferredQuality: MusicAudioQuality,
         sources: List<LXMusicSourceConfig>,
+        excludingUrl: String = "",
     ): MusicProviderHub.ResolvedAudio? = withContext(Dispatchers.IO) {
-        val lxKey = lxSourceKey(track) ?: return@withContext null
         if (sources.isEmpty()) return@withContext null
         for (cfg in sources) {
-            if (!cfg.enabled || !cfg.supports(lxKey, "musicUrl")) continue
-            val declaredQ = cfg.sources[lxKey]?.qualitys.orEmpty()
-            val tiers = qualityCandidates(preferredQuality, declaredQ)
-            if (tiers.isEmpty()) continue
-            val meta = LXScriptHeaderMeta(cfg.name, cfg.description, cfg.version, cfg.author, cfg.homepage)
-            val batch = org.json.JSONArray()
-            for (q in tiers) {
-                batch.put(JSONObject().put("quality", q).put("payload", JSONObject(buildPayload(lxKey, "musicUrl", track, q))))
-            }
-            val res = runCatching { runJS(cfg.script, meta, "globalThis.__lxDispatchFirst($batch)", timeoutSec = 22) }.getOrNull()
-            if (res is JSONObject) {
-                val q = res.optString("quality")
-                val rawResult = res.opt("result")
-                if (q.isNotBlank() && rawResult != null) {
-                    parseMusicUrlResult(rawResult, track, q, cfg.name)?.let { return@withContext it }
-                }
-            }
+            val resolved = resolveFromSource(cfg, track, preferredQuality, requireEnabled = true) ?: continue
+            if (excludingUrl.isNotBlank() && resolved.url == excludingUrl) continue
+            return@withContext resolved
         }
         null
     }

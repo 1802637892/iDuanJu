@@ -118,7 +118,7 @@ struct TVBoxConfig: Equatable {
     static func isConfig(_ text: String) -> Bool {
         let t = text.withoutBOM
         guard t.contains("{"), let o = LenientJson.objectOrNull(t) else { return false }
-        return ["sites", "lives", "spider", "storeHouse"].contains { o.has($0) } || (o.optJSONArray("urls") != nil && !o.has("plugins"))
+        return ["sites", "lives", "spider", "storeHouse", "pingtai", "zhubo"].contains { o.has($0) } || (o.optJSONArray("urls") != nil && !o.has("plugins"))
     }
 
     /// `text` is already decoded; `base` resolves relative addresses.
@@ -138,30 +138,56 @@ struct TVBoxConfig: Equatable {
             throw LenientJson.Malformed("不是 TVBox 配置")
         }
         guard let o = root as? JSONObject else { throw LenientJson.Malformed("不是 TVBox 配置") }
-        if let d = depot(o) { return .depot(d) }
-        guard ["sites", "lives", "spider", "parses"].contains(where: { o.has($0) }) else {
+        if let d = depot(o, base) { return .depot(d) }
+        if LiveParser.isJsonLiveObject(o) { return .live(text) }
+        guard ["sites", "lives", "spider", "parses", "pingtai"].contains(where: { o.has($0) }) else {
             throw LenientJson.Malformed(J.firstNonEmpty(o.string("msg"), o.string("message"), o.string("error")).nonEmptyOr("不是 TVBox 配置（缺少 sites / lives / spider）"))
         }
-        let c = config(o)
+        let c = config(o, base)
         if c.sites.isEmpty && c.lives.isEmpty {
             throw LenientJson.Malformed(J.firstNonEmpty(o.string("msg"), o.string("warningText")).nonEmptyOr("配置里没有点播站点，也没有直播列表"))
         }
         return .config(c)
     }
 
-    private static func depot(_ o: JSONObject) -> [TVBoxDepotEntry]? {
+    private static func resolveRelative(_ base: String, _ raw: String) -> String {
+        (raw.isEmpty || base.isEmpty) ? raw : TVBoxUrl.join(base, raw)
+    }
+
+    private static func depot(_ o: JSONObject, _ base: String) -> [TVBoxDepotEntry]? {
         let urls = o.optJSONArray("urls"), store = o.optJSONArray("storeHouse")
         if urls == nil && store == nil { return nil }
         var list: [TVBoxDepotEntry] = []
-        for case let e as JSONObject in store ?? [] { list.append(TVBoxDepotEntry(name: e.string("sourceName").trimmed, url: e.string("sourceUrl").trimmed)) }
+        for case let e as JSONObject in store ?? [] { list.append(TVBoxDepotEntry(name: e.string("sourceName").trimmed, url: resolveRelative(base, e.string("sourceUrl").trimmed))) }
         for e in urls ?? [] {
-            if let x = e as? JSONObject { list.append(TVBoxDepotEntry(name: x.string("name").trimmed, url: x.string("url").trimmed)) }
-            else if let s = e as? String { list.append(TVBoxDepotEntry(name: "", url: s.trimmed)) }
+            if let x = e as? JSONObject { list.append(TVBoxDepotEntry(name: x.string("name").trimmed, url: resolveRelative(base, x.string("url").trimmed))) }
+            else if let s = e as? String { list.append(TVBoxDepotEntry(name: "", url: resolveRelative(base, s.trimmed))) }
         }
         var seen = Set<String>()
         list = list.filter { !$0.url.isEmpty && seen.insert($0.url).inserted }
         for i in list.indices where list[i].name.isEmpty { list[i].name = TVBoxUrl.host(list[i].url).nonEmptyOr("线路 \(i + 1)") }
         return !list.isEmpty && (store != nil || !o.has("sites")) ? list : nil
+    }
+
+    private static func pingtai(_ o: JSONObject, _ base: String) -> [TVBoxLive] {
+        guard let arr = o.optJSONArray("pingtai") else { return [] }
+        var out: [TVBoxLive] = []
+        for (i, e) in arr.enumerated() {
+            guard let item = e as? JSONObject else { continue }
+            let rawAddr = J.firstNonEmpty(item.string("address"), item.string("url")).trimmed
+            if rawAddr.isEmpty { continue }
+            let url = resolveRelative(base, proxyLive(rawAddr))
+            if url.isEmpty { continue }
+            let title = J.firstNonEmpty(item.string("title"), item.string("name")).trimmed
+                .nonEmptyOr(TVBoxUrl.fileName(url).substringBeforeLast(".").nonEmptyOr("直播 \(i + 1)"))
+            let n1 = J.int(item["Number"])
+            let count = n1 > 0 ? n1 : max(0, J.int(item["number"]))
+            let displayName = String((count > 0 ? "\(title) (\(count))" : title).prefix(60))
+            var l = TVBoxLive(name: displayName, url: url)
+            l.logo = resolveRelative(base, J.firstNonEmpty(item.string("xinimg"), item.string("logo"), item.string("img")).trimmed)
+            out.append(l)
+        }
+        return distinct(out) { $0.identity }
     }
 
     private static func objects(_ v: Any?) -> [JSONObject] { J.arr(v).compactMap { $0 as? JSONObject } }
@@ -171,11 +197,11 @@ struct TVBoxConfig: Equatable {
         return list.filter { seen.insert(key($0)).inserted }
     }
 
-    private static func config(_ o: JSONObject) -> TVBoxConfig {
+    private static func config(_ o: JSONObject, _ base: String) -> TVBoxConfig {
         var c = TVBoxConfig()
         c.spider = o.string("spider").trimmed
         c.sites = distinct(objects(o["sites"]).compactMap(site)) { $0.key }
-        c.lives = lives(J.arr(o["lives"]))
+        c.lives = distinct(lives(J.arr(o["lives"]), base) + pingtai(o, base)) { $0.identity }
         c.parses = distinct(objects(o["parses"]).compactMap(parseEntry)) { $0.name }
         c.flags = strings(o["flags"])
         c.rules = objects(o["rules"]).compactMap(rule)
@@ -301,25 +327,25 @@ struct TVBoxConfig: Equatable {
         }
     }
 
-    private static func lives(_ list: [Any]) -> [TVBoxLive] {
+    private static func lives(_ list: [Any], _ base: String) -> [TVBoxLive] {
         var out: [TVBoxLive] = [], inline: [Any] = []
         for case let o as JSONObject in list {
             let channels = o.optJSONArray("channels") ?? o.optJSONArray("channel")
-            if let channels, o.string("group") == "redirect" { out += redirects(o, channels) }
+            if let channels, o.string("group") == "redirect" { out += redirects(o, channels, base) }
             else if channels != nil && !o.has("url") && !o.has("api") { inline.append(o) }
-            else if let l = live(o) { out.append(l) }
+            else if let l = live(o, base) { out.append(l) }
         }
         if !inline.isEmpty { out.insert(TVBoxLive(name: "配置直播", groups: LiveParser.json(inline)), at: 0) }
         return distinct(out) { $0.identity }
     }
 
-    private static func redirects(_ o: JSONObject, _ channels: [Any]) -> [TVBoxLive] {
+    private static func redirects(_ o: JSONObject, _ channels: [Any], _ base: String) -> [TVBoxLive] {
         var out: [TVBoxLive] = []
         for (i, c) in channels.enumerated() {
             guard let ch = c as? JSONObject else { continue }
             let urls = texts(ch["urls"])
             for (j, u) in urls.enumerated() {
-                let real = proxyLive(u)
+                let real = resolveRelative(base, proxyLive(u))
                 if real.isEmpty { continue }
                 let name = J.firstNonEmpty(ch.string("name"), o.string("name")).nonEmptyOr("直播 \(i + 1)") + (urls.count > 1 ? " \(j + 1)" : "")
                 var l = TVBoxLive(name: name, url: real)
@@ -347,8 +373,8 @@ struct TVBoxConfig: Equatable {
         return TVBoxUrl.isHttp(raw) ? raw : ""
     }
 
-    private static func live(_ o: JSONObject) -> TVBoxLive? {
-        let url = proxyLive(o.string("url").trimmed), api = o.string("api").trimmed
+    private static func live(_ o: JSONObject, _ base: String) -> TVBoxLive? {
+        let url = resolveRelative(base, proxyLive(o.string("url").trimmed)), api = o.string("api").trimmed
         let groups: [LiveGroup]
         if let g = o.optJSONArray("groups") { groups = LiveParser.json(g) }
         else if o.optJSONArray("channels") != nil { groups = LiveParser.json([o]) }
@@ -361,7 +387,7 @@ struct TVBoxConfig: Equatable {
         l.ext = ext(o["ext"])
         l.jar = o.string("jar").trimmed
         l.epg = o.string("epg").trimmed
-        l.logo = o.string("logo").trimmed
+        l.logo = resolveRelative(base, o.string("logo").trimmed)
         l.ua = o.string("ua").trimmed
         l.referer = o.string("referer").trimmed
         l.origin = o.string("origin").trimmed

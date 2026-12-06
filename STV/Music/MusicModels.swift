@@ -408,6 +408,14 @@ struct MusicAlternative: Identifiable, Hashable {
     let entitlement: MusicEntitlement
     let resolvedURL: String?
     let headers: [String: String]?
+    var sourceLabel: String = ""
+    var lxSourceId: String? = nil
+
+    var displaySourceName: String {
+        if !sourceLabel.isEmpty { return sourceLabel }
+        if !track.sourceDisplayLabel.isEmpty { return track.sourceDisplayLabel }
+        return track.source.fullName
+    }
 }
 
 struct MusicNASConfig: Identifiable, Codable, Hashable {

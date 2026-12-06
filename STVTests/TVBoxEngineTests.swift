@@ -364,6 +364,58 @@ final class TVBoxEngineTests: XCTestCase {
         XCTAssertEqual(TVBoxConfig.liveUid("r", c.lives[3].identity), TVBoxConfig.liveUid("r", "csp_Live x"))
     }
 
+    func testXiuguoMultiLiveAndRelativeUrls() throws {
+        let pingtai = """
+            {
+              "pingtai": [
+                {"address": "jsonkawayi.txt", "xinimg": "http://cdn.example/kawayi.jpg", "Number": "89", "title": "卡哇伊"},
+                {"address": "jsonkawayi.txt", "xinimg": "http://cdn.example/dup.jpg", "Number": "12", "title": "重复项"},
+                {"address": "https://other.example/sub/list.txt", "xinimg": "img/logo.png", "Number": 0, "title": "外部源"},
+                {"address": "", "title": "空地址"}
+              ]
+            }
+            """
+        XCTAssertTrue(TVBoxConfig.isConfig(pingtai))
+        XCTAssertFalse(LiveParser.looksLikeList(pingtai))
+        guard case .config(let c) = try TVBoxConfig.parse(pingtai, "http://api.hclyz.com:81/mf/json.txt") else { return XCTFail("expected config") }
+        XCTAssertTrue(c.sites.isEmpty)
+        XCTAssertEqual(c.lives.count, 2)
+        XCTAssertEqual(c.lives[0].name, "卡哇伊 (89)")
+        XCTAssertEqual(c.lives[0].url, "http://api.hclyz.com:81/mf/jsonkawayi.txt")
+        XCTAssertEqual(c.lives[0].logo, "http://cdn.example/kawayi.jpg")
+        XCTAssertEqual(c.lives[1].name, "外部源")
+        XCTAssertEqual(c.lives[1].url, "https://other.example/sub/list.txt")
+        XCTAssertEqual(c.lives[1].logo, "http://api.hclyz.com:81/mf/img/logo.png")
+        XCTAssertThrowsError(try TVBoxConfig.parse(#"{"pingtai":[]}"#, "http://api.hclyz.com:81/mf/json.txt"))
+
+        let zhubo = """
+            {
+              "zhubo": [
+                {"address": "http://live.example/cx_1.flv?k=1", "img": "https://img.example/1.jpg", "title": "熙熙儿"},
+                {"address": "http://live.example/a.flv#http://live.example/b.flv", "img": "https://img.example/2.jpg", "title": "双线主播", "group": "热门", "ua": "CustomUA"},
+                {"address": "not-a-url", "title": "无效"}
+              ]
+            }
+            """
+        XCTAssertTrue(TVBoxConfig.isConfig(zhubo))
+        XCTAssertFalse(LiveParser.looksLikeList(zhubo))
+        guard case .live = try TVBoxConfig.parse(zhubo, "http://api.hclyz.com:81/mf/jsonkawayi.txt") else { return XCTFail("expected live") }
+        let list = LiveParser.parse(zhubo)
+        XCTAssertEqual(list.groups.count, 2)
+        XCTAssertEqual(list.groups[0].name, "默认分组")
+        XCTAssertEqual(list.groups[0].channels.first?.name, "熙熙儿")
+        XCTAssertEqual(list.groups[0].channels.first?.urls, ["http://live.example/cx_1.flv?k=1"])
+        XCTAssertEqual(list.groups[0].channels.first?.logo, "https://img.example/1.jpg")
+        XCTAssertEqual(list.groups[1].name, "热门")
+        XCTAssertEqual(list.groups[1].channels.first?.urls, ["http://live.example/a.flv", "http://live.example/b.flv"])
+        XCTAssertEqual(list.groups[1].channels.first?.headers["User-Agent"], "CustomUA")
+
+        let rel = try config(#"{"lives":[{"name":"相对","url":"live/cctv.txt"},{"name":"根路径","url":"/root.m3u"}]}"#, "https://tv.example/dir/cfg.json")
+        XCTAssertEqual(rel.lives.map(\.url), ["https://tv.example/dir/live/cctv.txt", "https://tv.example/root.m3u"])
+        guard case .depot(let d) = try TVBoxConfig.parse(#"{"urls":[{"name":"子仓","url":"sub/a.json"}]}"#, "https://tv.example/dir/depot.json") else { return XCTFail("expected depot") }
+        XCTAssertEqual(d.first?.url, "https://tv.example/dir/sub/a.json")
+    }
+
     func testTextListDirectivesPasswordsAndMergedLines() throws {
         let l = LiveParser.parse("ua=UA 1\r\nA,http://a.example/1\r\n分组_pw,#genre#\r\nheader={\"Referer\":\"https://r.example/\"}\r\nparse=1\r\nB,https://b.example/page#frag#https://b.example/2$备用\r\n")
         XCTAssertEqual(l.groups.map(\.name), ["默认分组", "分组"])

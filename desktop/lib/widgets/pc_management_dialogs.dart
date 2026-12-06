@@ -609,10 +609,10 @@ class _AddLiveSourceDialogState extends State<AddLiveSourceDialog> {
   Future<void> _importUrl() async {
     final u = _urlCtrl.text.trim();
     if (u.isEmpty) {
-      widget.ctrl.showToast('请输入 M3U 或 TVBox JSON 链接');
+      widget.ctrl.showToast('请输入 M3U / TXT 或 TVBox 多仓 JSON 链接');
       return;
     }
-    final ok = await widget.ctrl.importUrlSmart(u);
+    final ok = await widget.ctrl.importLiveUrl(u, name: _nameCtrl.text);
     if (ok && mounted) Navigator.of(context).pop(true);
   }
 
@@ -665,7 +665,7 @@ class _AddLiveSourceDialogState extends State<AddLiveSourceDialog> {
                     children: [
                       Text('导入直播源 / TVBox 配置',
                           style: TextStyle(color: c.text, fontSize: 17, fontWeight: FontWeight.w800)),
-                      Text('支持 M3U/M3U8 直播列表与标准 TVBox JSON 配置',
+                      Text('支持 M3U/M3U8、TXT 频道表与 TVBox 单/多仓 JSON 配置',
                           style: TextStyle(color: c.secondary, fontSize: 11.5)),
                     ],
                   ),
@@ -687,7 +687,7 @@ class _AddLiveSourceDialogState extends State<AddLiveSourceDialog> {
               if (_tab == 0) ...[
                 YMTextField(
                   controller: _urlCtrl,
-                  placeholder: 'https://example.com/iptv.m3u 或 tvbox.json',
+                  placeholder: 'https://example.com/iptv.m3u 或 http://.../json.txt',
                   leadingIcon: Icons.link_rounded,
                   mono: true,
                   onSubmitted: (_) => _importUrl(),

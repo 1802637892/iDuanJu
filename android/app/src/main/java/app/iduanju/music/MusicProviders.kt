@@ -1165,7 +1165,7 @@ object MusicProviderHub {
             }
         }
 
-        // 2. Cross-plugin automatic fallback (logged-in music plugins first)
+        // 2. Cross-plugin automatic fallback (logged-in idj1 music plugins first, then MusicFree plugins)
         val ia = app.iduanju.IdjApp.instance
         val orderedPlugins = ia.plugins.musicPlugins("search")
             .filter { it.id != track.pluginId }
@@ -1174,7 +1174,29 @@ object MusicProviderHub {
             val prov = PluginMusic(rec.id)
             val hits = runCatching { prov.search("${track.title} ${track.primaryArtistName}", 6) }.getOrDefault(emptyList())
             val match = bestMatch(track, hits) ?: continue
+            if (preferLX && lxSources.isNotEmpty()) {
+                LXMusicRuntime.resolveAudio(match, preferredQuality, lxSources)?.let { return@withContext it }
+            }
             val res = runCatching { prov.play(match, preferredQuality) }.getOrNull()
+            if (res != null && res.entitlement == MusicEntitlement.FULL) {
+                return@withContext res
+            }
+            if (!preferLX && lxSources.isNotEmpty()) {
+                LXMusicRuntime.resolveAudio(match, preferredQuality, lxSources)?.let { return@withContext it }
+            }
+            if (res != null && primary == null) {
+                return@withContext res
+            }
+        }
+
+        // 3. Cross-MusicFree automatic fallback
+        val mfPlugins = ia.musicFreeStore.enabledPlugins("search")
+            .filter { it.pluginID != track.pluginId }
+        for (mf in mfPlugins) {
+            val hits = runCatching { MusicFreeRuntime.search(mf, "${track.title} ${track.primaryArtistName}", 1, 6) }
+                .getOrDefault(emptyList())
+            val match = bestMatch(track, hits) ?: continue
+            val res = runCatching { MusicFreeRuntime.resolveAudio(mf, match, preferredQuality) }.getOrNull()
             if (res != null && (res.entitlement == MusicEntitlement.FULL || primary == null)) {
                 return@withContext res
             }
@@ -1187,14 +1209,63 @@ object MusicProviderHub {
         track: MusicTrack,
         excludingUrl: String,
         cookies: Map<MusicSourceKind, String>,
+        requireFull: Boolean = false,
     ): ResolvedAudio? = withContext(Dispatchers.IO) {
-        for (rec in app.iduanju.IdjApp.instance.plugins.musicPlugins("search")) {
+        val ia = app.iduanju.IdjApp.instance
+        val prefQ = ia.musicStore.settings.preferredQuality
+        val (lxSources, _) = runCatching { ia.lxMusicStore.snapshotForResolver() }
+            .getOrDefault(emptyList<LXMusicSourceConfig>() to false)
+
+        // 1. Personal NAS match
+        bestMatch(track, ia.musicStore.nasTracks)?.let { m ->
+            val u = m.streamURL
+            if (!u.isNullOrBlank() && u != excludingUrl) {
+                return@withContext ResolvedAudio(
+                    url = u,
+                    headers = emptyMap(),
+                    actualSource = m.source,
+                    qualityLabel = "NAS 原声 · ${m.qualityLabel}",
+                    entitlement = MusicEntitlement.FULL,
+                    isCached = false,
+                )
+            }
+        }
+
+        // 2. Remaining enabled LX Music custom sources (skipping the failed/preview URL)
+        if (lxSources.isNotEmpty()) {
+            LXMusicRuntime.resolveAudio(track, prefQ, lxSources, excludingUrl = excludingUrl)?.let { res ->
+                if (!requireFull || res.entitlement == MusicEntitlement.FULL) return@withContext res
+            }
+        }
+
+        // 3. Enabled idj1 music plugins (logged-in first)
+        val orderedPlugins = ia.plugins.musicPlugins("search")
+            .sortedBy { if (ia.pluginAccounts.isLoggedIn(it.id)) 0 else 1 }
+        for (rec in orderedPlugins) {
             val prov = PluginMusic(rec.id)
             val cand = if (track.pluginId == rec.id) track else {
                 bestMatch(track, runCatching { prov.search("${track.title} ${track.primaryArtistName}", 5) }.getOrDefault(emptyList()))
             } ?: continue
-            val res = runCatching { prov.play(cand, MusicAudioQuality.EXHIGH) }.getOrNull()
-            if (res != null && res.url != excludingUrl) return@withContext res
+            val res = runCatching { prov.play(cand, prefQ) }.getOrNull()
+            if (res != null && res.url != excludingUrl && (!requireFull || res.entitlement == MusicEntitlement.FULL)) {
+                return@withContext res
+            }
+            if (cand.id != track.id && lxSources.isNotEmpty()) {
+                LXMusicRuntime.resolveAudio(cand, prefQ, lxSources, excludingUrl = excludingUrl)?.let { lxRes ->
+                    if (!requireFull || lxRes.entitlement == MusicEntitlement.FULL) return@withContext lxRes
+                }
+            }
+        }
+
+        // 4. Enabled MusicFree plugins
+        for (mf in ia.musicFreeStore.enabledPlugins("search")) {
+            val cand = if (track.pluginId == mf.pluginID) track else {
+                bestMatch(track, runCatching { MusicFreeRuntime.search(mf, "${track.title} ${track.primaryArtistName}", 1, 5) }.getOrDefault(emptyList()))
+            } ?: continue
+            val res = runCatching { MusicFreeRuntime.resolveAudio(mf, cand, prefQ) }.getOrNull()
+            if (res != null && res.url != excludingUrl && (!requireFull || res.entitlement == MusicEntitlement.FULL)) {
+                return@withContext res
+            }
         }
         null
     }

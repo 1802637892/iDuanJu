@@ -183,11 +183,7 @@ fn parse_maccms_xml(text: &str) -> Option<Value> {
     }))
 }
 
-async fn maccms_fetch(
-    client: &reqwest::Client,
-    api: &str,
-    params: &[(&str, &str)],
-) -> Result<Value, String> {
+async fn maccms_fetch(client: &reqwest::Client, api: &str, params: &[(&str, &str)]) -> Result<Value, String> {
     let clean_api = normalize_maccms_api(api);
     let resp = client
         .get(&clean_api)
@@ -279,16 +275,18 @@ pub fn parse_m3u(text: &str) -> Vec<TvChannel> {
                 .and_then(|c| c.get(1))
                 .map(|m| m.as_str().trim().to_string())
                 .filter(|s| !s.is_empty());
-            let name = line
-                .rsplit(',')
-                .next()
-                .unwrap_or("未命名频道")
-                .trim()
-                .to_string();
+            let name = line.rsplit(',').next().unwrap_or("未命名频道").trim().to_string();
             pending_meta = Some((group, name, logo, epg_id));
-        } else if !line.starts_with('#') && (line.starts_with("http://") || line.starts_with("https://") || line.starts_with("rtmp://")) {
+        } else if !line.starts_with('#')
+            && (line.starts_with("http://") || line.starts_with("https://") || line.starts_with("rtmp://"))
+        {
             let (group, name, logo, epg_id) = pending_meta.take().unwrap_or_else(|| {
-                ("默认频道".to_string(), format!("频道 {}", channels.len() + 1), None, None)
+                (
+                    "默认频道".to_string(),
+                    format!("频道 {}", channels.len() + 1),
+                    None,
+                    None,
+                )
             });
             channels.push(TvChannel {
                 id: format!("ch_{}", channels.len() + 1),
@@ -304,11 +302,332 @@ pub fn parse_m3u(text: &str) -> Vec<TvChannel> {
     channels
 }
 
-/// Extracts safe public HTTPS MacCMS (`type: 1`) sites and IPTV live URLs from a TVBox JSON config.
+fn is_stream_url(u: &str) -> bool {
+    let lower = u.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("rtmp://")
+        || lower.starts_with("rtsp://")
+        || lower.starts_with("rtp://")
+        || lower.starts_with("udp://")
+        || lower.starts_with("mms://")
+}
+
+/// Splits `url#url2` (only treating `#` as separator when another scheme follows).
+fn split_live_urls(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in raw.split('#') {
+        if part.contains("://") || out.is_empty() {
+            out.push(part.trim().to_string());
+        } else if let Some(last) = out.last_mut() {
+            last.push('#');
+            last.push_str(part);
+        }
+    }
+    out.into_iter().filter(|u| is_stream_url(u)).collect()
+}
+
+fn first_non_empty_str(obj: &Value, keys: &[&str]) -> String {
+    for k in keys {
+        let s = val_to_string(obj.get(*k));
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    String::new()
+}
+
+fn parse_zhubo_array(arr: &[Value]) -> Vec<TvChannel> {
+    let mut channels = Vec::new();
+    for item in arr {
+        let title = first_non_empty_str(item, &["title", "name"]);
+        let raw_addr = first_non_empty_str(item, &["address", "url"]);
+        let urls = split_live_urls(&raw_addr);
+        if title.is_empty() || urls.is_empty() {
+            continue;
+        }
+        let group = first_non_empty_str(item, &["group", "category"]);
+        let group = if group.is_empty() {
+            "默认频道".to_string()
+        } else {
+            group
+        };
+        let logo = {
+            let l = first_non_empty_str(item, &["img", "logo", "xinimg"]);
+            if l.is_empty() {
+                None
+            } else {
+                Some(l)
+            }
+        };
+        channels.push(TvChannel {
+            id: format!("ch_{}", channels.len() + 1),
+            group,
+            name: title,
+            url: urls[0].clone(),
+            logo,
+            epg_id: None,
+            latency_ms: None,
+        });
+    }
+    channels
+}
+
+fn parse_json_live_groups(arr: &[Value]) -> Vec<TvChannel> {
+    let mut channels = Vec::new();
+    for g in arr {
+        let Some(ch_arr) = g
+            .get("channels")
+            .or_else(|| g.get("channel"))
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        let group = first_non_empty_str(g, &["group", "name"]);
+        let group = if group.is_empty() {
+            "默认频道".to_string()
+        } else {
+            group
+        };
+        for c in ch_arr {
+            let name = first_non_empty_str(c, &["name", "title"]);
+            if name.is_empty() {
+                continue;
+            }
+            let url = if let Some(u_arr) = c.get("urls").and_then(|v| v.as_array()) {
+                u_arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .find(|s| is_stream_url(s))
+            } else {
+                let raw = first_non_empty_str(c, &["urls", "url", "address"]);
+                split_live_urls(&raw).into_iter().next()
+            };
+            let Some(url) = url else { continue };
+            let logo = {
+                let l = first_non_empty_str(c, &["logo", "img"]);
+                if l.is_empty() {
+                    None
+                } else {
+                    Some(l)
+                }
+            };
+            let epg_id = {
+                let id = first_non_empty_str(c, &["tvgId", "tvgName"]);
+                if id.is_empty() {
+                    None
+                } else {
+                    Some(id)
+                }
+            };
+            channels.push(TvChannel {
+                id: format!("ch_{}", channels.len() + 1),
+                group: group.clone(),
+                name,
+                url,
+                logo,
+                epg_id,
+                latency_ms: None,
+            });
+        }
+    }
+    channels
+}
+
+/// Parses M3U/M3U8, TVBox TXT (`分组,#genre#`), Xiuguo `zhubo` JSON, and TVBox JSON channel lists.
+pub fn parse_live_channels(text: &str) -> Vec<TvChannel> {
+    let t = text.trim_start_matches('\u{FEFF}').trim();
+    if t.is_empty() {
+        return Vec::new();
+    }
+    if t.starts_with('{') || t.starts_with('[') {
+        if let Ok(val) = serde_json::from_str::<Value>(t) {
+            if let Some(arr) = val.get("zhubo").and_then(|v| v.as_array()) {
+                let chs = parse_zhubo_array(arr);
+                if !chs.is_empty() {
+                    return chs;
+                }
+            }
+            let groups_arr = val.as_array().or_else(|| {
+                val.get("groups")
+                    .or_else(|| val.get("lives"))
+                    .or_else(|| val.get("data"))
+                    .and_then(|v| v.as_array())
+            });
+            if let Some(arr) = groups_arr {
+                let chs = parse_json_live_groups(arr);
+                if !chs.is_empty() {
+                    return chs;
+                }
+            }
+        }
+        return Vec::new();
+    }
+    let upper = t.chars().take(16).collect::<String>().to_ascii_uppercase();
+    if upper.starts_with("#EXTM3U") || t.contains("#EXTINF:") || t.contains("#extinf:") {
+        let chs = parse_m3u(t);
+        if !chs.is_empty() {
+            return chs;
+        }
+    }
+
+    // TVBox TXT format: `分组,#genre#` + `频道名,url#url2`
+    let mut channels = Vec::new();
+    let mut group = "默认频道".to_string();
+    for raw in t.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("ua=")
+            || lower.starts_with("referer=")
+            || lower.starts_with("origin=")
+            || lower.starts_with("header=")
+            || lower.starts_with("parse=")
+            || lower.starts_with("click=")
+            || lower.starts_with("format=")
+        {
+            continue;
+        }
+        let Some((left, right)) = line.split_once(',') else {
+            continue;
+        };
+        let left = left.trim();
+        let right = right.trim();
+        if right.to_ascii_lowercase().contains("#genre#") {
+            let clean_group = match left.rsplit_once('_') {
+                Some((g, _)) if !g.trim().is_empty() => g.trim(),
+                _ => left,
+            };
+            group = if clean_group.is_empty() {
+                "默认频道".to_string()
+            } else {
+                clean_group.to_string()
+            };
+            continue;
+        }
+        if left.is_empty() {
+            continue;
+        }
+        let urls = split_live_urls(right);
+        if let Some(first_url) = urls.first() {
+            let clean_url = first_url.split('$').next().unwrap_or(first_url).trim();
+            if is_stream_url(clean_url) {
+                channels.push(TvChannel {
+                    id: format!("ch_{}", channels.len() + 1),
+                    group: group.clone(),
+                    name: left.to_string(),
+                    url: clean_url.to_string(),
+                    logo: None,
+                    epg_id: None,
+                    latency_ms: None,
+                });
+            }
+        }
+    }
+    channels
+}
+
+fn resolve_http_url(base_url: Option<&str>, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(trimmed.to_string());
+    }
+    let base = base_url.and_then(|b| Url::parse(b.trim()).ok())?;
+    let joined = base.join(trimmed).ok()?;
+    if matches!(joined.scheme(), "http" | "https") {
+        Some(joined.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_positive_count(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0).max(0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0).max(0),
+        _ => 0,
+    }
+}
+
+/// Extracts TVBox multi-repo (`storeHouse` / `urls`) sub-config addresses when no direct `sites` are present.
+pub fn extract_tvbox_depot_urls(text: &str, base_url: Option<&str>) -> Vec<(String, String)> {
+    let cleaned = text.trim_start_matches('\u{FEFF}').trim();
+    let Ok(val) = serde_json::from_str::<Value>(cleaned) else {
+        return Vec::new();
+    };
+    let has_store = val.get("storeHouse").and_then(|v| v.as_array()).is_some();
+    if !has_store && val.get("sites").is_some() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(arr) = val.get("storeHouse").and_then(|v| v.as_array()) {
+        for item in arr {
+            let raw = first_non_empty_str(item, &["sourceUrl", "url"]);
+            if let Some(u) = resolve_http_url(base_url, &raw) {
+                if seen.insert(u.clone()) {
+                    let name = first_non_empty_str(item, &["sourceName", "name"]);
+                    out.push((
+                        if name.is_empty() {
+                            "多仓线路".to_string()
+                        } else {
+                            name
+                        },
+                        u,
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(arr) = val.get("urls").and_then(|v| v.as_array()) {
+        for item in arr {
+            let (name, raw) = if let Some(s) = item.as_str() {
+                (String::new(), s.trim().to_string())
+            } else {
+                (
+                    first_non_empty_str(item, &["name", "title"]),
+                    first_non_empty_str(item, &["url", "sourceUrl"]),
+                )
+            };
+            if let Some(u) = resolve_http_url(base_url, &raw) {
+                if seen.insert(u.clone()) {
+                    out.push((
+                        if name.is_empty() {
+                            "多仓线路".to_string()
+                        } else {
+                            name
+                        },
+                        u,
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extracts safe public HTTPS MacCMS (`type: 1`) sites and IPTV/Xiuguo live URLs from a TVBox JSON config.
 pub fn parse_tvbox_json(text: &str) -> Result<(Vec<MacCmsSite>, Vec<(String, String)>), String> {
-    let val: Value = serde_json::from_str(text).map_err(|e| format!("TVBox JSON 格式无效：{}", e))?;
+    parse_tvbox_json_with_base(text, None)
+}
+
+/// Variant of `parse_tvbox_json` that also resolves relative live / site URLs against `base_url`
+/// and supports Xiuguo multi-repo live configs (`{"pingtai": [{"address": "jsonkawayi.txt", "title": "...", "Number": "89"}]}`).
+pub fn parse_tvbox_json_with_base(
+    text: &str,
+    base_url: Option<&str>,
+) -> Result<(Vec<MacCmsSite>, Vec<(String, String)>), String> {
+    let cleaned = text.trim_start_matches('\u{FEFF}').trim();
+    let val: Value = serde_json::from_str(cleaned).map_err(|e| format!("TVBox JSON 格式无效：{}", e))?;
     let mut sites = Vec::new();
-    let mut seen_apis = std::collections::HashSet::new();
+    let mut seen_apis = HashSet::new();
 
     if let Some(arr) = val.get("sites").and_then(|v| v.as_array()) {
         for s in arr {
@@ -319,7 +638,9 @@ pub fn parse_tvbox_json(text: &str) -> Result<(Vec<MacCmsSite>, Vec<(String, Str
             if stype != 1 {
                 continue;
             }
-            let api = normalize_maccms_api(s.get("api").and_then(|v| v.as_str()).unwrap_or(""));
+            let raw_api = s.get("api").and_then(|v| v.as_str()).unwrap_or("");
+            let resolved_api = resolve_http_url(base_url, raw_api).unwrap_or_else(|| raw_api.to_string());
+            let api = normalize_maccms_api(&resolved_api);
             let Ok(u) = Url::parse(&api) else { continue };
             if u.scheme() != "https" || is_blocked_private_host(u.host_str().unwrap_or("")) {
                 continue;
@@ -346,21 +667,80 @@ pub fn parse_tvbox_json(text: &str) -> Result<(Vec<MacCmsSite>, Vec<(String, Str
     }
 
     let mut live_urls = Vec::new();
+    let mut seen_lives = HashSet::new();
     if let Some(lives) = val.get("lives").and_then(|v| v.as_array()) {
-        for l in lives {
-            if let Some(u) = l.get("url").and_then(|v| v.as_str()) {
-                let trimmed = u.trim();
-                if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-                    let name = l
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("TVBox 直播源")
-                        .to_string();
-                    live_urls.push((name, trimmed.to_string()));
+        for (i, l) in lives.iter().enumerate() {
+            if l.get("group").and_then(|v| v.as_str()) == Some("redirect") {
+                if let Some(chs) = l.get("channels").and_then(|v| v.as_array()) {
+                    for ch in chs {
+                        let cname = first_non_empty_str(ch, &["name", "title"]);
+                        if let Some(u_arr) = ch.get("urls").and_then(|v| v.as_array()) {
+                            for u_val in u_arr {
+                                if let Some(raw_u) = u_val.as_str() {
+                                    if let Some(resolved) = resolve_http_url(base_url, raw_u) {
+                                        if seen_lives.insert(resolved.clone()) {
+                                            let label = if cname.is_empty() {
+                                                format!("TVBox 直播 {}", i + 1)
+                                            } else {
+                                                cname.clone()
+                                            };
+                                            live_urls.push((label, resolved));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let raw_u = first_non_empty_str(l, &["url", "address"]);
+            if let Some(resolved) = resolve_http_url(base_url, &raw_u) {
+                if seen_lives.insert(resolved.clone()) {
+                    let name = first_non_empty_str(l, &["name", "title"]);
+                    live_urls.push((
+                        if name.is_empty() {
+                            "TVBox 直播源".to_string()
+                        } else {
+                            name
+                        },
+                        resolved,
+                    ));
                 }
             }
         }
     }
+
+    if let Some(pingtai) = val.get("pingtai").and_then(|v| v.as_array()) {
+        for (i, item) in pingtai.iter().enumerate() {
+            let raw_addr = first_non_empty_str(item, &["address", "url"]);
+            let Some(resolved) = resolve_http_url(base_url, &raw_addr) else {
+                continue;
+            };
+            if !seen_lives.insert(resolved.clone()) {
+                continue;
+            }
+            let raw_title = first_non_empty_str(item, &["title", "name"]);
+            let title = if raw_title.is_empty() {
+                Url::parse(&resolved)
+                    .ok()
+                    .and_then(|u| u.path_segments()?.next_back().map(|s| s.to_string()))
+                    .map(|s| s.split('.').next().unwrap_or(&s).to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("直播 {}", i + 1))
+            } else {
+                raw_title
+            };
+            let count = parse_positive_count(item.get("Number").or_else(|| item.get("number")));
+            let display_name = if count > 0 {
+                format!("{} ({})", title, count)
+            } else {
+                title
+            };
+            live_urls.push((display_name, resolved));
+        }
+    }
+
     Ok((sites, live_urls))
 }
 
@@ -424,7 +804,12 @@ async fn fetch_maccms_category_single(
         let alt_res = if is_latest {
             maccms_fetch(client, norm_api, &[("ac", "videolist"), ("pg", &pg)]).await
         } else {
-            maccms_fetch(client, norm_api, &[("ac", "videolist"), ("t", type_id), ("pg", &pg)]).await
+            maccms_fetch(
+                client,
+                norm_api,
+                &[("ac", "videolist"), ("t", type_id), ("pg", &pg)],
+            )
+            .await
         };
         if let Ok(alt) = alt_res {
             let alt_items = extract_maccms_items(&alt, site_key);
@@ -468,9 +853,7 @@ pub async fn maccms_category(site: &MacCmsSite, type_id: &str, page: i32) -> Res
                 let api = norm_api.clone();
                 let key = site.key.clone();
                 let cid_owned = cid.clone();
-                async move {
-                    fetch_maccms_category_single(&c, &api, &key, &cid_owned, page).await
-                }
+                async move { fetch_maccms_category_single(&c, &api, &key, &cid_owned, page).await }
             });
             let results = join_all(futs).await;
             let mut buckets: Vec<Vec<MediaItem>> = Vec::new();
@@ -517,11 +900,22 @@ pub async fn maccms_search(site: &MacCmsSite, keyword: &str, page: i32) -> Resul
     let client = maccms_client()?;
     let norm_api = normalize_maccms_api(&site.api);
     let pg = page.to_string();
-    let resp = maccms_fetch(&client, &norm_api, &[("ac", "detail"), ("wd", keyword), ("pg", &pg)]).await?;
+    let resp = maccms_fetch(
+        &client,
+        &norm_api,
+        &[("ac", "detail"), ("wd", keyword), ("pg", &pg)],
+    )
+    .await?;
     let mut items = extract_maccms_items(&resp, &site.key);
     let mut pagecount = parse_pagecount(&resp);
     if items.is_empty() {
-        if let Ok(alt) = maccms_fetch(&client, &norm_api, &[("ac", "videolist"), ("wd", keyword), ("pg", &pg)]).await {
+        if let Ok(alt) = maccms_fetch(
+            &client,
+            &norm_api,
+            &[("ac", "videolist"), ("wd", keyword), ("pg", &pg)],
+        )
+        .await
+        {
             let alt_items = extract_maccms_items(&alt, &site.key);
             if !alt_items.is_empty() {
                 items = alt_items;
@@ -576,19 +970,34 @@ pub async fn maccms_detail(site: &MacCmsSite, vod_id: &str) -> Result<MediaDetai
                 None => (format!("第{}集", episodes.len() + 1), trimmed.to_string()),
             };
             if ep_url.starts_with("http://") || ep_url.starts_with("https://") {
-                episodes.push(EpisodeItem { id: ep_url, name: ep_name, duration: 0 });
+                episodes.push(EpisodeItem {
+                    id: ep_url,
+                    name: ep_name,
+                    duration: 0,
+                });
             }
         }
         if !episodes.is_empty() {
-            lines.push(PlayLine { name: line_name, episodes });
+            lines.push(PlayLine {
+                name: line_name,
+                episodes,
+            });
         }
     }
 
     Ok(MediaDetail {
         id: vod_id.to_string(),
         plugin_id: site.key.clone(),
-        title: first.get("vod_name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        cover: first.get("vod_pic").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        title: first
+            .get("vod_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        cover: first
+            .get("vod_pic")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
         desc: first
             .get("vod_content")
             .and_then(|v| v.as_str())

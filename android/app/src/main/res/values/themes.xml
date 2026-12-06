@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.Idj" parent="android:Theme.Material.Light.NoActionBar">
+    <style name="Base.Theme.Idj" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowBackground">#111317</item>
     </style>
+    <style name="Theme.Idj" parent="Base.Theme.Idj" />
     <!-- 电视端基础样式：深色无标题栏，横屏全屏，隐藏系统栏 -->
     <style name="Base.Theme.Idj.Tv" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">#0A0A0C</item>

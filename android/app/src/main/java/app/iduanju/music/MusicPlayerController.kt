@@ -127,6 +127,7 @@ class MusicPlayerController(
 
     private var currentStreamUrl: String = ""
     private var failureRetryCount = 0
+    private var previewUpgradedTrackId: String? = null
 
     private var exo: ExoPlayer? = null
     internal var mediaSession: MediaSession? = null
@@ -224,7 +225,22 @@ class MusicPlayerController(
                                 activeQualityLabel = "$activeQualityLabel · ${secInt}s试听"
                             }
                             currentTrack = cur.copy(qualityLabel = activeQualityLabel, entitlementName = MusicEntitlement.PREVIEW.name)
-                            statusMessage = "当前音频仅返回 ${secInt} 秒试听片段，可点「换源」或登录账号听完整版"
+                            if (store.settings.autoFallback && previewUpgradedTrackId != cur.id && currentStreamUrl.isNotBlank()) {
+                                previewUpgradedTrackId = cur.id
+                                val failedUrl = currentStreamUrl
+                                statusMessage = "检测到 ${secInt}s 试听片段，正在自动换源完整版…"
+                                scope.launch {
+                                    val fb = MusicProviderHub.resolveFallbackStream(cur, failedUrl, store.cookieMap(), requireFull = true)
+                                    if (fb != null && currentTrack?.id == cur.id) {
+                                        loadResolved(fb, cur, isRetry = true, seekSec = currentTime)
+                                        statusMessage = "已自动换源完整版（${fb.qualityLabel}）"
+                                    } else if (currentTrack?.id == cur.id) {
+                                        statusMessage = "当前音频仅返回 ${secInt} 秒试听片段，可点「换源」或登录账号听完整版"
+                                    }
+                                }
+                            } else {
+                                statusMessage = "当前音频仅返回 ${secInt} 秒试听片段，可点「换源」或登录账号听完整版"
+                            }
                         }
                     }
                 } else if (playbackState == Player.STATE_ENDED) {
@@ -392,6 +408,14 @@ class MusicPlayerController(
 
     fun switchToAlternative(alt: MusicAlternative) {
         val track = currentTrack ?: return
+        val resumeSec = currentTime
+        alt.lxSourceId?.let { lxId ->
+            val lxStore = app.iduanju.IdjApp.instance.lxMusicStore
+            lxStore.setEnabled(lxId, true)
+            lxStore.promote(lxId)
+            preResolvedNext = null
+            preResolvingId = null
+        }
         val resolved = MusicProviderHub.ResolvedAudio(
             url = alt.streamURL,
             headers = alt.headers,
@@ -400,8 +424,49 @@ class MusicPlayerController(
             entitlement = alt.entitlement,
             isCached = false,
         )
-        loadResolved(resolved, track)
-        statusMessage = "已切换至 ${alt.source.label} · ${alt.qualityLabel}"
+        loadResolved(resolved, track, seekSec = resumeSec)
+        statusMessage = "已切换至 ${alt.displaySourceName} · ${alt.qualityLabel}"
+    }
+
+    /** Quickly activates & promotes a chosen LX Music source and immediately re-resolves the active track. */
+    fun switchLxSourceAndResolve(cfg: LXMusicSourceConfig) {
+        val lxStore = app.iduanju.IdjApp.instance.lxMusicStore
+        lxStore.setEnabled(cfg.id, true)
+        lxStore.promote(cfg.id)
+        lxStore.setPrefer(true)
+        preResolvedNext = null
+        preResolvingId = null
+        val track = currentTrack ?: return
+        val resumeSec = currentTime
+        val wasPlaying = isPlaying
+        store.removeCachedFile(track)
+        activeLoadJob?.cancel()
+        isLoading = true
+        statusMessage = "正在通过「${cfg.name}」重新解析…"
+        activeLoadJob = scope.launch {
+            val resolved = LXMusicRuntime.resolveFromSource(
+                cfg = cfg,
+                track = track,
+                preferredQuality = store.settings.preferredQuality,
+                requireEnabled = false,
+            ) ?: MusicProviderHub.resolveStream(
+                track = track,
+                cachedFilePath = null,
+                enabledSources = store.enabledOnlineSources,
+                nasTracks = store.nasTracks,
+                cookies = store.cookieMap(),
+                autoFallback = store.settings.autoFallback,
+                preferredQuality = store.settings.preferredQuality,
+            )
+            if (currentTrack?.id != track.id) return@launch
+            if (resolved != null) {
+                loadResolved(resolved, track, seekSec = resumeSec, autoPlay = wasPlaying)
+                statusMessage = "已切至优先音源「${cfg.name}」（${resolved.qualityLabel}）"
+            } else {
+                isLoading = false
+                statusMessage = "「${cfg.name}」暂无法解析此曲，已置顶供后续优先使用"
+            }
+        }
     }
 
     fun switchQuality(quality: MusicAudioQuality) {
@@ -540,6 +605,7 @@ class MusicPlayerController(
     private fun startTrack(track: MusicTrack) {
         activeLoadJob?.cancel()
         fadeJob?.cancel()
+        previewUpgradedTrackId = null
         currentTrack = track
         currentTime = 0.0
         duration = track.duration.coerceAtLeast(1.0)

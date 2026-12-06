@@ -203,7 +203,10 @@ struct TVBoxHubView: View {
                 }
             }
         } else {
-            LivePicker(repo: repo, lives: s.lives, current: s.live?.uid) { uid in
+            LivePicker(repo: repo, lives: s.lives, current: s.live?.uid, onConfig: {
+                picking = false
+                Router.push(.tvboxConfig)
+            }) { uid in
                 picking = false
                 store.setLastLive(repo.id, uid)
             }

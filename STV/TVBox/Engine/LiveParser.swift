@@ -77,7 +77,7 @@ struct ChannelKey: Hashable {
 /// TXT / M3U / JSON channel lists → groups of channels with merged lines. Nothing is fetched here.
 enum LiveParser {
     private static let entry = TVBoxRegex("^[^\\r\\n,\\{\\[\"<]{1,100},\\s*[A-Za-z0-9]{2,12}://", .anchorsMatchLines)
-    private static let configKey = TVBoxRegex("[\"'](sites|lives|spider|urls|storeHouse)[\"']\\s*:")
+    private static let configKey = TVBoxRegex("[\"'](sites|lives|spider|urls|storeHouse|pingtai|zhubo)[\"']\\s*:")
     private static let defaultGroup = "默认分组"
 
     static func looksLikeList(_ text: String) -> Bool {
@@ -97,11 +97,26 @@ enum LiveParser {
 
     static func isJsonGroups(_ a: [Any]) -> Bool { a.contains { ($0 as? JSONObject).map { $0.has("channel") || $0.has("channels") } ?? false } }
 
+    static func isJsonLiveObject(_ o: JSONObject) -> Bool {
+        if let a = o.optJSONArray("zhubo"), a.contains(where: { ($0 as? JSONObject).map { J.firstNonEmpty($0.string("address"), $0.string("url")).contains("://") } ?? false }) {
+            return true
+        }
+        if let arr = o.optJSONArray("groups") ?? o.optJSONArray("data"), isJsonGroups(arr) { return true }
+        return false
+    }
+
     static func parse(_ raw: String, skipPass: Bool = false) -> LiveList {
         let t = raw.withoutBOM
         if t.hasPrefix("[") || t.hasPrefix("{") {
             let v = try? LenientJson.parse(t)
             let o = v as? JSONObject
+            if let z = o?.optJSONArray("zhubo") {
+                var groups = zhubo(z)
+                if !groups.isEmpty {
+                    if skipPass { for i in groups.indices { groups[i].pass = "" } }
+                    return LiveList(groups: groups)
+                }
+            }
             if let arr = v as? [Any] ?? o?.optJSONArray("groups") ?? o?.optJSONArray("lives") ?? o?.optJSONArray("data") {
                 var groups = json(arr)
                 if skipPass { for i in groups.indices { groups[i].pass = "" } }
@@ -401,6 +416,26 @@ enum LiveParser {
                 c.click = o.string("click")
                 b.add(name, c)
             }
+        }
+        return b.build()
+    }
+
+    static func zhubo(_ a: [Any]) -> [LiveGroup] {
+        var b = Builder()
+        for case let o as JSONObject in a {
+            let rawAddr = J.firstNonEmpty(o.string("address"), o.string("url")).trimmed
+            let urls = splitUrls(rawAddr).map(TVBoxConfig.proxyLive).filter { !$0.isEmpty }
+            let title = J.firstNonEmpty(o.string("title"), o.string("name")).trimmed
+            if title.isEmpty || urls.isEmpty { continue }
+            let group = J.firstNonEmpty(o.string("group"), o.string("category")).trimmed.nonEmptyOr(defaultGroup)
+            var c = LiveChannel(name: title, urls: urls)
+            c.logo = J.firstNonEmpty(o.string("img"), o.string("logo"), o.string("xinimg")).trimmed
+            c.headers = TVBoxConfig.headerMap(o["header"] ?? o["headers"])
+            for (k, h) in [("ua", "User-Agent"), ("referer", "Referer"), ("origin", "Origin")] {
+                let v = o.string(k)
+                if !v.isEmpty { c.headers[h] = v }
+            }
+            b.add(group, c)
         }
         return b.build()
     }

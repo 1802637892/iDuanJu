@@ -129,7 +129,7 @@ fun TVBoxHubScreen(onOpenConfig: () -> Unit, onOpenDetail: (sid: String) -> Unit
 
     if (picker && repo != null) {
         if (model.mode == 0) SitePicker(repo, sites, site?.uid, onDismiss = { picker = false }, onConfig = { picker = false; onOpenConfig() }) { picker = false; store.setLastSite(repo.id, it); model.search.clear() }
-        else LivePicker(repo, lives, live?.uid, onDismiss = { picker = false }) { picker = false; store.setLastLive(repo.id, it) }
+        else LivePicker(repo, lives, live?.uid, onDismiss = { picker = false }, onConfig = { picker = false; onOpenConfig() }) { picker = false; store.setLastLive(repo.id, it) }
     }
     if (asking && repo != null) TrustDialog(repo, { ok -> asking = false; store.setTrust(repo.id, if (ok) Trust.Trusted else Trust.Denied) }, { asking = false; store.setTrust(repo.id, Trust.Denied) })
     model.message?.let { m -> TvDialog("提示", "知道了", { model.message = null }, { model.message = null }, dismiss = null) { TvText(m) } }
@@ -395,11 +395,23 @@ private fun siteStatus(repo: TVBoxRepo, s: TVBoxSiteRef): String? = when {
 }
 
 @Composable
-private fun LivePicker(repo: TVBoxRepo, lives: List<TVBoxLiveRef>, current: String?, onDismiss: () -> Unit, onPick: (String) -> Unit) = TvSheet("选择直播源", onDismiss) {
-    LazyColumn(Modifier.weight(1f, fill = false)) {
-        items(lives, key = { it.uid }) { l ->
-            val kind = l.live.kind
-            TvRow(l.live.name, if (kind != null && !repo.trusted) "需要信任配置" else l.live.url.ifEmpty { if (kind != null) l.live.api else "配置内置" }, selected = l.uid == current, leading = { if (kind != null) KindBadge(kind) }, onClick = { onPick(l.uid) })
+private fun LivePicker(repo: TVBoxRepo, lives: List<TVBoxLiveRef>, current: String?, onDismiss: () -> Unit, onConfig: () -> Unit, onPick: (String) -> Unit) {
+    var query by remember { mutableStateOf("") }
+    val shown = remember(lives, query) {
+        val q = query.trim()
+        if (q.isEmpty()) lives else lives.filter { it.live.name.contains(q, true) || it.live.url.contains(q, true) }
+    }
+    TvSheet("选择直播源", onDismiss, trailing = { MiniButton("切换配置", onConfig) }) {
+        if (lives.size > 8) {
+            TvSearchField(query, { query = it }, "搜索 ${lives.size} 个直播源", Modifier.padding(horizontal = 16.dp))
+            Spacer(Modifier.height(6.dp))
+        }
+        LazyColumn(Modifier.weight(1f, fill = false)) {
+            items(shown, key = { it.uid }) { l ->
+                val kind = l.live.kind
+                TvRow(l.live.name, if (kind != null && !repo.trusted) "需要信任配置" else l.live.url.ifEmpty { if (kind != null) l.live.api else "配置内置" }, selected = l.uid == current, leading = { if (kind != null) KindBadge(kind) }, onClick = { onPick(l.uid) })
+            }
+            if (shown.isEmpty()) item { TvEmpty("没有匹配的直播源") }
         }
     }
 }

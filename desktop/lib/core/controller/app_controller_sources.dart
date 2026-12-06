@@ -933,6 +933,17 @@ extension AppControllerSourcesExt on AppController {
     loadingActor = false;
     activeTab = tab;
     if (leavingPlayer && !floatingVideoActive) {
+      if (!_openingVideo &&
+          activeDetail != null &&
+          activeDetail!.pluginId != 'local' &&
+          activeLiveChannelTitle == null) {
+        unawaited(
+          _saveCurrentProgress(
+            videoPlayer.state.position,
+            forceCloudReport: true,
+          ),
+        );
+      }
       videoPlayer.pause();
       _maybeResumeMusicAfterVideo();
     }
@@ -947,6 +958,16 @@ extension AppControllerSourcesExt on AppController {
   }
 
   Future<void> closePlayer() async {
+    if (!floatingVideoActive &&
+        !_openingVideo &&
+        activeDetail != null &&
+        activeDetail!.pluginId != 'local' &&
+        activeLiveChannelTitle == null) {
+      await _saveCurrentProgress(
+        videoPlayer.state.position,
+        forceCloudReport: true,
+      );
+    }
     if (windowFullScreen) {
       await togglePlayerFullScreen(false);
     }

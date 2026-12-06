@@ -279,10 +279,24 @@ extension AppControllerPlaybackExt on AppController {
     final line = detail.lines[lineIdx];
     if (epIdx < 0 || epIdx >= line.episodes.length) return;
 
+    if (!_openingVideo &&
+        detail.pluginId != 'local' &&
+        activeLiveChannelTitle == null &&
+        (activeLineIndex != lineIdx || activeEpisodeIndex != epIdx)) {
+      await _saveCurrentProgress(
+        videoPlayer.state.position,
+        forceCloudReport: true,
+      );
+    }
+
     _playGen++;
     final gen = _playGen;
     _blackScreenWatchdog?.cancel();
     _openingVideo = true;
+    _episodeWatchedMs = 0;
+    _episodeWatchTickAt = null;
+    _lastProgressSaveAt = null;
+    _wasVideoPlaying = false;
     activeLineIndex = lineIdx;
     activeEpisodeIndex = epIdx;
     videoFirstFrameReady = false;
@@ -880,48 +894,102 @@ extension AppControllerPlaybackExt on AppController {
   Future<void> _saveCurrentProgress(
     Duration pos, {
     int? overrideDurationMs,
+    bool forceCloudReport = false,
   }) async {
-    if (core == null ||
-        activeDetail == null ||
-        activeDetail!.pluginId == 'local') {
+    final detail = activeDetail;
+    if (core == null || detail == null || detail.pluginId == 'local') {
       return;
     }
-    final line = activeDetail!.lines.elementAtOrNull(activeLineIndex);
-    final ep = line?.episodes.elementAtOrNull(activeEpisodeIndex);
+    final lineIdx = activeLineIndex;
+    final epIdx = activeEpisodeIndex;
+    final line = detail.lines.elementAtOrNull(lineIdx);
+    final ep = line?.episodes.elementAtOrNull(epIdx);
+    final rawPosMs = pos.inMilliseconds < 0 ? 0 : pos.inMilliseconds;
     final durMs = (overrideDurationMs != null && overrideDurationMs > 0)
         ? overrideDurationMs
         : videoPlayer.state.duration.inMilliseconds;
+    final epNumber = epIdx + 1;
     final prog = WatchProgress(
-      sid: activeDetail!.sid,
-      pluginId: activeDetail!.pluginId,
-      title: activeDetail!.title,
-      cover: activeDetail!.cover,
-      epIndex: activeEpisodeIndex,
-      ep: activeEpisodeIndex + 1,
-      sec: pos.inMilliseconds / 1000.0,
-      dur: durMs / 1000.0,
+      sid: detail.sid,
+      pluginId: detail.pluginId,
+      title: detail.title,
+      cover: detail.cover,
+      epIndex: epIdx,
+      ep: epNumber,
+      sec: rawPosMs / 1000.0,
+      dur: durMs > 0 ? durMs / 1000.0 : 0.0,
       updatedAtMs: DateTime.now().millisecondsSinceEpoch,
-      epTitle: ep?.name,
+      epTitle: ep?.name ?? '第$epNumber集',
     );
     try {
-      await core!.invoke('history.upsert', prog.toJson());
-      final now = DateTime.now();
-      if (accountProfiles.containsKey(activeDetail!.pluginId) &&
-          (_lastCloudReportAt == null ||
-              now.difference(_lastCloudReportAt!).inSeconds >= 30)) {
-        _lastCloudReportAt = now;
-        unawaited(
-          core!
-              .invoke('plugin.account_report_progress', {
-                'pluginId': activeDetail!.pluginId,
-                'seriesId': activeDetail!.id,
-                'episodeId': ep?.id ?? '',
-                'episodeNumber': activeEpisodeIndex + 1,
-                'positionMs': pos.inMilliseconds,
-                'durationMs': durMs,
-              })
-              .catchError((_) {}),
-        );
+      final res = await core!.invoke('history.upsert', prog.toJson());
+      if (!_disposed && res is List) {
+        history = res
+            .whereType<Map>()
+            .map((e) => WatchProgress.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
+        notifyListeners();
+      }
+      final epId = ep?.id ?? '';
+      if (accountProfiles.containsKey(detail.pluginId) &&
+          epId.isNotEmpty &&
+          rawPosMs > 0) {
+        final now = DateTime.now();
+        final reportKey = '${detail.pluginId}:${detail.id}:$epId';
+        final prevReportAt = _lastCloudReportByKey[reportKey];
+        final shouldReport = forceCloudReport
+            ? (_lastForcedReportSig != '$reportKey:$rawPosMs' ||
+                _lastForcedReportAt == null ||
+                now.difference(_lastForcedReportAt!).inMilliseconds >= 1500)
+            : (prevReportAt == null ||
+                now.difference(prevReportAt).inSeconds >= 20);
+        if (shouldReport) {
+          _lastCloudReportByKey[reportKey] = now;
+          if (forceCloudReport) {
+            _lastForcedReportSig = '$reportKey:$rawPosMs';
+            _lastForcedReportAt = now;
+          }
+          final watchedMs = _episodeWatchedMs > 0
+              ? _episodeWatchedMs
+              : math.max(1500, rawPosMs);
+          final accMs = math.max(1000, watchedMs);
+          unawaited(
+            core!
+                .invoke('plugin.account_report_progress', {
+                  'pluginId': detail.pluginId,
+                  'seriesId': detail.id,
+                  'episodeId': epId,
+                  'episodeNumber': epNumber,
+                  'positionMs': rawPosMs,
+                  'durationMs': durMs > 0 ? durMs : math.max(rawPosMs + 1000, 1000),
+                  'accumulatedMs': accMs,
+                })
+                .then((rep) {
+                  if (_disposed || rep is! Map) return;
+                  final note = (rep['note'] ?? '').toString().trim();
+                  final existing = accountProfiles[detail.pluginId];
+                  if (note.isNotEmpty && existing != null) {
+                    accountProfiles = Map<String, PluginAccountProfile>.from(accountProfiles)
+                      ..[detail.pluginId] = PluginAccountProfile(
+                        id: existing.id,
+                        nickname: existing.nickname,
+                        avatarUrl: existing.avatarUrl,
+                        subtitle: existing.subtitle,
+                        vipLabel: existing.vipLabel,
+                        level: existing.level,
+                        cookieCount: existing.cookieCount,
+                        lastSyncedAtMs: rep['ok'] == true
+                            ? DateTime.now().millisecondsSinceEpoch
+                            : existing.lastSyncedAtMs,
+                        lastSyncNote: note,
+                        playlistCount: existing.playlistCount,
+                      );
+                    notifyListeners();
+                  }
+                })
+                .catchError((_) {}),
+          );
+        }
       }
     } catch (_) {}
   }

@@ -186,6 +186,7 @@ struct MusicNowPlayingView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var player = MusicPlayerEngine.shared
     @ObservedObject private var store = MusicStore.shared
+    @ObservedObject private var lxStore = LXMusicSourceStore.shared
     @ObservedObject private var fxStore = MusicFXStore.shared
     @ObservedObject private var audioRoute = MusicAudioRoute.shared
 
@@ -245,7 +246,7 @@ struct MusicNowPlayingView: View {
                     }
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: dragCorner, style: .continuous))
+            .clipShape(MusicOverlayClipShape(radius: dragCorner, insets: geo.safeAreaInsets))
             .scaleEffect(dragScale)
             .offset(y: reduceMotion ? 0 : dismissDragY)
             .simultaneousGesture(
@@ -869,13 +870,91 @@ struct MusicNowPlayingView: View {
     }
 
     private var alternativesSheet: some View {
-        DSSheet("换个平台播放", subtitle: "客户端无服务端并行检索可用音源") {
+        DSSheet("换源 · 音源切换", subtitle: "并行检索全部已启用音源，无需跳转设置即可切换优先源") {
             ScrollView {
-                VStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 12) {
+                    // Quick in-player toggles
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            Button {
+                                store.settings.autoFallback.toggle()
+                            } label: {
+                                Text(store.settings.autoFallback ? "自动换源：开" : "自动换源：关")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundStyle(store.settings.autoFallback ? YMTheme.lime : .secondary)
+                                    .padding(.horizontal, 11)
+                                    .frame(height: 28)
+                                    .background(Capsule().fill(store.settings.autoFallback ? YMTheme.lime.opacity(0.18) : Color.white.opacity(0.08)))
+                                    .overlay(Capsule().stroke(store.settings.autoFallback ? YMTheme.lime : Color.white.opacity(0.16), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+
+                            if !lxStore.sources.isEmpty {
+                                Button {
+                                    lxStore.preferLXSource.toggle()
+                                } label: {
+                                    Text(lxStore.preferLXSource ? "优先洛雪：开" : "优先洛雪：关")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundStyle(lxStore.preferLXSource ? YMTheme.lime : .secondary)
+                                        .padding(.horizontal, 11)
+                                        .frame(height: 28)
+                                        .background(Capsule().fill(lxStore.preferLXSource ? YMTheme.lime.opacity(0.18) : Color.white.opacity(0.08)))
+                                        .overlay(Capsule().stroke(lxStore.preferLXSource ? YMTheme.lime : Color.white.opacity(0.16), lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    // Quick LX custom source switcher strip
+                    if !lxStore.sources.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("快捷切换洛雪音源（点选即启用并置顶重解）")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(.secondary)
+                            let topEnabledId = lxStore.sources.first(where: \.enabled)?.id
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(lxStore.sources) { cfg in
+                                        let isTop = cfg.id == topEnabledId
+                                        Button {
+                                            player.switchLxSourceAndResolve(cfg)
+                                            showAlternativesSheet = false
+                                        } label: {
+                                            Text(isTop ? "★ \(cfg.name)" : (cfg.enabled ? cfg.name : "\(cfg.name)（停用）"))
+                                                .font(.system(size: 12.5, weight: isTop ? .bold : .medium))
+                                                .foregroundStyle(isTop ? YMTheme.lime : (cfg.enabled ? .primary : .secondary))
+                                                .padding(.horizontal, 12)
+                                                .frame(height: 32)
+                                                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(isTop ? YMTheme.lime.opacity(0.2) : Color.white.opacity(cfg.enabled ? 0.1 : 0.04)))
+                                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(isTop ? YMTheme.lime : Color.white.opacity(0.14), lineWidth: 1))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Text("本曲可用直连线路")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.secondary)
+
                     if loadingAlts {
-                        ProgressView().tint(YMTheme.lime).padding(.vertical, 36)
+                        HStack(spacing: 10) {
+                            ProgressView().tint(YMTheme.lime)
+                            Text("正在并行检索全部已启用音源…")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 28)
                     } else if alternatives.isEmpty {
-                        Text("未在其他已启用音源找到可播版本").foregroundStyle(.secondary).padding(.vertical, 36)
+                        Text("未在其他已启用音源找到可播版本，可点上方快捷切换洛雪音源")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 28)
                     } else {
                         ForEach(alternatives) { alt in
                             Button {
@@ -884,7 +963,7 @@ struct MusicNowPlayingView: View {
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 3) {
-                                        Text("\(alt.track.source.fullName) · \(alt.qualityLabel)")
+                                        Text("\(alt.displaySourceName) · \(alt.qualityLabel)")
                                             .font(.system(size: 14.5, weight: .semibold))
                                         Text("\(alt.track.title) — \(alt.track.artist) · \(alt.latencyMs)ms")
                                             .font(.system(size: 12))
@@ -976,6 +1055,31 @@ struct MusicNowPlayingView: View {
     private func fmtTime(_ s: Double) -> String {
         let i = max(0, Int(s.rounded()))
         return String(format: "%d:%02d", i / 60, i % 60)
+    }
+}
+
+/// Keeps the fullscreen music backdrop unclipped over top status bar & bottom home indicator at rest,
+/// and rounds the full screen rect (including safe areas) smoothly while dragging to dismiss.
+private struct MusicOverlayClipShape: Shape {
+    var radius: CGFloat
+    var insets: EdgeInsets
+
+    var animatableData: CGFloat {
+        get { radius }
+        set { radius = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        if radius > 0.5 {
+            let full = CGRect(
+                x: rect.minX - insets.leading,
+                y: rect.minY - insets.top,
+                width: rect.width + insets.leading + insets.trailing,
+                height: rect.height + insets.top + insets.bottom
+            )
+            return RoundedRectangle(cornerRadius: radius, style: .continuous).path(in: full)
+        }
+        return Path(rect.insetBy(dx: -10000, dy: -10000))
     }
 }
 

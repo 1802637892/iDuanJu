@@ -1,6 +1,9 @@
 package app.iduanju.music
 
+import android.app.Activity
+import android.os.Build
 import androidx.activity.compose.PredictiveBackHandler
+import androidx.core.view.WindowCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.MutableTransitionState
@@ -308,6 +311,33 @@ fun MusicNowPlayingOverlay(
     val visibleState = remember { MutableTransitionState(false) }
     visibleState.targetState = visible
 
+    // Keep top status bar & bottom navigation bar fully covered and crisp-white over the dark music canvas,
+    // even when the device is in Light Theme or uses 3-button navigation.
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    androidx.compose.runtime.DisposableEffect(visible, ctx) {
+        val window = (ctx as? Activity)?.window
+        val ctrl = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        val prevLightStatus = ctrl?.isAppearanceLightStatusBars
+        val prevLightNav = ctrl?.isAppearanceLightNavigationBars
+        val prevContrast = if (Build.VERSION.SDK_INT >= 29) window?.isNavigationBarContrastEnforced else null
+        if (visible && window != null && ctrl != null) {
+            ctrl.isAppearanceLightStatusBars = false
+            ctrl.isAppearanceLightNavigationBars = false
+            if (Build.VERSION.SDK_INT >= 29) {
+                window.isNavigationBarContrastEnforced = false
+            }
+        }
+        onDispose {
+            if (visible && window != null && ctrl != null) {
+                if (prevLightStatus != null) ctrl.isAppearanceLightStatusBars = prevLightStatus
+                if (prevLightNav != null) ctrl.isAppearanceLightNavigationBars = prevLightNav
+                if (Build.VERSION.SDK_INT >= 29 && prevContrast != null) {
+                    window.isNavigationBarContrastEnforced = prevContrast
+                }
+            }
+        }
+    }
+
     // Continuous combined progress across drag & predictive back; drives RootScreen backdrop smoothly on every frame.
     val currentCombinedProgress by remember {
         derivedStateOf {
@@ -342,6 +372,7 @@ fun MusicNowPlayingOverlay(
     // The shared bounds own the expand/collapse geometry. The layer below only follows gestures.
     AnimatedVisibility(
         visibleState = visibleState,
+        modifier = Modifier.fillMaxSize().zIndex(50f),
         enter = fadeIn(tween(if (reduceMotion) Motion.REDUCED_FADE else Motion.SHORT, easing = Motion.ContinuityEase)),
         exit = Motion.outgoingFade(Motion.EXPAND_FULL, reduceMotion),
     ) {
@@ -672,38 +703,142 @@ fun MusicNowPlayingOverlay(
 
         // Alternatives / Switch Source Dialog
         if (showAlts) {
+            val lxStore = IdjApp.instance.lxMusicStore
+            val allLxSources = lxStore.sources
             AlertDialog(
                 onDismissRequest = { showAlts = false },
                 containerColor = Color(0xFF141418),
-                title = { Text("换源 · 备选音质", color = Color.White) },
+                title = { Text("换源 · 音源切换", color = Color.White) },
                 text = {
-                    if (loadingAlts) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            CircularProgressIndicator(Modifier.size(18.dp), color = YMColors.Lime, strokeWidth = 2.dp)
-                            Text("正在直连检索其他可用音源…", color = Color.White.copy(alpha = 0.75f), fontSize = 13.sp)
-                        }
-                    } else if (alts.isEmpty()) {
-                        Text("暂未匹配到其他可播线路，可在「插件管理」安装更多音乐插件、导入洛雪音源或添加个人 NAS。", color = Color.White.copy(alpha = 0.75f), fontSize = 13.sp)
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            alts.forEach { alt ->
-                                Row(
+                    Column(
+                        Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        // In-player quick auto-fallback & LX priority toggles (no need to visit Settings)
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            val autoFb = store.settings.autoFallback
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (autoFb) YMColors.Lime.copy(alpha = 0.2f) else Color.White.copy(alpha = 0.08f))
+                                    .border(1.dp, if (autoFb) YMColors.Lime else Color.White.copy(alpha = 0.16f), RoundedCornerShape(999.dp))
+                                    .clickable { store.updateSettings { it.copy(autoFallback = !it.autoFallback) } }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                            ) {
+                                Text(
+                                    if (autoFb) "自动换源：开" else "自动换源：关",
+                                    color = if (autoFb) YMColors.Lime else Color.White.copy(alpha = 0.72f),
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            if (allLxSources.isNotEmpty()) {
+                                val prefLx = lxStore.preferLXSource
+                                Box(
                                     Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(Color.White.copy(alpha = 0.08f))
-                                        .clickable {
-                                            player.switchToAlternative(alt)
-                                            showAlts = false
-                                        }
-                                        .padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(if (prefLx) YMColors.Lime.copy(alpha = 0.2f) else Color.White.copy(alpha = 0.08f))
+                                        .border(1.dp, if (prefLx) YMColors.Lime else Color.White.copy(alpha = 0.16f), RoundedCornerShape(999.dp))
+                                        .clickable { lxStore.setPrefer(!prefLx) }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
                                 ) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text("${alt.source.fullName} · ${alt.qualityLabel}", color = Color.White, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
-                                        Text("${alt.track.title} - ${alt.track.artist}", color = Color.White.copy(alpha = 0.65f), fontSize = 11.5.sp, maxLines = 1)
+                                    Text(
+                                        if (prefLx) "优先洛雪：开" else "优先洛雪：关",
+                                        color = if (prefLx) YMColors.Lime else Color.White.copy(alpha = 0.72f),
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
+                        }
+
+                        if (allLxSources.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    "快捷切换洛雪音源（点选即启用并置顶重解）",
+                                    color = Color.White.copy(alpha = 0.62f),
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Row(
+                                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    val topEnabledId = allLxSources.firstOrNull { it.enabled }?.id
+                                    allLxSources.forEach { cfg ->
+                                        val isTop = cfg.id == topEnabledId
+                                        Row(
+                                            Modifier
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(
+                                                    when {
+                                                        isTop -> YMColors.Lime.copy(alpha = 0.22f)
+                                                        cfg.enabled -> Color.White.copy(alpha = 0.1f)
+                                                        else -> Color.White.copy(alpha = 0.04f)
+                                                    },
+                                                )
+                                                .border(
+                                                    1.dp,
+                                                    if (isTop) YMColors.Lime else Color.White.copy(alpha = 0.14f),
+                                                    RoundedCornerShape(10.dp),
+                                                )
+                                                .clickable {
+                                                    player.switchLxSourceAndResolve(cfg)
+                                                    showAlts = false
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Text(
+                                                if (isTop) "★ ${cfg.name}" else if (cfg.enabled) cfg.name else "${cfg.name}（停用）",
+                                                color = if (isTop) YMColors.Lime else if (cfg.enabled) Color.White else Color.White.copy(alpha = 0.55f),
+                                                fontSize = 12.sp,
+                                                fontWeight = if (isTop) FontWeight.Bold else FontWeight.Medium,
+                                            )
+                                        }
                                     }
-                                    Text(alt.entitlement.badge, color = YMColors.Lime, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+
+                        Text(
+                            "本曲可用直连线路",
+                            color = Color.White.copy(alpha = 0.62f),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        if (loadingAlts) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                CircularProgressIndicator(Modifier.size(18.dp), color = YMColors.Lime, strokeWidth = 2.dp)
+                                Text("正在并行检索全部已启用音源…", color = Color.White.copy(alpha = 0.75f), fontSize = 13.sp)
+                            }
+                        } else if (alts.isEmpty()) {
+                            Text("暂未匹配到其他可播线路，可点上方快捷切换洛雪音源，或检查音源脚本与网络。", color = Color.White.copy(alpha = 0.75f), fontSize = 13.sp)
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                alts.forEach { alt ->
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(Color.White.copy(alpha = 0.08f))
+                                            .clickable {
+                                                player.switchToAlternative(alt)
+                                                showAlts = false
+                                            }
+                                            .padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text("${alt.displaySourceName} · ${alt.qualityLabel}", color = Color.White, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
+                                            Text("${alt.track.title} - ${alt.track.artist}", color = Color.White.copy(alpha = 0.65f), fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                        Text(alt.entitlement.badge, color = YMColors.Lime, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
                                 }
                             }
                         }

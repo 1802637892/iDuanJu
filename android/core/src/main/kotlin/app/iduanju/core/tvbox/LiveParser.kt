@@ -48,7 +48,7 @@ data class LiveKey(val number: Int, val group: String, val name: String, val url
 /** TXT / M3U / JSON channel lists → groups of channels with merged lines. Nothing is fetched here. */
 object LiveParser {
     private val ENTRY = Regex("(?m)^[^\\r\\n,{\\[\"<]{1,100},\\s*[A-Za-z0-9]{2,12}://")
-    private val CONFIG_KEY = Regex("[\"'](sites|lives|spider|urls|storeHouse)[\"']\\s*:")
+    private val CONFIG_KEY = Regex("[\"'](sites|lives|spider|urls|storeHouse|pingtai|zhubo)[\"']\\s*:")
     private const val DEFAULT_GROUP = "默认分组"
 
     fun looksLikeList(text: String): Boolean {
@@ -64,10 +64,24 @@ object LiveParser {
 
     fun isJsonGroups(a: JSONArray): Boolean = J.arr(a).any { it is JSONObject && (it.has("channel") || it.has("channels")) }
 
+    fun isJsonLiveObject(o: JSONObject): Boolean {
+        o.optJSONArray("zhubo")?.let { a ->
+            if (J.arr(a).any { it is JSONObject && J.firstNonEmpty(J.str(it.opt("address")), J.str(it.opt("url"))).contains("://") }) return true
+        }
+        val arr = o.optJSONArray("groups") ?: o.optJSONArray("data")
+        return arr != null && isJsonGroups(arr)
+    }
+
     fun parse(raw: String, skipPass: Boolean = false): LiveList {
         val t = raw.trimStart('﻿', ' ', '\t', '\r', '\n')
         if (t.startsWith("[") || t.startsWith("{")) {
             val v = runCatching { LenientJson.parse(t) }.getOrNull()
+            if (v is JSONObject) {
+                v.optJSONArray("zhubo")?.let { z ->
+                    val groups = zhubo(z)
+                    if (groups.isNotEmpty()) return LiveList(groups.map { if (skipPass) it.copy(pass = "") else it })
+                }
+            }
             val arr = v as? JSONArray ?: (v as? JSONObject)?.let { it.optJSONArray("groups") ?: it.optJSONArray("lives") ?: it.optJSONArray("data") }
             if (arr != null) return LiveList(json(arr).map { if (skipPass) it.copy(pass = "") else it })
         }
@@ -266,6 +280,25 @@ object LiveParser {
                     (o.opt("catchup") as? JSONObject)?.let(Catchup::fromJSON), mime(J.str(o.opt("format"))), J.int(o.opt("parse")) == 1, J.str(o.opt("click")),
                 ))
             }
+        }
+        return b.build()
+    }
+
+    fun zhubo(a: JSONArray): List<LiveGroup> {
+        val b = Builder()
+        for (e in J.arr(a)) {
+            val o = e as? JSONObject ?: continue
+            val rawAddr = J.firstNonEmpty(J.str(o.opt("address")), J.str(o.opt("url"))).trim()
+            val urls = splitUrls(rawAddr).map(TVBoxConfig::proxyLive).filter { it.isNotEmpty() }
+            val title = J.firstNonEmpty(J.str(o.opt("title")), J.str(o.opt("name"))).trim()
+            if (title.isEmpty() || urls.isEmpty()) continue
+            val group = J.firstNonEmpty(J.str(o.opt("group")), J.str(o.opt("category"))).trim().ifEmpty { DEFAULT_GROUP }
+            val logo = J.firstNonEmpty(J.str(o.opt("img")), J.str(o.opt("logo")), J.str(o.opt("xinimg"))).trim()
+            val headers = LinkedHashMap(TVBoxConfig.headerMap(o.opt("header") ?: o.opt("headers")))
+            J.str(o.opt("ua")).takeIf { it.isNotEmpty() }?.let { headers["User-Agent"] = it }
+            J.str(o.opt("referer")).takeIf { it.isNotEmpty() }?.let { headers["Referer"] = it }
+            J.str(o.opt("origin")).takeIf { it.isNotEmpty() }?.let { headers["Origin"] = it }
+            b.add(group, LiveChannel(title, urls, logo, headers = headers))
         }
         return b.build()
     }

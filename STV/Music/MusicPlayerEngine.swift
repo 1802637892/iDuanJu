@@ -115,6 +115,7 @@ final class MusicPlayerEngine: ObservableObject {
     private var activeResourceLoader: MusicDirectResourceLoader?
     private var currentStreamURL: URL?
     private var failureRetryCount = 0
+    private var previewUpgradedTrackId: String?
     private var preResolvedNext: (trackId: String, resolved: MusicProviderHub.ResolvedAudio)?
     private var preResolvingId: String?
     private var activeLoadTask: Task<Void, Never>?
@@ -233,6 +234,13 @@ final class MusicPlayerEngine: ObservableObject {
 
     func switchStream(to alt: MusicAlternative) {
         guard let urlStr = alt.resolvedURL, let url = URL(string: urlStr) else { return }
+        let resumeSec = currentTime
+        if let lxId = alt.lxSourceId {
+            LXMusicSourceStore.shared.setEnabled(lxId, true)
+            LXMusicSourceStore.shared.promote(lxId)
+            preResolvedNext = nil
+            preResolvingId = nil
+        }
         let updated = MusicTrack(
             id: alt.track.id,
             source: alt.track.source,
@@ -259,8 +267,58 @@ final class MusicPlayerEngine: ObservableObject {
             actualSource: alt.track.source,
             isCached: false
         )
-        loadResolved(res, for: updated)
-        statusMessage = "已切换至 \(alt.track.source.label) · \(alt.qualityLabel)"
+        loadResolved(res, for: updated, seekTo: resumeSec)
+        statusMessage = "已切换至 \(alt.displaySourceName) · \(alt.qualityLabel)"
+    }
+
+    /// Quickly activates & promotes a chosen LX Music source and immediately re-resolves the active track.
+    func switchLxSourceAndResolve(_ cfg: LXMusicSourceConfig) {
+        let lxStore = LXMusicSourceStore.shared
+        lxStore.setEnabled(cfg.id, true)
+        lxStore.promote(cfg.id)
+        lxStore.preferLXSource = true
+        preResolvedNext = nil
+        preResolvingId = nil
+        guard let track = currentTrack else { return }
+        let resumeSec = currentTime
+        let wasPlaying = isPlaying
+        let store = MusicStore.shared
+        store.removeCachedFile(for: track)
+        let enabled = store.enabledOnlineSources
+        let nas = store.nasConfigs
+        let autoFallback = store.settings.autoFallback
+        let prefQ = store.settings.preferredQuality
+        var cookies: [MusicSourceKind: String] = [:]
+        for p in store.sourcePrefs { if let c = p.customCookie { cookies[p.kind] = c } }
+
+        activeLoadTask?.cancel()
+        isLoading = true
+        statusMessage = "正在通过「\(cfg.name)」重新解析…"
+        activeLoadTask = Task {
+            let direct = await LXMusicRuntime.resolveFromSource(cfg, for: track, preferredQuality: prefQ, requireEnabled: false)
+            let resolved: MusicProviderHub.ResolvedAudio?
+            if let direct {
+                resolved = direct
+            } else {
+                resolved = await MusicProviderHub.shared.resolveStream(
+                    for: track,
+                    cachedFile: nil,
+                    cookies: cookies,
+                    enabledSources: enabled,
+                    nasConfigs: nas,
+                    autoFallback: autoFallback,
+                    preferredQuality: prefQ
+                )
+            }
+            guard !Task.isCancelled, self.currentTrack?.id == track.id else { return }
+            if let resolved {
+                self.loadResolved(resolved, for: track, seekTo: resumeSec, autoPlay: wasPlaying)
+                self.statusMessage = "已切至优先音源「\(cfg.name)」（\(resolved.qualityLabel)）"
+            } else {
+                self.isLoading = false
+                self.statusMessage = "「\(cfg.name)」暂无法解析此曲，已置顶供后续优先使用"
+            }
+        }
     }
 
     /// Switches preferred audio quality and seamlessly re-resolves the active track at the current timestamp.
@@ -392,6 +450,7 @@ final class MusicPlayerEngine: ObservableObject {
     private func startTrack(_ track: MusicTrack) {
         activeLoadTask?.cancel()
         fadeTask?.cancel()
+        previewUpgradedTrackId = nil
         currentTrack = track
         clock.currentTime = 0
         clock.duration = track.durationSec
@@ -533,7 +592,33 @@ final class MusicPlayerEngine: ObservableObject {
                                 cur.qualityLabel = self.activeQualityLabel
                                 self.currentTrack = cur
                             }
-                            self.statusMessage = "当前音频仅返回 \(secInt) 秒试听片段，可点「换源」或登录账号听完整版"
+                            let store = MusicStore.shared
+                            if store.settings.autoFallback && self.previewUpgradedTrackId != track.id {
+                                self.previewUpgradedTrackId = track.id
+                                self.statusMessage = "检测到 \(secInt)s 试听片段，正在自动换源完整版…"
+                                var cookies: [MusicSourceKind: String] = [:]
+                                for p in store.sourcePrefs { if let c = p.customCookie { cookies[p.kind] = c } }
+                                let enabled = store.enabledOnlineSources
+                                let nas = store.nasConfigs
+                                let resumePos = self.currentTime
+                                Task {
+                                    if let fb = await MusicProviderHub.shared.resolveFallbackStream(
+                                        for: track,
+                                        excludingURL: resolved.url,
+                                        cookies: cookies,
+                                        enabledSources: enabled,
+                                        nasConfigs: nas,
+                                        requireFull: true
+                                    ), self.currentTrack?.id == track.id {
+                                        self.loadResolved(fb, for: track, isRetry: true, seekTo: resumePos)
+                                        self.statusMessage = "已自动换源完整版（\(fb.qualityLabel)）"
+                                    } else if self.currentTrack?.id == track.id {
+                                        self.statusMessage = "当前音频仅返回 \(secInt) 秒试听片段，可点「换源」或登录账号听完整版"
+                                    }
+                                }
+                            } else {
+                                self.statusMessage = "当前音频仅返回 \(secInt) 秒试听片段，可点「换源」或登录账号听完整版"
+                            }
                         }
                     }
                     if MusicFXStore.shared.settings.on {

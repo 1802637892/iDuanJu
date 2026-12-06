@@ -480,22 +480,103 @@ suspend fun MusicProviderHub.findAlternatives(
     nasTracks: List<MusicTrack>,
     cookies: Map<MusicSourceKind, String>,
 ): List<MusicAlternative> = withContext(Dispatchers.IO) {
-    val out = ArrayList<MusicAlternative>()
-    bestMatch(track, nasTracks)?.let { m ->
-        m.streamURL?.let { u ->
-            out += MusicAlternative("alt-nas-${m.id}", m.source, m, "NAS 原声 · ${m.qualityLabel}", MusicEntitlement.FULL, u)
+    val ia = app.iduanju.IdjApp.instance
+    val prefQ = ia.musicStore.settings.preferredQuality
+    val lxEnabled = runCatching { ia.lxMusicStore.snapshotForResolver().first }.getOrDefault(emptyList())
+    val idjPlugins = ia.plugins.musicPlugins("search")
+    val mfPlugins = ia.musicFreeStore.enabledPlugins("search")
+
+    val found = coroutineScope {
+        val jobs = ArrayList<kotlinx.coroutines.Deferred<MusicAlternative?>>()
+
+        // 1. Personal NAS match
+        bestMatch(track, nasTracks)?.let { m ->
+            m.streamURL?.takeIf { it.isNotBlank() }?.let { u ->
+                jobs += async {
+                    MusicAlternative(
+                        id = "alt-nas-${m.id}",
+                        source = m.source,
+                        track = m,
+                        qualityLabel = "NAS 原声 · ${m.qualityLabel}",
+                        entitlement = MusicEntitlement.FULL,
+                        streamURL = u,
+                        sourceLabel = m.sourceDisplayLabel.ifBlank { "个人 NAS" },
+                    )
+                }
+            }
         }
-    }
-    for (rec in app.iduanju.IdjApp.instance.plugins.musicPlugins("search")) {
-        val prov = PluginMusic(rec.id)
-        val cand = if (track.pluginId == rec.id) track else {
-            bestMatch(track, runCatching { prov.search("${track.title} ${track.primaryArtistName}", 6) }.getOrDefault(emptyList()))
-        } ?: continue
-        val res = runCatching { prov.play(cand, MusicAudioQuality.LOSSLESS) }.getOrNull()
-        if (res != null) {
-            out += MusicAlternative("alt-plg-${rec.id}-${cand.id}", MusicSourceKind.PLUGIN, cand, res.qualityLabel, res.entitlement, res.url, res.headers)
+
+        // 2. Each enabled LX Music custom source probed individually in parallel
+        for (cfg in lxEnabled) {
+            jobs += async {
+                val res = runCatching { LXMusicRuntime.resolveFromSource(cfg, track, prefQ, requireEnabled = true) }.getOrNull()
+                    ?: return@async null
+                MusicAlternative(
+                    id = "alt-lx-${cfg.id}-${track.id}",
+                    source = track.source,
+                    track = track,
+                    qualityLabel = res.qualityLabel,
+                    entitlement = res.entitlement,
+                    streamURL = res.url,
+                    headers = res.headers,
+                    sourceLabel = "洛雪 · ${cfg.name}",
+                    lxSourceId = cfg.id,
+                )
+            }
         }
+
+        // 3. Enabled idj1 music plugins in parallel
+        for (rec in idjPlugins) {
+            jobs += async {
+                val prov = PluginMusic(rec.id)
+                val cand = if (track.pluginId == rec.id) track else {
+                    bestMatch(track, runCatching { prov.search("${track.title} ${track.primaryArtistName}", 6) }.getOrDefault(emptyList()))
+                } ?: return@async null
+                val res = runCatching { prov.play(cand, prefQ) }.getOrNull() ?: return@async null
+                MusicAlternative(
+                    id = "alt-plg-${rec.id}-${cand.id}",
+                    source = MusicSourceKind.fromPluginId(rec.id) ?: MusicSourceKind.PLUGIN,
+                    track = cand,
+                    qualityLabel = res.qualityLabel,
+                    entitlement = res.entitlement,
+                    streamURL = res.url,
+                    headers = res.headers,
+                    sourceLabel = rec.name,
+                )
+            }
+        }
+
+        // 4. Enabled MusicFree plugins in parallel
+        for (mf in mfPlugins) {
+            jobs += async {
+                val cand = if (track.pluginId == mf.pluginID) track else {
+                    bestMatch(track, runCatching { MusicFreeRuntime.search(mf, "${track.title} ${track.primaryArtistName}", 1, 6) }.getOrDefault(emptyList()))
+                } ?: return@async null
+                val res = runCatching { MusicFreeRuntime.resolveAudio(mf, cand, prefQ) }.getOrNull() ?: return@async null
+                MusicAlternative(
+                    id = "alt-mf-${mf.id}-${cand.id}",
+                    source = MusicSourceKind.PLUGIN,
+                    track = cand,
+                    qualityLabel = res.qualityLabel,
+                    entitlement = res.entitlement,
+                    streamURL = res.url,
+                    headers = res.headers,
+                    sourceLabel = "MusicFree · ${mf.name}",
+                )
+            }
+        }
+
+        jobs.mapNotNull { runCatching { it.await() }.getOrNull() }
     }
-    out
+
+    val seen = HashSet<String>()
+    found
+        .filter { it.streamURL.isNotBlank() && seen.add(it.streamURL) }
+        .sortedWith(
+            compareBy<MusicAlternative>(
+                { if (it.entitlement == MusicEntitlement.FULL) 0 else 1 },
+                { if (it.source.isNAS) 0 else if (it.lxSourceId != null) 1 else 2 },
+            ),
+        )
 }
 
