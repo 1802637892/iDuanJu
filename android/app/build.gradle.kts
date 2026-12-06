@@ -5,6 +5,8 @@ plugins {
 }
 // TVBox Python sites need the embedded interpreter (wheels are fetched at build time): opt in with -Pidj.python=true.
 val withPython = providers.gradleProperty("idj.python").orNull == "true"
+// Telegram TDLib native engine (precompiled Maven Central AAR, BSL-1.0, NDK android-21 + 16KB aligned). Enabled by default; opt out with -Pidj.tdlib=false.
+val withTdlib = providers.gradleProperty("idj.tdlib").orNull != "false"
 if (withPython) apply(plugin = "com.chaquo.python")
 // Android 5.0 (API 21): every bundled library and native .so declares minSdk 21 or lower.
 val MIN_SDK_VERSION = 21
@@ -79,6 +81,7 @@ android {
     // 推荐插件: the same .idjplugin bundles the iOS app ships (STV/Resources/Plugins), copied at build time
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/idj-assets"))
     sourceSets["main"].java.srcDir(if (withPython) "src/python/java" else "src/nopython/java")
+    sourceSets["main"].java.srcDir(if (withTdlib) "src/tdlib/java" else "src/notdlib/java")
 }
 // The script runtimes are shared with iOS (shared/tvbox); ios_site is the iOS-only replacement for the pip packages below.
 val copyTVBoxScripts by tasks.registering(Sync::class) {
@@ -160,6 +163,10 @@ dependencies {
     implementation("dev.chrisbanes.haze:haze:1.5.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("wang.harlon.quickjs:wrapper-android:3.2.3")
+    if (withTdlib) {
+        // Prebuilt official TDLib 1.8.71 Android AAR (libtdjni.so compiled with ANDROID_PLATFORM=android-21, 16KB aligned, BSL-1.0).
+        implementation("io.github.tdlib-android:core:0.1.4")
+    }
     // Host API of TVBox jars (com.github.catvod.utils.Json and jars compiled against the host's gson)
     implementation("com.google.code.gson:gson:2.11.0")
     // Android TV 正式端（app.iduanju.ui.tv）：tv-material 1.0.x 与 Compose BOM 2024.12.01（Compose 1.7.6）兼容

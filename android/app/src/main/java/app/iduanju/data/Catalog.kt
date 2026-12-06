@@ -147,7 +147,12 @@ object Catalog {
                 isCMS(sid) -> MacCMS.detail(cmsSite(sid), sid)
                 PluginVideo.isPlugin(sid) -> friendly { plugin(sid).detail(sid) }
                 app.iduanju.core.huangguo.HuangguoClient.isHuangguo(sid) -> IdjApp.instance.huangguo.detail(sid)
-                TGVideo.isTG(sid) -> IdjApp.instance.tg.let { TGVideo.detail(it.client, sid, it.channel(sid.removePrefix("tg:").substringBefore(':'))) }
+                TGVideo.isTG(sid) -> {
+                    val app = IdjApp.instance
+                    val cached = app.tdlib.cachedPost(sid) ?: app.tg.findPost(sid)
+                    val ch = if (sid.startsWith("tg:")) app.tg.channel(sid.removePrefix("tg:").substringBefore(':')) else null
+                    TGVideo.detail(app.tg.client, sid, ch, cached)
+                }
                 else -> {
                     val hgPlugin = activeHongguoPlugin()
                     if (hgPlugin != null) {
@@ -190,7 +195,11 @@ object Catalog {
         isCMS(ep.vid) -> MacCMS.resolve(cmsSite(ep.vid), ep)
         PluginVideo.isPlugin(ep.vid) -> friendly { plugin(ep.vid).resolve(ep) }
         app.iduanju.core.huangguo.HuangguoClient.isHuangguo(ep.vid) -> IdjApp.instance.huangguo.resolve(ep)
-        TGVideo.isTG(ep.vid) -> TGVideo.resolve(IdjApp.instance.tg.client, ep)
+        TGVideo.isTG(ep.vid) -> {
+            val app = IdjApp.instance
+            val cached = app.tdlib.cachedPost(ep.vid) ?: app.tg.findPost(ep.vid)
+            TGVideo.resolve(app.tg.client, ep, cached)
+        }
         else -> {
             val hgPlugin = activeHongguoPlugin()
             if (hgPlugin != null) {

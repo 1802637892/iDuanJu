@@ -21,8 +21,21 @@ object DecoderCaps {
     fun renderers(context: android.content.Context): androidx.media3.exoplayer.DefaultRenderersFactory {
         val preferExtension = android.os.Build.VERSION.SDK_INT == 28 &&
             android.os.Build.SUPPORTED_ABIS.any { it.startsWith("x86") }
-        return androidx.media3.exoplayer.DefaultRenderersFactory(context)
+        // Keep `enableAudioTrackPlaybackParams = false` so Media3's Sonic resampler maintains a deterministic
+        // audio clock instead of OEM AudioTrack.setPlaybackParams drift over long playback / speed changes.
+        return object : androidx.media3.exoplayer.DefaultRenderersFactory(context) {
+            override fun buildAudioSink(
+                ctx: android.content.Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): androidx.media3.exoplayer.audio.AudioSink =
+                androidx.media3.exoplayer.audio.DefaultAudioSink.Builder(ctx)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(false)
+                    .build()
+        }
             .setEnableDecoderFallback(true)
+            .setAllowedVideoJoiningTimeMs(5_000L)
             .setExtensionRendererMode(
                 if (preferExtension) androidx.media3.exoplayer.DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
                 else androidx.media3.exoplayer.DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON,

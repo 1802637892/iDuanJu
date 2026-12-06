@@ -119,6 +119,7 @@ internal object MediaKinds {
     /** From the source's hint, the scheme and the path; null = only the response can tell. */
     fun guess(url: String, format: String? = null, kind: HGStreamKind? = null): MediaKind? {
         val scheme = url.substringBefore("://", "").lowercase()
+        if (scheme == app.iduanju.core.tg.TDFileRef.SCHEME) return MediaKind.Progressive
         if (scheme == "rtsp") return MediaKind.Rtsp
         if (scheme.startsWith("rtmp") || scheme == "udp" || scheme == "rtp") return MediaKind.Progressive
         if (kind == HGStreamKind.hls) return MediaKind.Hls
@@ -306,6 +307,7 @@ private class RoutingDataSource(private val files: (Uri) -> Boolean, private val
     override fun open(dataSpec: DataSpec): Long {
         val source = when (dataSpec.uri.scheme?.lowercase()) {
             CENC_SCHEME -> CencDataSource()
+            app.iduanju.core.tg.TDFileRef.SCHEME -> app.iduanju.tg.TDLibDataSource()
             "http", "https" -> http()
             null, "file", "content", "asset", "rawresource", "android.resource" -> if (files(dataSpec.uri)) local() else throw IOException("不支持的播放地址")
             else -> local()
@@ -417,6 +419,7 @@ internal object PlayerFactory {
         .setSeekParameters(SeekParameters(1_000_000L, 1_000_000L))
         .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
         .setHandleAudioBecomingNoisy(true)
+        .setWakeMode(C.WAKE_MODE_NETWORK)
         .build()
 
     /** First frame after ~0.8 s of media, 2 s after a rebuffer; the buffer is sized by the app's memory class. */

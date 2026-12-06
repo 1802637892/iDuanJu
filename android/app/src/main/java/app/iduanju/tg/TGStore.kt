@@ -13,15 +13,30 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 
-/** Subscribed public channels + cached pages (iOS TGStore, key stv.tg.channels). No channels are preset on Android. */
+/** Subscribed public channels + cached pages + TDLib fallback (iOS TGStore, key stv.tg.channels). No channels are preset on Android. */
 class TGStore(ctx: Context) {
+    enum class Backend { web, tdlib }
+
     private val sp = ctx.getSharedPreferences("idj", Context.MODE_PRIVATE)
-    val client = TGClient()
+    val client = TGClient(base = sp.getString(BASE_URL, null)?.trim()?.trimEnd('/')?.ifEmpty { "https://t.me" } ?: "https://t.me")
     val channels = mutableStateListOf<TGChannel>()
     val posts = mutableStateMapOf<String, List<TGPost>>()
     val before = mutableStateMapOf<String, Int?>()
+    val backend = mutableStateMapOf<String, Backend>()
     val errors = mutableStateMapOf<String, String>()
+    val needsTDLogin = mutableStateListOf<String>()
+    val tdRestricted = mutableStateListOf<String>()
     val loading = mutableStateListOf<String>()
+
+    var baseUrl by androidx.compose.runtime.mutableStateOf(sp.getString(BASE_URL, "").orEmpty())
+        private set
+
+    fun updateBaseUrl(raw: String) {
+        val cleaned = raw.trim().trimEnd('/')
+        baseUrl = cleaned
+        sp.edit().putString(BASE_URL, cleaned).apply()
+        client.base = cleaned.ifEmpty { "https://t.me" }
+    }
 
     init { runCatching { val a = JSONArray(sp.getString(KEY, "[]")); for (i in 0 until a.length()) channels.add(TGChannel.fromJSON(a.getJSONObject(i))) } }
     private fun save() = sp.edit().putString(KEY, JSONArray(channels.map { it.toJSON() }).toString()).apply()
@@ -33,7 +48,21 @@ class TGStore(ctx: Context) {
         channel(u)?.let { return it }
         return TGChannel(u, isAdult = adult).also { channels.add(it); save() }
     }
-    fun remove(id: String) { channels.removeAll { it.id == id }; posts.remove(id); save() }
+    fun remove(id: String) {
+        channels.removeAll { it.id == id }
+        posts.remove(id); before.remove(id); backend.remove(id); errors.remove(id)
+        needsTDLogin.remove(id); tdRestricted.remove(id)
+        save()
+    }
+
+    fun findPost(sid: String): TGPost? {
+        if (!sid.startsWith("tg:")) return null
+        val parts = sid.removePrefix("tg:").split(":")
+        if (parts.size < 2) return null
+        val chId = parts[0].lowercase()
+        val msgId = parts[1].toIntOrNull() ?: return null
+        return posts[chId]?.firstOrNull { it.msgId == msgId }
+    }
 
     /** Merged newest-first feed. */
     fun feed(only: String?, adult: Boolean): List<TGPost> =
@@ -44,19 +73,93 @@ class TGStore(ctx: Context) {
     suspend fun loadMore(only: String?, adult: Boolean) = load(only, adult, more = true)
 
     private suspend fun load(only: String?, adult: Boolean, more: Boolean) = coroutineScope {
+        val td = runCatching { app.iduanju.IdjApp.instance.tdlib }.getOrNull()
         visible(adult).filter { (only == null || it.id == only) && it.id !in loading && (!more || before[it.id] != null) }.map { c ->
             async {
                 loading.add(c.id)
                 try {
-                    val p = withContext(Dispatchers.IO) { client.page(c.username, if (more) before[c.id] else null) }
-                    p.info?.let { i -> val idx = channels.indexOfFirst { it.id == c.id }; if (idx >= 0) { channels[idx] = channels[idx].copy(title = i.title, avatar = i.avatar, subscribers = i.subscribers, about = i.about); save() } }
-                    val old = if (more) posts[c.id].orEmpty() else emptyList()
-                    posts[c.id] = (old + p.posts).distinctBy { it.msgId }
-                    before[c.id] = p.before
-                    errors.remove(c.id)
-                } catch (e: Exception) { errors[c.id] = e.message ?: "加载失败" } finally { loading.remove(c.id) }
+                    val cursor = if (more) before[c.id] else null
+                    if (more && backend[c.id] == Backend.tdlib && td != null) {
+                        loadViaTDLib(td, c, cursor, more)
+                        return@async
+                    }
+                    if (!more && c.previewUnavailable != null && td != null && td.waitUntilSettled()) {
+                        loadViaTDLib(td, c, null, more = false)
+                        return@async
+                    }
+                    try {
+                        val p = withContext(Dispatchers.IO) { client.page(c.username, cursor) }
+                        p.info?.let { i ->
+                            val idx = channels.indexOfFirst { it.id == c.id }
+                            if (idx >= 0) {
+                                channels[idx] = channels[idx].copy(
+                                    title = i.title, avatar = i.avatar, subscribers = i.subscribers, about = i.about,
+                                    previewUnavailable = null,
+                                )
+                                save()
+                            }
+                        }
+                        val old = if (more) posts[c.id].orEmpty() else emptyList()
+                        posts[c.id] = (old + p.posts).distinctBy { it.msgId }.sortedByDescending { it.msgId }
+                        before[c.id] = p.before
+                        backend[c.id] = Backend.web
+                        errors.remove(c.id)
+                        needsTDLogin.remove(c.id)
+                        tdRestricted.remove(c.id)
+                    } catch (webErr: Exception) {
+                        val msg = webErr.message ?: "加载失败"
+                        val previewBlocked = "网页预览不可用" in msg
+                        if (previewBlocked) {
+                            val idx = channels.indexOfFirst { it.id == c.id }
+                            if (idx >= 0 && channels[idx].previewUnavailable == null) {
+                                channels[idx] = channels[idx].copy(previewUnavailable = msg)
+                                save()
+                            }
+                        }
+                        // Fallback to TDLib automatically when logged in (matches iOS TGStore).
+                        if (td != null && td.waitUntilSettled()) {
+                            loadViaTDLib(td, c, if (more) cursor else null, more)
+                        } else {
+                            if (c.id !in needsTDLogin) needsTDLogin.add(c.id)
+                            errors[c.id] = if (previewBlocked) "$msg 登录 TDLib 后可直接在此读取。" else msg
+                        }
+                    }
+                } finally {
+                    loading.remove(c.id)
+                }
             }
         }.awaitAll()
+    }
+
+    private suspend fun loadViaTDLib(td: TDLibService, c: TGChannel, cursor: Int?, more: Boolean) {
+        try {
+            val r = td.channelPage(c.username, cursor)
+            val old = if (more) posts[c.id].orEmpty() else emptyList()
+            posts[c.id] = (old + r.posts).distinctBy { it.msgId }.sortedByDescending { it.msgId }
+            before[c.id] = r.before
+            backend[c.id] = Backend.tdlib
+            errors.remove(c.id)
+            needsTDLogin.remove(c.id)
+            tdRestricted.remove(c.id)
+            val idx = channels.indexOfFirst { it.id == c.id }
+            if (idx >= 0) {
+                val cur = channels[idx]
+                val nextTitle = if (cur.title.isEmpty() || cur.title == cur.username) r.info.title else cur.title
+                val nextSubs = if (cur.subscribers.isEmpty() && r.info.memberCount > 0) "${r.info.memberCount} subscribers" else cur.subscribers
+                if (nextTitle != cur.title || nextSubs != cur.subscribers) {
+                    channels[idx] = cur.copy(title = nextTitle, subscribers = nextSubs)
+                    save()
+                }
+            }
+        } catch (e: TDException.Restricted) {
+            errors[c.id] = e.message.orEmpty()
+            if (c.id !in tdRestricted) tdRestricted.add(c.id)
+        } catch (e: TDException.NotLoggedIn) {
+            errors[c.id] = e.message.orEmpty()
+            if (c.id !in needsTDLogin) needsTDLogin.add(c.id)
+        } catch (e: Exception) {
+            errors[c.id] = "TDLib：${e.message ?: e.javaClass.simpleName}"
+        }
     }
 
     // MARK: blocklist (iOS TGFilter / TGRule)
@@ -84,5 +187,5 @@ class TGStore(ctx: Context) {
         heuristics = sp.getBoolean(HEUR, true)
     }
 
-    companion object { const val KEY = "stv.tg.channels"; const val RULES = "stv.tg.rules"; const val MODE = "stv.tg.filterMode"; const val HEUR = "stv.tg.heuristics" }
+    companion object { const val KEY = "stv.tg.channels"; const val RULES = "stv.tg.rules"; const val MODE = "stv.tg.filterMode"; const val HEUR = "stv.tg.heuristics"; const val BASE_URL = "stv.tg.baseUrl" }
 }

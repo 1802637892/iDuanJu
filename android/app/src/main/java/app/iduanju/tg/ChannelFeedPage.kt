@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.iduanju.IdjApp
 import app.iduanju.core.tg.*
+import app.iduanju.ui.LocalNavigate
 import app.iduanju.ui.components.*
 import app.iduanju.ui.home.ReportScrolled
 import app.iduanju.ui.components.SoftBlur
@@ -104,12 +105,19 @@ fun ChannelFeedPage(onPlay: (String) -> Unit) {
     val c = IdjThemeColors
     val app = IdjApp.instance
     val store = app.tg
+    val td = app.tdlib
     val adult = app.cms.adultUnlocked
+    val go = LocalNavigate.current
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var only by rememberSaveable { mutableStateOf<String?>(null) }
-    val open: (String) -> Unit = remember(ctx) {
+    var botSheet by remember { mutableStateOf<TGBotLink?>(null) }
+    val openExternal: (String) -> Unit = remember(ctx) {
         { u -> runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } }
+    }
+    val open: (String) -> Unit = { u ->
+        val bot = TGBotLink.parse(u)
+        if (bot != null) botSheet = bot else openExternal(u)
     }
     val feed by rememberFeed(store, only, adult)
     var manage by remember { mutableStateOf(false) }
@@ -121,9 +129,11 @@ fun ChannelFeedPage(onPlay: (String) -> Unit) {
     LaunchedEffect(Unit) { if (store.visible(adult).all { store.posts[it.id].isNullOrEmpty() }) store.refresh(null, adult) }
     val onMedia: (TGPost, Int) -> Unit = { p, i ->
         val m = p.media[i]
-        if (m.kind == TGMedia.Kind.photo) open(m.link.ifEmpty { p.permalink })
-        else if (m.video != null) onPlay(TGVideo.sid(p, i))
-        else { GlassToast.show("视频过大，网页预览不提供直链，请在 Telegram 中打开", long = true); open(m.link.ifEmpty { p.permalink }) }
+        if (m.kind == TGMedia.Kind.photo) openExternal(m.link.ifEmpty { p.permalink })
+        else if (m.video != null) {
+            td.cachePosts(listOf(p))
+            onPlay(TGVideo.sid(p, i))
+        } else { GlassToast.show("视频过大，网页预览不提供直链，请登录 TDLib 或在 Telegram 中打开", long = true); openExternal(m.link.ifEmpty { p.permalink }) }
     }
 
     GlassPullToRefresh(refreshing, { if (!refreshing) scope.launch { refreshing = true; try { store.refresh(only, adult) } finally { refreshing = false } } }, Modifier.fillMaxSize()) {
@@ -148,7 +158,14 @@ fun ChannelFeedPage(onPlay: (String) -> Unit) {
                     Column {
                         Text(ch.displayName + if (ch.subscribers.isEmpty()) "" else " · " + ch.subscribers, color = c.text, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         Text(store.errors[ch.id].orEmpty(), color = c.secondary, fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.padding(top = 4.dp))
-                        GlassTextButton("在 Telegram 中打开", Modifier.offset(x = (-12).dp), fontSize = 12.sp, fontWeight = FontWeight.SemiBold) { open("https://t.me/${ch.username}") }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (ch.id in store.needsTDLogin && !td.authState.isReady) {
+                                GlassTextButton("去登录 TDLib", Modifier.offset(x = (-12).dp), fontSize = 12.sp, fontWeight = FontWeight.SemiBold) { go("tg/tdlib") }
+                            } else if (ch.id in store.tdRestricted) {
+                                GlassTextButton("TDLib 设置", Modifier.offset(x = (-12).dp), fontSize = 12.sp, fontWeight = FontWeight.SemiBold) { go("tg/tdlib") }
+                            }
+                            GlassTextButton("在 Telegram 中打开", Modifier.offset(x = (-12).dp), fontSize = 12.sp, fontWeight = FontWeight.SemiBold) { openExternal("https://t.me/${ch.username}") }
+                        }
                     }
                 }
             }
@@ -176,8 +193,9 @@ fun ChannelFeedPage(onPlay: (String) -> Unit) {
             }
         }
     }
-    if (manage) TGManageSheet(store, adult, onDismiss = { manage = false }) { scope.launch { store.refresh(null, adult) } }
+    if (manage) TGManageSheet(store, adult, onOpenTDLib = { manage = false; go("tg/tdlib") }, onDismiss = { manage = false }) { scope.launch { store.refresh(null, adult) } }
     suggestFor?.let { p -> TGSuggestSheet(store, p, onDismiss = { suggestFor = null }) }
+    botSheet?.let { link -> TGBotSheet(link = link, onDismiss = { botSheet = null }, onOpenUrl = openExternal, onPlay = onPlay) }
 }
 
 /** iOS folded row: 「已屏蔽 · 频道」 reason … 展开. */
@@ -218,10 +236,12 @@ private fun SheetGroup(title: String, footer: String? = null, content: @Composab
 /** iOS TGSheets: subscribed channels (add/remove) + blocklist rules (kind, pattern, toggle, delete), ad heuristics, hide/fold, import/export. */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-private fun TGManageSheet(store: TGStore, adult: Boolean, onDismiss: () -> Unit, onChanged: () -> Unit) {
+private fun TGManageSheet(store: TGStore, adult: Boolean, onOpenTDLib: () -> Unit, onDismiss: () -> Unit, onChanged: () -> Unit) {
     val c = IdjThemeColors
+    val td = IdjApp.instance.tdlib
     val clip = LocalClipboardManager.current
     var ch by remember { mutableStateOf("") }
+    var baseDraft by remember { mutableStateOf(store.baseUrl) }
     var pat by remember { mutableStateOf("") }
     var kind by remember { mutableStateOf(TGRule.Kind.keyword) }
     var note by remember { mutableStateOf<String?>(null) }
@@ -287,6 +307,36 @@ private fun TGManageSheet(store: TGStore, adult: Boolean, onDismiss: () -> Unit,
                                 }
                                 PlainIconButton(Icons.Outlined.Delete, "删除", tint = c.danger, iconSize = 20.dp) { store.removeRule(r.id) }
                             }
+                        }
+                    }
+                }
+            }
+            item("tdlib", "group") {
+                SheetGroup("账号（私有频道 / 受限频道 / 机器人）", footer = "登录你的 Telegram 账号（自填 api_id / api_hash）后，可直接读取私有/受限频道、边下边播高清大视频及与机器人交互。") {
+                    Row(
+                        Modifier.fillMaxWidth().pressClick(0.98f, onClick = onOpenTDLib).heightIn(min = 48.dp).padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("TDLib 登录与私有频道", color = c.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            Text(td.authState.label, color = if (td.authState.isReady) c.accent else c.secondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Text("进入 ›", color = c.accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+            item("baseUrl", "group") {
+                SheetGroup("t.me 网页访问地址", footer = "t.me 在部分网络不可达时可填自建反向代理，留空默认 https://t.me。") {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GlassTextField(
+                            baseDraft, { baseDraft = it }, Modifier.weight(1f),
+                            placeholder = "https://t.me",
+                            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = { store.updateBaseUrl(baseDraft); note = "已保存访问地址" }),
+                        )
+                        GlassButton("保存", tone = ButtonTone.Tinted, size = ButtonSize.Small) {
+                            store.updateBaseUrl(baseDraft)
+                            note = "已保存访问地址"
                         }
                     }
                 }
@@ -385,7 +435,7 @@ private fun clock(s: Int) = if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s / 6
 
 /** iOS TGPostCard: avatar · name, text (8 lines + 全文), 朋友圈 media grid, link preview, buttons, footer. */
 @Composable
-private fun PostCard(p: TGPost, ch: TGChannel?, blocked: Boolean, open: (String) -> Unit, onMedia: (TGPost, Int) -> Unit, onBlock: () -> Unit) {
+internal fun PostCard(p: TGPost, ch: TGChannel?, blocked: Boolean, open: (String) -> Unit, onMedia: (TGPost, Int) -> Unit, onBlock: () -> Unit) {
     val c = IdjThemeColors
     var expanded by rememberSaveable(p.id) { mutableStateOf(false) }
     val name = ch?.displayName ?: "@${p.channel}"

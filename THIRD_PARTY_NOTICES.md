@@ -16,8 +16,8 @@ Pornhub / YouPorn / RedTube (mediaDefinitions) were cross-checked against its ex
 - HQPorner list cards and the mydaddy.cc embed `<source title="720p">` tags (2026-11) were read from those sites' public HTML. No third-party code copied.
 
 ## TDLibKit (MIT) / TDLibFramework / TDLib (Boost Software License 1.0)
-- https://github.com/Swiftgram/TDLibKit 1.5.2-tdlib-1.8.69-6126ecae (SPM dependency, MIT)
-- https://github.com/tdlib/td 1.8.69 (BSL-1.0), prebuilt by https://github.com/Swiftgram/TDLibFramework
+- iOS: https://github.com/Swiftgram/TDLibKit 1.5.2-tdlib-1.8.69-6126ecae (SPM dependency, MIT) + https://github.com/tdlib/td 1.8.69 (BSL-1.0), prebuilt by https://github.com/Swiftgram/TDLibFramework
+- Android: `io.github.tdlib-android:core:0.1.4` (Maven Central, CI-prebuilt from https://github.com/tdlib/td 1.8.71, BSL-1.0, `ANDROID_PLATFORM=android-21`, 16KB page aligned; opt out via `-Pidj.tdlib=false`)
 - Used only with the user's own api_id / api_hash entered in the app; none are bundled.
 
 ## Telegram web preview / MangaDex / 包子漫画

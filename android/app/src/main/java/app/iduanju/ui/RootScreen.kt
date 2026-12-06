@@ -379,6 +379,29 @@ fun RootScreen(initialRoute: String? = null) {
                                 }
                             }
                         composable("profile") { ProfileScreen(onOpenDetail = { nav.navigate(Routes.detail(it)) }) }
+                        composable("tg/tdlib") {
+                            app.iduanju.tg.TDLibSettingsScreen(
+                                onBack = { nav.popBackStack() },
+                                onOpenChat = { chatId, title ->
+                                    nav.navigate("tg/chat/$chatId/" + android.net.Uri.encode(title))
+                                },
+                            )
+                        }
+                        composable(
+                            "tg/chat/{chatId}/{title}",
+                            arguments = listOf(
+                                navArgument("chatId") { type = NavType.LongType },
+                                navArgument("title") { type = NavType.StringType },
+                            ),
+                        ) { e ->
+                            val args = requireNotNull(e.arguments)
+                            app.iduanju.tg.TDChatScreen(
+                                chatId = args.getLong("chatId"),
+                                title = android.net.Uri.decode(args.getString("title").orEmpty()),
+                                onBack = { nav.popBackStack() },
+                                onPlay = { sid -> nav.navigate(Routes.player(sid, 1)) },
+                            )
+                        }
                         composable("webdav") { app.iduanju.ui.profile.WebDAVSyncScreen(onBack = { nav.popBackStack() }) }
                         composable("hongguo-login") { app.iduanju.ui.profile.HongguoLoginScreen(onBack = { nav.popBackStack() }) }
                         composable("sources") { app.iduanju.ui.profile.SourcesScreen(onBack = { nav.popBackStack() }) }
@@ -560,7 +583,7 @@ fun RootScreen(initialRoute: String? = null) {
                             }
                         }
                         androidx.compose.animation.AnimatedVisibility(
-                            visible = showChromeNav && !metrics.useRail,
+                            visible = showChromeNav && !metrics.useRail && !fullMusicVisible,
                             enter = Motion.riseEnter(reduceMotion),
                             exit = Motion.riseExit(reduceMotion),
                         ) {

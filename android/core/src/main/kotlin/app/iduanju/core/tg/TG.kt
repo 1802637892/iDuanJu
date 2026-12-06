@@ -12,12 +12,19 @@ import java.util.concurrent.TimeUnit
 
 /** Telegram public channel read through the web preview `t.me/s/<name>` (iOS TGModels/TGParser/TGClient). No account, no keys. */
 data class TGChannel(val username: String, var title: String = "", var avatar: String = "", var subscribers: String = "", var about: String = "",
-                     val isAdult: Boolean = false, val addedAt: Long = System.currentTimeMillis()) {
+                     val isAdult: Boolean = false, val addedAt: Long = System.currentTimeMillis(),
+                     var previewUnavailable: String? = null, val adBlock: Boolean = true) {
     val id get() = username.lowercase()
     val displayName get() = title.ifEmpty { "@$username" }
     fun toJSON(): JSONObject = JSONObject().put("username", username).put("title", title).put("avatar", avatar).put("subscribers", subscribers).put("about", about).put("isAdult", isAdult).put("addedAt", addedAt)
+        .apply { if (!previewUnavailable.isNullOrEmpty()) put("previewUnavailable", previewUnavailable); put("adBlock", adBlock) }
     companion object {
-        fun fromJSON(o: JSONObject) = TGChannel(o.optString("username"), o.optString("title"), o.optString("avatar"), o.optString("subscribers"), o.optString("about"), o.optBoolean("isAdult"), o.optLong("addedAt"))
+        fun fromJSON(o: JSONObject) = TGChannel(
+            o.optString("username"), o.optString("title"), o.optString("avatar"), o.optString("subscribers"), o.optString("about"),
+            o.optBoolean("isAdult"), o.optLong("addedAt"),
+            o.optString("previewUnavailable").takeIf { it.isNotEmpty() },
+            o.optBoolean("adBlock", true),
+        )
         /** Accepts `name`, `@name`, `t.me/name`, `https://t.me/s/name`, `https://t.me/name/123`. */
         fun normalize(raw: String): String? {
             var s = raw.trim()
@@ -132,26 +139,57 @@ class TGClient(var base: String = "https://t.me") {
 
 /** Telegram videos reuse the long-video player: series id `tg:<channel>:<msgId>:<mediaIndex>` (no slashes: it travels in nav routes) (iOS TGVideoProvider). */
 object TGVideo {
-    fun isTG(id: String) = id.startsWith("tg:")
+    fun isTG(id: String) = id.startsWith("tg:") || id.startsWith("td:")
     fun sid(p: TGPost, i: Int) = "tg:${p.channel}:${p.msgId}:$i"
+    fun tdSid(chatId: Long, p: TGPost, i: Int) = "td:$chatId:${p.msgId}:$i"
     fun series(p: TGPost, i: Int, ch: TGChannel?): HGSeries? {
         val m = p.media.getOrNull(i) ?: return null; if (m.video == null) return null
         val title = p.text.lineSequence().firstOrNull()?.take(60).orEmpty()
         return HGSeries(seriesId = sid(p, i), title = title.ifEmpty { "${ch?.displayName ?: "@" + p.channel} · 视频" }, cover = m.thumb,
             subtitle = ch?.displayName ?: "@${p.channel}", author = p.channel, duration = m.duration, onlineTime = p.date, orientation = "landscape")
     }
-    private fun parts(id: String): Triple<String, Int, Int>? { val s = id.removePrefix("tg:").split(":"); return if (s.size == 3) Triple(s[0], s[1].toIntOrNull() ?: return null, s[2].toIntOrNull() ?: return null) else null }
-    fun detail(client: TGClient, id: String, ch: TGChannel?): HGSeriesDetail {
+    private fun parts(id: String): Triple<String, Int, Int>? {
+        val stripped = when {
+            id.startsWith("tg:") -> id.removePrefix("tg:")
+            id.startsWith("td:") -> id.removePrefix("td:")
+            else -> return null
+        }
+        val s = stripped.split(":")
+        return if (s.size == 3) Triple(s[0], s[1].toIntOrNull() ?: return null, s[2].toIntOrNull() ?: return null) else null
+    }
+    fun detailFromPost(id: String, p: TGPost, mediaIndex: Int, channelTitle: String?): HGSeriesDetail {
+        val m = p.media.getOrNull(mediaIndex) ?: throw ProviderException("视频不存在")
+        val url = m.video ?: throw ProviderException("视频过大，网页预览不提供直链，请登录 TDLib 或在 Telegram 中打开")
+        val title = p.text.lineSequence().firstOrNull()?.take(60).orEmpty().ifEmpty { "${channelTitle ?: "@" + p.channel} · 视频" }
+        return HGSeriesDetail(
+            seriesId = id, title = title, cover = m.thumb, desc = p.text, author = channelTitle ?: p.channel,
+            onlineTime = p.date, totalEps = 1,
+            episodes = listOf(HGEpisode(1, id, m.duration, title, page = url)),
+            episodeLabel = "频道视频", source = "Telegram",
+        )
+    }
+    fun detail(client: TGClient, id: String, ch: TGChannel?, cachedPost: TGPost? = null): HGSeriesDetail {
         val (c, msg, i) = parts(id) ?: throw ProviderException.invalid("频道视频 id 无效")
+        if (cachedPost != null && cachedPost.media.getOrNull(i)?.video != null) {
+            return detailFromPost(id, cachedPost, i, ch?.displayName)
+        }
+        if (id.startsWith("td:")) throw ProviderException("TDLib 帖子缓存已失效，请返回刷新频道后再试")
         val p = client.post(c, msg) ?: throw ProviderException("帖子已删除或不可见")
         val s = series(p, i, ch) ?: throw ProviderException("视频过大，网页预览不提供直链，请在 Telegram 中打开")
         return HGSeriesDetail(seriesId = id, title = s.title, cover = s.cover, desc = p.text, author = c, onlineTime = p.date, totalEps = 1,
             episodes = listOf(HGEpisode(1, id, s.duration, s.title, page = p.media[i].video)), episodeLabel = "频道视频", source = "Telegram")
     }
-    fun resolve(client: TGClient, ep: HGEpisode): HGResolvedVideo {
+    fun resolve(client: TGClient, ep: HGEpisode, cachedPost: TGPost? = null): HGResolvedVideo {
         val (c, msg, i) = parts(ep.vid) ?: throw ProviderException.invalid("频道视频 id 无效")
+        val cachedUrl = cachedPost?.media?.getOrNull(i)?.video ?: ep.page
+        if (cachedUrl != null && (cachedUrl.startsWith("${TDFileRef.SCHEME}://") || cachedUrl.startsWith("file://"))) {
+            val ref = TDFileRef.parse(cachedUrl)
+            val quality = if (ref?.streaming == false) "原画·整段" else "原画"
+            val st = HGStream("tg", quality, cachedUrl, kind = HGStreamKind.mp4Clear, headers = emptyMap(), format = ref?.mime)
+            return HGResolvedVideo(ep.vid, cachedUrl, streams = listOf(st))
+        }
         // CDN links carry an expiring token: refetch the post for a fresh one (falls back to the cached link)
-        val url = runCatching { client.post(c, msg)?.media?.getOrNull(i)?.video }.getOrNull() ?: ep.page ?: throw ProviderException.upstream("视频地址为空")
+        val url = runCatching { client.post(c, msg)?.media?.getOrNull(i)?.video }.getOrNull() ?: cachedUrl ?: throw ProviderException.upstream("视频地址为空")
         val st = HGStream("tg", "原画", url, kind = HGStreamKind.mp4Clear, headers = mapOf("User-Agent" to TGClient.UA))
         return HGResolvedVideo(ep.vid, url, streams = listOf(st))
     }

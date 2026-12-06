@@ -25,6 +25,8 @@ class IdjApp : Application(), coil.ImageLoaderFactory {
         private set
     lateinit var pluginAccounts: app.iduanju.plugin.PluginAccountManager
         private set
+    lateinit var tdlib: app.iduanju.tg.TDLibService
+        private set
     lateinit var tg: app.iduanju.tg.TGStore
         private set
     lateinit var manga: app.iduanju.manga.MangaStore
@@ -50,7 +52,11 @@ class IdjApp : Application(), coil.ImageLoaderFactory {
             okhttp3.OkHttpClient.Builder().addInterceptor(app.iduanju.huangguo.CoverDecryptInterceptor)
                 .dns(app.iduanju.tvbox.TVBoxPictureGuard).addNetworkInterceptor(app.iduanju.tvbox.TVBoxPictureGuard).build()
         }
-        .components { add(app.iduanju.tvbox.TVBoxPictureInterceptor); add(app.iduanju.plugin.PluginImageFetcher.Factory()) }
+        .components {
+            add(app.iduanju.tvbox.TVBoxPictureInterceptor)
+            add(app.iduanju.plugin.PluginImageFetcher.Factory())
+            add(app.iduanju.tg.TDLibImageFetcher.Factory())
+        }
         .crossfade(true).build()
 
     override fun onCreate() {
@@ -72,6 +78,8 @@ class IdjApp : Application(), coil.ImageLoaderFactory {
         tvbox = app.iduanju.tvbox.TVBoxStore(this)
         plugins = app.iduanju.plugin.PluginStore(this)
         pluginAccounts = app.iduanju.plugin.PluginAccountManager(this)
+        tdlib = app.iduanju.tg.TDLibService(this)
+        tdlib.bootstrapAsync()
         tg = app.iduanju.tg.TGStore(this)
         manga = app.iduanju.manga.MangaStore(this)
         huangguo = app.iduanju.core.huangguo.HuangguoClient(filesDir, app.iduanju.huangguo.PrefsMap(this), app.iduanju.huangguo.WebViewCookieJar)
