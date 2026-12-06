@@ -5,6 +5,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -72,7 +74,7 @@ fun TvRail(currentTab: String, onSelect: (String) -> Unit) {
     RailPendingFocus(registry, currentTab)
     CompositionLocalProvider(LocalTvFocusScope provides pageScope, LocalTvCatchAll provides RAIL_CATCH_ALL) {
         Column(
-            Modifier.fillMaxHeight().padding(start = TvDimens.railLeft, top = TvDimens.safeY, bottom = TvDimens.safeY),
+            Modifier.fillMaxHeight().verticalScroll(rememberScrollState()).padding(start = TvDimens.railLeft, top = TvDimens.safeY, bottom = TvDimens.safeY),
             verticalArrangement = Arrangement.Center,
         ) {
             RailBody(currentTab, latestOnSelect)
@@ -126,7 +128,14 @@ private fun RailItem(tab: RailTab, isCurrent: Boolean, onSelect: (String) -> Uni
     val registry = LocalTvRegistry.current
     val focus = tvFocus(
         key = key,
-        onClick = { if (isCurrent) TvFocusEngine.focusContent(registry) else if (!registry.requestFocus(key)) onSelect(tab.route) },
+        onClick = {
+            if (isCurrent) {
+                TvFocusEngine.focusContent(registry)
+            } else {
+                registry.requestFocus(key)
+                onSelect(tab.route)
+            }
+        },
         shape = RoundedCornerShape(TvDimens.cardRadius),
         zone = RAIL_ZONE, showFocusRing = false, scaleOnFocus = false,
     )

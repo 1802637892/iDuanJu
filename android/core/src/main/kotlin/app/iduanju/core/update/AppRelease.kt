@@ -1,5 +1,7 @@
 package app.iduanju.core.update
 
+import app.iduanju.core.util.NetGuard
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 
 /** One Android build published as a GitHub release (tag `v<x.y.z>-android`, one .apk asset). */
@@ -20,6 +22,46 @@ data class AppRelease(
     companion object {
         const val REPO = "my-name-is-alan/iDuanJu"
         const val API = "https://api.github.com/repos/$REPO/releases?per_page=30"
+        val MIRROR_PRESETS = listOf("https://gh-proxy.com/", "https://ghfast.top/")
+        private val GITHUB_HOSTS = setOf(
+            "github.com",
+            "api.github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "raw.githubusercontent.com",
+        )
+
+        /**
+         * Normalizes a user-supplied GitHub mirror prefix (e.g. `https://gh-proxy.com/#` → `https://gh-proxy.com/`).
+         * Returns null for blank input (direct GitHub); throws [IllegalArgumentException] for non-HTTPS/private/credentialed URLs.
+         */
+        fun normalizeMirrorPrefix(raw: String): String? {
+            val cleaned = raw.trim().trimEnd('#').trim()
+            if (cleaned.isEmpty()) return null
+            val u = cleaned.toHttpUrlOrNull()
+                ?: throw IllegalArgumentException("更新加速镜像地址格式无效（需以 https:// 开头）")
+            if (u.scheme != "https" || u.port != 443 ||
+                u.encodedUsername.isNotEmpty() || u.encodedPassword.isNotEmpty() ||
+                u.query != null || u.fragment != null ||
+                u.host.isEmpty() || NetGuard.isIPLiteral(u.host)
+            ) {
+                throw IllegalArgumentException("更新加速镜像仅支持无凭证的公网 https:// 域名（443 端口）")
+            }
+            val base = u.toString()
+            return if (base.endsWith("/")) base else "$base/"
+        }
+
+        /** Rewrites official GitHub URLs through a validated [mirrorPrefix]; non-GitHub URLs are left untouched. */
+        fun applyMirror(targetUrl: String, mirrorPrefix: String?): String {
+            val prefix = mirrorPrefix?.takeIf { it.isNotBlank() } ?: return targetUrl
+            val u = targetUrl.toHttpUrlOrNull() ?: return targetUrl
+            if (!u.isHttps || u.host.lowercase() !in GITHUB_HOSTS) return targetUrl
+            val norm = if (prefix.endsWith("/")) prefix else "$prefix/"
+            return norm + targetUrl
+        }
+
+        fun mirrorHost(mirrorPrefix: String?): String =
+            mirrorPrefix?.toHttpUrlOrNull()?.host.orEmpty()
 
         /** "v1.5.4-android" / "1.5.4-android" / "1.5.4" → [1, 5, 4]; null if there is no leading numeric version. */
         fun parseVersion(s: String): List<Int>? {

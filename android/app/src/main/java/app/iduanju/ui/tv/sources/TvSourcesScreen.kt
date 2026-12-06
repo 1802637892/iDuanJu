@@ -117,7 +117,13 @@ private suspend fun install(
                     IdjApp.instance.settings.updateShowTVBoxTab(true)
                     val tvMsg = runCatching {
                         when (val r = IdjApp.instance.tvbox.importText(pasted.source)) {
-                            is app.iduanju.tvbox.ImportResult.Imported -> "已导入 TVBox「${r.repo.name}」（${r.repo.sites.size} 个站点）"
+                            is app.iduanju.tvbox.ImportResult.Imported -> {
+                                val parts = buildList {
+                                    if (r.repo.sites.isNotEmpty()) add("${r.repo.sites.size} 个站点")
+                                    if (r.repo.lives.isNotEmpty()) add("${r.repo.lives.size} 个直播源")
+                                }.joinToString(" · ").ifEmpty { "0 个站点" }
+                                "已导入 TVBox「${r.repo.name}」（$parts）"
+                            }
                             is app.iduanju.tvbox.ImportResult.Depot -> "已添加 TVBox 多仓「${r.depot.name}」"
                             is app.iduanju.tvbox.ImportResult.Attachment -> "已保存 TVBox 附件「${r.name}」"
                         }

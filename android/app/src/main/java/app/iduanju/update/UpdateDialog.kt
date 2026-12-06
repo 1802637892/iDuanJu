@@ -39,7 +39,10 @@ fun UpdateDialog(u: AppUpdater) {
         title = "发现新版本 ${r.versionName}",
         icon = Icons.Outlined.SystemUpdate,
         dismissible = !downloading,
-        message = "当前 ${u.currentVersion.joinToString(".")} · 安装包 ${"%.1f".format(r.apkSize / 1048576.0)} MB",
+        message = buildString {
+            append("当前 ${u.currentVersion.joinToString(".")} · 安装包 ${"%.1f".format(r.apkSize / 1048576.0)} MB")
+            if (u.mirrorPrefix.isNotEmpty() && !r.sha256.isNullOrBlank()) append(" · 镜像加速（SHA-256 校验）")
+        },
         actions = buildList {
             add(confirm)
             if (!downloading) {

@@ -36,4 +36,32 @@ class TvFocusTouchActivationTest {
         assertFalse(activated)
         assertEquals(0, clicks)
     }
+
+    @Test
+    fun touchExitPillShowsOnlyOnTouchNonTvDevices() {
+        assertTrue(
+            TvModePrefs.resolveIsTouchNonTv(
+                uiModeType = android.content.res.Configuration.UI_MODE_TYPE_NORMAL,
+                hasLeanback = false,
+                hasTelevision = false,
+                hasTouchscreen = true,
+            ),
+        )
+        assertFalse(
+            TvModePrefs.resolveIsTouchNonTv(
+                uiModeType = android.content.res.Configuration.UI_MODE_TYPE_TELEVISION,
+                hasLeanback = true,
+                hasTelevision = true,
+                hasTouchscreen = false,
+            ),
+        )
+        assertFalse(
+            TvModePrefs.resolveIsTouchNonTv(
+                uiModeType = android.content.res.Configuration.UI_MODE_TYPE_NORMAL,
+                hasLeanback = false,
+                hasTelevision = false,
+                hasTouchscreen = false,
+            ),
+        )
+    }
 }

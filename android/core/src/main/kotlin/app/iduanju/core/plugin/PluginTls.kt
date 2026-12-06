@@ -68,12 +68,12 @@ internal object PluginTls {
         context.socketFactory to trust
     }
 
-    fun clientFrom(base: OkHttpClient): OkHttpClient {
+    fun clientFrom(base: OkHttpClient, allowHttpsRedirects: Boolean = false): OkHttpClient {
         val (socketFactory, trustManager) = tls
         return base.newBuilder()
             // Never share the compatibility client's connections with the system-only clients.
             .connectionPool(ConnectionPool())
-            .followRedirects(false)
+            .followRedirects(allowHttpsRedirects)
             .followSslRedirects(false)
             .addInterceptor { chain ->
                 check(appliesTo(chain.request().url)) { "插件 TLS 客户端仅支持 HTTPS 默认端口" }

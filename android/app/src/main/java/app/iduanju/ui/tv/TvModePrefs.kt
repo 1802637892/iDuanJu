@@ -71,6 +71,30 @@ object TvModePrefs {
         }
     }
 
+    fun isTouchNonTvDevice(ctx: Context): Boolean {
+        val uiMode = (ctx.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager)?.currentModeType
+            ?: (ctx.resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK)
+        val pm = ctx.packageManager
+        @Suppress("DEPRECATION")
+        val hasTelevision = pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
+        return resolveIsTouchNonTv(
+            uiModeType = uiMode,
+            hasLeanback = pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK),
+            hasTelevision = hasTelevision,
+            hasTouchscreen = pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN),
+        )
+    }
+
+    internal fun resolveIsTouchNonTv(
+        uiModeType: Int,
+        hasLeanback: Boolean,
+        hasTelevision: Boolean,
+        hasTouchscreen: Boolean,
+    ): Boolean = hasTouchscreen &&
+        uiModeType != Configuration.UI_MODE_TYPE_TELEVISION &&
+        !hasLeanback &&
+        !hasTelevision
+
     fun switchToTvUi(ctx: Context) {
         setMode(ctx, MODE_TV)
         openTvActivity(ctx)

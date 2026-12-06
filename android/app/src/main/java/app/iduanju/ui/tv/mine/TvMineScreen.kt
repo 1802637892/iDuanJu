@@ -162,6 +162,7 @@ private class MineActions(
     val onFavorites: () -> Unit,
     val onSources: () -> Unit,
     val onUpdate: () -> Unit,
+    val onUpdateMirror: () -> Unit,
     val onSwitchMobile: () -> Unit,
     val onWebdav: () -> Unit,
 )
@@ -169,12 +170,29 @@ private class MineActions(
 @Composable
 private fun mineActions(navigate: (String) -> Unit, scope: kotlinx.coroutines.CoroutineScope, toast: app.iduanju.ui.tv.focus.TvToast): MineActions {
     val ctx = androidx.compose.ui.platform.LocalContext.current
-    val onUpdate: () -> Unit = { scope.launch { toast.show(IdjApp.instance.updater.manualCheck() ?: "已是最新版本") } }
+    val host = app.iduanju.ui.tv.components.LocalTvOverlayHost.current
+    val up = IdjApp.instance.updater
+    val onUpdate: () -> Unit = { scope.launch { toast.show(up.manualCheck() ?: "已是最新版本") } }
+    val onUpdateMirror: () -> Unit = {
+        app.iduanju.ui.tv.components.openTextEntry(
+            host,
+            app.iduanju.ui.tv.components.TvTextEntrySpec(
+                title = "更新加速镜像（留空直连 GitHub）",
+                value = up.mirrorPrefix,
+                placeholder = "https://gh-proxy.com/",
+                snippets = app.iduanju.core.update.AppRelease.MIRROR_PRESETS,
+            ) { next ->
+                val err = up.setMirrorPrefix(next)
+                toast.show(err ?: if (up.mirrorPrefix.isEmpty()) "已恢复直连 GitHub 更新" else "已保存镜像：${up.mirrorLabel}")
+            },
+        )
+    }
     return MineActions(
         onHistory = { navigate(TvRoutes.HISTORY) },
         onFavorites = { navigate(TvRoutes.FAVORITES) },
         onSources = { navigate(TvRoutes.SOURCES) },
         onUpdate = onUpdate,
+        onUpdateMirror = onUpdateMirror,
         onSwitchMobile = { app.iduanju.ui.tv.TvModePrefs.switchToMobileUi(ctx) },
         onWebdav = { navigate(TvRoutes.SYNC) },
     )
@@ -206,6 +224,7 @@ private fun SourcesUpdateGroup(actions: MineActions) {
     MineGroup("片源与更新") {
         TvListRow("mine:row:sources", "片源管理", actions.onSources, icon = TvIcon.Extension, subtitle = "开关片源、扫码或输入网址添加订阅", trailing = { CountTrailing(IdjApp.instance.plugins.plugins.size, suffix = " 个片源") })
         TvListRow("mine:row:update", "检查更新", actions.onUpdate, icon = TvIcon.Refresh, subtitle = "当前版本", trailing = { TextTrailing(BuildConfig.VERSION_NAME) })
+        TvListRow("mine:row:update-mirror", "更新加速镜像", actions.onUpdateMirror, icon = TvIcon.CloudUpload, subtitle = "国内更新可填 https://gh-proxy.com/（强制 SHA-256 校验）", trailing = { TextTrailing(IdjApp.instance.updater.mirrorLabel) })
         TvListRow("mine:row:mobile-ui", "切换为触屏手机界面", actions.onSwitchMobile, icon = TvIcon.Grid, subtitle = "返回常规竖屏触控模式")
     }
 }
