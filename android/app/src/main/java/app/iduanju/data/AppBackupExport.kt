@@ -16,6 +16,7 @@ import app.iduanju.core.novel.NovelHit
 import app.iduanju.core.plugin.DomainRule
 import app.iduanju.core.plugin.PluginBundle
 import app.iduanju.core.plugin.PluginSubscription
+import app.iduanju.core.sync.SyncV2Archive
 import app.iduanju.core.tg.TGChannel
 import app.iduanju.core.tvbox.LenientJson
 import app.iduanju.core.tvbox.TVBoxState
@@ -61,7 +62,12 @@ import app.iduanju.data.AppBackup.RestoreSummary
 
 
 /** 未压缩的归档 JSON；WebDAV 同步在上传前还要往里写删除记录（portable.configTombstones）。 */
-internal suspend fun AppBackup.createBackupJsonImpl(ctx: Context, preserving: RemoteCarryover? = null): JSONObject {
+internal suspend fun AppBackup.createBackupJsonImpl(
+    ctx: Context,
+    preserving: RemoteCarryover? = null,
+    excludeSyncV2LargeFiles: Boolean = false,
+    forDocOnly: Boolean = false,
+): JSONObject {
     val app = IdjApp.instance
     withContext(Dispatchers.Main.immediate) { app.library.flush() }
     app.tvbox.flushForBackup()
@@ -85,17 +91,19 @@ internal suspend fun AppBackup.createBackupJsonImpl(ctx: Context, preserving: Re
         root.put("androidPrefsBase64", b64(prefsObj.toString().toByteArray(Charsets.UTF_8)))
 
         // 2. Installed plugin files (bundle.idjplugin, storage.json, plus peer unpacked files for cross-platform stability)
-        val pluginsRoot = File(ctx.filesDir, "plugins")
         val pluginFiles = JSONObject()
-        pluginsRoot.listFiles()?.filter { it.isDirectory && isSafeSingleName(it.name) }?.sortedBy { it.name }?.forEach { dir ->
-            val filesMap = JSONObject()
-            preserving?.extraPluginFiles?.get(dir.name)?.entries?.sortedBy { it.key }?.forEach { (k, v) ->
-                if (isSafeSingleName(k) && k != "plugin.log") filesMap.put(k, v)
+        if (!forDocOnly) {
+            val pluginsRoot = File(ctx.filesDir, "plugins")
+            pluginsRoot.listFiles()?.filter { it.isDirectory && isSafeSingleName(it.name) }?.sortedBy { it.name }?.forEach { dir ->
+                val filesMap = JSONObject()
+                preserving?.extraPluginFiles?.get(dir.name)?.entries?.sortedBy { it.key }?.forEach { (k, v) ->
+                    if (isSafeSingleName(k) && k != "plugin.log") filesMap.put(k, v)
+                }
+                dir.listFiles()?.filter { it.isFile && it.name != "plugin.log" && isSafeSingleName(it.name) && it.length() <= (4 shl 20) }?.sortedBy { it.name }?.forEach { f ->
+                    runCatching { filesMap.put(f.name, b64(f.readBytes())) }
+                }
+                if (filesMap.length() > 0) pluginFiles.put(dir.name, filesMap)
             }
-            dir.listFiles()?.filter { it.isFile && it.name != "plugin.log" && isSafeSingleName(it.name) && it.length() <= (4 shl 20) }?.sortedBy { it.name }?.forEach { f ->
-                runCatching { filesMap.put(f.name, b64(f.readBytes())) }
-            }
-            if (filesMap.length() > 0) pluginFiles.put(dir.name, filesMap)
         }
         root.put("pluginFiles", pluginFiles)
 
@@ -110,16 +118,20 @@ internal suspend fun AppBackup.createBackupJsonImpl(ctx: Context, preserving: Re
                 tvboxBytes += bytes.size
             }
         }
-        val tvboxRoot = File(ctx.filesDir, "tvbox")
-        for (sub in listOf("repos", "local")) {
-            val subDir = File(tvboxRoot, sub)
-            subDir.listFiles()?.filter { it.isFile && isSafeSingleName(it.name) }?.forEach { f ->
-                val sz = f.length().toInt()
-                if (sz <= (8 shl 20) && tvboxBytes + sz <= (24 shl 20)) {
-                    runCatching {
-                        val bytes = f.readBytes()
-                        tvboxFiles.put("$sub/${f.name}", b64(bytes))
-                        tvboxBytes += bytes.size
+        if (!forDocOnly) {
+            val tvboxRoot = File(ctx.filesDir, "tvbox")
+            for (sub in listOf("repos", "local")) {
+                val subDir = File(tvboxRoot, sub)
+                subDir.listFiles()?.filter { it.isFile && isSafeSingleName(it.name) }?.forEach { f ->
+                    val rel = "$sub/${f.name}"
+                    if (excludeSyncV2LargeFiles && SyncV2Archive.isExcludedTvboxPath(rel)) return@forEach
+                    val sz = f.length().toInt()
+                    if (sz <= (8 shl 20) && tvboxBytes + sz <= (24 shl 20)) {
+                        runCatching {
+                            val bytes = f.readBytes()
+                            tvboxFiles.put(rel, b64(bytes))
+                            tvboxBytes += bytes.size
+                        }
                     }
                 }
             }
@@ -138,31 +150,35 @@ internal suspend fun AppBackup.createBackupJsonImpl(ctx: Context, preserving: Re
 
         // 5. Local novel file + Android web novel shelf metadata (`novel-cache-v2/*/book.json`, skipping chapter bodies)
         val novelFiles = JSONObject()
-        var novelBytes = 0
-        val localTxt = File(ctx.filesDir, "novel-local.txt")
-        if (localTxt.isFile && localTxt.length() <= (12 shl 20)) {
-            runCatching {
-                val bytes = localTxt.readBytes()
-                novelFiles.put("novel-local.txt", b64(bytes))
-                novelBytes += bytes.size
-            }
-        }
-        val novelCache = NovelCache(File(ctx.filesDir, "novel-cache-v2"))
-        for ((dirName, bookJsonFile) in novelCache.listBookJsonFiles()) {
-            if (!isSafeSingleName(dirName)) continue
-            val sz = bookJsonFile.length().toInt()
-            if (sz <= (4 shl 20) && novelBytes + sz <= (24 shl 20)) {
-                runCatching {
-                    val bytes = bookJsonFile.readBytes()
-                    novelFiles.put("android-books/$dirName/book.json", b64(bytes))
-                    novelBytes += bytes.size
+        if (!forDocOnly) {
+            var novelBytes = 0
+            if (!excludeSyncV2LargeFiles) {
+                val localTxt = File(ctx.filesDir, "novel-local.txt")
+                if (localTxt.isFile && localTxt.length() <= (12 shl 20)) {
+                    runCatching {
+                        val bytes = localTxt.readBytes()
+                        novelFiles.put("novel-local.txt", b64(bytes))
+                        novelBytes += bytes.size
+                    }
                 }
             }
-        }
-        // Carry over iOS local novel files untouched when syncing cross-platform.
-        preserving?.extraNovelFiles?.forEach { (rel, b64Data) ->
-            if (!novelFiles.has(rel) && isSafeRelativePath(rel)) {
-                novelFiles.put(rel, b64Data)
+            val novelCache = NovelCache(File(ctx.filesDir, "novel-cache-v2"))
+            for ((dirName, bookJsonFile) in novelCache.listBookJsonFiles()) {
+                if (!isSafeSingleName(dirName)) continue
+                val sz = bookJsonFile.length().toInt()
+                if (sz <= (4 shl 20) && novelBytes + sz <= (24 shl 20)) {
+                    runCatching {
+                        val bytes = bookJsonFile.readBytes()
+                        novelFiles.put("android-books/$dirName/book.json", b64(bytes))
+                        novelBytes += bytes.size
+                    }
+                }
+            }
+            // Carry over iOS local novel files untouched when syncing cross-platform.
+            preserving?.extraNovelFiles?.forEach { (rel, b64Data) ->
+                if (!novelFiles.has(rel) && isSafeRelativePath(rel)) {
+                    novelFiles.put(rel, b64Data)
+                }
             }
         }
         root.put("novelFiles", novelFiles)

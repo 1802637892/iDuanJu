@@ -178,6 +178,23 @@ class SyncV2ArchiveTest {
         assertThrowsFormat { SyncV2Deflate.inflate(byteArrayOf(1, 2, 3, 4)) }
     }
 
+    @Test
+    fun splitLargeArchiveDoesNotMutateAndMatchesSmallPrefsBytes() {
+        val baselinePrefs = SyncV2Archive.split(archive()).getValue("prefs")
+        val bigPayload = ByteArray(6 shl 20) { (it % 97).toByte() }
+        val bigBase64 = java.util.Base64.getEncoder().encodeToString(bigPayload)
+        val bigArchive = archive().apply {
+            put("legadoSourcesBase64", bigBase64)
+            getJSONObject("pluginFiles").getJSONObject("demo").put("bundle.idjplugin", bigBase64)
+        }
+        val segments = SyncV2Archive.split(bigArchive)
+        assertArrayEquals("大附件不得影响 prefs 段输出", baselinePrefs, segments.getValue("prefs"))
+        assertArrayEquals("legado 段原始字节应精确还原", bigPayload, segments.getValue("legado"))
+        val decodedPlugins = IdjsFileSet.decode(segments.getValue("plugins"))
+        assertArrayEquals("IdjsFileSet 精确预分配编码必须无损还原", bigPayload, decodedPlugins.getValue("demo/bundle.idjplugin"))
+        assertTrue("split 不得修改输入归档对象", bigArchive.has("legadoSourcesBase64") && bigArchive.has("portable"))
+    }
+
     private fun assertThrowsFormat(block: () -> Unit) {
         val thrown = runCatching(block).exceptionOrNull()
         assertTrue("应抛 SyncV2FormatException，实际 $thrown", thrown is SyncV2FormatException)

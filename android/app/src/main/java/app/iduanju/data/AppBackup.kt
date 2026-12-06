@@ -156,8 +156,12 @@ object AppBackup {
         return withContext(Dispatchers.IO) { encodeArchive(root.toString().toByteArray(Charsets.UTF_8)) }
     }
 
-    internal suspend fun createBackupJson(ctx: Context, preserving: RemoteCarryover? = null): JSONObject =
-        createBackupJsonImpl(ctx, preserving)
+    internal suspend fun createBackupJson(
+        ctx: Context,
+        preserving: RemoteCarryover? = null,
+        excludeSyncV2LargeFiles: Boolean = false,
+        forDocOnly: Boolean = false,
+    ): JSONObject = createBackupJsonImpl(ctx, preserving, excludeSyncV2LargeFiles, forDocOnly)
 
     suspend fun restore(ctx: Context, rawData: ByteArray): RestoreSummary {
         val parsed = withContext(Dispatchers.IO) { parseArchive(rawData) }

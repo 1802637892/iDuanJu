@@ -23,12 +23,35 @@ internal class SyncV2Flow(
     private val gateway: SyncV2Gateway,
     private val cache: SyncV2BlobCache,
 ) {
-    private class LoadedRemote(
-        val root: JSONObject,
+    private class RemoteMeta(
         val manifest: SyncV2Manifest?,
         val manifestBytes: ByteArray?,
         val previous: SyncV2Manifest?,
         val etag: String?,
+    )
+
+    private class LoadedRemote(
+        val root: JSONObject,
+        val meta: RemoteMeta,
+    )
+
+    private class UploadCarryover(
+        val carryover: AppBackup.RemoteCarryover,
+        val createdAt: Any?,
+        val appVersion: String?,
+    )
+
+    private class MergedRemoteStage(
+        val meta: RemoteMeta,
+        val preserved: UploadCarryover,
+        val tombstones: Map<String, Map<String, Long>>,
+        val summary: AppBackup.RestoreSummary,
+    )
+
+    private class StagedCommit(
+        val doc: app.iduanju.core.sync.SyncDocument,
+        val kept: Map<String, Map<String, Long>>,
+        val segments: Map<String, ByteArray>,
     )
 
     suspend fun syncNow(): SyncOutcome {
@@ -54,57 +77,87 @@ internal class SyncV2Flow(
     }
 
     private suspend fun syncRound(): SyncOutcome? {
-        val remote = loadRemote() ?: return createFirstGeneration()
+        // Complete merge + restore in a dedicated frame so `remote.root` (multi-MB Base64 blobs) is GC-eligible
+        // before local export and segment splitting begin.
+        val stage = mergeAndApplyRemote() ?: return createFirstGeneration()
+        val staged = exportAndSplit(stage.preserved, stage.tombstones)
+        commitStaged(stage.meta, staged) ?: return null
+        return SyncOutcome(hasMergedRemote = true, books = stage.summary.books, pulled = stage.summary.pulled)
+    }
+
+    private suspend fun mergeAndApplyRemote(): MergedRemoteStage? {
+        val remote = loadRemote() ?: return null
         val local = gateway.localDoc()
         val remoteDoc = gateway.docOf(remote.root)
-        val merged = gateway.merge(local, gateway.baseDoc(requireV2 = remote.manifest != null), remoteDoc)
+        val merged = gateway.merge(local, gateway.baseDoc(requireV2 = remote.meta.manifest != null), remoteDoc)
         val summary = gateway.applyMerged(remote.root, local, merged)
         // 恢复后先保存云端基线，避免重试时把已拉取的改动误判为本机改动。
         gateway.saveBase(remoteDoc, merged.tombstones)
-        commit(remote, exportForUpload(remote.root), merged.tombstones) ?: return null
-        return SyncOutcome(hasMergedRemote = true, books = summary.books, pulled = summary.pulled)
+        val preserved = extractUploadCarryover(remote.root)
+        return MergedRemoteStage(remote.meta, preserved, merged.tombstones, summary)
     }
 
     private suspend fun pushRound(): Int? {
-        val remote = loadRemote()
-        val root = if (remote == null) exportArchive(null) else exportForUpload(remote.root)
-        val local = gateway.docOf(root)
-        val merged = gateway.merge(local, gateway.baseDoc(requireV2 = remote?.manifest != null), local)
-        return commit(remote, root, merged.tombstones)
+        val remoteInfo = loadRemoteMetaForPush()
+        val staged = exportAndSplitForPush(remoteInfo?.first, remoteInfo?.second)
+        return commitStaged(remoteInfo?.first, staged)
+    }
+
+    private suspend fun loadRemoteMetaForPush(): Pair<RemoteMeta, UploadCarryover>? {
+        val remote = loadRemote() ?: return null
+        return remote.meta to extractUploadCarryover(remote.root)
     }
 
     /** 云端既没有 manifest 也没有 v1：把本机完整写成第一代 `sync2/`。 */
     private suspend fun createFirstGeneration(): SyncOutcome? {
-        val root = exportArchive(null)
-        val local = gateway.docOf(root)
-        val merged = gateway.merge(local, gateway.baseDoc(), local)
-        commit(remote = null, root = root, tombstones = merged.tombstones) ?: return null
+        val staged = exportAndSplitForPush(meta = null, preserved = null)
+        commitStaged(meta = null, staged = staged) ?: return null
         return SyncOutcome(hasMergedRemote = false, books = 0, pulled = emptyList())
     }
 
-    /** 打包、规划、上传缺失 blob、写前一代与当前 manifest；412 返回 null 由调用方整轮重来。 */
-    private suspend fun commit(remote: LoadedRemote?, root: JSONObject, tombstones: Map<String, Map<String, Long>>): Int? {
+    private suspend fun exportAndSplit(
+        preserved: UploadCarryover,
+        tombstones: Map<String, Map<String, Long>>,
+    ): StagedCommit {
+        val root = exportForUpload(preserved)
         val (doc, kept) = gateway.stampTombstones(root, tombstones)
         val segments = splitOrFail(root)
-        val localManifest = SyncV2Archive.describe(segments)
-        val plan = SyncV2Planner.plan(remote?.manifest, remote?.previous, localManifest, cache.hashes())
+        return StagedCommit(doc, kept, segments)
+    }
+
+    private suspend fun exportAndSplitForPush(
+        meta: RemoteMeta?,
+        preserved: UploadCarryover?,
+    ): StagedCommit {
+        val root = if (preserved == null) exportArchive(null) else exportForUpload(preserved)
+        val local = gateway.docOf(root)
+        val merged = gateway.merge(local, gateway.baseDoc(requireV2 = meta?.manifest != null), local)
+        val (doc, kept) = gateway.stampTombstones(root, merged.tombstones)
+        val segments = splitOrFail(root)
+        return StagedCommit(doc, kept, segments)
+    }
+
+    /** 规划、上传缺失 blob、写前一代与当前 manifest；412 返回 null 由调用方整轮重来。 */
+    private suspend fun commitStaged(meta: RemoteMeta?, staged: StagedCommit): Int? {
+        val localManifest = SyncV2Archive.describe(staged.segments)
+        val plan = SyncV2Planner.plan(meta?.manifest, meta?.previous, localManifest, cache.hashes())
         if (!plan.putManifest) {
-            gateway.saveBase(doc, kept)
+            gateway.saveBase(staged.doc, staged.kept)
             return NO_UPLOAD
         }
         var uploaded = 0
         for (name in plan.uploads) {
-            val raw = requireNotNull(segments[name])
+            val raw = requireNotNull(staged.segments[name])
             if (!io { uploadSegment(raw, localManifest.segment(name)) }) return null
             uploaded += raw.size
         }
-        if (remote?.manifestBytes != null) {
-            io { transport.putFile(SyncV2Manifest.PREVIOUS_PATH, remote.manifestBytes, UploadPrecondition.None) }
+        if (meta?.manifestBytes != null) {
+            io { transport.putFile(SyncV2Manifest.PREVIOUS_PATH, meta.manifestBytes, UploadPrecondition.None) }
         }
-        val committed = io { transport.putFile(SyncV2Manifest.MANIFEST_PATH, localManifest.encode(), manifestPrecondition(remote)) }
+        val committed = io { transport.putFile(SyncV2Manifest.MANIFEST_PATH, localManifest.encode(), manifestPrecondition(meta)) }
         if (!committed) return null
-        gateway.saveBase(doc, kept)
-        pruneAndDelete(remote, localManifest, plan)
+        gateway.saveBase(staged.doc, staged.kept)
+        pruneAndDelete(meta, localManifest, plan)
         return uploaded
     }
 
@@ -116,26 +169,32 @@ internal class SyncV2Flow(
     }
 
     /** 提交后清理：缓存保留新旧两代与本地导出引用的段，远端孤儿 blob 删除失败不影响已提交的 manifest。 */
-    private suspend fun pruneAndDelete(remote: LoadedRemote?, localManifest: SyncV2Manifest, plan: SyncV2Plan) {
-        val keep = localManifest.blobHashes() + remote?.manifest?.blobHashes().orEmpty() + remote?.previous?.blobHashes().orEmpty()
+    private suspend fun pruneAndDelete(meta: RemoteMeta?, localManifest: SyncV2Manifest, plan: SyncV2Plan) {
+        val keep = localManifest.blobHashes() + meta?.manifest?.blobHashes().orEmpty() + meta?.previous?.blobHashes().orEmpty()
         io { cache.prune(keep) }
         plan.obsoleteBlobs.forEach { sha -> runCatching { io { transport.deleteBlob(sha) } } }
     }
 
-    private fun manifestPrecondition(remote: LoadedRemote?): UploadPrecondition {
-        if (remote?.manifest == null) return UploadPrecondition.IfAbsent
-        return remote.etag?.let { UploadPrecondition.IfMatch(it) } ?: UploadPrecondition.None
+    private fun manifestPrecondition(meta: RemoteMeta?): UploadPrecondition {
+        if (meta?.manifest == null) return UploadPrecondition.IfAbsent
+        return meta.etag?.let { UploadPrecondition.IfMatch(it) } ?: UploadPrecondition.None
     }
 
     private fun splitOrFail(root: JSONObject): Map<String, ByteArray> =
         runCatching { SyncV2Archive.split(root) }
             .getOrElse { throw WebDAVSync.SyncException("本机同步段无法生成：${it.message.orEmpty()}") }
 
+    private fun extractUploadCarryover(remoteRoot: JSONObject): UploadCarryover = UploadCarryover(
+        carryover = carryoverOf(remoteRoot),
+        createdAt = remoteRoot.opt("createdAt"),
+        appVersion = remoteRoot.optString("appVersion").takeIf { it.isNotEmpty() },
+    )
+
     /** 上传归档保留云端的 `createdAt` 与 `appVersion`，否则仅元数据变化就会让 `prefs` 段变成伪变化。 */
-    private suspend fun exportForUpload(remoteRoot: JSONObject): JSONObject {
-        val root = exportArchive(carryoverOf(remoteRoot))
-        remoteRoot.opt("createdAt")?.let { root.put("createdAt", it) }
-        remoteRoot.optString("appVersion").takeIf { it.isNotEmpty() }?.let { root.put("appVersion", it) }
+    private suspend fun exportForUpload(preserved: UploadCarryover): JSONObject {
+        val root = exportArchive(preserved.carryover)
+        preserved.createdAt?.let { root.put("createdAt", it) }
+        preserved.appVersion?.let { root.put("appVersion", it) }
         return root
     }
 
@@ -171,10 +230,10 @@ internal class SyncV2Flow(
             val previous = io { transport.getPreviousManifest() }?.let { runCatching { SyncV2Manifest.decode(it.bytes) }.getOrNull() }
             val root = runCatching { SyncV2Archive.join(download(manifest)) }
                 .getOrElse { throw WebDAVSync.SyncException("云端同步段无法还原：${it.message.orEmpty()}") }
-            return LoadedRemote(root, manifest, snapshot.bytes, previous, snapshot.etag)
+            return LoadedRemote(root, RemoteMeta(manifest, snapshot.bytes, previous, snapshot.etag))
         }
         val v1 = io { transport.getV1() } ?: return null
-        return LoadedRemote(parseV1(v1.bytes), null, null, null, v1.etag)
+        return LoadedRemote(parseV1(v1.bytes), RemoteMeta(null, null, null, v1.etag))
     }
 
     private fun decodeManifest(bytes: ByteArray): SyncV2Manifest =

@@ -18,7 +18,8 @@ internal class SyncMergeSession(
 ) : SyncV2Gateway {
     private val merger = ThreeWayMerger()
 
-    override suspend fun localDoc(): SyncDocument = docOf(export(null))
+    override suspend fun localDoc(): SyncDocument =
+        docOf(withContext(Dispatchers.IO) { AppBackup.createBackupJson(ctx, preserving = null, forDocOnly = true) })
 
     override suspend fun docOf(root: JSONObject): SyncDocument = withContext(Dispatchers.IO) { ConfigDocExtractor.extract(root) }
 
@@ -52,7 +53,7 @@ internal class SyncMergeSession(
     }
 
     override suspend fun export(carryover: AppBackup.RemoteCarryover?): JSONObject =
-        withContext(Dispatchers.IO) { AppBackup.createBackupJson(ctx, carryover) }
+        withContext(Dispatchers.IO) { AppBackup.createBackupJson(ctx, carryover, excludeSyncV2LargeFiles = true) }
 
     override fun isBackupArchive(bytes: ByteArray): Boolean = AppBackup.isBackupData(bytes)
 

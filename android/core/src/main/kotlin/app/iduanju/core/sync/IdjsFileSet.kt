@@ -1,7 +1,5 @@
 package app.iduanju.core.sync
 
-import java.io.ByteArrayOutputStream
-
 /**
  * 同步 v2 的文件集二进制容器（规格「文件集二进制格式」）：
  * `"IDJS" + 0x02`、u32 文件数，随后按路径 UTF-8 字节升序排列的 `u32 路径长度 / u64 内容长度 / 路径 / 内容`。
@@ -18,15 +16,39 @@ object IdjsFileSet {
     private const val LENGTHS_BYTES = 12
 
     fun encode(files: Map<String, ByteArray>): ByteArray {
-        validate(files)
-        val out = ByteArrayOutputStream(HEADER_BYTES + COUNT_BYTES)
-        out.write(MAGIC)
-        out.write(FORMAT)
-        out.writeU32(files.size.toLong())
-        for (path in files.keys.sortedWith(SyncV2Canonical.utf8Order)) {
-            writeEntry(out, path, requireNotNull(files[path]))
+        if (files.size > MAX_FILES) throw SyncV2FormatException("文件集条目过多：${files.size}")
+        val sortedPaths = files.keys.sortedWith(SyncV2Canonical.utf8Order)
+        val encodedPaths = ArrayList<ByteArray>(sortedPaths.size)
+        var totalContent = 0L
+        var totalOutput = (HEADER_BYTES + COUNT_BYTES).toLong()
+        for (path in sortedPaths) {
+            if (!isSafeRelativePath(path)) throw SyncV2FormatException("非法文件集路径：$path")
+            val pathBytes = path.toByteArray(Charsets.UTF_8)
+            if (pathBytes.size > MAX_PATH_BYTES) throw SyncV2FormatException("路径过长：$path")
+            val content = requireNotNull(files[path])
+            totalContent += content.size
+            if (totalContent > MAX_SEGMENT_BYTES) throw SyncV2FormatException("文件集超过上限：$totalContent 字节")
+            encodedPaths.add(pathBytes)
+            totalOutput += LENGTHS_BYTES.toLong() + pathBytes.size + content.size
         }
-        return out.toByteArray()
+        // Allocate exact output buffer once to avoid ByteArrayOutputStream doubling & extra copy on large segments.
+        val out = ByteArray(totalOutput.toInt())
+        var cursor = 0
+        System.arraycopy(MAGIC, 0, out, cursor, MAGIC.size)
+        cursor += MAGIC.size
+        out[cursor++] = FORMAT.toByte()
+        cursor = writeU32(out, cursor, sortedPaths.size.toLong())
+        for (i in sortedPaths.indices) {
+            val pathBytes = encodedPaths[i]
+            val content = requireNotNull(files[sortedPaths[i]])
+            cursor = writeU32(out, cursor, pathBytes.size.toLong())
+            cursor = writeU64(out, cursor, content.size.toLong())
+            System.arraycopy(pathBytes, 0, out, cursor, pathBytes.size)
+            cursor += pathBytes.size
+            System.arraycopy(content, 0, out, cursor, content.size)
+            cursor += content.size
+        }
+        return out
     }
 
     fun decode(bytes: ByteArray): Map<String, ByteArray> {
@@ -63,25 +85,6 @@ object IdjsFileSet {
     fun isSafeRelativePath(path: String): Boolean {
         if (path.isEmpty() || path.length > MAX_PATH_BYTES || path.startsWith('/') || path.contains('\\') || path.contains('\u0000')) return false
         return path.split('/').all { it.isNotEmpty() && it != "." && it != ".." }
-    }
-
-    private fun validate(files: Map<String, ByteArray>) {
-        if (files.size > MAX_FILES) throw SyncV2FormatException("文件集条目过多：${files.size}")
-        var total = 0L
-        for ((path, content) in files) {
-            if (!isSafeRelativePath(path)) throw SyncV2FormatException("非法文件集路径：$path")
-            if (path.toByteArray(Charsets.UTF_8).size > MAX_PATH_BYTES) throw SyncV2FormatException("路径过长：$path")
-            total += content.size
-        }
-        if (total > MAX_SEGMENT_BYTES) throw SyncV2FormatException("文件集超过上限：$total 字节")
-    }
-
-    private fun writeEntry(out: ByteArrayOutputStream, path: String, content: ByteArray) {
-        val pathBytes = path.toByteArray(Charsets.UTF_8)
-        out.writeU32(pathBytes.size.toLong())
-        out.writeU64(content.size.toLong())
-        out.write(pathBytes)
-        out.write(content)
     }
 
     private class EntryHead(val pathBytes: Int, val contentBytes: Long)
@@ -126,7 +129,17 @@ object IdjsFileSet {
         return value
     }
 
-    private fun ByteArrayOutputStream.writeU64(value: Long) {
-        for (shift in 56 downTo 0 step 8) write(((value ushr shift) and 0xFF).toInt())
+    private fun writeU32(out: ByteArray, cursor: Int, value: Long): Int {
+        out[cursor] = ((value ushr 24) and 0xFF).toByte()
+        out[cursor + 1] = ((value ushr 16) and 0xFF).toByte()
+        out[cursor + 2] = ((value ushr 8) and 0xFF).toByte()
+        out[cursor + 3] = (value and 0xFF).toByte()
+        return cursor + 4
+    }
+
+    private fun writeU64(out: ByteArray, cursor: Int, value: Long): Int {
+        var pos = cursor
+        for (shift in 56 downTo 0 step 8) out[pos++] = ((value ushr shift) and 0xFF).toByte()
+        return pos
     }
 }

@@ -56,8 +56,13 @@ object SyncV2Archive {
     fun isExcludedTvboxPath(path: String): Boolean = path.lowercase().endsWith(JAR_SUFFIX)
 
     private fun prefsOf(archive: JSONObject): ByteArray {
-        val copy = JSONObject(archive.toString())
-        nonPrefsKeys.forEach { copy.remove(it) }
+        // Shallow-copy only non-segment top-level keys; never call `archive.toString()` on multi-MB Base64 blobs.
+        val copy = JSONObject()
+        val keys = archive.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            if (key !in nonPrefsKeys) copy.put(key, archive.opt(key))
+        }
         return SyncV2Canonical.of(copy).toByteArray(Charsets.UTF_8)
     }
 
