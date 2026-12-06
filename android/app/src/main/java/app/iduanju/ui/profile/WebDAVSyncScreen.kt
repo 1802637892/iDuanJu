@@ -138,8 +138,11 @@ fun WebDAVSyncScreen(onBack: () -> Unit) {
                 sub = "启动与切到后台时自动双向合并进度和插件",
                 on = sync.autoSync,
             ) { on ->
-                sync.autoSync = on
-                sync.saveConfig()
+                runCatching { sync.saveConfig(automatic = on) }.onFailure {
+                    message = it.message ?: "无法保存自动同步设置"
+                    isError = true
+                    GlassToast.show(message!!)
+                }
             }
         }
 

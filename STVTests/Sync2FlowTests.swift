@@ -75,6 +75,18 @@ final class Sync2FlowTests: XCTestCase {
         XCTAssertEqual(puts, 0, "六段描述符全部相同则本次没有任何 PUT，实际变动段：\(changed)")
     }
 
+    func testTVBoxStateKeepsRemoteBytesOnlyWhenSemanticallyEqual() throws {
+        let statePath = "tvbox_store_v2.json"
+        var remote = AppBackup.Archive(appVersion: "peer")
+        remote.tvboxFiles[statePath] = Data(#"{"active":"repo","repos":[]}"#.utf8).base64EncodedString()
+        var local = remote
+        local.tvboxFiles[statePath] = Data(#"{"repos":[],"active":"repo"}"#.utf8).base64EncodedString()
+        let stable = Sync2Archive.stabilize(local, remote: remote)
+        XCTAssertEqual(try Sync2Archive.split(stable)[.tvbox], try Sync2Archive.split(remote)[.tvbox])
+        local.tvboxFiles[statePath] = Data(#"{"repos":[],"active":"new-repo"}"#.utf8).base64EncodedString()
+        XCTAssertEqual(Sync2Archive.stabilize(local, remote: remote).tvboxFiles, local.tvboxFiles)
+    }
+
     func testMissingCacheSegmentDownloadsOnlyThatSegment() async throws {
         let server = await startedServer()
         _ = try await WebDAVSync.shared.syncNow()
@@ -94,7 +106,9 @@ final class Sync2FlowTests: XCTestCase {
         UserDefaults.standard.set("changed", forKey: Self.prefKey)
         _ = try await WebDAVSync.shared.syncNow()
         let blobs = await server.blobPuts()
-        XCTAssertEqual(blobs.count, 1, "只有变化的段被上传")
+        let manifest = try await server.manifest()
+        let prefs = try XCTUnwrap(manifest.infos?[.prefs])
+        XCTAssertEqual(blobs, [Sync2Manifest.blobPath(prefs.sha256)], "只上传 prefs 段")
         let manifestPuts = await server.putCount(for: Sync2Manifest.currentPath)
         let previousPuts = await server.putCount(for: Sync2Manifest.previousPath)
         XCTAssertEqual(manifestPuts, 1)

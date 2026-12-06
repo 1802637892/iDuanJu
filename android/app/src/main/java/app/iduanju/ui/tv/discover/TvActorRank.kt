@@ -16,6 +16,7 @@ import androidx.compose.ui.unit.dp
 import app.iduanju.core.hongguo.ActorGender
 import app.iduanju.core.hongguo.HGRankedActor
 import app.iduanju.data.Catalog
+import app.iduanju.ui.profile.actorRankingRevision
 import app.iduanju.ui.theme.IdjThemeColors
 import app.iduanju.ui.tv.TvRoutes
 import app.iduanju.ui.tv.components.*
@@ -35,8 +36,7 @@ internal fun TvActorRankPanel(source: TvSource?, prefix: String) {
             action = Triple("片源管理", "$prefix:sources", { navigate(TvRoutes.SOURCES) }))
         return
     }
-    // Reload on source change, without carrying the previous plugin's offsets or actors.
-    key(source) { ActorRankContent(source, prefix) }
+    key(source, actorRankingRevision) { ActorRankContent(source, prefix) }
 }
 
 @Composable

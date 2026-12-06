@@ -140,16 +140,33 @@ object HGProtocol {
     /** Blocking. Keeps the highest valid `configVersion`; never downgrades below the built-in one. */
     fun refresh(http: OkHttpClient, dir: File): Boolean {
         val client = http.newBuilder().callTimeout(6, TimeUnit.SECONDS).build()
+        val failures = mutableListOf<String>()
         for (u in URLS) {
             val text = try {
-                client.newCall(Request.Builder().url(u).header("Cache-Control", "no-cache").build()).execute().use { if (it.isSuccessful) it.body?.string() else null }
-            } catch (_: Exception) { null } ?: continue
-            val cfg = HGProtocolConfig.parse(text) ?: continue
+                client.newCall(Request.Builder().url(u).header("Cache-Control", "no-cache").build()).execute().use {
+                    if (it.isSuccessful) {
+                        it.body?.string().also { body -> if (body == null) failures += "空响应" }
+                    } else {
+                        failures += "HTTP ${it.code}"
+                        null
+                    }
+                }
+            } catch (e: Exception) {
+                failures += e.hgTlsFailure()?.description ?: "下载请求失败"
+                null
+            } ?: continue
+            val cfg = HGProtocolConfig.parse(text)
+            if (cfg == null) {
+                failures += "配置无效"
+                continue
+            }
             if (cfg.configVersion < current.configVersion) return false
             current = cfg
             try { dir.mkdirs(); File(dir, FILE).writeText(text) } catch (_: Exception) {}
             return true
         }
+        // Refresh is independent of foreground requests; never replace their failure with this one.
+        System.err.println("[HG] 协议配置下载未更新：${failures.distinct().joinToString("；")}")
         return false
     }
 

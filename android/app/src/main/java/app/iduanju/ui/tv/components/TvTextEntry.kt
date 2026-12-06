@@ -24,6 +24,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -34,6 +35,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.iduanju.music.LocalQrCode
 import app.iduanju.ui.theme.IdjThemeColors
+import app.iduanju.ui.tv.focus.LocalTvFocusScope
+import app.iduanju.ui.tv.focus.LocalTvRegistry
 import app.iduanju.ui.tv.focus.tvFocus
 import app.iduanju.ui.tv.theme.TvDimens
 import kotlinx.coroutines.delay
@@ -41,10 +44,10 @@ import kotlinx.coroutines.delay
 private val CHARACTER_ROWS = listOf("1234567890", "qwertyuiop", "asdfghjkl@", "zxcvbnm.-_")
 private const val ACTION_ROW_SYMBOLS = ":/"
 private const val KEY_PREFIX = "text:key:"
-private const val AUTOFOCUS_CHARACTER = 'a'
 private const val SECRET_DOT = "•"
 private const val REVEAL_LAST_MS = 1_200L
-private const val HINT = "方向键选字、OK 输入，或手机连同一 Wi-Fi 扫码粘贴；返回键取消"
+private const val HINT = "按 OK 打开系统输入法，也可用屏幕键盘或手机扫码输入"
+internal const val TEXT_FIELD_KEY = "text:field"
 private val KeyShape = RoundedCornerShape(TvDimens.cellRadius)
 private val TextEntrySheetWidth = 536.dp
 private val QrCardWidth = 138.dp
@@ -62,6 +65,8 @@ data class TvTextEntrySpec(
 /** 一次输入会话：值、大写状态与密码的末字符短暂明文。 */
 class TvTextEntrySession(val spec: TvTextEntrySpec, initial: String) {
     var value by mutableStateOf(initial)
+    var isEditing by mutableStateOf(false)
+    internal var shouldRestoreFieldFocus by mutableStateOf(false)
     var isShifted by mutableStateOf(false)
     var isRevealing by mutableStateOf(false)
 }
@@ -74,7 +79,7 @@ fun openTextEntry(host: TvOverlayHost, spec: TvTextEntrySpec) {
             title = spec.title,
             subtitle = HINT,
             variant = TvOverlayVariant.Center,
-            autofocusKey = KEY_PREFIX + AUTOFOCUS_CHARACTER,
+            autofocusKey = TEXT_FIELD_KEY,
             centerWidth = TextEntrySheetWidth,
         ) { TvTextEntryBody(session, host) },
     )
@@ -116,7 +121,7 @@ private fun TvTextEntryBody(session: TvTextEntrySession, host: TvOverlayHost) {
         verticalAlignment = Alignment.Top,
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(TvDimens.spaceMd)) {
-            EntryField(session)
+            EntryField(session, host)
             SnippetRow(session)
             EntryKeyboard(session, host)
         }
@@ -165,22 +170,42 @@ private fun QrInputCard(qrUrl: String?, lanEndpoint: String?) {
 }
 
 @Composable
-private fun EntryField(session: TvTextEntrySession) {
+private fun EntryField(session: TvTextEntrySession, host: TvOverlayHost) {
+    if (session.isEditing) {
+        TvSystemTextField(session, host) { host.closeTop(); session.spec.onSubmit(session.value) }
+        return
+    }
+    EntryFieldButton(session)
+}
+
+@Composable
+private fun EntryFieldButton(session: TvTextEntrySession) {
     val c = IdjThemeColors
     val shown = shownText(session)
+    val registry = LocalTvRegistry.current
+    val scope = LocalTvFocusScope.current
+    if (session.shouldRestoreFieldFocus) {
+        LaunchedEffect(session) {
+            withFrameNanos { }
+            session.shouldRestoreFieldFocus = false
+            if (registry.activeScope === scope) registry.requestFocus(TEXT_FIELD_KEY)
+        }
+    }
+    val focus = tvFocus(TEXT_FIELD_KEY, { session.isEditing = true; session.isRevealing = false }, shape = KeyShape)
+    val background = if (focus.focused) c.text else Color.White.copy(alpha = 0.07f)
+    val tint = if (focus.focused) c.bg else c.text
     Box(
-        Modifier.fillMaxWidth().height(36.dp).background(Color.White.copy(alpha = 0.07f), KeyShape).border(1.dp, c.glassBorder, KeyShape).padding(horizontal = TvDimens.spaceMd),
+        focus.modifier.fillMaxWidth().height(36.dp).background(background, KeyShape).border(1.dp, c.glassBorder, KeyShape).padding(horizontal = TvDimens.spaceMd),
         contentAlignment = Alignment.CenterStart,
     ) {
-        if (shown.isEmpty()) Text(session.spec.placeholder, color = c.secondary, fontSize = TvDimens.textBody)
-        else Text(shown, color = c.text, fontSize = TvDimens.textBody, maxLines = 1)
+        Text(shown.ifEmpty { session.spec.placeholder.ifEmpty { "系统输入法" } }, color = tint, fontSize = TvDimens.textBody, maxLines = 1)
     }
     if (session.isRevealing) LaunchedEffect(session.value) { delay(REVEAL_LAST_MS); session.isRevealing = false }
 }
 
 /** 密码显示为圆点；刚输入的最后一个字符短暂明文，方便核对。 */
 private fun shownText(session: TvTextEntrySession): String {
-    if (!session.spec.isSecret) return session.value
+    if (!session.spec.isSecret || session.value.isEmpty()) return session.value
     val chars = session.value.toList()
     val last = if (session.isRevealing) chars.lastOrNull()?.toString() ?: "" else SECRET_DOT
     return SECRET_DOT.repeat((chars.size - 1).coerceAtLeast(0)) + last

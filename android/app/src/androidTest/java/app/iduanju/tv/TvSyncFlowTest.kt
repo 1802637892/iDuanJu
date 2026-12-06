@@ -2,6 +2,12 @@ package app.iduanju.tv
 
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.iduanju.IdjApp
@@ -86,6 +92,26 @@ class TvSyncFlowTest {
         step("开启自动同步后返回「我的」，状态同步更新") { enableAutoSync() }
     }
 
+    @Test
+    fun textEntryKeepsDirectionalFocusAndRestoresFieldOnBack() {
+        enterSyncPage()
+        ui.navigateTo("sync:field:serverUrl")
+        ui.press(Key.DirectionCenter)
+        val field = ui.onNodeWithTag("text:field")
+        field.assertIsFocused()
+        ui.press(Key.DirectionCenter)
+        field.assert(hasSetTextAction())
+        ui.press(Key.DirectionDown)
+        val snippet = ui.focusedTag()
+        assertTrue("方向键应将焦点留在快捷片段，实际 $snippet", snippet?.startsWith("text:snippet:") == true)
+        field.assert(!hasSetTextAction())
+        ui.navigateTo("text:field")
+        ui.press(Key.DirectionCenter)
+        field.assert(hasSetTextAction())
+        ui.press(Key.Back)
+        field.assertIsFocused().assert(!hasSetTextAction())
+    }
+
     private fun enterSyncPage() {
         ui.pressUntil(Key.DirectionLeft, "进入侧栏") { it.startsWith("rail:") }
         ui.pressUntil(Key.DirectionDown, "侧栏「我的」") { it == "rail:mine" }
@@ -104,7 +130,10 @@ class TvSyncFlowTest {
         sync.saveConfig()
         ui.navigateTo("sync:field:username")
         ui.press(Key.DirectionCenter)
-        typeWithKeyboard(USERNAME)
+        val field = ui.onNodeWithTag("text:field")
+        ui.press(Key.DirectionCenter)
+        field.performTextReplacement(USERNAME)
+        field.performImeAction()
         ui.navigateTo("sync:field:password")
         ui.press(Key.DirectionCenter)
         typeWithKeyboard(PASSWORD)

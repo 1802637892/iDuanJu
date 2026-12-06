@@ -39,6 +39,7 @@ import app.iduanju.ui.tv.focus.TvPage
 import app.iduanju.ui.tv.focus.TvPageShell
 import app.iduanju.ui.tv.formatSeconds
 import app.iduanju.ui.tv.theme.TvDimens
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /** 两栏都是全高入口：左右键跨栏并回到另一栏上次停留的位置（§4 第 6 条）。 */
@@ -109,7 +110,13 @@ private fun SyncMain(sync: WebDAVSync, modifier: Modifier) {
 private fun runOperation(sync: WebDAVSync, scope: kotlinx.coroutines.CoroutineScope, kind: String, onDone: (String, Boolean) -> Unit) {
     if (sync.busy != null) return
     scope.launch {
-        runCatching { runKind(sync, kind) }.fold({ onDone(it, false) }, { onDone(it.message ?: "操作失败", true) })
+        try {
+            onDone(runKind(sync, kind), false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            onDone(e.message ?: "操作失败", true)
+        }
     }
 }
 
@@ -191,16 +198,19 @@ private fun MainGroups(sync: WebDAVSync, host: app.iduanju.ui.tv.components.TvOv
     }
     if (sync.isConfigured) SyncGroup("管理") {
         TvListRow("sync:clear", "清除 WebDAV 配置", icon = TvIcon.Delete, isDanger = true, onClick = {
-            host.confirm("清除 WebDAV 配置？", "仅清除本机保存的服务器信息与密码，不会删除云端已同步文件。", "清除配置") { sync.clearConfig(); toast.show("已清除 WebDAV 配置") }
+            host.confirm("清除 WebDAV 配置？", "仅清除本机保存的服务器信息与密码，不会删除云端已同步文件。", "清除配置") {
+                if (sync.busy != null) toast.show("同步进行中")
+                else { sync.clearConfig(); toast.show("已清除 WebDAV 配置") }
+            }
         })
     }
 }
 
 private fun applyPreset(sync: WebDAVSync, id: String, url: String, toast: app.iduanju.ui.tv.focus.TvToast) {
-    sync.serverURL = url
-    if (sync.remoteFolder.isBlank()) sync.remoteFolder = WebDAVSync.cleanFolder("")
-    sync.saveConfig()
-    toast.show(if (id == "jianguoyun") "已填入坚果云地址，请填写注册邮箱与应用专用密码" else "请将地址改为你的 WebDAV 根路径")
+    editConfig(sync, toast) {
+        saveServer(sync, url)
+        toast.show(if (id == "jianguoyun") "已填入坚果云地址，请填写注册邮箱与应用专用密码" else "请将地址改为你的 WebDAV 根路径")
+    }
 }
 
 @Composable
@@ -212,27 +222,48 @@ private fun SyncGroup(title: String, footer: String? = null, content: @Composabl
     }
 }
 
-/** 配置字段行：空时显示占位文字；填写后上方小字为字段名，下方为值（密码为掩码）。OK 打开屏幕键盘。 */
+/** 配置字段行：空时显示占位文字；填写后显示值（密码为掩码）。OK 打开系统输入法。 */
 @Composable
 private fun FieldRow(sync: WebDAVSync, field: SyncField, host: app.iduanju.ui.tv.components.TvOverlayHost) {
+    val toast = LocalTvToast.current
     val value = fieldValue(sync, field.name)
     val shown = if (field.isSecret) SECRET_DOT.repeat(value.length) else value
     val subtitle = if (value.isEmpty()) field.placeholder else "$shown"
     TvListRow(key = "sync:field:${field.name}", title = if (value.isEmpty()) field.label else field.label, subtitle = subtitle, icon = field.icon, onClick = {
         openTextEntry(host, app.iduanju.ui.tv.components.TvTextEntrySpec(title = field.label, value = value, placeholder = field.placeholder, isSecret = field.isSecret, snippets = field.snippets) { next ->
-            applyField(sync, field.name, next); sync.saveConfig()
+            editConfig(sync, toast) { applyField(sync, field.name, next) }
         })
     })
 }
 
 private fun fieldValue(sync: WebDAVSync, name: String): String = when (name) { "serverUrl" -> sync.serverURL; "username" -> sync.username; "password" -> sync.password; else -> sync.remoteFolder }
 
+private fun editConfig(sync: WebDAVSync, toast: app.iduanju.ui.tv.focus.TvToast, change: () -> Unit) {
+    if (sync.busy != null) {
+        toast.show("同步进行中")
+        return
+    }
+    try {
+        change()
+    } catch (e: WebDAVSync.SyncException) {
+        toast.show(e.message ?: "保存失败")
+    }
+}
+
+private fun saveServer(sync: WebDAVSync, url: String) {
+    val changed = url.trim() != sync.serverURL.trim()
+    sync.saveConfig(url = url, secret = if (changed) "" else sync.password, automatic = !changed && sync.autoSync)
+}
+
 private fun applyField(sync: WebDAVSync, name: String, value: String) {
     when (name) {
-        "serverUrl" -> sync.serverURL = value
-        "username" -> sync.username = value
-        "password" -> sync.password = value
-        else -> sync.remoteFolder = value
+        "serverUrl" -> saveServer(sync, value)
+        "username" -> {
+            val changed = value.trim() != sync.username.trim()
+            sync.saveConfig(user = value, secret = if (changed) "" else sync.password, automatic = !changed && sync.autoSync)
+        }
+        "password" -> sync.saveConfig(secret = value)
+        else -> sync.saveConfig(folder = value)
     }
 }
 
@@ -240,6 +271,9 @@ private fun applyField(sync: WebDAVSync, name: String, value: String) {
 @Composable
 private fun AutoSyncRow(sync: WebDAVSync, toast: app.iduanju.ui.tv.focus.TvToast) {
     TvListRow("sync:auto", "自动多端同步", icon = TvIcon.Sync, subtitle = "启动与切到后台时自动双向合并进度和插件", onClick = {
-        sync.autoSync = !sync.autoSync; sync.saveConfig(); toast.show(if (sync.autoSync) "已开启自动多端同步" else "已关闭自动多端同步")
+        editConfig(sync, toast) {
+            sync.saveConfig(automatic = !sync.autoSync)
+            toast.show(if (sync.autoSync) "已开启自动多端同步" else "已关闭自动多端同步")
+        }
     }, trailing = { TvToggleSwitch(sync.autoSync) })
 }

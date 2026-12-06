@@ -254,6 +254,7 @@ class HongguoClient(
     }
 
     internal fun send(req: Request, retries: Int = 2): JSONObject {
+        val tls = HGTlsAttempt()
         var last: Exception = ProviderException.upstream("请求失败")
         for (i in 0..retries) {
             if (i > 0) Thread.sleep(i * 800L)
@@ -265,9 +266,12 @@ class HongguoClient(
                     continue
                 }
                 return J.parse(data)
-            } catch (e: Exception) { last = e }
+            } catch (e: Exception) {
+                tls.record(e)
+                last = e
+            }
         }
-        throw last
+        throw tls.failure() ?: last
     }
 
     fun list(url: String, method: String = "GET", signed: Boolean = false): JSONObject {

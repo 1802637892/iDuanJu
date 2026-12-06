@@ -60,6 +60,8 @@ private object ActorRanking {
     private var session = ""
     private var loadedAt = 0L
     private var loadGen = 0
+    var revision by mutableIntStateOf(0)
+        private set
     val stale get() = actors.isEmpty() || loadedPluginId != resolvedPluginId() || SystemClock.elapsedRealtime() - loadedAt > 900_000
 
     fun invalidate() {
@@ -73,6 +75,7 @@ private object ActorRanking {
         offset = 0
         session = ""
         loadedAt = 0L
+        revision++
     }
 
     fun availablePlugins(): List<app.iduanju.plugin.PluginStore.Installed> {
@@ -128,6 +131,8 @@ private object ActorRanking {
     }
 }
 
+internal val actorRankingRevision: Int get() = ActorRanking.revision
+
 internal fun invalidateActorRanking() { ActorRanking.invalidate() }
 
 internal fun actorRoute(actor: HGCelebrity) = "actor/${Uri.encode(actor.id)}?name=${Uri.encode(actor.name)}&avatar=${Uri.encode(actor.avatar)}&role=${Uri.encode(actor.role)}&intro=${Uri.encode(actor.intro)}&pluginId=${Uri.encode(actor.pluginId.orEmpty())}"
@@ -152,7 +157,7 @@ fun ActorRankList(bottomPadding: Dp = 24.dp, state: LazyListState = rememberLazy
         val role = listOf("剧星榜 No.${a.rank}", a.score).filter(String::isNotEmpty).joinToString(" · ")
         navigate(actorRoute(HGCelebrity(a.id, a.name, a.avatar, role, a.intro, pluginId = store.loadedPluginId ?: resolvedPid)))
     }
-    LaunchedEffect(preferredPluginId, resolvedPid) {
+    LaunchedEffect(preferredPluginId, resolvedPid, actorRankingRevision) {
         if (!preferredPluginId.isNullOrEmpty() && store.activePluginId != preferredPluginId) {
             store.activePluginId = preferredPluginId
         }
