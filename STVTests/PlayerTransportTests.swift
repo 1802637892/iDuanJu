@@ -759,6 +759,62 @@ import MediaPlayer
         XCTAssertNil(co.errors[2])
         XCTAssertEqual(co.engineKind, .mpv)
     }
+
+    func testMidPlaybackBlackScreenRecoversVideoSurfaceInPlace() async throws {
+        let e = TestPlayerEngine()
+        let co = coordinator(e)
+        defer { co.teardown() }
+        co.select(0)
+        try await ready(co, 0)
+        e.currentTime = 5.0
+        let firstFrameDeadline = Date().addingTimeInterval(2.0)
+        while !co.hasFirstFrame && Date() < firstFrameDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(co.hasFirstFrame)
+        XCTAssertEqual(e.loads, 1)
+
+        // Simulate mid-playback video surface loss while audio/clock continues.
+        e.recoverRestoresSurface = true
+        e.surfaceHealthy = false
+        let recoverDeadline = Date().addingTimeInterval(3.0)
+        while e.recoverSurfaceCount == 0 && Date() < recoverDeadline {
+            e.currentTime += 0.1
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertEqual(e.recoverSurfaceCount, 1, "Black-screen watchdog must attempt in-place surface recovery")
+        XCTAssertTrue(e.surfaceHealthy, "Surface recovery should restore video output without reloading")
+        XCTAssertEqual(e.loads, 1, "Successful in-place recovery must not reload the episode")
+        XCTAssertEqual(co.readyIndex, 0)
+        XCTAssertNil(co.errors[0])
+    }
+
+    func testPersistentMidPlaybackBlackScreenFailsOverAtCurrentTimestamp() async throws {
+        let e = TestPlayerEngine()
+        let co = coordinator(e)
+        defer { co.teardown() }
+        co.select(0)
+        try await ready(co, 0)
+        e.currentTime = 12.5
+        let firstFrameDeadline = Date().addingTimeInterval(2.0)
+        while !co.hasFirstFrame && Date() < firstFrameDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(co.hasFirstFrame)
+        XCTAssertEqual(e.loads, 1)
+
+        // Simulate persistent compositor/decoder black screen that in-place recovery cannot fix.
+        e.recoverRestoresSurface = false
+        e.surfaceHealthy = false
+        let failoverDeadline = Date().addingTimeInterval(6.0)
+        while e.loads < 2 && Date() < failoverDeadline {
+            e.currentTime += 0.1
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertGreaterThanOrEqual(e.recoverSurfaceCount, 1, "Must attempt in-place recovery before failover")
+        XCTAssertGreaterThanOrEqual(e.loads, 2, "Persistent black screen must automatically reopen/failover")
+        XCTAssertGreaterThanOrEqual(e.lastStart ?? 0, 12.0, "Failover must preserve the exact playback timestamp")
+    }
 }
 
 @MainActor private final class TestPlayerEngine: PlayerEngine {
@@ -773,6 +829,14 @@ import MediaPlayer
     var presentationSize: CGSize = .init(width:640,height:360)
     var renderedFrame = true
     var hasRenderedFrame: Bool { renderedFrame && !isWaiting && !isPaused && presentationSize.width > 0 }
+    var surfaceHealthy = true
+    var recoverRestoresSurface = true
+    var recoverSurfaceCount = 0
+    var isVideoSurfaceHealthy: Bool { surfaceHealthy }
+    func recoverVideoSurface() {
+        recoverSurfaceCount += 1
+        if recoverRestoresSurface { surfaceHealthy = true }
+    }
     var isWaiting = false
     var isPaused = true
     var muted = false

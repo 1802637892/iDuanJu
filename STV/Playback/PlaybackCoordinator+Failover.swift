@@ -121,6 +121,8 @@ extension PlaybackCoordinator {
         hasFirstFrame = false
         waitingForMedia = wantsPlayback
         steady = 0
+        blackScreenSeconds = 0
+        surfaceRecoveryAttempted = false
         nextPrepared = false
         if (attempts[i]?.failures ?? 0) == 0 { openedAt = Date() }
         seekHold = nil
@@ -520,8 +522,35 @@ extension PlaybackCoordinator {
         NSLog("%@", "[STV] playback failed engine=\(kind.short) stalled=\(stalled) \(error?.localizedDescription ?? "-")")
         #endif
         guard a.failures <= Self.maxFailures else { return fail(i, error: error, stalled: stalled) }
+        let loopback = Self.isLoopback(src)
+        // Loopback `-1004` / `-1005` or a torn-down local listener means our local proxy lost its socket (e.g. after
+        // backgrounding), NOT that the upstream CDN is dead. Heal the listener and rebuild the proxy route first.
+        if loopback {
+            let ns = error as NSError?
+            let under = ns?.userInfo[NSUnderlyingErrorKey] as? NSError
+            let code = (ns?.domain == NSURLErrorDomain ? ns?.code : under?.code) ?? 0
+            let connError = code == NSURLErrorCannotConnectToHost || code == NSURLErrorNetworkConnectionLost
+            let staleLocalHLS: Bool = {
+                if case .direct(let u) = src { return !LocalHLSProxy.shared.isLiveProxyURL(u) }
+                return false
+            }()
+            if connError || staleLocalHLS {
+                if series.source.isTVBox { TVBoxRuntime.ensureProxyAliveAsync() }
+                if case .direct(let u) = src, LocalHLSProxy.token(of: u.absoluteString) != nil {
+                    _ = LocalHLSProxy.shared.ensureListening()
+                    if let tok = prefetchTokens.removeValue(forKey: i) { LocalHLSProxy.shared.release(tok) }
+                    prepared[i] = nil
+                    attempts[i]?.engines = []
+                    let pos = max(0, seekHold?.target ?? engine.currentTime)
+                    if !isLive, pos > 0.05 { carryPosition = (i, pos) }
+                    activate(i)
+                    return
+                }
+            }
+        }
+        let sourceDead = !loopback && Self.sourceIsDead(error)
         let avStalledBeforeFirstFrame = stalled && kind == .avplayer && !hadFirstFrame
-        if (!stalled && !Self.sourceIsDead(error)) || avStalledBeforeFirstFrame, canTryOtherEngine(i, src, container) {
+        if (!stalled && !sourceDead) || avStalledBeforeFirstFrame, canTryOtherEngine(i, src, container) {
             let pos = max(0, seekHold?.target ?? engine.currentTime)
             if !isLive, pos > 0.05 { carryPosition = (i, pos) }
             activate(i)
@@ -529,9 +558,17 @@ extension PlaybackCoordinator {
         }
         if !stalled, refreshAddress(i) { return }
         // a dynamic source that is silent or gone is so without the proxy as well
-        let hopeless = series.source.isDynamic && (stalled || Self.sourceIsDead(error) && hasAlternative(i, src: src))
+        let hopeless = series.source.isDynamic && (stalled || sourceDead && hasAlternative(i, src: src))
         if !hopeless, Self.canBypassProxy(src, stream: chosen[i]), !bypassProxy.contains(i) {
             bypassProxy.insert(i)
+            // If a spider/source tagged an extensionless URL as HLS but the HLS proxy failed (e.g. upstream
+            // actually returned MP4/FLV), drop the stale HLS format hint so direct playback sniffs the real media.
+            if var cur = chosen[i], MediaContainer.from(mime: cur.format) == .hls,
+               let rawURL = URL(string: cur.url) ?? TVBoxUrl.url(cur.url),
+               MediaContainer.from(url: rawURL) != .hls {
+                cur.format = nil
+                chosen[i] = cur
+            }
             dropAddress(i)
             attempts[i]?.engines = []
             activate(i)
@@ -623,6 +660,9 @@ extension PlaybackCoordinator {
         if let source = prepared[i] {
             if case .file(let url) = source, !FileManager.default.fileExists(atPath: url.path) {
                 prepared[i] = nil
+            } else if case .direct(let url) = source, !LocalHLSProxy.shared.isLiveProxyURL(url) {
+                prepared[i] = nil
+                prefetchTokens[i] = nil
             } else { return source }
         }
         if let t = tasks[i] { return try await t.value }
@@ -706,7 +746,18 @@ extension PlaybackCoordinator {
                     // Route HLS (clear & AES-128) through the loopback HTTP proxy so AVPlayer plays a standard
                     // http://127.0.0.1 playlist (avoiding iOS 16 AVAssetResourceLoaderDelegate + custom-scheme crashes)
                     // and MPVKit can also play encrypted HLS with custom headers.
-                    if LocalHLSProxy.token(of: s.url) != nil, let u = URL(string: s.url) { return .direct(u) }
+                    if LocalHLSProxy.token(of: s.url) != nil, let u = URL(string: s.url) {
+                        if LocalHLSProxy.shared.isLiveProxyURL(u) { return .direct(u) }
+                        if let rawUpstream = LocalHLSProxy.upstreamURL(of: s.url),
+                           let rebound = LocalHLSProxy.shared.playlistURL(rawUpstream, headers: s.headers, strip: true, budget: 0, hlsKey: s.key.isEmpty ? nil : Bytes.fromHex(s.key).map { Data($0) }, inlineManifest: s.hlsManifest),
+                           let ru = URL(string: rebound) {
+                            if let tok = LocalHLSProxy.token(of: rebound) {
+                                if let old = self?.prefetchTokens[i], old != tok { LocalHLSProxy.shared.release(old) }
+                                self?.prefetchTokens[i] = tok
+                            }
+                            return .direct(ru)
+                        }
+                    }
                     let keyData = s.key.isEmpty ? nil : Bytes.fromHex(s.key).map { Data($0) }
                     if let p = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: 0, hlsKey: keyData, inlineManifest: s.hlsManifest),
                        let u = URL(string: p) {

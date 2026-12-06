@@ -28,6 +28,7 @@ import UIKit
     private var readyObservation: NSKeyValueObservation?
     private var readyContinuation: CheckedContinuation<Void, Never>?
     private var endObserver: NSObjectProtocol?
+    private var mediaResetObserver: NSObjectProtocol?
     private weak var pipController: AVPictureInPictureController?
     private var isPiPActive = false
     private var generation = 0
@@ -51,6 +52,18 @@ import UIKit
             guard let self, self.isPiPActive || self.pipController?.isPictureInPictureActive == true else { return }
             self.onPlaybackRequested?(playing)
         }
+        mediaResetObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.recoverVideoSurface() }
+        }
+    }
+
+    deinit {
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        if let mediaResetObserver { NotificationCenter.default.removeObserver(mediaResetObserver) }
     }
 
     func supports(_ src: PlaybackCoordinator.Source) -> Bool { true }
@@ -241,6 +254,32 @@ import UIKit
             if !hasEnabledVideo { return true }
         }
         return false
+    }
+    var isVideoSurfaceHealthy: Bool {
+        guard expectsVideo, !isPiPActive, pipController?.isPictureInPictureActive != true else { return true }
+        guard let item = player.currentItem, item.status == .readyToPlay, player.timeControlStatus == .playing else { return true }
+        if view.playerLayer.player !== player { return false }
+        if item.presentationSize.width <= 0 { return false }
+        if view.window != nil && (view.isHidden || view.alpha < 0.01 || !view.playerLayer.isReadyForDisplay) { return false }
+        return true
+    }
+    func recoverVideoSurface() {
+        guard !isPiPActive, pipController?.isPictureInPictureActive != true else { return }
+        view.isHidden = false
+        view.alpha = 1
+        // Re-binding AVPlayerLayer.player forces CoreMedia's FigVideoLayer compositor to re-attach after
+        // Control Center / background / PiP / media-server hiccups without disrupting audio playback.
+        view.playerLayer.player = nil
+        view.playerLayer.player = player
+        view.playerLayer.videoGravity = fill ? .resizeAspectFill : .resizeAspect
+        view.setNeedsLayout()
+        if let item = player.currentItem, item.status == .readyToPlay {
+            let now = player.currentTime()
+            if now.isNumeric && now.seconds.isFinite && now.seconds > 0 {
+                transport.suppress(for: 0.35)
+                item.seek(to: now, toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
+            }
+        }
     }
     var isWaiting: Bool { player.timeControlStatus == .waitingToPlayAtSpecifiedRate }
     var isPaused: Bool { player.timeControlStatus == .paused }

@@ -641,7 +641,9 @@ struct PlayerScreen: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .clipped()
                         .allowsHitTesting(false)
-                } else if (i == co.heldFrame?.index || i == co.current) && co.errors[i] == nil {
+                } else if (i == co.heldFrame?.index || i == co.current || feedSettled) && co.errors[i] == nil {
+                    // When settled, never paint an opaque black sheet over the live video surface even if
+                    // iOS ScrollPosition briefly lags behind an auto-next episode index.
                     Color.clear
                 } else if !series.source.isLongVideo {
                     Color.black.allowsHitTesting(false)

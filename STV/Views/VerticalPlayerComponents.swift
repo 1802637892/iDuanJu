@@ -85,8 +85,14 @@ struct PlayerLayerView: UIViewRepresentable {
     private func mount(in container: PlayerRenderHost) {
         coordinator.fill = fill
         let surface = coordinator.engine.surface
+        surface.isHidden = false
+        surface.alpha = 1
         container.renderSurface = surface
-        guard surface.superview !== container else { container.setNeedsLayout(); return }
+        guard surface.superview !== container else {
+            if surface.frame != container.bounds { surface.frame = container.bounds }
+            container.setNeedsLayout()
+            return
+        }
         container.subviews.forEach { $0.removeFromSuperview() }
         surface.frame = container.bounds
         surface.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -464,12 +470,15 @@ struct EpisodeFeed18<Stage: View>: View {
             }
         }
         .onScrollPhaseChange { oldPhase, phase in
+            let activelyDragging = phase == .interacting || phase == .decelerating
             if oldPhase == .interacting || phase == .interacting || oldPhase == .decelerating || phase == .decelerating {
                 userScrollActive = true
             }
-            let settled = phase == .idle
+            // Only mark unsettled during genuine user drag/deceleration so a cancelled programmatic `scrollTo`
+            // animation can never strand `feedSettled = false` and push `videoLayer` off-screen into black.
+            let settled = !activelyDragging
             feedSettled = settled
-            if settled {
+            if phase == .idle {
                 if let landed = EpisodeFeedSyncMath.shouldSelectOnSettle(
                     alignedOnce: alignedOnce,
                     userInitiatedScroll: userScrollActive,
@@ -485,6 +494,12 @@ struct EpisodeFeed18<Stage: View>: View {
                 }
                 userScrollActive = false
                 onSettledCheck()
+            }
+        }
+        .onChange(of: isScrollDisabled) { _, disabled in
+            if disabled {
+                userScrollActive = false
+                feedSettled = true
             }
         }
         .onChange(of: position.viewID(type: Int.self)) { _, newID in
@@ -516,6 +531,7 @@ struct EpisodeFeed18<Stage: View>: View {
                 feed.y = expectedY
                 syncedPageHeight = pageH
                 alignedOnce = true
+                feedSettled = true
             }
         }
         .accessibilityIdentifier("player.feed")

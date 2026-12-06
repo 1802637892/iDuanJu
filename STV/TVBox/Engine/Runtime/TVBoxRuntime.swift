@@ -11,6 +11,10 @@ enum TVBoxRuntime {
     /// Port of the loopback proxy, 0 while it is not running.
     static var proxyPort: Int { proxy.port }
 
+    static func ensureProxyAliveAsync() {
+        DispatchQueue.global(qos: .userInitiated).async { _ = proxy.ensureAlive() }
+    }
+
     static func platform() -> TVBoxPlatform {
         TVBoxPlatform(
             js: { try QuickJSEngine() },

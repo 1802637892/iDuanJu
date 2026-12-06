@@ -103,4 +103,49 @@ final class MPVPlaybackTests: XCTestCase {
         XCTAssertEqual(e.debugPausedForCacheTransitions, cacheBefore)
         XCTAssertEqual(waitingSamples, 0)
     }
+
+    /// Regression for #87: entering background sets `vid="no"` to detach Metal; calling `stop()` and loading
+    /// another episode must restore `vid="auto"` so subsequent playback never stays permanently black.
+    func testBackgroundAndStopNeverLeavesVideoTrackDisabled() async throws {
+        let data = try TDLibStreamTests.fixture("player_landscape.mp4")
+        let u = FileManager.default.temporaryDirectory.appendingPathComponent("mpv_bg_stop_\(UUID().uuidString).mp4")
+        try data.write(to: u)
+        defer { try? FileManager.default.removeItem(at: u) }
+
+        let e = try MPVPlayerEngine()
+        defer { e.stop() }
+        let win = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        win.isHidden = false
+        e.surface.frame = win.bounds
+        win.addSubview(e.surface)
+        e.surface.setNeedsLayout()
+        e.surface.layoutIfNeeded()
+
+        try await e.load(.file(u), stream: nil, start: nil, title: "before-bg")
+        e.muted = true
+        e.play(rate: 1)
+        let firstDeadline = Date().addingTimeInterval(10)
+        while (!e.hasRenderedFrame || e.presentationSize.width <= 0) && Date() < firstDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(e.hasRenderedFrame)
+        XCTAssertGreaterThan(e.presentationSize.width, 0)
+
+        // Trigger background VO teardown (`vid = "no"`), then stop without a foreground restore first.
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        e.stop()
+
+        // Reload and play: video track must be active again and surface must report healthy.
+        try await e.load(.file(u), stream: nil, start: nil, title: "after-bg-stop")
+        e.muted = true
+        e.play(rate: 1)
+        let secondDeadline = Date().addingTimeInterval(10)
+        while (!e.hasRenderedFrame || e.presentationSize.width <= 0 || e.currentTime < 0.4) && Date() < secondDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(e.hasRenderedFrame, "MPV must render video frames again after background + stop + reload")
+        XCTAssertGreaterThan(e.presentationSize.width, 0, "Video dimensions must be restored after background + stop")
+        XCTAssertTrue(e.isVideoSurfaceHealthy, "Video surface must report healthy after recovery")
+        XCTAssertGreaterThanOrEqual(e.currentTime, 0.4)
+    }
 }

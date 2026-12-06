@@ -52,11 +52,33 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         return !stream.url.hasPrefix("tdfile://") && !stream.url.hasPrefix("file://") && LocalHLSProxy.token(of: stream.url) == nil
     }
 
+    /// True when the source points to a local loopback server (`127.0.0.1` / `localhost`).
+    static func isLoopback(_ src: Source) -> Bool {
+        let host: String? = {
+            switch src {
+            case .direct(let u), .remote(let u, _): return u.host?.lowercased()
+            case .stream(_, let s): return URL(string: s)?.host?.lowercased()
+            case .file: return nil
+            }
+        }()
+        return host == "127.0.0.1" || host == "localhost"
+    }
+
     /// User-facing failure text with the AVFoundation code (so a device report pins the cause).
     static func failureText(_ e: Error?) -> String {
-        guard let ns = e as NSError? else { return "播放失败，请重试" }
+        guard let e else { return "播放失败，请重试" }
+        if let mpvErr = e as? MPVPlayerEngine.Failure {
+            return mpvErr.localizedDescription
+        }
+        let ns = e as NSError
         let under = (ns.userInfo[NSUnderlyingErrorKey] as? NSError).map { " / \($0.code)" } ?? ""
-        return "\(plainText(ns) ?? ns.localizedDescription)（\(ns.code)\(under)）"
+        if let plain = plainText(ns) {
+            return "\(plain)（\(ns.code)\(under)）"
+        }
+        if ns.code == 0 && under.isEmpty {
+            return ns.localizedDescription
+        }
+        return "\(ns.localizedDescription)（\(ns.code)\(under)）"
     }
 
     /// The system's wording follows the device language and is often just "The operation couldn't be completed".
@@ -230,6 +252,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var wanted: [Int: String] = [:]
     /// Seconds played without a stall since the item opened.
     var steady = 0.0
+    /// Consecutive seconds where audio/clock kept advancing while the inline video surface reported unhealthy (black screen).
+    var blackScreenSeconds = 0.0
+    var surfaceRecoveryAttempted = false
     /// Where a file stopped long before its end.
     var earlyEnd: (index: Int, at: Double)?
     var nextPrepared = false

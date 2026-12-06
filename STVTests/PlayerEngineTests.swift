@@ -28,6 +28,24 @@ final class PlayerEngineTests: XCTestCase {
         XCTAssertNotNil(h["User-Agent"])
         let l = MPVPlayerEngine.headers([:], for: URL(string: "http://127.0.0.1:1/a.mp4")!)
         XCTAssertNil(l["Cookie"])
+        // Lowercase headers are normalized without duplicating User-Agent/Referer or forwarding hop-by-hop headers.
+        let lower = MPVPlayerEngine.headers(
+            ["user-agent": "CustomUA/1.0", "referer": "https://ref.example/", "host": "evil.example", "accept-encoding": "gzip", "X-Token": "abc"],
+            for: URL(string: "https://cdn.example.com/b.mp4")!
+        )
+        XCTAssertEqual(lower["User-Agent"], "CustomUA/1.0")
+        XCTAssertEqual(lower["Referer"], "https://ref.example/")
+        XCTAssertNil(lower["host"])
+        XCTAssertNil(lower["accept-encoding"])
+        XCTAssertEqual(MPVPlayerEngine.headerFields(lower), "X-Token: abc")
+    }
+
+    @MainActor
+    func testFailureTextDoesNotAppendZeroToMPVFailure() {
+        let text = PlaybackCoordinator.failureText(MPVPlayerEngine.Failure.engine("MPV 播放错误：unrecognized file format (-17)"))
+        XCTAssertEqual(text, "MPV 播放错误：unrecognized file format (-17)")
+        let netText = PlaybackCoordinator.failureText(URLError(.cannotConnectToHost))
+        XCTAssertEqual(netText, "片源服务器连接失败（-1004）")
     }
 
     func testLabels() {

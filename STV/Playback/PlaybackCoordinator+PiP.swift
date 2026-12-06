@@ -148,6 +148,8 @@ extension PlaybackCoordinator {
 
     /// Fires before the foreground frame is composited so the inline player never flashes the PiP placeholder pill.
     func willEnterForeground() {
+        LocalHLSProxy.shared.ensureListeningAsync()
+        if series.source.isTVBox { TVBoxRuntime.ensureProxyAliveAsync() }
         if pip?.isPictureInPictureActive == true || pipActive {
             pausedByBackground = false
             continuePiP = false
@@ -159,6 +161,8 @@ extension PlaybackCoordinator {
 
     func didBecomeActive() {
         clockAnchor = nil
+        LocalHLSProxy.shared.ensureListeningAsync()
+        if series.source.isTVBox { TVBoxRuntime.ensureProxyAliveAsync() }
         let shouldResumeFromBackground = pausedByBackground
         pausedByBackground = false
         guard backgrounded else { return }
@@ -175,6 +179,11 @@ extension PlaybackCoordinator {
         if shouldResumeFromBackground, !interrupted {
             wantsPlayback = true
             transportPaused = false
+        }
+        blackScreenSeconds = 0
+        surfaceRecoveryAttempted = false
+        if !pipActive, !restoringPiP, readyIndex != nil, !engine.isVideoSurfaceHealthy {
+            engine.recoverVideoSurface()
         }
         // Keep `restoringPiP` intact if `willEnterForeground` / `restoreUserInterface` already started
         // stopping PiP; `pictureInPictureControllerDidStopPictureInPicture` will consume and clear it.

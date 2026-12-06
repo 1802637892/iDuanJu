@@ -160,4 +160,87 @@ final class PlaybackInputTests: XCTestCase {
         XCTAssertEqual(h2.statusCode, 200)
         XCTAssertEqual(d2, keyBytes)
     }
+
+    func testProxyRejectsNonM3U8PlaylistPayloadWith502() async throws {
+        let html = Data("<html><body>Access Denied</body></html>".utf8)
+        let up = try upstream(html), proxy = LocalHLSProxy()
+        let pl = try XCTUnwrap(proxy.playlistURL(up, headers: [:], strip: false))
+        let (h, _) = try await get(pl)
+        XCTAssertEqual(h.statusCode, 502)
+        XCTAssertFalse(LocalHLSProxy.isValidPlaylist("<html>nope</html>"))
+        XCTAssertTrue(LocalHLSProxy.isValidPlaylist("\u{FEFF}  #EXTM3U\n#EXTINF:4,\nseg.ts"))
+    }
+
+    func testProxyRecoversAfterListenerDroppedAndRebindsSamePort() async throws {
+        let m3u8 = Data("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg.ts\n#EXT-X-ENDLIST\n".utf8)
+        let up = try upstream(m3u8), proxy = LocalHLSProxy()
+        let pl = try XCTUnwrap(proxy.playlistURL(up, headers: [:], strip: false))
+        let url = try XCTUnwrap(URL(string: pl))
+        let originalPort = proxy.boundPort
+        XCTAssertGreaterThan(originalPort, 0)
+        XCTAssertTrue(proxy.isLiveProxyURL(url))
+
+        proxy.debugDropListenerForTesting()
+        XCTAssertFalse(proxy.isLiveProxyURL(url))
+
+        let rebound = proxy.ensureListening()
+        XCTAssertEqual(Int(rebound ?? 0), originalPort)
+        XCTAssertTrue(proxy.isLiveProxyURL(url))
+
+        let (h, body) = try await get(pl)
+        XCTAssertEqual(h.statusCode, 200)
+        XCTAssertTrue(String(decoding: body, as: UTF8.self).hasPrefix("#EXTM3U"))
+    }
+
+    func testConcurrentStartSharesSingleLivePort() async throws {
+        let m3u8 = Data("#EXTM3U\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n".utf8)
+        let up = try upstream(m3u8), proxy = LocalHLSProxy()
+        let urls = await withTaskGroup(of: String?.self) { group in
+            for _ in 0..<8 {
+                group.addTask { proxy.playlistURL(up, headers: [:], strip: false) }
+            }
+            var out: [String] = []
+            for await u in group { if let u { out.append(u) } }
+            return out
+        }
+        XCTAssertEqual(urls.count, 8)
+        let ports = Set(urls.compactMap { URL(string: $0)?.port })
+        XCTAssertEqual(ports.count, 1)
+        for u in urls {
+            let (h, _) = try await get(u)
+            XCTAssertEqual(h.statusCode, 200)
+        }
+    }
+
+    func testDisguisedImageSegmentHeaderIsStrippedEvenWhenStripFlagIsFalse() {
+        var fakeJpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01])
+        var ts = Data(count: 188 * 6)
+        for i in 0..<6 { ts[i * 188] = 0x47 }
+        fakeJpeg.append(ts)
+        let out = LocalHLSProxy.normalizeSegment(fakeJpeg, strip: false)
+        XCTAssertEqual(out.first, 0x47)
+        XCTAssertEqual(out.count, ts.count)
+    }
+
+    func testPlaylistRewritePreservesDataKeyURIAndHandlesHead() async throws {
+        let m3u8 = Data("""
+        #EXTM3U
+        #EXT-X-KEY:METHOD=AES-128,URI="data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAAAAAA=="
+        #EXTINF:6,
+        seg0.ts
+        #EXT-X-ENDLIST
+        """.utf8)
+        let up = try upstream(m3u8), proxy = LocalHLSProxy()
+        let pl = try XCTUnwrap(proxy.playlistURL(up, headers: [:], strip: false))
+        let (h, body) = try await get(pl)
+        XCTAssertEqual(h.statusCode, 200)
+        let text = String(decoding: body, as: UTF8.self)
+        XCTAssertTrue(text.contains(#"URI="data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAAAAAA==""#))
+
+        var headReq = URLRequest(url: try XCTUnwrap(URL(string: pl)))
+        headReq.httpMethod = "HEAD"
+        let (headData, headResp) = try await URLSession(configuration: .ephemeral).data(for: headReq)
+        XCTAssertEqual((headResp as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertTrue(headData.isEmpty)
+    }
 }

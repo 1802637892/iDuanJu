@@ -14,6 +14,7 @@ final class LocalProxy: @unchecked Sendable {
 
     private let ports: [UInt16]
     private let queue = DispatchQueue(label: "tvbox.proxy")
+    private let probeQueue = DispatchQueue(label: "tvbox.proxy.probe")
     /// Serialises start / stop; never held while a request is served.
     private let gate = NSLock()
     private let lock = NSLock()
@@ -25,10 +26,14 @@ final class LocalProxy: @unchecked Sendable {
     private var handler: Handler = { _ in .text("no handler", code: 404) }
     private let slots = DispatchSemaphore(value: 48)
     private var foreground: NSObjectProtocol?
+    private var activeObserver: NSObjectProtocol?
 
     init(ports: [UInt16] = LocalProxy.ports) { self.ports = ports }
 
-    deinit { if let foreground { NotificationCenter.default.removeObserver(foreground) } }
+    deinit {
+        if let foreground { NotificationCenter.default.removeObserver(foreground) }
+        if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
+    }
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
 
@@ -121,26 +126,58 @@ final class LocalProxy: @unchecked Sendable {
     private func watchForeground() {
         guard foreground == nil else { return }
         foreground = NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { [weak self] _ in
-            DispatchQueue.global(qos: .userInitiated).async { self?.check() }
+            DispatchQueue.global(qos: .userInitiated).async { self?.ensureAlive() }
+        }
+        activeObserver = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
+            DispatchQueue.global(qos: .userInitiated).async { self?.ensureAlive() }
         }
     }
 
-    /// A listener may look alive although its socket is gone: ask it.
-    func check() {
-        guard let l = locked({ listener }), let p = NWEndpoint.Port(rawValue: UInt16(port)) else { return }
+    /// Ensures the proxy is listening if it was started, synchronously rebinding if iOS revoked its socket in background.
+    @discardableResult
+    func ensureAlive() -> Int {
+        guard locked({ wanted }) else { return 0 }
+        guard let l = locked({ listener }), let p = NWEndpoint.Port(rawValue: UInt16(port)), port > 0 else {
+            return start()
+        }
         let c = NWConnection(host: "127.0.0.1", port: p, using: .tcp)
         let answered = DispatchSemaphore(value: 0)
+        final class Flag: @unchecked Sendable { var done = false; var ok = false }
+        let flag = Flag()
+        let done: (Bool) -> Void = { ok in
+            guard !flag.done else { return }
+            flag.done = true
+            flag.ok = ok
+            answered.signal()
+        }
         c.stateUpdateHandler = { state in
-            if case .ready = state {
-                c.send(content: Data("GET /proxy?do=ck HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".utf8), completion: .idempotent)
-                c.receive(minimumIncompleteLength: 1, maximumLength: 64) { d, _, _, _ in if d?.isEmpty == false { answered.signal() } }
+            switch state {
+            case .ready:
+                c.send(content: Data("GET /proxy?do=ck HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".utf8), completion: .idempotent)
+                c.receive(minimumIncompleteLength: 1, maximumLength: 64) { d, _, _, _ in done(d?.isEmpty == false) }
+            case .failed, .cancelled:
+                done(false)
+            default: break
             }
         }
-        c.start(queue: queue)
-        let ok = answered.wait(timeout: .now() + 2) == .success
+        c.start(queue: probeQueue)
+        _ = answered.wait(timeout: .now() + 1.0)
+        let ok = probeQueue.sync { flag.done = true; return flag.ok }
         c.cancel()
-        if !ok { lost(l) }
+        if ok { return port }
+        let detached = locked { () -> NWListener? in
+            guard listener === l else { return nil }
+            listener = nil
+            boundPort = 0
+            return l
+        }
+        detached?.stateUpdateHandler = nil
+        detached?.cancel()
+        return start()
     }
+
+    /// A listener may look alive although its socket is gone: ask it.
+    func check() { _ = ensureAlive() }
 
     // MARK: Requests
 
