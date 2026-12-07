@@ -155,14 +155,8 @@ struct HomeView: View {
 
     var body: some View {
         pagerContent
-        // Pages run under the floating tab bar and dissolve behind its lower edge. The pager stops at the home indicator:
-        // iOS 26 centres pages in the UIKit safe region, so overlapping the indicator lifts every page by half its inset.
-        .overlay(alignment: .bottom) {
-            if bottomInset > indicator {
-                LinearGradient(colors: [STVTheme.bg.opacity(0), STVTheme.bg], startPoint: .top, endPoint: .bottom)
-                    .frame(height: 36).allowsHitTesting(false)
-            }
-        }
+        // The pager stops at the home indicator: iOS 26 centres pages in the UIKit safe region,
+        // so overlapping the indicator lifts every page by half its inset.
         .padding(.bottom, indicator)
         .ignoresSafeArea(.container, edges: .bottom)
         .background { SpanReader(span: $safeSpan).ignoresSafeArea(.keyboard) }
