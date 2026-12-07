@@ -62,67 +62,78 @@ import kotlin.math.sqrt
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 internal class GlassSelection(private val density: Float, private val night: Boolean) {
     private var node = RenderNode("idj-glass-selection")
-    private val mask = RuntimeShader(MASK)
-    private val toned: RenderEffect
+    private val mask: RuntimeShader? = runCatching { RuntimeShader(MASK) }
+        .onFailure { GlassRenderSafety.tripAgsl("GlassSelection.init", it) }
+        .getOrNull()
+    private val toned: RenderEffect? = runCatching {
+        val radius = GlassOptics.blurRadius(GlassOptics.MARK_SIGMA_DP * density).coerceAtLeast(0.5f)
+        RenderEffect.createColorFilterEffect(
+            ColorMatrixColorFilter(if (night) NIGHT else DAY),
+            RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP),
+        )
+    }.onFailure { GlassRenderSafety.tripAgsl("GlassSelection.toned", it) }.getOrNull()
     private val placedBounds = RectF()
     private var placedRadius = Float.NaN
     private var placedLeft = 0
     private var placedTop = 0
     private var placedGlass: RenderNode? = null
 
-    init {
-        val radius = GlassOptics.blurRadius(GlassOptics.MARK_SIGMA_DP * density)
-        toned = RenderEffect.createColorFilterEffect(
-            ColorMatrixColorFilter(if (night) NIGHT else DAY),
-            RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP),
-        )
-    }
-
     fun draw(canvas: AndroidCanvas, mark: GlassMark, glass: RenderNode, left: Int, top: Int) {
-        if (mark.alpha <= 0f || mark.bounds.isEmpty) return
-        val x = floor(mark.bounds.left).toInt()
-        val y = floor(mark.bounds.top).toInt()
-        val glassSwapped = placedGlass != null && glass !== placedGlass
-        if (glassSwapped) node = RenderNode("idj-glass-selection")
-        node.alpha = mark.alpha.coerceIn(0f, 1f)
-        val geometryChanged = glassSwapped || mark.bounds != placedBounds || mark.radius != placedRadius ||
-            left != placedLeft || top != placedTop || glass !== placedGlass || !node.hasDisplayList()
-        if (geometryChanged) {
-            val l = mark.bounds.left - x
-            val t = mark.bounds.top - y
-            val r = mark.bounds.right - x
-            val b = mark.bounds.bottom - y
-            val hx = (r - l) * 0.5f
-            val hy = (b - t) * 0.5f
-            val rad = mark.radius
-            val rClamped = max(rad, 0.001f)
-            node.setPosition(0, 0, ceil(mark.bounds.right).toInt() - x, ceil(mark.bounds.bottom).toInt() - y)
-            mask.setFloatUniform("center", (l + r) * 0.5f, (t + b) * 0.5f)
-            mask.setFloatUniform("inner", hx - rad, hy - rad)
-            mask.setFloatUniform("rad", rad, 1f / rClamped, -0.43f * rClamped)
-            mask.setFloatUniform(
-                "room",
-                ((hx - rad) / (0.45f * rClamped)).coerceIn(0f, 1f),
-                ((hy - rad) / (0.45f * rClamped)).coerceIn(0f, 1f),
-            )
-            node.setRenderEffect(RenderEffect.createChainEffect(RenderEffect.createRuntimeShaderEffect(mask, "content"), toned))
-            val recording = node.beginRecording()
-            try {
-                recording.translate((left - x).toFloat(), (top - y).toFloat())
-                recording.drawRenderNode(glass)
-            } finally {
-                node.endRecording()
+        if (mark.alpha <= 0f || mark.bounds.isEmpty || !GlassRenderSafety.canUseAgsl || !glass.hasDisplayList()) return
+        val maskShader = mask ?: return
+        val tonedEffect = toned ?: return
+        try {
+            val x = floor(mark.bounds.left).toInt()
+            val y = floor(mark.bounds.top).toInt()
+            val glassSwapped = placedGlass != null && glass !== placedGlass
+            if (glassSwapped) node = RenderNode("idj-glass-selection")
+            node.alpha = mark.alpha.coerceIn(0f, 1f)
+            val geometryChanged = glassSwapped || mark.bounds != placedBounds || mark.radius != placedRadius ||
+                left != placedLeft || top != placedTop || glass !== placedGlass || !node.hasDisplayList()
+            if (geometryChanged) {
+                val l = mark.bounds.left - x
+                val t = mark.bounds.top - y
+                val r = mark.bounds.right - x
+                val b = mark.bounds.bottom - y
+                val hx = (r - l) * 0.5f
+                val hy = (b - t) * 0.5f
+                val rad = mark.radius
+                val rClamped = max(rad, 0.001f)
+                val nodeW = (ceil(mark.bounds.right).toInt() - x).coerceAtLeast(1)
+                val nodeH = (ceil(mark.bounds.bottom).toInt() - y).coerceAtLeast(1)
+                node.setPosition(0, 0, nodeW, nodeH)
+                maskShader.setFloatUniform("center", (l + r) * 0.5f, (t + b) * 0.5f)
+                maskShader.setFloatUniform("inner", hx - rad, hy - rad)
+                maskShader.setFloatUniform("rad", rad, 1f / rClamped, -0.43f * rClamped)
+                maskShader.setFloatUniform(
+                    "room",
+                    ((hx - rad) / (0.45f * rClamped)).coerceIn(0f, 1f),
+                    ((hy - rad) / (0.45f * rClamped)).coerceIn(0f, 1f),
+                )
+                node.setRenderEffect(RenderEffect.createChainEffect(RenderEffect.createRuntimeShaderEffect(maskShader, "content"), tonedEffect))
+                val recording = node.beginRecording()
+                try {
+                    recording.translate((left - x).toFloat(), (top - y).toFloat())
+                    recording.drawRenderNode(glass)
+                } finally {
+                    node.endRecording()
+                }
+                placedBounds.set(mark.bounds)
+                placedRadius = mark.radius
+                placedLeft = left
+                placedTop = top
+                placedGlass = glass
             }
-            placedBounds.set(mark.bounds)
-            placedRadius = mark.radius
-            placedLeft = left
-            placedTop = top
-            placedGlass = glass
+            canvas.save()
+            try {
+                canvas.translate(x.toFloat(), y.toFloat())
+                canvas.drawRenderNode(node)
+            } finally {
+                canvas.restore()
+            }
+        } catch (t: Throwable) {
+            GlassRenderSafety.tripAgsl("GlassSelection.draw", t)
         }
-        canvas.save()
-        canvas.translate(x.toFloat(), y.toFloat())
-        canvas.drawRenderNode(node)
-        canvas.restore()
     }
 
     private companion object {
@@ -188,7 +199,9 @@ internal class GlassLens(
     private val density: Float,
     private var dark: Boolean,
 ) {
-    private val shader = RuntimeShader(LENS_SHADER)
+    private val shader: RuntimeShader? = runCatching { RuntimeShader(LENS_SHADER) }
+        .onFailure { GlassRenderSafety.tripAgsl("GlassLens.init", it) }
+        .getOrNull()
     private var strength = 1f
     @ColorInt private var tintColor = AndroidColor.TRANSPARENT
     private var aL = 0f; private var aT = 0f; private var aR = 0f; private var aB = 0f; private var aRad = 0f
@@ -221,29 +234,36 @@ internal class GlassLens(
         highlight = min(thickness * 0.22f, 3.6f * density)
     }
 
-    fun effect(): RenderEffect {
-        val aHx = (aR - aL) * 0.5f
-        val aHy = (aB - aT) * 0.5f
-        shader.setFloatUniform("centerA", (aL + aR) * 0.5f, (aT + aB) * 0.5f)
-        shader.setFloatUniform("innerA", aHx - aRad, aHy - aRad)
-        shader.setFloatUniform("radiusA", aRad)
-        shader.setFloatUniform("invBand", 1f / band)
-        shader.setFloatUniform("depth", depth * strength)
-        shader.setFloatUniform("dispersion", 0.075f)
-        shader.setFloatUniform("cyan", 0.14f * strength)
-        shader.setColorUniform("tint", tintColor)
-        val rimAlpha = (if (dark) 0.34f else 0.72f) * strength
-        shader.setFloatUniform("rim", 1f, 1f, 1f, rimAlpha)
-        val lineVal = if (dark) 1f else 0f
-        val lineAlpha = (if (dark) 0.14f else 0.10f) * strength
-        shader.setFloatUniform("line", lineVal, lineVal, lineVal, lineAlpha)
-        shader.setFloatUniform("lineWidth", lineWidth)
-        shader.setFloatUniform("invHighlightPos", 1f / max(highlight * 0.75f, 0.0001f))
-        shader.setFloatUniform("invHighlightNeg", 1f / max(highlight, 0.0001f))
-        shader.setFloatUniform("shadow", 0.024f * strength)
-        shader.setFloatUniform("shadowReach", 20f * density)
-        shader.setFloatUniform("shadowDrop", 6f * density)
-        return RenderEffect.createRuntimeShaderEffect(shader, "content")
+    fun effect(): RenderEffect? {
+        if (!GlassRenderSafety.canUseAgsl) return null
+        val s = shader ?: return null
+        return try {
+            val aHx = (aR - aL) * 0.5f
+            val aHy = (aB - aT) * 0.5f
+            s.setFloatUniform("centerA", (aL + aR) * 0.5f, (aT + aB) * 0.5f)
+            s.setFloatUniform("innerA", aHx - aRad, aHy - aRad)
+            s.setFloatUniform("radiusA", aRad)
+            s.setFloatUniform("invBand", 1f / band)
+            s.setFloatUniform("depth", depth * strength)
+            s.setFloatUniform("dispersion", 0.075f)
+            s.setFloatUniform("cyan", 0.14f * strength)
+            s.setColorUniform("tint", tintColor)
+            val rimAlpha = (if (dark) 0.34f else 0.72f) * strength
+            s.setFloatUniform("rim", 1f, 1f, 1f, rimAlpha)
+            val lineVal = if (dark) 1f else 0f
+            val lineAlpha = (if (dark) 0.14f else 0.10f) * strength
+            s.setFloatUniform("line", lineVal, lineVal, lineVal, lineAlpha)
+            s.setFloatUniform("lineWidth", lineWidth)
+            s.setFloatUniform("invHighlightPos", 1f / max(highlight * 0.75f, 0.0001f))
+            s.setFloatUniform("invHighlightNeg", 1f / max(highlight, 0.0001f))
+            s.setFloatUniform("shadow", 0.024f * strength)
+            s.setFloatUniform("shadowReach", 20f * density)
+            s.setFloatUniform("shadowDrop", 6f * density)
+            RenderEffect.createRuntimeShaderEffect(s, "content")
+        } catch (t: Throwable) {
+            GlassRenderSafety.tripAgsl("GlassLens.effect", t)
+            null
+        }
     }
 
     private companion object {
@@ -357,60 +377,74 @@ private class LiquidGlassSurfaceRenderer(density: Float, dark: Boolean, shadow: 
         shadow: Boolean,
         @ColorInt tintColor: Int,
         @ColorInt pageBgArgb: Int,
-    ) {
-        val w = ceil(widthPx).toInt().coerceAtLeast(1)
-        val h = ceil(heightPx).toInt().coerceAtLeast(1)
-        val sideDp = min(widthPx, heightPx) / density
-        val panel = GlassOptics.panel(sideDp)
-        val padPx = ceil(GlassOptics.pad(sideDp) * density).toInt()
-        val clampedRadius = cornerRadiusPx.coerceIn(0f, min(w, h) * 0.5f)
-
-        val boundsLeft = floor(relLeft).toInt()
-        val boundsTop = floor(relTop).toInt()
-        shapeBounds.set(boundsLeft, boundsTop, boundsLeft + w, boundsTop + h)
-        srcRect.set(shapeBounds)
-        srcRect.inset(-padPx, -padPx)
-        val srcW = srcRect.width().coerceAtLeast(1)
-        val srcH = srcRect.height().coerceAtLeast(1)
-
-        val effectDirty = !hasEffect || w != cachedW || h != cachedH ||
-            clampedRadius != cachedRadius || dark != cachedDark ||
-            shadow != cachedShadow || tintColor != cachedTint
-        if (effectDirty) {
-            layers.layout(srcW, srcH, panel, sideDp)
-            sheet.setNight(dark)
-            sheet.setShadow(shadow)
-            sheet.setTint(tintColor)
-            sheet.setShapes(GlassShape(shapeBounds, clampedRadius), null, srcRect.left, srcRect.top, 0f)
-            sheet.setLayers(srcW, srcH, layers)
-            outNode.setPosition(0, 0, layers.nodeWidth, layers.nodeHeight)
-            outNode.setRenderEffect(sheet.effect())
-            cachedW = w; cachedH = h; cachedRadius = clampedRadius
-            cachedDark = dark; cachedShadow = shadow; cachedTint = tintColor
-            hasEffect = true
+    ): Boolean {
+        if (!GlassRenderSafety.canUseAgsl || !sourceNode.hasDisplayList()) return false
+        if (!relLeft.isFinite() || !relTop.isFinite() || !widthPx.isFinite() || !heightPx.isFinite() || widthPx < 1f || heightPx < 1f) {
+            return false
         }
+        return try {
+            val w = ceil(widthPx).toInt().coerceAtLeast(1)
+            val h = ceil(heightPx).toInt().coerceAtLeast(1)
+            val sideDp = min(widthPx, heightPx) / density
+            val panel = GlassOptics.panel(sideDp)
+            val padPx = ceil(GlassOptics.pad(sideDp) * density).toInt()
+            val clampedRadius = cornerRadiusPx.coerceIn(0f, min(w, h) * 0.5f)
 
-        val rec = outNode.beginRecording(layers.nodeWidth, layers.nodeHeight)
-        try {
-            layers.record(rec, reRecordHalf = true) { halfCanvas ->
+            val boundsLeft = floor(relLeft).toInt()
+            val boundsTop = floor(relTop).toInt()
+            shapeBounds.set(boundsLeft, boundsTop, boundsLeft + w, boundsTop + h)
+            srcRect.set(shapeBounds)
+            srcRect.inset(-padPx, -padPx)
+            val srcW = srcRect.width().coerceAtLeast(1)
+            val srcH = srcRect.height().coerceAtLeast(1)
+
+            val effectDirty = !hasEffect || w != cachedW || h != cachedH ||
+                clampedRadius != cachedRadius || dark != cachedDark ||
+                shadow != cachedShadow || tintColor != cachedTint
+            if (effectDirty) {
+                layers.layout(srcW, srcH, panel, sideDp)
+                sheet.setNight(dark)
+                sheet.setShadow(shadow)
+                sheet.setTint(tintColor)
+                sheet.setShapes(GlassShape(shapeBounds, clampedRadius), null, srcRect.left, srcRect.top, 0f)
+                sheet.setLayers(srcW, srcH, layers)
+                val fx = sheet.effect() ?: return false
+                outNode.setPosition(0, 0, layers.nodeWidth, layers.nodeHeight)
+                outNode.setRenderEffect(fx)
+                cachedW = w; cachedH = h; cachedRadius = clampedRadius
+                cachedDark = dark; cachedShadow = shadow; cachedTint = tintColor
+                hasEffect = true
+            }
+
+            // Record child blur cells before opening outNode.beginRecording() so recordings are never nested.
+            layers.prepare(reRecordHalf = true) { halfCanvas ->
                 // Fill the full aligned padded region with opaque page bg so boundary padding never leaks dark alpha.
                 halfCanvas.drawColor(pageBgArgb)
                 halfCanvas.translate(-srcRect.left.toFloat(), -srcRect.top.toFloat())
                 halfCanvas.drawRenderNode(sourceNode)
             }
-        } finally {
-            outNode.endRecording()
-        }
+            val rec = outNode.beginRecording(layers.nodeWidth, layers.nodeHeight)
+            try {
+                layers.drawTo(rec)
+            } finally {
+                outNode.endRecording()
+            }
 
-        val dx = srcRect.left - relLeft
-        val dy = srcRect.top - relTop
-        canvas.save()
-        try {
-            canvas.translate(dx, dy)
-            canvas.clipRect(0, 0, srcW, srcH)
-            canvas.drawRenderNode(outNode)
-        } finally {
-            canvas.restore()
+            val dx = srcRect.left - relLeft
+            val dy = srcRect.top - relTop
+            canvas.save()
+            try {
+                canvas.translate(dx, dy)
+                canvas.clipRect(0, 0, srcW, srcH)
+                canvas.drawRenderNode(outNode)
+            } finally {
+                canvas.restore()
+            }
+            true
+        } catch (t: Throwable) {
+            hasEffect = false
+            GlassRenderSafety.tripAgsl("LiquidGlassSurfaceRenderer.draw", t)
+            false
         }
     }
     fun dispose() {
@@ -435,34 +469,45 @@ private class FrostedBlurRenderer(density: Float) {
         widthPx: Float,
         heightPx: Float,
         @ColorInt pageBgArgb: Int,
-    ) {
-        val w = ceil(widthPx).toInt().coerceAtLeast(1)
-        val h = ceil(heightPx).toInt().coerceAtLeast(1)
-        val pad = ceil(blurRadiusPx * 1.5f).toInt()
-        val srcW = w + pad * 2
-        val srcH = h + pad * 2
-        if (srcW != cachedW || srcH != cachedH) {
-            blurNode.setPosition(0, 0, srcW, srcH)
-            blurNode.setRenderEffect(
-                RenderEffect.createBlurEffect(blurRadiusPx, blurRadiusPx, Shader.TileMode.CLAMP)
-            )
-            cachedW = srcW
-            cachedH = srcH
+    ): Boolean {
+        if (!GlassRenderSafety.canUseBackdropBlur || !sourceNode.hasDisplayList()) return false
+        if (!relLeft.isFinite() || !relTop.isFinite() || !widthPx.isFinite() || !heightPx.isFinite() || widthPx < 1f || heightPx < 1f) {
+            return false
         }
-        val rec = blurNode.beginRecording(srcW, srcH)
-        try {
-            rec.drawColor(pageBgArgb)
-            rec.translate(-(relLeft - pad), -(relTop - pad))
-            rec.drawRenderNode(sourceNode)
-        } finally {
-            blurNode.endRecording()
-        }
-        canvas.save()
-        try {
-            canvas.translate(-pad.toFloat(), -pad.toFloat())
-            canvas.drawRenderNode(blurNode)
-        } finally {
-            canvas.restore()
+        return try {
+            val w = ceil(widthPx).toInt().coerceAtLeast(1)
+            val h = ceil(heightPx).toInt().coerceAtLeast(1)
+            val pad = ceil(blurRadiusPx * 1.5f).toInt()
+            val srcW = w + pad * 2
+            val srcH = h + pad * 2
+            if (srcW != cachedW || srcH != cachedH) {
+                blurNode.setPosition(0, 0, srcW, srcH)
+                blurNode.setRenderEffect(
+                    RenderEffect.createBlurEffect(blurRadiusPx, blurRadiusPx, Shader.TileMode.CLAMP)
+                )
+                cachedW = srcW
+                cachedH = srcH
+            }
+            val rec = blurNode.beginRecording(srcW, srcH)
+            try {
+                rec.drawColor(pageBgArgb)
+                rec.translate(-(relLeft - pad), -(relTop - pad))
+                rec.drawRenderNode(sourceNode)
+            } finally {
+                blurNode.endRecording()
+            }
+            canvas.save()
+            try {
+                canvas.translate(-pad.toFloat(), -pad.toFloat())
+                canvas.drawRenderNode(blurNode)
+            } finally {
+                canvas.restore()
+            }
+            true
+        } catch (t: Throwable) {
+            cachedW = -1; cachedH = -1
+            GlassRenderSafety.tripHardwareBlur("FrostedBlurRenderer.draw", t)
+            false
         }
     }
 
@@ -500,51 +545,63 @@ private class GlassLensRenderer(density: Float, dark: Boolean) {
         strength: Float,
         @ColorInt tintColor: Int,
         @ColorInt pageBgArgb: Int,
-    ) {
-        val w = ceil(widthPx).toInt().coerceAtLeast(1)
-        val h = ceil(heightPx).toInt().coerceAtLeast(1)
-        val padPx = ceil(20f * density).toInt()
-        val clampedRadius = cornerRadiusPx.coerceIn(0f, min(w, h) * 0.5f)
-        val boundsLeft = floor(relLeft).toInt()
-        val boundsTop = floor(relTop).toInt()
-        shapeBounds.set(boundsLeft, boundsTop, boundsLeft + w, boundsTop + h)
-        srcRect.set(shapeBounds)
-        srcRect.inset(-padPx, -padPx)
-        val srcW = srcRect.width().coerceAtLeast(1)
-        val srcH = srcRect.height().coerceAtLeast(1)
-
-        val effectDirty = !hasEffect || w != cachedW || h != cachedH ||
-            clampedRadius != cachedRadius || dark != cachedDark ||
-            strength != cachedStrength || tintColor != cachedTint
-        if (effectDirty) {
-            lens.setDark(dark)
-            lens.setStrength(strength)
-            lens.setTint(tintColor)
-            lens.setShape(GlassShape(shapeBounds, clampedRadius), srcRect.left, srcRect.top)
-            outNode.setPosition(0, 0, srcW, srcH)
-            outNode.setRenderEffect(lens.effect())
-            cachedW = w; cachedH = h; cachedRadius = clampedRadius
-            cachedDark = dark; cachedStrength = strength; cachedTint = tintColor
-            hasEffect = true
+    ): Boolean {
+        if (!GlassRenderSafety.canUseAgsl || !sourceNode.hasDisplayList()) return false
+        if (!relLeft.isFinite() || !relTop.isFinite() || !widthPx.isFinite() || !heightPx.isFinite() || widthPx < 1f || heightPx < 1f) {
+            return false
         }
+        return try {
+            val w = ceil(widthPx).toInt().coerceAtLeast(1)
+            val h = ceil(heightPx).toInt().coerceAtLeast(1)
+            val padPx = ceil(20f * density).toInt()
+            val clampedRadius = cornerRadiusPx.coerceIn(0f, min(w, h) * 0.5f)
+            val boundsLeft = floor(relLeft).toInt()
+            val boundsTop = floor(relTop).toInt()
+            shapeBounds.set(boundsLeft, boundsTop, boundsLeft + w, boundsTop + h)
+            srcRect.set(shapeBounds)
+            srcRect.inset(-padPx, -padPx)
+            val srcW = srcRect.width().coerceAtLeast(1)
+            val srcH = srcRect.height().coerceAtLeast(1)
 
-        val rec = outNode.beginRecording(srcW, srcH)
-        try {
-            rec.drawColor(pageBgArgb)
-            rec.translate(-srcRect.left.toFloat(), -srcRect.top.toFloat())
-            rec.drawRenderNode(sourceNode)
-        } finally {
-            outNode.endRecording()
-        }
+            val effectDirty = !hasEffect || w != cachedW || h != cachedH ||
+                clampedRadius != cachedRadius || dark != cachedDark ||
+                strength != cachedStrength || tintColor != cachedTint
+            if (effectDirty) {
+                lens.setDark(dark)
+                lens.setStrength(strength)
+                lens.setTint(tintColor)
+                lens.setShape(GlassShape(shapeBounds, clampedRadius), srcRect.left, srcRect.top)
+                val fx = lens.effect() ?: return false
+                outNode.setPosition(0, 0, srcW, srcH)
+                outNode.setRenderEffect(fx)
+                cachedW = w; cachedH = h; cachedRadius = clampedRadius
+                cachedDark = dark; cachedStrength = strength; cachedTint = tintColor
+                hasEffect = true
+            }
 
-        val dx = srcRect.left - relLeft
-        val dy = srcRect.top - relTop
-        canvas.save()
-        try {
-            canvas.translate(dx, dy)
-            canvas.drawRenderNode(outNode)
-        } finally {
-            canvas.restore()
+            val rec = outNode.beginRecording(srcW, srcH)
+            try {
+                rec.drawColor(pageBgArgb)
+                rec.translate(-srcRect.left.toFloat(), -srcRect.top.toFloat())
+                rec.drawRenderNode(sourceNode)
+            } finally {
+                outNode.endRecording()
+            }
+
+            val dx = srcRect.left - relLeft
+            val dy = srcRect.top - relTop
+            canvas.save()
+            try {
+                canvas.translate(dx, dy)
+                canvas.drawRenderNode(outNode)
+            } finally {
+                canvas.restore()
+            }
+            true
+        } catch (t: Throwable) {
+            hasEffect = false
+            GlassRenderSafety.tripAgsl("GlassLensRenderer.draw", t)
+            false
         }
     }
 
@@ -586,7 +643,7 @@ fun Modifier.liquidGlass(
         else -> Color(0xFF15171C)
     }
 
-    val useAgsl = isLiquid && backdrop != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    val useAgsl = isLiquid && backdrop != null && GlassRenderSafety.canUseAgsl
 
     if (useAgsl && backdrop != null) {
         val renderer = remember(density) {
@@ -641,7 +698,8 @@ fun Modifier.liquidGlass(
                 val holder = backdrop.sourceHolder as? BackdropSourceHolder
                 val nativeCanvas = drawContext.canvas.nativeCanvas
                 val cornerPx = shape.topStart.toPx(size, this)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                val drawnAgsl = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    GlassRenderSafety.canUseAgsl &&
                     renderer != null &&
                     holder != null &&
                     backdrop.isReady &&
@@ -670,6 +728,10 @@ fun Modifier.liquidGlass(
                         tintColor = combinedTint.toArgb(),
                         pageBgArgb = pageBgArgb,
                     )
+                } else {
+                    false
+                }
+                if (drawnAgsl) {
                     clipPath.rewind()
                     clipRect.set(0f, 0f, size.width, size.height)
                     clipPath.addRoundRect(clipRect, cornerPx, cornerPx, android.graphics.Path.Direction.CW)
@@ -698,7 +760,7 @@ fun Modifier.liquidGlass(
     } else {
         // API 31+ hardware frosted blur when backdrop is available (covers FROSTED on API 31+ and LIQUID on API 31-32);
         // translucent fallback when backdrop is null or API < 31.
-        val useHardwareFrost = backdrop != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        val useHardwareFrost = backdrop != null && GlassRenderSafety.canUseBackdropBlur
         val frostRenderer = if (useHardwareFrost) {
             remember(density) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) FrostedBlurRenderer(density) else null
@@ -767,6 +829,7 @@ fun Modifier.liquidGlass(
                         val nativeCanvas = drawContext.canvas.nativeCanvas
                         var drewBlur = false
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                            GlassRenderSafety.canUseBackdropBlur &&
                             holder != null &&
                             backdrop.isReady &&
                             !backdrop.isRecording &&
@@ -780,7 +843,7 @@ fun Modifier.liquidGlass(
                             } else {
                                 c.bg.toArgb() or (0xFF shl 24)
                             }
-                            frostRenderer.draw(
+                            drewBlur = frostRenderer.draw(
                                 canvas = nativeCanvas,
                                 sourceNode = holder.node,
                                 relLeft = relLeft,
@@ -789,7 +852,6 @@ fun Modifier.liquidGlass(
                                 heightPx = size.height,
                                 pageBgArgb = pageBgArgb,
                             )
-                            drewBlur = true
                         }
                         val fill = when {
                             drewBlur && !isLiquid -> frostBlurTint
@@ -842,7 +904,7 @@ fun Modifier.glassSelectionLens(
     val isDark = dark ?: c.dark
     val isLiquid = GlassStylePref.style == GlassStyle.LIQUID
     val density = LocalDensity.current.density
-    val useLens = isLiquid && backdrop != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    val useLens = isLiquid && backdrop != null && GlassRenderSafety.canUseAgsl
 
     if (useLens && backdrop != null) {
         val renderer = remember(density) {
@@ -881,7 +943,9 @@ fun Modifier.glassSelectionLens(
                 val tick = backdrop.drawTick + posTick
                 val holder = backdrop.sourceHolder as? BackdropSourceHolder
                 val nativeCanvas = drawContext.canvas.nativeCanvas
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                val cornerPx = shape.topStart.toPx(size, this)
+                val drewLens = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    GlassRenderSafety.canUseAgsl &&
                     renderer != null &&
                     holder != null &&
                     backdrop.isReady &&
@@ -889,7 +953,6 @@ fun Modifier.glassSelectionLens(
                     nativeCanvas.isHardwareAccelerated &&
                     size.width >= 1f && size.height >= 1f
                 ) {
-                    val cornerPx = shape.topStart.toPx(size, this)
                     val relLeft = posHolder[0] + offsetXPx() - backdrop.sourceOriginInWindow.x
                     val relTop = posHolder[1] + offsetYPx() - backdrop.sourceOriginInWindow.y
                     val pageBgArgb = if (AndroidColor.alpha(backdrop.lastBackgroundArgb) == 255) {
@@ -911,9 +974,12 @@ fun Modifier.glassSelectionLens(
                         tintColor = tint.toArgb(),
                         pageBgArgb = pageBgArgb,
                     )
+                } else {
+                    false
+                }
+                if (drewLens) {
                     drawContent()
                 } else {
-                    val cornerPx = shape.topStart.toPx(size, this)
                     drawRoundRect(
                         color = fallbackTint,
                         cornerRadius = androidx.compose.ui.geometry.CornerRadius(cornerPx, cornerPx),

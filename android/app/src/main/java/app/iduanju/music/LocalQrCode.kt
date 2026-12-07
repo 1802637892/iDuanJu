@@ -6,10 +6,35 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 
 /**
- * Pure-Kotlin ISO/IEC 18004 QR Code encoder (Byte mode, Level L, Version 4 & 5, single RS block).
- * Renders NetEase QR login codes 100% locally on-device with zero external image proxy.
+ * Pure-Kotlin ISO/IEC 18004 QR Code encoder (Byte mode, Level L, Versions 4–10, up to 271 UTF-8 bytes).
+ * Renders login QR codes 100% locally on-device with zero external image proxy.
  */
 internal object LocalQrCode {
+    private data class QrSpec(
+        val version: Int,
+        val size: Int,
+        val maxBytes: Int,
+        val lengthBits: Int,
+        val dataCw: Int,
+        val ecPerBlock: Int,
+        val group1Blocks: Int,
+        val group1DataCw: Int,
+        val group2Blocks: Int,
+        val group2DataCw: Int,
+        val alignCenters: IntArray,
+        val versionBits: Int,
+    )
+
+    // ISO/IEC 18004 Level L, Byte mode (Versions 4..10)
+    private val SPECS = listOf(
+        QrSpec(4, 33, 78, 8, 80, 20, 1, 80, 0, 0, intArrayOf(6, 26), 0),
+        QrSpec(5, 37, 106, 8, 108, 26, 1, 108, 0, 0, intArrayOf(6, 30), 0),
+        QrSpec(6, 41, 134, 8, 136, 18, 2, 68, 0, 0, intArrayOf(6, 34), 0),
+        QrSpec(7, 45, 154, 8, 156, 20, 2, 78, 0, 0, intArrayOf(6, 22, 38), 0x07C94),
+        QrSpec(8, 49, 192, 8, 194, 24, 2, 97, 0, 0, intArrayOf(6, 24, 42), 0x085BC),
+        QrSpec(9, 53, 230, 8, 232, 30, 2, 116, 0, 0, intArrayOf(6, 26, 46), 0x09A99),
+        QrSpec(10, 57, 271, 16, 274, 18, 2, 68, 2, 69, intArrayOf(6, 28, 50), 0x0A4D3),
+    )
     private val gfExp = IntArray(512)
     private val gfLog = IntArray(256)
 
@@ -55,30 +80,20 @@ internal object LocalQrCode {
     fun encode(content: String, pixelSize: Int = 360): ImageBitmap? =
         encodeBitmap(content, pixelSize)?.asImageBitmap()
 
-    fun encodeBitmap(content: String, pixelSize: Int = 360): Bitmap? {
+    internal fun encodeMatrix(content: String): Array<BooleanArray>? {
         val bytes = content.toByteArray(Charsets.UTF_8)
-        val version: Int
-        val size: Int
-        val dataCw: Int
-        val ecCw: Int
-        val alignCenter: Int
-        when {
-            bytes.size <= 78 -> {
-                version = 4; size = 33; dataCw = 80; ecCw = 20; alignCenter = 26
-            }
-            bytes.size <= 106 -> {
-                version = 5; size = 37; dataCw = 108; ecCw = 26; alignCenter = 30
-            }
-            else -> return null
-        }
+        val spec = SPECS.firstOrNull { bytes.size <= it.maxBytes } ?: return null
+        val version = spec.version
+        val size = spec.size
+        val dataCw = spec.dataCw
 
-        // 1. Build bit stream (Mode 0100 + 8-bit length + UTF-8 bytes + terminator + pad bytes)
+        // 1. Build bit stream (Mode 0100 + 8/16-bit length + UTF-8 bytes + terminator + pad bytes)
         val bits = ArrayList<Int>(dataCw * 8)
         fun pushBits(v: Int, count: Int) {
             for (i in count - 1 downTo 0) bits.add((v ushr i) and 1)
         }
         pushBits(0b0100, 4)
-        pushBits(bytes.size, 8)
+        pushBits(bytes.size, spec.lengthBits)
         for (b in bytes) pushBits(b.toInt() and 0xFF, 8)
         val remTerm = (dataCw * 8 - bits.size).coerceAtMost(4)
         pushBits(0, remTerm)
@@ -93,10 +108,37 @@ internal object LocalQrCode {
             for (k in 0 until 8) v = (v shl 1) or bits[idx * 8 + k]
             v
         }
-        val ec = rsCompute(data, ecCw)
-        val allCodewords = IntArray(dataCw + ecCw)
-        System.arraycopy(data, 0, allCodewords, 0, dataCw)
-        System.arraycopy(ec, 0, allCodewords, dataCw, ecCw)
+
+        // Split into RS blocks and interleave data & EC codewords per ISO/IEC 18004 Section 7.6
+        val dataBlocks = ArrayList<IntArray>(spec.group1Blocks + spec.group2Blocks)
+        val ecBlocks = ArrayList<IntArray>(spec.group1Blocks + spec.group2Blocks)
+        var offset = 0
+        repeat(spec.group1Blocks) {
+            val block = data.copyOfRange(offset, offset + spec.group1DataCw)
+            offset += spec.group1DataCw
+            dataBlocks.add(block)
+            ecBlocks.add(rsCompute(block, spec.ecPerBlock))
+        }
+        repeat(spec.group2Blocks) {
+            val block = data.copyOfRange(offset, offset + spec.group2DataCw)
+            offset += spec.group2DataCw
+            dataBlocks.add(block)
+            ecBlocks.add(rsCompute(block, spec.ecPerBlock))
+        }
+        val totalCodewords = dataCw + ecBlocks.size * spec.ecPerBlock
+        val allCodewords = IntArray(totalCodewords)
+        var outIdx = 0
+        val maxBlockData = maxOf(spec.group1DataCw, spec.group2DataCw)
+        for (i in 0 until maxBlockData) {
+            for (blk in dataBlocks) {
+                if (i < blk.size) allCodewords[outIdx++] = blk[i]
+            }
+        }
+        for (i in 0 until spec.ecPerBlock) {
+            for (ec in ecBlocks) {
+                allCodewords[outIdx++] = ec[i]
+            }
+        }
 
         // 2. Place function patterns
         val modules = Array(size) { BooleanArray(size) }
@@ -128,11 +170,19 @@ internal object LocalQrCode {
         drawFinder(0, size - 7)
         drawFinder(size - 7, 0)
 
-        // Alignment pattern at (alignCenter, alignCenter)
-        for (dr in -2..2) {
-            for (dc in -2..2) {
-                val dist = maxOf(kotlin.math.abs(dr), kotlin.math.abs(dc))
-                setFn(alignCenter + dr, alignCenter + dc, dist != 1)
+        // Alignment patterns (skip corners overlapping the 3 finder patterns)
+        for (ar in spec.alignCenters) {
+            for (ac in spec.alignCenters) {
+                val overlapsFinder = (ar == 6 && ac == 6) ||
+                    (ar == 6 && ac == size - 7) ||
+                    (ar == size - 7 && ac == 6)
+                if (overlapsFinder) continue
+                for (dr in -2..2) {
+                    for (dc in -2..2) {
+                        val dist = maxOf(kotlin.math.abs(dr), kotlin.math.abs(dc))
+                        setFn(ar + dr, ac + dc, dist != 1)
+                    }
+                }
             }
         }
 
@@ -140,6 +190,16 @@ internal object LocalQrCode {
         for (i in 8 until size - 8) {
             setFn(6, i, i % 2 == 0)
             setFn(i, 6, i % 2 == 0)
+        }
+
+        // Version information (Versions >= 7)
+        if (version >= 7) {
+            val vb = spec.versionBits
+            for (k in 0 until 18) {
+                val bit = ((vb ushr k) and 1) == 1
+                setFn(size - 11 + (k % 3), k / 3, bit)
+                setFn(k / 3, size - 11 + (k % 3), bit)
+            }
         }
 
         // Format info: Level L (01) + Mask 0 (000) -> BCH(15,5) ^ 0x5412 = 0x77C4
@@ -186,6 +246,12 @@ internal object LocalQrCode {
             col -= 2
             upward = !upward
         }
+        return modules
+    }
+
+    fun encodeBitmap(content: String, pixelSize: Int = 360): Bitmap? {
+        val modules = encodeMatrix(content) ?: return null
+        val size = modules.size
 
         // 4. Render crisp nearest-neighbor Bitmap with 4-module quiet zone
         val quiet = 4

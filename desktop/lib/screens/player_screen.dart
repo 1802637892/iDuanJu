@@ -40,6 +40,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
   bool _chromeVisible = true;
   bool _scrubbing = false;
   double _scrubFraction = 0.0;
+  Duration? _seekHoldTarget;
+  DateTime _seekHoldSoftUntil = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _seekHoldHardUntil = DateTime.fromMillisecondsSinceEpoch(0);
+  Duration _lastPositiveDuration = Duration.zero;
+  String _timelineMediaKey = '';
   bool _longPressSpeedActive = false;
   double _savedRateBeforeHold = 1.0;
   String? _osdText;
@@ -147,14 +152,61 @@ class _PlayerScreenState extends State<PlayerScreen> {
     ctrl.playEpisode(ctrl.activeLineIndex, next);
   }
 
+  String _currentMediaKey(AppController ctrl) =>
+      '${ctrl.activeDetail?.id ?? ''}:${ctrl.activeLineIndex}:${ctrl.activeEpisodeIndex}';
+
+  void _syncTimelineMedia(AppController ctrl) {
+    final key = _currentMediaKey(ctrl);
+    if (key != _timelineMediaKey) {
+      _timelineMediaKey = key;
+      _seekHoldTarget = null;
+      _lastPositiveDuration = Duration.zero;
+    }
+  }
+
+  void _beginSeekHold(AppController ctrl, Duration target) {
+    _syncTimelineMedia(ctrl);
+    final now = DateTime.now();
+    _seekHoldTarget = target;
+    _seekHoldSoftUntil = now.add(const Duration(seconds: 3));
+    _seekHoldHardUntil = now.add(const Duration(seconds: 10));
+  }
+
+  ({Duration pos, Duration dur}) _resolveTimeline(AppController ctrl, Duration rawPos) {
+    _syncTimelineMedia(ctrl);
+    final rawDur = ctrl.videoPlayer.state.duration;
+    if (rawDur > Duration.zero) {
+      _lastPositiveDuration = rawDur;
+    }
+    final dur = rawDur > Duration.zero ? rawDur : _lastPositiveDuration;
+    final hold = _seekHoldTarget;
+    if (hold != null) {
+      final now = DateTime.now();
+      final buffering = ctrl.videoPlayer.state.buffering;
+      final nearTarget = (rawPos - hold).inMilliseconds.abs() <= 1500;
+      final settled = !buffering && (nearTarget || now.isAfter(_seekHoldSoftUntil));
+      if (settled || now.isAfter(_seekHoldHardUntil)) {
+        _seekHoldTarget = null;
+      } else {
+        return (pos: hold, dur: dur);
+      }
+    }
+    return (pos: rawPos, dur: dur);
+  }
+
   void _seekRelative(int seconds) {
     if (widget.ctrl.isPlayingLive) return;
-    final p = widget.ctrl.videoPlayer;
-    final cur = p.state.position;
-    final dur = p.state.duration;
+    final ctrl = widget.ctrl;
+    final p = ctrl.videoPlayer;
+    _syncTimelineMedia(ctrl);
+    final cur = _seekHoldTarget ?? p.state.position;
+    final rawDur = p.state.duration;
+    final dur = rawDur > Duration.zero ? rawDur : _lastPositiveDuration;
     final target = cur + Duration(seconds: seconds);
     final clamped = target < Duration.zero ? Duration.zero : (dur > Duration.zero && target > dur ? dur : target);
+    _beginSeekHold(ctrl, clamped);
     p.seek(clamped);
+    setState(() {});
     _showOsd(seconds > 0 ? '快进 ${seconds}s' : '快退 ${-seconds}s');
     _flashChrome();
   }

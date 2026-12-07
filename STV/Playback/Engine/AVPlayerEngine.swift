@@ -202,9 +202,13 @@ import UIKit
         if player.rate != 0 { player.rate = r }
     }
 
+    private var seekingCount = 0
+
     func seek(to seconds: Double) async {
         guard let item = player.currentItem, item.status != .failed else { return }
         let gen = generation
+        seekingCount += 1
+        defer { seekingCount = max(0, seekingCount - 1) }
         transport.suppress(for: 0.4)
         player.volume = 1.0
         let tol = CMTime(seconds: 0.15, preferredTimescale: 600)
@@ -213,6 +217,7 @@ import UIKit
     }
 
     func stop() {
+        seekingCount = 0
         transport.acceptingRequests = false
         transport.suppress(for: 0.5)
         generation += 1
@@ -281,6 +286,7 @@ import UIKit
             }
         }
     }
+    var isSeeking: Bool { seekingCount > 0 }
     var isWaiting: Bool { player.timeControlStatus == .waitingToPlayAtSpecifiedRate }
     var isPaused: Bool { player.timeControlStatus == .paused }
     var muted: Bool { get { player.isMuted } set { player.isMuted = newValue } }

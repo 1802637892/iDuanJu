@@ -140,7 +140,7 @@ class GlassBackdropState internal constructor(
     internal val defaultBackground: Color = Color.Unspecified,
 ) {
     internal val sourceHolder: Any? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) BackdropSourceHolder() else null
+        if (GlassRenderSafety.canUseBackdropBlur && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) BackdropSourceHolder() else null
 
     internal var sourceOriginInWindow: Offset = Offset.Zero
         private set
@@ -171,8 +171,9 @@ class GlassBackdropState internal constructor(
     val hasActiveConsumers: Boolean get() = consumerCount > 0
 
     val isReady: Boolean
-        get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            hasRecorded && sourceSize.width > 0 && sourceSize.height > 0
+        get() = GlassRenderSafety.canUseBackdropBlur &&
+            hasRecorded && sourceSize.width > 0 && sourceSize.height > 0 &&
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && (sourceHolder as? BackdropSourceHolder)?.node?.hasDisplayList() == true)
 
     internal fun attachConsumer() {
         consumerCount++
@@ -245,45 +246,57 @@ fun Modifier.glassBackdropSource(
 ): Modifier = this
     .onGloballyPositioned { coords -> state.updateSourceCoordinates(coords) }
     .drawWithContent {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        if (GlassRenderSafety.canUseBackdropBlur &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             state.hasActiveConsumers &&
             !state.isRecording &&
-            size.width >= 1f && size.height >= 1f
+            size.width.isFinite() && size.height.isFinite() &&
+            size.width >= 1f && size.height >= 1f &&
+            size.width <= 8192f && size.height <= 8192f
         ) {
             val holder = state.sourceHolder as? BackdropSourceHolder
             val nativeCanvas = drawContext.canvas.nativeCanvas
             if (holder != null && nativeCanvas.isHardwareAccelerated) {
-                val w = ceil(size.width).toInt().coerceAtLeast(1)
-                val h = ceil(size.height).toInt().coerceAtLeast(1)
+                val w = ceil(size.width).toInt().coerceIn(1, 8192)
+                val h = ceil(size.height).toInt().coerceIn(1, 8192)
                 val node = holder.node
-                node.setPosition(0, 0, w, h)
-                val bg = if (backgroundColor != Color.Unspecified) backgroundColor else state.defaultBackground
-                if (bg != Color.Unspecified) {
-                    state.lastBackgroundArgb = bg.toArgb()
-                }
-                state.isRecording = true
-                val rec = node.beginRecording(w, h)
+                var drewToCanvas = false
                 try {
+                    node.setPosition(0, 0, w, h)
+                    val bg = if (backgroundColor != Color.Unspecified) backgroundColor else state.defaultBackground
                     if (bg != Color.Unspecified) {
-                        rec.drawColor(bg.toArgb())
+                        state.lastBackgroundArgb = bg.toArgb()
                     }
-                    val prevCanvas = drawContext.canvas
-                    val prevSize = drawContext.size
-                    drawContext.canvas = Canvas(rec)
-                    drawContext.size = size
+                    state.isRecording = true
+                    val rec = node.beginRecording(w, h)
                     try {
-                        drawContent()
+                        if (bg != Color.Unspecified) {
+                            rec.drawColor(bg.toArgb())
+                        }
+                        val prevCanvas = drawContext.canvas
+                        val prevSize = drawContext.size
+                        drawContext.canvas = Canvas(rec)
+                        drawContext.size = size
+                        try {
+                            drawContent()
+                        } finally {
+                            drawContext.canvas = prevCanvas
+                            drawContext.size = prevSize
+                        }
                     } finally {
-                        drawContext.canvas = prevCanvas
-                        drawContext.size = prevSize
+                        node.endRecording()
+                        state.isRecording = false
                     }
-                } finally {
-                    node.endRecording()
+                    state.markRecorded(w, h)
+                    if (node.hasDisplayList()) {
+                        nativeCanvas.drawRenderNode(node)
+                        drewToCanvas = true
+                    }
+                } catch (t: Throwable) {
                     state.isRecording = false
+                    GlassRenderSafety.tripHardwareBlur("glassBackdropSource", t)
                 }
-                state.markRecorded(w, h)
-                nativeCanvas.drawRenderNode(node)
-                return@drawWithContent
+                if (drewToCanvas) return@drawWithContent
             }
         }
         drawContent()
@@ -309,6 +322,7 @@ internal class GlassLayers(private val density: Float) {
     private val blurRadii = FloatArray(5) { Float.NaN }
     private val copyRecordedW = IntArray(5)
     private val copyRecordedH = IntArray(5)
+    private val anchorPaint = android.graphics.Paint().apply { color = 0x01000000 }
 
     fun dispose() {
         half.discardDisplayList()
@@ -419,7 +433,11 @@ internal class GlassLayers(private val density: Float) {
         }
     }
 
-    fun record(recording: AndroidCanvas, reRecordHalf: Boolean = true, draw: (AndroidCanvas) -> Unit) {
+    /**
+     * Records all child [RenderNode] display lists sequentially BEFORE the outer glass node begins recording.
+     * Avoids nested `RenderNode.beginRecording()` calls that can destabilize HWUI/Skia on Android 16 / Mali drivers.
+     */
+    fun prepare(reRecordHalf: Boolean = true, draw: (AndroidCanvas) -> Unit) {
         val halfUpdated = reRecordHalf || !half.hasDisplayList()
         if (halfUpdated) {
             val canvas = half.beginRecording()
@@ -430,40 +448,46 @@ internal class GlassLayers(private val density: Float) {
                 half.endRecording()
             }
         }
-        val halfW = halfCell[2]
-        val halfH = halfCell[3]
-        if (halfW > 0f && halfH > 0f) {
-            recording.save()
-            recording.scale(1f / halfW, 1f / halfH)
+        prepareCopy(fill, 0, fillCell, GlassOptics.CELL, halfUpdated)
+        prepareCopy(low, 1, lowCell, GlassOptics.CELL, halfUpdated)
+        prepareCopy(high, 2, highCell, GlassOptics.CELL, halfUpdated)
+        prepareCopy(glow, 3, glowCell, GlassOptics.GLOW_CELL, halfUpdated)
+        prepareCopy(edge, 4, edgeCell, GlassOptics.CELL, halfUpdated)
+    }
+
+    /** Emits pre-recorded child nodes into [recording] without starting any nested `beginRecording()`. */
+    fun drawTo(recording: AndroidCanvas) {
+        if (half.hasDisplayList()) {
             recording.drawRenderNode(half)
-            recording.restore()
         }
-        recording.drawRenderNode(half)
-        copy(fill, 0, fillCell, GlassOptics.CELL, halfUpdated, recording)
-        copy(low, 1, lowCell, GlassOptics.CELL, halfUpdated, recording)
-        copy(high, 2, highCell, GlassOptics.CELL, halfUpdated, recording)
-        copy(glow, 3, glowCell, GlassOptics.GLOW_CELL, halfUpdated, recording)
-        copy(edge, 4, edgeCell, GlassOptics.CELL, halfUpdated, recording)
-        if (halfW > 0f && halfH > 0f) {
-            recording.save()
-            recording.translate(anchorX.toFloat(), anchorY.toFloat())
-            recording.scale(1f / halfW, 1f / halfH)
-            recording.drawRenderNode(half)
-            recording.restore()
+        drawCopy(fill, fillCell, recording)
+        drawCopy(low, lowCell, recording)
+        drawCopy(high, highCell, recording)
+        drawCopy(glow, glowCell, recording)
+        drawCopy(edge, edgeCell, recording)
+        // Expand display-list bounds to (anchorX + 1, anchorY + 1) with a 1x1 pixel rect instead of
+        // scaling `half` down to ~0.002x (near-zero matrix scales can trip Skia/Mali drivers on API 36).
+        if (anchorX > 0 && anchorY > 0) {
+            recording.drawRect(
+                anchorX.toFloat(),
+                anchorY.toFloat(),
+                (anchorX + 1).toFloat(),
+                (anchorY + 1).toFloat(),
+                anchorPaint,
+            )
         }
     }
 
-    private fun copy(
+    private fun prepareCopy(
         node: RenderNode,
         slot: Int,
         cell: FloatArray,
         scale: Int,
         force: Boolean,
-        recording: AndroidCanvas,
     ) {
         val w = cell[2].toInt()
         val h = cell[3].toInt()
-        if (w <= 0 || h <= 0) return
+        if (w <= 0 || h <= 0 || !half.hasDisplayList()) return
         if (force || !node.hasDisplayList() || copyRecordedW[slot] != w || copyRecordedH[slot] != h) {
             val canvas = node.beginRecording()
             try {
@@ -475,6 +499,10 @@ internal class GlassLayers(private val density: Float) {
             copyRecordedW[slot] = w
             copyRecordedH[slot] = h
         }
+    }
+
+    private fun drawCopy(node: RenderNode, cell: FloatArray, recording: AndroidCanvas) {
+        if (cell[2].toInt() <= 0 || cell[3].toInt() <= 0 || !node.hasDisplayList()) return
         recording.drawRenderNode(node)
     }
 
@@ -590,17 +618,23 @@ internal class GlassSheet(
         return (1.9f + 0.9f * panelT) * sig
     }
 
-    fun effect(): RenderEffect {
-        val pressed = pressAmount > 0f
-        val panelVariant = hasPanel || aSide > 64f || (hasB && bSide > 64f)
-        val dualMode = if (!hasB) 0 else if (blendPx > 0f) 2 else 1
-        val key = (if (night) 24 else 0) + dualMode * 8 + (if (panelVariant) 4 else 0) +
-            (if (hasLayers) 2 else 0) + (if (pressed) 1 else 0)
-        val shader = shaders[key] ?: RuntimeShader(
-            shaderSource(night, dualMode, panelVariant, hasLayers, pressed)
-        ).also { shaders[key] = it }
-        pushUniforms(shader, dualMode, panelVariant, hasLayers, pressed)
-        return RenderEffect.createRuntimeShaderEffect(shader, "content")
+    fun effect(): RenderEffect? {
+        if (!GlassRenderSafety.canUseAgsl) return null
+        return try {
+            val pressed = pressAmount > 0f
+            val panelVariant = hasPanel || aSide > 64f || (hasB && bSide > 64f)
+            val dualMode = if (!hasB) 0 else if (blendPx > 0f) 2 else 1
+            val key = (if (night) 24 else 0) + dualMode * 8 + (if (panelVariant) 4 else 0) +
+                (if (hasLayers) 2 else 0) + (if (pressed) 1 else 0)
+            val shader = shaders[key] ?: RuntimeShader(
+                shaderSource(night, dualMode, panelVariant, hasLayers, pressed)
+            ).also { shaders[key] = it }
+            pushUniforms(shader, dualMode, panelVariant, hasLayers, pressed)
+            RenderEffect.createRuntimeShaderEffect(shader, "content")
+        } catch (t: Throwable) {
+            GlassRenderSafety.tripAgsl("GlassSheet.effect", t)
+            null
+        }
     }
 
     private fun pushUniforms(

@@ -407,7 +407,7 @@ fun Modifier.ymDockSurface(
     val effectiveBackdrop = backdrop ?: LocalGlassBackdrop.current
     val useLiveGlass = effectiveBackdrop != null &&
         shape is androidx.compose.foundation.shape.CornerBasedShape &&
-        android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+        GlassRenderSafety.canUseBackdropBlur
     if (useLiveGlass && shape is androidx.compose.foundation.shape.CornerBasedShape) {
         return this.liquidGlass(
             backdrop = effectiveBackdrop,
@@ -519,7 +519,7 @@ fun Modifier.ymDashedRim(
 @Composable
 fun Modifier.dsBar(radius: Dp, haze: HazeState? = null): Modifier {
     val c = IdjThemeColors; val s = RoundedCornerShape(radius)
-    val blur = haze != null && android.os.Build.VERSION.SDK_INT >= 31
+    val blur = haze != null && GlassRenderSafety.canUseHazeBlur
     return this
         .shadow(20.dp, s, ambientColor = c.barShadow, spotColor = c.barShadow)
         .clip(s)
@@ -533,7 +533,7 @@ fun Modifier.dsBar(radius: Dp, haze: HazeState? = null): Modifier {
 fun Modifier.dsPinned(on: Boolean, haze: HazeState? = null): Modifier {
     val c = IdjThemeColors
     val a by animateFloatAsState(if (on) 1f else 0f, label = "pin")
-    val blur = haze != null && android.os.Build.VERSION.SDK_INT >= 31 && on
+    val blur = haze != null && GlassRenderSafety.canUseHazeBlur && on
     return this
         .then(if (blur) Modifier.hazeEffect(haze!!, HazeStyle(c.pin, emptyList(), 20.dp, noiseFactor = 0f)) else Modifier)
         .drawWithContent {

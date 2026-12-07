@@ -74,7 +74,7 @@ internal fun SubPage(
     val on by remember { derivedStateOf { latest() } }
     if (under) Box(Modifier.fillMaxSize().background(IdjThemeColors.bg)) {
         val top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 44.dp
-        Box(Modifier.fillMaxSize().then(if (android.os.Build.VERSION.SDK_INT >= 31) Modifier.hazeSource(haze) else Modifier)) { content(top) }
+        Box(Modifier.fillMaxSize().then(if (app.iduanju.ui.components.GlassRenderSafety.canUseHazeBlur) Modifier.hazeSource(haze) else Modifier)) { content(top) }
         SubPageHeader(title, onBack, on, haze, trailing)
     } else Column(Modifier.fillMaxSize().background(IdjThemeColors.bg)) {
         SubPageHeader(title, onBack, on, null, trailing)

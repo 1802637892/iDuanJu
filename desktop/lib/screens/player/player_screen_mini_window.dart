@@ -648,8 +648,10 @@ extension _PlayerScreenMiniWindowExt on _PlayerScreenState {
       stream: ctrl.videoPlayer.stream.position,
       initialData: ctrl.videoPlayer.state.position,
       builder: (_, posSnap) {
-        final pos = posSnap.data ?? Duration.zero;
-        final dur = ctrl.videoPlayer.state.duration;
+        final rawPos = posSnap.data ?? Duration.zero;
+        final resolved = _resolveTimeline(ctrl, rawPos);
+        final pos = resolved.pos;
+        final dur = resolved.dur;
         final maxMs = dur.inMilliseconds > 0 ? dur.inMilliseconds.toDouble() : 1.0;
         final liveFrac = (pos.inMilliseconds / maxMs).clamp(0.0, 1.0);
         final shownFrac = _scrubbing ? _scrubFraction : liveFrac;
@@ -679,6 +681,7 @@ extension _PlayerScreenMiniWindowExt on _PlayerScreenState {
                 onChanged: (v) => _rebuild(() => _scrubFraction = v),
                 onChangeEnd: (v) {
                   final target = Duration(milliseconds: (v * maxMs).round());
+                  _beginSeekHold(ctrl, target);
                   ctrl.videoPlayer.seek(target);
                   _rebuild(() => _scrubbing = false);
                   _rearmAutoHide();
@@ -736,10 +739,13 @@ extension _PlayerScreenMiniWindowExt on _PlayerScreenState {
       stream: ctrl.videoPlayer.stream.position,
       initialData: ctrl.videoPlayer.state.position,
       builder: (_, snap) {
-        final pos = snap.data ?? Duration.zero;
-        final dur = ctrl.videoPlayer.state.duration;
+        final resolved = _resolveTimeline(ctrl, snap.data ?? Duration.zero);
+        final dur = resolved.dur;
+        final shownPos = _scrubbing && dur > Duration.zero
+            ? Duration(milliseconds: (_scrubFraction * dur.inMilliseconds).round())
+            : resolved.pos;
         return Text(
-          '${_fmtDur(pos)} / ${_fmtDur(dur)}',
+          '${_fmtDur(shownPos)} / ${_fmtDur(dur)}',
           style: const TextStyle(
             color: Colors.white70,
             fontSize: 12,

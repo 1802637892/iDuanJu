@@ -815,6 +815,168 @@ import MediaPlayer
         XCTAssertGreaterThanOrEqual(e.loads, 2, "Persistent black screen must automatically reopen/failover")
         XCTAssertGreaterThanOrEqual(e.lastStart ?? 0, 12.0, "Failover must preserve the exact playback timestamp")
     }
+
+    func testLongVideoSeekHoldPreventsZeroSnapWhileEngineSeeksOrBuffers() async throws {
+        let e = TestPlayerEngine()
+        e.duration = 3600
+        e.currentTime = 45
+        e.holdSeeks = true
+        e.seekDelay = .milliseconds(120)
+        let co = coordinator(e)
+        defer { co.teardown() }
+        co.select(0)
+        try await ready(co, 0)
+        co.tick()
+        XCTAssertEqual(co.clock.sample.duration, 3600, accuracy: 0.1)
+
+        // User drags progress bar to 50% (1800s); engine transiently reports 0s and isSeeking/isWaiting while demuxer flushes.
+        e.simulatedSeeking = true
+        e.isWaiting = true
+        co.seek(fraction: 0.5)
+        XCTAssertEqual(co.clock.sample.time, 1800, accuracy: 0.5)
+
+        // Transient 0.0 time-pos & 0.0 duration while seeking/buffering must NOT pull the scrubber back to 0.
+        e.currentTime = 0
+        e.duration = 0
+        co.tick()
+        XCTAssertEqual(co.clock.sample.time, 1800, accuracy: 0.5, "Scrubber must not snap back to 0 during seek")
+        XCTAssertEqual(co.clock.sample.duration, 3600, accuracy: 0.5, "Known duration must be preserved across transient 0")
+        XCTAssertEqual(co.playhead, 1800, accuracy: 0.5, "Playhead must also hold target during seek")
+
+        // Even if the engine briefly fakes target time while still marked `isSeeking`, hold must stay intact until seek completes.
+        e.currentTime = 1800
+        co.tick()
+        e.currentTime = 0
+        co.tick()
+        XCTAssertEqual(co.clock.sample.time, 1800, accuracy: 0.5, "Transient 0 after premature time-pos echo while isSeeking must still be masked")
+
+        // Once seek finishes and playback resumes near target, tick releases hold and tracks real engine clock.
+        try await Task.sleep(for: .milliseconds(180))
+        e.simulatedSeeking = false
+        e.isWaiting = false
+        e.duration = 3600
+        e.currentTime = 1800.4
+        co.tick()
+        XCTAssertEqual(co.clock.sample.time, 1800.4, accuracy: 0.1)
+        XCTAssertNil(co.seekHold)
+    }
+
+    func testRootTabNavVisibilityAndStalePathSelfHealingRules() {
+        XCTAssertTrue(RootTabNavVisibility.shouldShowNav(pathIsEmpty: true, atRoot: true))
+        XCTAssertFalse(RootTabNavVisibility.shouldShowNav(pathIsEmpty: false, atRoot: true))
+        XCTAssertFalse(RootTabNavVisibility.shouldShowNav(pathIsEmpty: true, atRoot: false))
+        XCTAssertFalse(RootTabNavVisibility.shouldShowNav(pathIsEmpty: false, atRoot: false))
+
+        // Desync case: UIKit stack settled at root (count == 1), no transition in flight, but SwiftUI path stayed non-empty.
+        XCTAssertTrue(RootTabNavVisibility.shouldHealStalePath(navStackCount: 1, pathIsEmpty: false, hasActiveTransition: false))
+        // Never clear path while a push/pop transition is still animating.
+        XCTAssertFalse(RootTabNavVisibility.shouldHealStalePath(navStackCount: 1, pathIsEmpty: false, hasActiveTransition: true))
+        // Never clear path while a pushed view controller is actually on the stack.
+        XCTAssertFalse(RootTabNavVisibility.shouldHealStalePath(navStackCount: 2, pathIsEmpty: false, hasActiveTransition: false))
+        // No-op when path is already empty.
+        XCTAssertFalse(RootTabNavVisibility.shouldHealStalePath(navStackCount: 1, pathIsEmpty: true, hasActiveTransition: false))
+    }
+
+    func testPlayerStatusBarStaysWhiteInLightModeWithoutFlippingUnderlyingTheme() async throws {
+        let origAppearance = AppThemeStore.shared.appearance
+        AppThemeStore.shared.appearance = .light
+        StatusBarGate.shared.resetForTests()
+        defer {
+            StatusBarGate.shared.resetForTests()
+            AppThemeStore.shared.appearance = origAppearance
+        }
+        try await Task.sleep(for: .milliseconds(350))
+
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              let win = scene.windows.first(where: \.isKeyWindow) ?? scene.windows.first,
+              let root = win.rootViewController else {
+            XCTFail("Expected active UIWindowScene and rootViewController")
+            return
+        }
+        let mgr = try XCTUnwrap(scene.statusBarManager)
+
+        // 1. Root page in Light mode -> black status bar icons (.darkContent)
+        XCTAssertEqual(mgr.statusBarStyle, .darkContent, "Light mode root must display darkContent status bar")
+        XCTAssertFalse(mgr.isStatusBarHidden)
+
+        // 2. Push player in Light mode -> white status bar icons (.lightContent) while underlying nav root stays .light
+        let dummySeries = HGSeries(source: .telegram, seriesId: "sb-verify-\(UUID().uuidString)", title: "SBVerify", cover: "")
+        Router.push(.play(dummySeries, 0))
+        try await Task.sleep(for: .milliseconds(700))
+
+        XCTAssertEqual(mgr.statusBarStyle, .lightContent, "Black player in Light mode MUST have white (.lightContent) status bar icons")
+
+        // Verify the underlying NavigationStack root VC stays light (prevents black flash during back-swipe)
+        func findNav(_ vc: UIViewController) -> UINavigationController? {
+            if let nav = vc as? UINavigationController, nav.viewControllers.count >= 2 { return nav }
+            for ch in vc.children { if let found = findNav(ch) { return found } }
+            return nil
+        }
+        let nav = try XCTUnwrap(findNav(root), "Expected active UINavigationController with pushed player")
+        XCTAssertEqual(nav.viewControllers.first?.traitCollection.userInterfaceStyle, .light, "Underlying root page must stay Light during player presentation")
+        XCTAssertEqual(nav.topViewController?.overrideUserInterfaceStyle, .dark, "Player leaf controller must stay Dark")
+
+        // 3. Hide & show controls -> statusBarStyle stays .lightContent (no black/white flicker) and hidden toggles cleanly
+        let diagOwner = UUID()
+        StatusBarGate.shared.acquire(owner: diagOwner, hidden: true, style: .lightContent, animated: false)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertTrue(mgr.isStatusBarHidden)
+        XCTAssertEqual(mgr.statusBarStyle, .lightContent)
+
+        StatusBarGate.shared.update(owner: diagOwner, hidden: false, style: .lightContent, animated: true)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertFalse(mgr.isStatusBarHidden)
+        XCTAssertEqual(mgr.statusBarStyle, .lightContent, "Showing controls in player must keep white (.lightContent) status bar without flickering black")
+        StatusBarGate.shared.release(owner: diagOwner, animated: false)
+
+        // 4. Pop back to Light-mode root -> darkContent status bar restored cleanly
+        nav.popToRootViewController(animated: false)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertFalse(mgr.isStatusBarHidden)
+        XCTAssertEqual(mgr.statusBarStyle, .darkContent, "Popping player in Light mode must restore darkContent status bar")
+
+        // 5. Switching app appearance to Dark mode updates both status bar style and root hosting trait
+        AppThemeStore.shared.appearance = .dark
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(mgr.statusBarStyle, .lightContent, "Dark mode root must display lightContent status bar")
+        XCTAssertEqual(nav.viewControllers.first?.traitCollection.userInterfaceStyle, .dark, "Dark mode must propagate to child hosting views")
+    }
+
+    func testStatusBarGateOwnerStackPreventsOverlappingTransitionClobber() {
+        let origAppearance = AppThemeStore.shared.appearance
+        AppThemeStore.shared.appearance = .light
+        StatusBarGate.shared.resetForTests()
+        defer {
+            StatusBarGate.shared.resetForTests()
+            AppThemeStore.shared.appearance = origAppearance
+        }
+
+        XCTAssertEqual(StatusBarGate.resolveStyle(override: nil, appearance: .light), .darkContent)
+        XCTAssertEqual(StatusBarGate.resolveStyle(override: nil, appearance: .dark), .lightContent)
+        XCTAssertEqual(StatusBarGate.resolveStyle(override: nil, appearance: .system), .default)
+        XCTAssertEqual(StatusBarGate.resolveStyle(override: .lightContent, appearance: .light), .lightContent)
+
+        let playerA = UUID()
+        let playerB = UUID()
+        StatusBarGate.shared.acquire(owner: playerA, hidden: true, style: .lightContent, animated: false)
+        XCTAssertTrue(StatusBarGate.shared.hidden)
+        XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .lightContent)
+
+        // Player B opens (e.g. season switch) before Player A's onDisappear runs
+        StatusBarGate.shared.acquire(owner: playerB, hidden: false, style: .lightContent, animated: false)
+        XCTAssertFalse(StatusBarGate.shared.hidden)
+        XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .lightContent)
+
+        // Player A's delayed release must NOT wipe Player B's active override
+        StatusBarGate.shared.release(owner: playerA, animated: false)
+        XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .lightContent)
+        XCTAssertFalse(StatusBarGate.shared.hidden)
+
+        // Releasing Player B restores Light-mode .darkContent & visible status bar
+        StatusBarGate.shared.release(owner: playerB, animated: false)
+        XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .darkContent)
+        XCTAssertFalse(StatusBarGate.shared.hidden)
+    }
 }
 
 @MainActor private final class TestPlayerEngine: PlayerEngine {
@@ -838,6 +1000,8 @@ import MediaPlayer
         if recoverRestoresSurface { surfaceHealthy = true }
     }
     var isWaiting = false
+    var simulatedSeeking = false
+    var isSeeking: Bool { simulatedSeeking || activeSeeks > 0 }
     var isPaused = true
     var muted = false
     var maxRate: Double = 3

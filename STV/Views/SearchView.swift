@@ -185,7 +185,6 @@ struct SearchView: View {
     @State private var showSourcePicker = false
     @AppStorage("stv.search.groupSameTitle") private var groupSameTitle = true
     @State private var pickedGroup: SearchResultGroup? = nil
-    @State private var pushedSeries: HGSeries? = nil
     @StateObject private var pager = Pager()
     @State private var suggestions: [HGSeries] = []
     @State private var suggestionTask: Task<Void, Never>?
@@ -412,18 +411,10 @@ struct SearchView: View {
                 onSelect: { selected in
                     pickedGroup = nil
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                        pushedSeries = selected
+                        Router.push(.series(selected))
                     }
                 }
             )
-        }
-        .navigationDestination(isPresented: Binding(
-            get: { pushedSeries != nil },
-            set: { if !$0 { pushedSeries = nil } }
-        )) {
-            if let s = pushedSeries {
-                DramaDetailView(series: s)
-            }
         }
         .background(STVTheme.bg.ignoresSafeArea())
         .toolbar(.hidden, for: .navigationBar)

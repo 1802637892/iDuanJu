@@ -646,11 +646,94 @@ extension MusicProviderHub {
 
     // MARK: - Qishui Music (汽水音乐 / Soda Music — Serverless Direct Charts, Search, Playback, Lyrics & Douyin QR)
 
-    struct QishuiQRSession {
+    final class QishuiQRSession: @unchecked Sendable {
         let token: String
         let imageData: Data?
         let qrText: String
-        let initialCookie: String
+        let deviceId: String
+        let installId: String
+        let msToken: String
+        let verifyPortraitId: String
+        let isFrontier: Bool
+        private let lock = NSLock()
+        private var cookieJar: [String: String]
+        private var cooldownUntil: Date = .distantPast
+        private var lastResult: QishuiQRPoll?
+
+        var initialCookie: String { currentCookieHeader() }
+
+        init(
+            token: String,
+            imageData: Data?,
+            qrText: String,
+            initialCookie: String,
+            deviceId: String = MusicProviderHub.qishuiDeviceProfile().deviceId,
+            installId: String = MusicProviderHub.qishuiDeviceProfile().installId,
+            msToken: String = MusicProviderHub.randomQishuiMsToken(),
+            verifyPortraitId: String = "\(UUID().uuidString.lowercased()).login",
+            isFrontier: Bool = false
+        ) {
+            self.token = token
+            self.imageData = imageData
+            self.qrText = qrText
+            self.deviceId = deviceId
+            self.installId = installId
+            self.msToken = msToken
+            self.verifyPortraitId = verifyPortraitId
+            self.isFrontier = isFrontier
+            self.cookieJar = MusicProviderHub.parseCookiePairs(initialCookie)
+        }
+
+        func mergeCookies(_ pairs: [String: String]) {
+            guard !pairs.isEmpty else { return }
+            lock.lock()
+            for (k, v) in pairs where !k.isEmpty && !v.isEmpty {
+                cookieJar[k] = v
+            }
+            lock.unlock()
+        }
+
+        func snapshotCookies() -> [String: String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return cookieJar
+        }
+
+        func currentCookieHeader() -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return cookieJar
+                .sorted { $0.key < $1.key }
+                .map { "\($0.key)=\($0.value)" }
+                .joined(separator: "; ")
+        }
+
+        func csrfToken() -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return cookieJar["passport_csrf_token"]
+        }
+
+        func activeCooldownResult(now: Date = Date()) -> QishuiQRPoll? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard now < cooldownUntil else { return nil }
+            return lastResult ?? .waiting
+        }
+
+        func markCooldown(seconds: TimeInterval, fallback: QishuiQRPoll = .waiting, now: Date = Date()) -> QishuiQRPoll {
+            lock.lock()
+            defer { lock.unlock() }
+            cooldownUntil = now.addingTimeInterval(seconds)
+            if lastResult == nil { lastResult = fallback }
+            return lastResult ?? fallback
+        }
+
+        func recordResult(_ result: QishuiQRPoll) {
+            lock.lock()
+            lastResult = result
+            lock.unlock()
+        }
     }
 
     enum QishuiQRPoll {
@@ -659,7 +742,189 @@ extension MusicProviderHub {
         case expired
         case refused
         case authorized(cookie: String, nickname: String?, avatarURL: String?)
+        case needWebFallback(String)
         case failed(String)
+    }
+
+    enum QishuiQRParsedEvent: Equatable {
+        case waiting
+        case scanned
+        case expired
+        case refused
+        case rateLimited
+        case secondVerifyRequired(String)
+        case confirmed(extraCookies: [String: String], redirectURL: String)
+        case failed(String)
+    }
+
+    private static let qishuiPassportUA = "LunaPC/3.0.0(290101097)"
+    private static let qishuiPassportAPIBase = "https://api.qishui.com"
+    private static let qishuiLoginCookieNames: Set<String> = ["sessionid", "sessionid_ss", "sid_guard", "sid_tt"]
+
+    static func qishuiDeviceProfile() -> (deviceId: String, installId: String) {
+        let defaults = UserDefaults.standard
+        let didKey = "stv.music.qishui.qr.deviceId"
+        let iidKey = "stv.music.qishui.qr.installId"
+        let existingDid = defaults.string(forKey: didKey) ?? ""
+        let existingIid = defaults.string(forKey: iidKey) ?? ""
+        if existingDid.count == 16, existingDid.allSatisfy(\.isNumber), !existingDid.hasPrefix("0"),
+           existingIid.count == 15, existingIid.allSatisfy(\.isNumber), !existingIid.hasPrefix("0") {
+            return (existingDid, existingIid)
+        }
+        func randomDigits(_ count: Int) -> String {
+            var chars: [Character] = [Character(String(Int.random(in: 1...8)))]
+            for _ in 1..<count {
+                chars.append(Character(String(Int.random(in: 0...9))))
+            }
+            return String(chars)
+        }
+        let did = randomDigits(16)
+        let iid = randomDigits(15)
+        defaults.set(did, forKey: didKey)
+        defaults.set(iid, forKey: iidKey)
+        return (did, iid)
+    }
+
+    static func randomQishuiMsToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 88)
+        for i in 0..<bytes.count { bytes[i] = UInt8.random(in: 0...255) }
+        let b64 = Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return b64 + "=="
+    }
+
+    static func randomQishuiTraceId() -> String {
+        let hex = Array("0123456789abcdef")
+        return String((0..<8).map { _ in hex[Int.random(in: 0..<hex.count)] })
+    }
+
+    static func qishuiEncodeOrderedQuery(_ pairs: [(String, String)]) -> String {
+        pairs.map { "\(urlValueEnc($0.0))=\(urlValueEnc($0.1))" }.joined(separator: "&")
+    }
+
+    static func qishuiPassportCommonParams(
+        deviceId: String,
+        installId: String,
+        msToken: String,
+        bizTraceId: String
+    ) -> [(String, String)] {
+        [
+            ("passport_jssdk_version", "2.4.13"),
+            ("passport_jssdk_type", "normal"),
+            ("is_from_ttaccountsdk", "1"),
+            ("aid", "386088"),
+            ("language", "zh"),
+            ("account_sdk_source", "web"),
+            ("p_js_v", "2.4.13"),
+            ("p_js_t", "pro"),
+            ("p_zt", "3.3.5"),
+            ("p_ver", "1.0.29"),
+            ("request_host", "app://resources"),
+            ("p_bd", "1.0.0.41"),
+            ("is_new_login", "1"),
+            ("is_from_iesaccountsaas", "1"),
+            ("device_platform", "PC"),
+            ("version_code", "3.5.2"),
+            ("account_sdk_source_info", "00"),
+            ("biz_trace_id", bizTraceId),
+            ("device_id", deviceId),
+            ("install_id", installId),
+            ("did", deviceId),
+            ("iid", installId),
+            ("msToken", msToken)
+        ]
+    }
+
+    static func decodeQishuiQRImageData(_ raw: String?) -> Data? {
+        guard var s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+        if let comma = s.range(of: "base64,") {
+            s = String(s[comma.upperBound...])
+        }
+        s = s.replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        let rem = s.count % 4
+        if rem != 0 { s += String(repeating: "=", count: 4 - rem) }
+        return Data(base64Encoded: s, options: .ignoreUnknownCharacters)
+    }
+
+    static func hasQishuiLoginCookie(_ jar: [String: String]) -> Bool {
+        for name in qishuiLoginCookieNames {
+            if let v = jar[name]?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func parseQishuiQRPollPayload(root: [String: Any]) -> QishuiQRParsedEvent {
+        guard let d = root["data"] as? [String: Any] else {
+            return .failed("汽水登录接口返回无效数据")
+        }
+        let errCode: Int = {
+            if let n = d["error_code"] as? Int { return n }
+            if let n = d["error_code"] as? NSNumber { return n.intValue }
+            if let s = d["error_code"] as? String, let n = Int(s) { return n }
+            return 0
+        }()
+        let rawStatus: String = {
+            if let s = d["status"] as? String { return s }
+            if let n = d["status"] as? Int { return "\(n)" }
+            if let n = d["status"] as? NSNumber { return "\(n.intValue)" }
+            return ""
+        }()
+        let st = rawStatus.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let desc = (d["description"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let confirmed = ["3", "confirmed", "success"].contains(st)
+            || (d["logged_in"] as? Bool) == true
+            || (d["session_cookie"] as? String)?.isEmpty == false
+            || (root["session_cookie"] as? String)?.isEmpty == false
+
+        if errCode == 2046 {
+            return .secondVerifyRequired(desc)
+        }
+        if errCode == 2 || ["expired", "expire", "timeout", "5"].contains(st) {
+            return .expired
+        }
+        if errCode == 7 && !confirmed {
+            return .rateLimited
+        }
+        if errCode != 0 && !confirmed && !desc.contains("访问太频繁") && !desc.contains("操作频繁") {
+            return .failed(desc.isEmpty ? "汽水扫码失败（\(errCode)）" : desc)
+        }
+        if confirmed {
+            var extra: [String: String] = [:]
+            for raw in [d["session_cookie"] as? String, d["cookie"] as? String, root["session_cookie"] as? String] {
+                if let raw, !raw.isEmpty {
+                    for (k, v) in parseCookiePairs(raw) { extra[k] = v }
+                }
+            }
+            for key in ["sessionid", "session_id", "sessionid_ss"] {
+                if let v = d[key] as? String, !v.isEmpty {
+                    extra[key == "session_id" ? "sessionid" : key] = v
+                }
+            }
+            if let auth = d["auth"] as? [String: Any] {
+                for key in ["sessionid", "session_id"] {
+                    if let v = auth[key] as? String, !v.isEmpty {
+                        extra["sessionid"] = v
+                    }
+                }
+            }
+            let redir = ((d["redirect_url"] as? String) ?? (d["redirectUrl"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return .confirmed(extraCookies: extra, redirectURL: redir)
+        }
+        if ["refused", "canceled", "cancelled"].contains(st) {
+            return .refused
+        }
+        if ["1", "2", "scanned"].contains(st) {
+            return .scanned
+        }
+        return .waiting
     }
 
 
@@ -986,51 +1251,83 @@ extension MusicProviderHub {
         return nil
     }
 
+    private static func extractResponseCookies(http: HTTPURLResponse, url: URL) -> [String: String] {
+        var hdrs: [String: String] = [:]
+        for (k, v) in http.allHeaderFields {
+            if let ks = k as? String, let vs = v as? String { hdrs[ks] = vs }
+        }
+        var out: [String: String] = [:]
+        for c in HTTPCookie.cookies(withResponseHeaderFields: hdrs, for: url) where !c.value.isEmpty {
+            out[c.name] = c.value
+        }
+        return out
+    }
+
     func createQishuiQR() async -> QishuiQRSession? {
-        let params: [String: String] = [
-            "passport_jssdk_version": "2.4.13",
-            "passport_jssdk_type": "normal",
-            "is_from_ttaccountsdk": "1",
-            "aid": "386088",
-            "next": "https://api.qishui.com",
-            "need_logo": "false",
-            "need_short_url": "false",
-            "is_new_login": "1"
-        ]
-        guard let url = URL(string: "https://api.qishui.com/passport/web/get_qrcode/?\(Self.kugouQueryString(params))") else { return nil }
+        let profile = Self.qishuiDeviceProfile()
+        let msToken = Self.randomQishuiMsToken()
+        let verifyPortraitId = "\(UUID().uuidString.lowercased()).login"
+        let traceId = Self.randomQishuiTraceId()
+        var params = Self.qishuiPassportCommonParams(
+            deviceId: profile.deviceId,
+            installId: profile.installId,
+            msToken: msToken,
+            bizTraceId: traceId
+        )
+        params.append(contentsOf: [
+            ("next", Self.qishuiPassportAPIBase),
+            ("need_logo", "false"),
+            ("need_short_url", "false"),
+            ("is_new_login", "1")
+        ])
+        guard let url = URL(string: "\(Self.qishuiPassportAPIBase)/passport/web/get_qrcode/?\(Self.qishuiEncodeOrderedQuery(params))") else {
+            return nil
+        }
         var req = URLRequest(url: url)
-        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue(Self.qishuiPassportUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json, text/javascript", forHTTPHeaderField: "Accept")
+        req.setValue(verifyPortraitId, forHTTPHeaderField: "x-tt-passport-verify-portrait")
+        req.setValue(traceId, forHTTPHeaderField: "x-tt-passport-trace-id")
         guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse,
               http.statusCode == 200,
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let d = root["data"] as? [String: Any],
-              let token = d["token"] as? String, !token.isEmpty else { return nil }
-        // Official Qishui PC client NEVER renders Passport's raw `qrcode` PNG (its `sdk-next` URL returns 404);
-        // instead it extracts `token` and generates a QR pointing to `bff-pc.qishui.com/light/invoke/scan_login`.
-        let qrIdxUrl = (d["qrcode_index_url"] as? String) ?? ""
-        let tokenFromUrl = URLComponents(string: qrIdxUrl)?.queryItems?.first(where: { $0.name == "token" })?.value
-        let scanToken = (tokenFromUrl?.isEmpty == false) ? tokenFromUrl! : token
-        let scanLoginURL = "https://bff-pc.qishui.com/light/invoke/scan_login?token=\(Self.urlValueEnc(scanToken))&os=Mac&computer_name=iDuanJu"
-        var hdrs: [String: String] = [:]
-        for (k, v) in http.allHeaderFields {
-            if let ks = k as? String, let vs = v as? String { hdrs[ks] = vs }
+              let token = (d["token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else {
+            return nil
         }
-        let initCk = HTTPCookie.cookies(withResponseHeaderFields: hdrs, for: url)
-            .filter { !$0.value.isEmpty }
-            .map { "\($0.name)=\($0.value)" }
-            .joined(separator: "; ")
-        return QishuiQRSession(token: token, imageData: nil, qrText: scanLoginURL, initialCookie: initCk)
+        let errCode = (d["error_code"] as? Int) ?? (d["error_code"] as? NSNumber)?.intValue ?? 0
+        guard errCode == 0 else { return nil }
+        // Keep the server's `qrcode_index_url` and PNG verbatim: rewriting it to `light/invoke/scan_login`
+        // only triggers `scanned` and never transitions to `confirmed` on mobile confirmation.
+        let qrIdxUrl = ((d["qrcode_index_url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let imageData = Self.decodeQishuiQRImageData(d["qrcode"] as? String)
+        guard imageData != nil || !qrIdxUrl.isEmpty else { return nil }
+        let isFrontier = (d["is_frontier"] as? Bool) ?? false
+        let initCookies = Self.extractResponseCookies(http: http, url: url)
+        let initCk = initCookies.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+        return QishuiQRSession(
+            token: token,
+            imageData: imageData,
+            qrText: qrIdxUrl,
+            initialCookie: initCk,
+            deviceId: profile.deviceId,
+            installId: profile.installId,
+            msToken: msToken,
+            verifyPortraitId: verifyPortraitId,
+            isFrontier: isFrontier
+        )
     }
 
     static func parseCookiePairs(_ raw: String) -> [String: String] {
         var map: [String: String] = [:]
+        let skipAttrs: Set<String> = ["path", "domain", "expires", "max-age", "samesite", "secure", "httponly"]
         for part in raw.components(separatedBy: ";") {
             let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let eq = trimmed.firstIndex(of: "=") else { continue }
             let k = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
             let v = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-            if !k.isEmpty, !v.isEmpty { map[k] = v }
+            if !k.isEmpty, !v.isEmpty, !skipAttrs.contains(k.lowercased()) { map[k] = v }
         }
         return map
     }
@@ -1044,17 +1341,14 @@ extension MusicProviderHub {
         for _ in 0..<8 {
             guard !current.isEmpty, let url = URL(string: current) else { break }
             var req = URLRequest(url: url)
-            req.setValue(ua, forHTTPHeaderField: "User-Agent")
-            let ckHeader = jar.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+            req.setValue(Self.qishuiPassportUA, forHTTPHeaderField: "User-Agent")
+            req.setValue("application/json, text/javascript", forHTTPHeaderField: "Accept")
+            let ckHeader = jar.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
             if !ckHeader.isEmpty { req.setValue(ckHeader, forHTTPHeaderField: "Cookie") }
             guard let (_, resp) = try? await noRedir.data(for: req),
                   let http = resp as? HTTPURLResponse else { break }
-            var hdrs: [String: String] = [:]
-            for (k, v) in http.allHeaderFields {
-                if let ks = k as? String, let vs = v as? String { hdrs[ks] = vs }
-            }
-            for c in HTTPCookie.cookies(withResponseHeaderFields: hdrs, for: url) where !c.value.isEmpty {
-                jar[c.name] = c.value
+            for (k, v) in Self.extractResponseCookies(http: http, url: url) {
+                jar[k] = v
             }
             if (300..<400).contains(http.statusCode),
                let loc = http.value(forHTTPHeaderField: "Location"),
@@ -1068,30 +1362,42 @@ extension MusicProviderHub {
     }
 
     func pollQishuiQR(session qr: QishuiQRSession) async -> QishuiQRPoll {
-        let qp: [String: String] = [
-            "passport_jssdk_version": "2.4.13",
-            "passport_jssdk_type": "normal",
-            "is_from_ttaccountsdk": "1",
-            "aid": "386088",
-            "iid": "27960026095955"
-        ]
-        guard let postURL = URL(string: "https://api.qishui.com/passport/web/check_qrconnect/?\(Self.kugouQueryString(qp))") else {
+        if let cooled = qr.activeCooldownResult() {
+            return cooled
+        }
+        let traceId = Self.randomQishuiTraceId()
+        let qp = Self.qishuiPassportCommonParams(
+            deviceId: qr.deviceId,
+            installId: qr.installId,
+            msToken: qr.msToken,
+            bizTraceId: traceId
+        )
+        guard let postURL = URL(string: "\(Self.qishuiPassportAPIBase)/passport/web/check_qrconnect/?\(Self.qishuiEncodeOrderedQuery(qp))") else {
             return .failed("请求地址无效")
         }
-        let bodyFields: [String: String] = [
-            "need_logo": "false",
-            "need_short_url": "false",
-            "is_frontier": "false",
-            "token": qr.token,
-            "is_new_login": "1",
-            "next": "https://api.qishui.com"
+        let bodyPairs: [(String, String)] = [
+            ("need_logo", "false"),
+            ("need_short_url", "false"),
+            ("is_frontier", qr.isFrontier ? "true" : "false"),
+            ("token", qr.token),
+            ("is_new_login", "1"),
+            ("next", Self.qishuiPassportAPIBase)
         ]
+        let bodyStr = Self.qishuiEncodeOrderedQuery(bodyPairs)
+        let cookieHeader = qr.currentCookieHeader()
         var req = URLRequest(url: postURL)
         req.httpMethod = "POST"
-        req.httpBody = Data(Self.kugouQueryString(bodyFields).utf8)
-        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.httpBody = Data(bodyStr.utf8)
+        req.setValue(Self.qishuiPassportUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json, text/javascript", forHTTPHeaderField: "Accept")
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        if !qr.initialCookie.isEmpty { req.setValue(qr.initialCookie, forHTTPHeaderField: "Cookie") }
+        req.setValue(Self.md5Hex(bodyStr).uppercased(), forHTTPHeaderField: "x-ss-stub")
+        req.setValue(qr.verifyPortraitId, forHTTPHeaderField: "x-tt-passport-verify-portrait")
+        req.setValue(traceId, forHTTPHeaderField: "x-tt-passport-trace-id")
+        if let csrf = qr.csrfToken(), !csrf.isEmpty {
+            req.setValue(csrf, forHTTPHeaderField: "x-tt-passport-csrf-token")
+        }
+        if !cookieHeader.isEmpty { req.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
 
         var rawData: Data?
         var httpResp: HTTPURLResponse?
@@ -1102,13 +1408,15 @@ extension MusicProviderHub {
             rawData = d0
             httpResp = h0
         } else {
-            // GET fallback matching official ByteDance passport SDK
             var getParams = qp
-            for (k, v) in bodyFields { getParams[k] = v }
-            if let getURL = URL(string: "https://api.qishui.com/passport/web/check_qrconnect/?\(Self.kugouQueryString(getParams))") {
+            getParams.append(contentsOf: bodyPairs)
+            if let getURL = URL(string: "\(Self.qishuiPassportAPIBase)/passport/web/check_qrconnect/?\(Self.qishuiEncodeOrderedQuery(getParams))") {
                 var gReq = URLRequest(url: getURL)
-                gReq.setValue(ua, forHTTPHeaderField: "User-Agent")
-                if !qr.initialCookie.isEmpty { gReq.setValue(qr.initialCookie, forHTTPHeaderField: "Cookie") }
+                gReq.setValue(Self.qishuiPassportUA, forHTTPHeaderField: "User-Agent")
+                gReq.setValue("application/json, text/javascript", forHTTPHeaderField: "Accept")
+                gReq.setValue(qr.verifyPortraitId, forHTTPHeaderField: "x-tt-passport-verify-portrait")
+                gReq.setValue(traceId, forHTTPHeaderField: "x-tt-passport-trace-id")
+                if !cookieHeader.isEmpty { gReq.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
                 if let (d1, r1) = try? await self.session.data(for: gReq), let h1 = r1 as? HTTPURLResponse, h1.statusCode == 200 {
                     rawData = d1
                     httpResp = h1
@@ -1118,53 +1426,44 @@ extension MusicProviderHub {
         }
         guard let data = rawData,
               let http = httpResp,
-              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let d = root["data"] as? [String: Any] else {
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return .failed("网络波动，等待重试…")
         }
-        let errCode = d["error_code"] as? Int ?? 0
-        if errCode == 2046 { return .scanned }
-        if errCode == 7 { return .waiting }
+        qr.mergeCookies(Self.extractResponseCookies(http: http, url: reqURL))
 
-        let rawStatus: String
-        if let s = d["status"] as? String { rawStatus = s }
-        else if let n = d["status"] as? Int { rawStatus = "\(n)" }
-        else { rawStatus = "" }
-        let st = rawStatus.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-
-        switch st {
-        case "new", "waiting", "":
+        switch Self.parseQishuiQRPollPayload(root: root) {
+        case .waiting:
+            qr.recordResult(.waiting)
             return .waiting
-        case "1", "scanned":
+        case .scanned:
+            qr.recordResult(.scanned)
             return .scanned
-        case "2", "5", "expired":
+        case .expired:
             return .expired
-        case "refused", "canceled":
+        case .refused:
             return .refused
-        case "3", "confirmed", "success":
-            var jar = Self.parseCookiePairs(qr.initialCookie)
-            var hdrs: [String: String] = [:]
-            for (k, v) in http.allHeaderFields {
-                if let ks = k as? String, let vs = v as? String { hdrs[ks] = vs }
-            }
-            for c in HTTPCookie.cookies(withResponseHeaderFields: hdrs, for: reqURL) where !c.value.isEmpty {
-                jar[c.name] = c.value
-            }
-            if let sid = d["sessionid"] as? String, !sid.isEmpty { jar["sessionid"] = sid }
-            // ByteDance often sets the real sessionid/sid_tt cookies on `redirect_url`, not on `check_qrconnect` itself.
-            let redir = ((d["redirect_url"] as? String) ?? (d["redirectUrl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !redir.isEmpty {
+        case .rateLimited:
+            return qr.markCooldown(seconds: 5.0, fallback: .waiting)
+        case .secondVerifyRequired:
+            return .needWebFallback("汽水音乐触发账号安全二次验证，请点击下方切换「桌面网页」完成登录")
+        case .failed(let msg):
+            return .failed(msg)
+        case .confirmed(let extraCookies, let redir):
+            qr.mergeCookies(extraCookies)
+            var jar = qr.snapshotCookies()
+            if !Self.hasQishuiLoginCookie(jar), !redir.isEmpty {
                 jar = await followQishuiRedirectsCollectingCookies(startURL: redir, initialJar: jar)
+                qr.mergeCookies(jar)
             }
             if (jar["sessionid"] ?? "").isEmpty, let ss = jar["sessionid_ss"], !ss.isEmpty {
                 jar["sessionid"] = ss
             }
-            let merged = jar.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
-            guard !merged.isEmpty else { return .failed("已确认但未收到汽水 Cookie，请重试或改用桌面网页") }
+            guard Self.hasQishuiLoginCookie(jar) else {
+                return .needWebFallback("已确认但未收到汽水登录凭证，请重新扫码或切换「桌面网页」登录")
+            }
+            let merged = jar.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
             let acc = await fetchQishuiAccount(cookie: merged)
             return .authorized(cookie: merged, nickname: acc?.nickname, avatarURL: acc?.avatarURL)
-        default:
-            return .waiting
         }
     }
 

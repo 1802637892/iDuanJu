@@ -272,7 +272,7 @@ fun DetailScreen(seriesId: String, onBack: () -> Unit, onPlay: (String, Int) -> 
         Box(
             Modifier.fillMaxSize()
                 .glassBackdropSource(detailBackdrop, c.bg)
-                .then(if (android.os.Build.VERSION.SDK_INT >= 31) Modifier.hazeSource(haze) else Modifier),
+                .then(if (app.iduanju.ui.components.GlassRenderSafety.canUseHazeBlur) Modifier.hazeSource(haze) else Modifier),
             contentAlignment = Alignment.TopCenter,
         ) {
             when {

@@ -190,15 +190,25 @@ extension UINavigationController: @retroactive UIGestureRecognizerDelegate {
         interactivePopGestureRecognizer?.delegate = self
     }
 
+    private var topUsesCustomTransition: Bool {
+        if #available(iOS 18.0, *) {
+            return topViewController?.preferredTransition != nil
+        }
+        return false
+    }
+
     public func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
-        guard viewControllers.count > 1 else { return false }
+        guard viewControllers.count > 1, transitionCoordinator == nil else { return false }
         guard g == interactivePopGestureRecognizer,
               let pan = g as? UIPanGestureRecognizer else {
             return viewControllers.count > 1
         }
-        // Prefer horizontal rightward edge pans; ignore mostly-vertical flicks (episode paging).
+        // Let iOS 18+ `.navigationTransition(.zoom(...))` own its native interactive dismiss gesture
+        // so dual pop gestures never desync SwiftUI's NavigationStack path.
+        if topUsesCustomTransition { return false }
+        // Prefer horizontal rightward edge pans; ignore leftward or mostly-vertical flicks (episode paging).
         let v = pan.velocity(in: view)
-        if abs(v.y) > abs(v.x) * 1.35 { return false }
+        if v.x <= 0 || abs(v.y) > abs(v.x) * 1.35 { return false }
         return true
     }
 
@@ -214,8 +224,10 @@ extension UINavigationController: @retroactive UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-        // Other pans wait for edge-pop to fail first (edge-back wins over page swipe / speed).
-        gestureRecognizer == interactivePopGestureRecognizer
+        // Other pans wait for edge-pop to fail first (edge-back wins over page swipe / speed),
+        // except when iOS 18+ zoom transition owns interactive dismissal.
+        guard !topUsesCustomTransition else { return false }
+        return gestureRecognizer == interactivePopGestureRecognizer
     }
 
     public func gestureRecognizer(

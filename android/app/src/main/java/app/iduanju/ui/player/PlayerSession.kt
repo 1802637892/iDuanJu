@@ -55,7 +55,72 @@ class PlaybackClock {
     var buffered by mutableLongStateOf(0L)
         internal set
 
-    internal fun reset() { pos = 0L; dur = 0L; buffered = 0L }
+    private var seekHoldTargetMs: Long = -1L
+    private var seekHoldSoftUntilMs: Long = 0L
+    private var seekHoldHardUntilMs: Long = 0L
+
+    internal fun activeSeekTargetMs(nowMs: Long = android.os.SystemClock.elapsedRealtime()): Long? =
+        if (seekHoldTargetMs >= 0L && nowMs < seekHoldHardUntilMs) seekHoldTargetMs else null
+
+    internal fun beginSeekHold(
+        targetMs: Long,
+        nowMs: Long = android.os.SystemClock.elapsedRealtime(),
+        softWindowMs: Long = 3_000L,
+        hardWindowMs: Long = 10_000L,
+    ) {
+        val clamped = targetMs.coerceAtLeast(0L)
+        seekHoldTargetMs = clamped
+        seekHoldSoftUntilMs = nowMs + softWindowMs
+        seekHoldHardUntilMs = nowMs + hardWindowMs
+        pos = clamped
+    }
+
+    internal fun clearSeekHold() {
+        seekHoldTargetMs = -1L
+        seekHoldSoftUntilMs = 0L
+        seekHoldHardUntilMs = 0L
+    }
+
+    /**
+     * Applies a player clock sample without snapping the scrubber back to 0 during long-video seeks:
+     * - keeps the seek target while buffering/seeking until the engine settles near the target (or hard timeout);
+     * - preserves a previously known positive duration when ExoPlayer transiently reports `C.TIME_UNSET` (`<= 0`).
+     */
+    internal fun updateFromPlayer(
+        rawPosMs: Long,
+        rawDurMs: Long,
+        rawBufferedMs: Long,
+        live: Boolean,
+        buffering: Boolean,
+        nowMs: Long = android.os.SystemClock.elapsedRealtime(),
+    ) {
+        val safePos = rawPosMs.coerceAtLeast(0L)
+        val shownPos = if (seekHoldTargetMs >= 0L) {
+            val settled = !buffering && (kotlin.math.abs(safePos - seekHoldTargetMs) <= 1_500L || nowMs >= seekHoldSoftUntilMs)
+            if (settled || nowMs >= seekHoldHardUntilMs) {
+                clearSeekHold()
+                safePos
+            } else {
+                seekHoldTargetMs
+            }
+        } else {
+            safePos
+        }
+        pos = shownPos
+        if (live) {
+            dur = 0L
+        } else if (rawDurMs > 0L) {
+            dur = rawDurMs
+        }
+        buffered = rawBufferedMs.coerceAtLeast(0L)
+    }
+
+    internal fun reset() {
+        clearSeekHold()
+        pos = 0L
+        dur = 0L
+        buffered = 0L
+    }
 }
 
 /** One selectable audio / subtitle track. */
@@ -231,9 +296,13 @@ class PlayerSession internal constructor(
                 error = null
                 stallJob?.cancel()
                 if (mediaReady) {
-                    clock.pos = player.currentPosition.coerceAtLeast(0L)
-                    clock.dur = if (live) 0L else player.duration.coerceAtLeast(0L)
-                    clock.buffered = player.bufferedPosition
+                    clock.updateFromPlayer(
+                        rawPosMs = player.currentPosition,
+                        rawDurMs = player.duration,
+                        rawBufferedMs = player.bufferedPosition,
+                        live = live,
+                        buffering = false,
+                    )
                 }
                 // Radio channels and audio-only files never render a frame.
                 if (player.currentTracks.groups.isNotEmpty() && !player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) frameShown()
@@ -253,13 +322,23 @@ class PlayerSession internal constructor(
         // videoFormat / audioFormat are populated once the renderers start, after onTracksChanged
         override fun onRenderedFirstFrame() = frameShown()
         override fun onPositionDiscontinuity(old: Player.PositionInfo, new: Player.PositionInfo, reason: Int) {
-            if (mediaReady) clock.pos = player.currentPosition.coerceAtLeast(0L)
+            if (mediaReady) {
+                clock.updateFromPlayer(
+                    rawPosMs = player.currentPosition,
+                    rawDurMs = player.duration,
+                    rawBufferedMs = player.bufferedPosition,
+                    live = live,
+                    buffering = player.playbackState == Player.STATE_BUFFERING,
+                )
+            }
             if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) seekTick++
             wakePoll()
         }
         override fun onVideoSizeChanged(size: VideoSize) {
             tags = TechTags.from(player, quality)
-            videoAspect = if (size.width > 0 && size.height > 0) size.width * size.pixelWidthHeightRatio / size.height.toFloat() else 0f
+            if (size.width > 0 && size.height > 0) {
+                videoAspect = size.width * size.pixelWidthHeightRatio / size.height.toFloat()
+            }
         }
     }
 
@@ -935,17 +1014,20 @@ class PlayerSession internal constructor(
 
     fun seekBy(deltaMs: Long) {
         if (live) return
-        val max = player.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
-        player.seekTo((player.currentPosition + deltaMs).coerceIn(0L, max))
+        val max = player.duration.takeIf { it > 0L } ?: clock.dur.takeIf { it > 0L } ?: Long.MAX_VALUE
+        val base = clock.activeSeekTargetMs() ?: player.currentPosition.coerceAtLeast(0L)
+        val t = (base + deltaMs).coerceIn(0L, max)
+        if (mediaReady) clock.beginSeekHold(t)
+        player.seekTo(t)
         hint = if (deltaMs < 0) "-${-deltaMs / 1000}s" else "+${deltaMs / 1000}s"
     }
 
     fun seekTo(ms: Long) {
         if (live) return
-        val max = player.duration.coerceAtLeast(0L)
+        val max = player.duration.takeIf { it > 0L } ?: clock.dur.coerceAtLeast(0L)
         val t = if (max > 0L) ms.coerceIn(0L, max) else ms.coerceAtLeast(0L)
+        if (mediaReady) clock.beginSeekHold(t)
         player.seekTo(t)
-        if (mediaReady) clock.pos = t
     }
 
     fun applySpeed(value: Float) {
@@ -1055,9 +1137,13 @@ class PlayerSession internal constructor(
         while (currentCoroutineContext().isActive) {
             val isPlaying = player.isPlaying
             if (mediaReady) {
-                clock.pos = player.currentPosition.coerceAtLeast(0L)
-                clock.dur = if (live) 0L else player.duration.coerceAtLeast(0L)
-                clock.buffered = player.bufferedPosition
+                clock.updateFromPlayer(
+                    rawPosMs = player.currentPosition,
+                    rawDurMs = player.duration,
+                    rawBufferedMs = player.bufferedPosition,
+                    live = live,
+                    buffering = player.playbackState == Player.STATE_BUFFERING,
+                )
             }
             playing = isPlaying
             if (isPlaying && !firstFrame && mediaReady && player.playbackState == Player.STATE_READY && clock.pos > startedAt + 500L && hasSurface()) {

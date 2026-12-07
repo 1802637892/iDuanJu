@@ -451,17 +451,18 @@ internal fun MusicSourceLoginDialog(
             val session = MusicProviderHub.createQishuiQR()
             if (session == null) {
                 qrStatus = "汽水二维码获取失败，请切换「桌面网页」"
+                qrNeedWebFallback = true
                 return@LaunchedEffect
             }
             qishuiQRSession = session
             qrBase64 = session.imageBase64
             qrText = session.qrText
-            qrStatus = "请用「汽水音乐 App」扫一扫确认登录"
+            qrStatus = "请用抖音或汽水音乐 App 扫一扫确认登录"
             while (isActive) {
                 delay(2500)
                 when (val res = MusicProviderHub.pollQishuiQR(session)) {
-                    is MusicProviderHub.QishuiQRPoll.Waiting -> qrStatus = "请用「汽水音乐 App」扫一扫确认登录"
-                    is MusicProviderHub.QishuiQRPoll.Scanned -> qrStatus = "已扫码，请在汽水音乐 App 点击确认登录"
+                    is MusicProviderHub.QishuiQRPoll.Waiting -> qrStatus = "请用抖音或汽水音乐 App 扫一扫确认登录"
+                    is MusicProviderHub.QishuiQRPoll.Scanned -> qrStatus = "已扫码，请在抖音或汽水音乐 App 点击确认登录"
                     is MusicProviderHub.QishuiQRPoll.Expired -> {
                         qrStatus = "二维码已过期，正在刷新…"
                         qrRefreshTick++
@@ -473,6 +474,11 @@ internal fun MusicSourceLoginDialog(
                     }
                     is MusicProviderHub.QishuiQRPoll.Authorized -> {
                         completeLogin(res.cookie, res.nickname, res.avatarURL)
+                        return@LaunchedEffect
+                    }
+                    is MusicProviderHub.QishuiQRPoll.NeedWebFallback -> {
+                        qrStatus = res.message
+                        qrNeedWebFallback = true
                         return@LaunchedEffect
                     }
                     is MusicProviderHub.QishuiQRPoll.Failed -> qrStatus = res.message
@@ -999,8 +1005,16 @@ internal fun MusicSourceLoginDialog(
                                         }
                                     } else if (isQishui) {
                                         qishuiQRSession?.let { s ->
-                                            val res = MusicProviderHub.pollQishuiQR(s)
-                                            if (res is MusicProviderHub.QishuiQRPoll.Authorized) completeLogin(res.cookie, res.nickname, res.avatarURL)
+                                            when (val res = MusicProviderHub.pollQishuiQR(s)) {
+                                                is MusicProviderHub.QishuiQRPoll.Authorized -> completeLogin(res.cookie, res.nickname, res.avatarURL)
+                                                is MusicProviderHub.QishuiQRPoll.NeedWebFallback -> {
+                                                    qrStatus = res.message
+                                                    qrNeedWebFallback = true
+                                                }
+                                                is MusicProviderHub.QishuiQRPoll.Scanned -> qrStatus = "已扫码，请在抖音或汽水音乐 App 点击确认登录"
+                                                is MusicProviderHub.QishuiQRPoll.Failed -> qrStatus = res.message
+                                                else -> Unit
+                                            }
                                         }
                                     } else if (isKugou && kugouWXSession != null) {
                                         kugouWXSession?.let { s ->

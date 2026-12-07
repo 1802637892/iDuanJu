@@ -1258,4 +1258,106 @@ final class MusicModuleTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - Qishui QR Login Protocol & Status State Machine
+
+    func testQishuiQRPollStatusParsingAndCookieHarvesting() {
+        // Status "2" must be treated as scanned, NOT expired.
+        XCTAssertEqual(
+            MusicProviderHub.parseQishuiQRPollPayload(root: ["data": ["status": "2", "error_code": 0]]),
+            .scanned
+        )
+        XCTAssertEqual(
+            MusicProviderHub.parseQishuiQRPollPayload(root: ["data": ["status": 2, "error_code": 0]]),
+            .scanned
+        )
+        XCTAssertEqual(
+            MusicProviderHub.parseQishuiQRPollPayload(root: ["data": ["status": "scanned", "error_code": 0]]),
+            .scanned
+        )
+        XCTAssertEqual(
+            MusicProviderHub.parseQishuiQRPollPayload(root: ["data": ["status": "new", "error_code": 0]]),
+            .waiting
+        )
+        XCTAssertEqual(
+            MusicProviderHub.parseQishuiQRPollPayload(root: ["data": ["status": "expired", "error_code": 0]]),
+            .expired
+        )
+        XCTAssertEqual(
+            MusicProviderHub.parseQishuiQRPollPayload(root: ["data": ["status": "new", "error_code": 2]]),
+            .expired
+        )
+        XCTAssertEqual(
+            MusicProviderHub.parseQishuiQRPollPayload(root: ["data": ["status": "new", "error_code": 7, "description": "访问太频繁"]]),
+            .rateLimited
+        )
+        XCTAssertEqual(
+            MusicProviderHub.parseQishuiQRPollPayload(root: ["data": ["error_code": 2046, "description": "需要二次验证"]]),
+            .secondVerifyRequired("需要二次验证")
+        )
+        XCTAssertEqual(
+            MusicProviderHub.parseQishuiQRPollPayload(root: ["data": ["status": "refused", "error_code": 0]]),
+            .refused
+        )
+
+        // Confirmed event harvests cookies & redirect_url
+        let confirmed = MusicProviderHub.parseQishuiQRPollPayload(root: [
+            "data": [
+                "status": "confirmed",
+                "error_code": 0,
+                "sessionid_ss": "ss_abc123",
+                "redirect_url": "https://api.qishui.com/passport/web/redirect/"
+            ]
+        ])
+        XCTAssertEqual(
+            confirmed,
+            .confirmed(extraCookies: ["sessionid_ss": "ss_abc123"], redirectURL: "https://api.qishui.com/passport/web/redirect/")
+        )
+
+        // Login state validation requires real auth cookies (not just passport_csrf_token)
+        XCTAssertFalse(MusicProviderHub.hasQishuiLoginCookie(["passport_csrf_token": "tok"]))
+        XCTAssertTrue(MusicProviderHub.hasQishuiLoginCookie(["sessionid_ss": "ss_abc123"]))
+        XCTAssertTrue(MusicProviderHub.hasQishuiLoginCookie(["sid_tt": "sid_1"]))
+    }
+
+    func testQishuiQRSessionCookieAccumulationCooldownAndParams() {
+        let profile = MusicProviderHub.qishuiDeviceProfile()
+        XCTAssertEqual(profile.deviceId.count, 16)
+        XCTAssertEqual(profile.installId.count, 15)
+        XCTAssertNotEqual(profile.deviceId.first, "0")
+        XCTAssertNotEqual(profile.installId.first, "0")
+
+        let msToken = MusicProviderHub.randomQishuiMsToken()
+        XCTAssertEqual(msToken.count, 120)
+        XCTAssertTrue(msToken.hasSuffix("=="))
+
+        let session = MusicProviderHub.QishuiQRSession(
+            token: "tok_test",
+            imageData: nil,
+            qrText: "https://bff-pc.qishui.com/ucenter_web/app/sdk-next?token=tok_test&uc_sdk=scan-auth",
+            initialCookie: "passport_csrf_token=csrf1; Path=/; HttpOnly"
+        )
+        XCTAssertEqual(session.csrfToken(), "csrf1")
+        XCTAssertNil(session.snapshotCookies()["Path"])
+
+        session.mergeCookies(["odin_tt": "odin123"])
+        XCTAssertEqual(session.snapshotCookies()["odin_tt"], "odin123")
+        XCTAssertTrue(session.currentCookieHeader().contains("passport_csrf_token=csrf1"))
+        XCTAssertTrue(session.currentCookieHeader().contains("odin_tt=odin123"))
+
+        let now = Date()
+        session.recordResult(.scanned)
+        _ = session.markCooldown(seconds: 5.0, fallback: .waiting, now: now)
+        if case .scanned = session.activeCooldownResult(now: now.addingTimeInterval(2.0)) {
+            // Expected: retains last non-error status during cooldown
+        } else {
+            XCTFail("Expected active cooldown to return last recorded .scanned state")
+        }
+        XCTAssertNil(session.activeCooldownResult(now: now.addingTimeInterval(6.0)))
+
+        // Base64 decoding handles data-URL prefix & missing padding
+        let pngHeader = Data([0x89, 0x50, 0x4E, 0x47])
+        let unpadded = "data:image/png;base64," + pngHeader.base64EncodedString().replacingOccurrences(of: "=", with: "")
+        XCTAssertEqual(MusicProviderHub.decodeQishuiQRImageData(unpadded), pngHeader)
+    }
 }

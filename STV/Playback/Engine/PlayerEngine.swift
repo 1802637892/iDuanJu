@@ -104,6 +104,7 @@ struct MediaTrack: Identifiable, Hashable, Sendable {
     /// Attempts a seamless in-place video surface/output recovery (re-attaching AVPlayerLayer or rebuilding MPV VO) without reloading the episode.
     func recoverVideoSurface()
     var isWaiting: Bool { get }
+    var isSeeking: Bool { get }
     var isPaused: Bool { get }
     var muted: Bool { get set }
     var maxRate: Double { get }
@@ -137,6 +138,7 @@ extension PlayerEngine {
     var hasRenderedFrame: Bool { !isWaiting && !isPaused && presentationSize.width > 0 }
     var droppedVideoTrack: Bool { false }
     var isVideoSurfaceHealthy: Bool { true }
+    var isSeeking: Bool { false }
     func recoverVideoSurface() {}
     func setSharpen(_ level: Int) {}
     func setSdrToHdr(_ enabled: Bool) {}

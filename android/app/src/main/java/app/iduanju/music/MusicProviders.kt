@@ -1374,12 +1374,71 @@ object MusicProviderHub {
     @Volatile internal var cachedQimei36: Pair<String, Long>? = null
 
 
-    data class QishuiQRSession(
+    class QishuiQRSession(
         val token: String,
         val imageBase64: String?,
         val qrText: String,
         val initialCookie: String,
-    )
+        val deviceId: String = qishuiDeviceProfile().first,
+        val installId: String = qishuiDeviceProfile().second,
+        val msToken: String = randomQishuiMsToken(),
+        val verifyPortraitId: String = "${java.util.UUID.randomUUID().toString().lowercase(java.util.Locale.ROOT)}.login",
+        val isFrontier: Boolean = false,
+    ) {
+        private val lock = Any()
+        private val cookieJar: LinkedHashMap<String, String> = parseCookiePairs(initialCookie)
+        private var cooldownUntilMs: Long = 0L
+        private var lastResult: QishuiQRPoll? = null
+
+        fun mergeCookies(pairs: Map<String, String>) {
+            if (pairs.isEmpty()) return
+            synchronized(lock) {
+                for ((k, v) in pairs) {
+                    if (k.isNotBlank() && v.isNotBlank()) cookieJar[k] = v
+                }
+            }
+        }
+
+        fun mergeSetCookies(headers: List<String>) {
+            if (headers.isEmpty()) return
+            val skipAttrs = setOf("path", "domain", "expires", "max-age", "samesite", "secure", "httponly")
+            synchronized(lock) {
+                for (sc in headers) {
+                    val p = sc.substringBefore(';').trim()
+                    val idx = p.indexOf('=')
+                    if (idx > 0) {
+                        val k = p.substring(0, idx).trim()
+                        val v = p.substring(idx + 1).trim()
+                        if (k.isNotEmpty() && v.isNotEmpty() && k.lowercase(java.util.Locale.ROOT) !in skipAttrs) {
+                            cookieJar[k] = v
+                        }
+                    }
+                }
+            }
+        }
+
+        fun snapshotCookies(): LinkedHashMap<String, String> = synchronized(lock) { LinkedHashMap(cookieJar) }
+
+        fun currentCookieHeader(): String = synchronized(lock) {
+            cookieJar.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        }
+
+        fun csrfToken(): String? = synchronized(lock) { cookieJar["passport_csrf_token"] }
+
+        fun activeCooldownResult(nowMs: Long = System.currentTimeMillis()): QishuiQRPoll? = synchronized(lock) {
+            if (nowMs < cooldownUntilMs) lastResult ?: QishuiQRPoll.Waiting else null
+        }
+
+        fun markCooldown(durationMs: Long, fallback: QishuiQRPoll = QishuiQRPoll.Waiting, nowMs: Long = System.currentTimeMillis()): QishuiQRPoll = synchronized(lock) {
+            cooldownUntilMs = nowMs + durationMs
+            if (lastResult == null) lastResult = fallback
+            lastResult ?: fallback
+        }
+
+        fun recordResult(result: QishuiQRPoll) {
+            synchronized(lock) { lastResult = result }
+        }
+    }
 
     sealed class QishuiQRPoll {
         data object Waiting : QishuiQRPoll()
@@ -1387,7 +1446,19 @@ object MusicProviderHub {
         data object Expired : QishuiQRPoll()
         data object Refused : QishuiQRPoll()
         data class Authorized(val cookie: String, val nickname: String?, val avatarURL: String?) : QishuiQRPoll()
+        data class NeedWebFallback(val message: String) : QishuiQRPoll()
         data class Failed(val message: String) : QishuiQRPoll()
+    }
+
+    sealed class QishuiQRParsedEvent {
+        data object Waiting : QishuiQRParsedEvent()
+        data object Scanned : QishuiQRParsedEvent()
+        data object Expired : QishuiQRParsedEvent()
+        data object Refused : QishuiQRParsedEvent()
+        data object RateLimited : QishuiQRParsedEvent()
+        data class SecondVerifyRequired(val description: String) : QishuiQRParsedEvent()
+        data class Confirmed(val extraCookies: Map<String, String>, val redirectUrl: String) : QishuiQRParsedEvent()
+        data class Failed(val message: String) : QishuiQRParsedEvent()
     }
 
     @Volatile internal var cachedQishuiDiscoverTracks: List<MusicTrack> = emptyList()

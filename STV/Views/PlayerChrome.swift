@@ -146,7 +146,13 @@ struct PlayerProgressBar: View {
             }
             .gesture(mini || duration <= 0 ? nil : scrubGesture(width: w, duration: duration, played: played))
             .compatOnChange(of: dragGestureActive) { active in
-                if !active { cancelInterruptedScrub() }
+                if !active {
+                    // Defer to next main runloop turn so normal DragGesture.onEnded commits co.seek(fraction:)
+                    // before interrupted-gesture cleanup can clear `drag`.
+                    DispatchQueue.main.async {
+                        if !dragGestureActive { cancelInterruptedScrub() }
+                    }
+                }
             }
             .onDisappear { cancelInterruptedScrub(animated: false) }
         }
@@ -217,9 +223,10 @@ struct PlayerProgressBar: View {
                 clock.scrubPreview = next * duration
                 onInteract()
             }
-            .onEnded { _ in
-                if let f = drag { co.seek(fraction: f) }
-                withAnimation(.spring(response: 0.25, dampingFraction: 0.9)) { drag = nil }
+            .onEnded { v in
+                let f = drag ?? min(1, max(0, v.location.x / max(1, w)))
+                co.seek(fraction: f)
+                drag = nil
                 clock.scrubPreview = nil
                 scrubbing = false
                 onInteract()

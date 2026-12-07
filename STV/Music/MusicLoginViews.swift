@@ -911,14 +911,17 @@ struct MusicSourceLoginSheet: View {
                 }
             case .qishui:
                 guard let session = await MusicProviderHub.shared.createQishuiQR() else {
-                    await MainActor.run { qrStatus = "汽水二维码获取失败，请切换「桌面网页」或重试" }
+                    await MainActor.run {
+                        qrStatus = "汽水二维码获取失败，请切换「桌面网页」或重试"
+                        qrNeedWebFallback = true
+                    }
                     return
                 }
                 let img = session.imageData.flatMap { UIImage(data: $0) } ?? (session.qrText.isEmpty ? nil : Self.makeQRImage(from: session.qrText))
                 await MainActor.run {
                     qishuiQRSession = session
                     qrImage = img
-                    qrStatus = "请用「汽水音乐 App」扫一扫确认登录"
+                    qrStatus = "请用抖音或汽水音乐 App 扫一扫确认登录"
                 }
             default:
                 guard let session = await MusicProviderHub.shared.createNetEaseQRSession() else {
@@ -980,10 +983,10 @@ struct MusicSourceLoginSheet: View {
             let res = await MusicProviderHub.shared.pollQishuiQR(session: session)
             switch res {
             case .waiting:
-                await MainActor.run { qrStatus = "请用「汽水音乐 App」扫一扫确认登录" }
+                await MainActor.run { qrStatus = "请用抖音或汽水音乐 App 扫一扫确认登录" }
                 return false
             case .scanned:
-                await MainActor.run { qrStatus = "已扫码，请在汽水音乐 App 点击确认登录" }
+                await MainActor.run { qrStatus = "已扫码，请在抖音或汽水音乐 App 点击确认登录" }
                 return false
             case .expired:
                 await MainActor.run { qrStatus = "二维码已过期，正在自动刷新…" }
@@ -995,6 +998,12 @@ struct MusicSourceLoginSheet: View {
             case .authorized(let cookie, let nick, let avatar):
                 await MainActor.run {
                     Task { await finishLogin(cookie: cookie, prefilledNickname: nick, prefilledAvatar: avatar) }
+                }
+                return true
+            case .needWebFallback(let msg):
+                await MainActor.run {
+                    qrStatus = msg
+                    qrNeedWebFallback = true
                 }
                 return true
             case .failed(let msg):

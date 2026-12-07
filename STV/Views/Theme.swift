@@ -69,6 +69,7 @@ final class AppThemeStore: ObservableObject {
     @Published var appearance: AppAppearanceMode {
         didSet {
             UserDefaults.standard.set(appearance.rawValue, forKey: Self.appearanceKey)
+            StatusBarGate.shared.refreshAppearance(animated: false, reason: "appearanceChanged")
         }
     }
 
@@ -267,6 +268,16 @@ private struct LocalInterfaceStyleHost: UIViewRepresentable {
             applyStyle()
         }
 
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            applyStyle()
+        }
+
+        override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+            super.traitCollectionDidChange(previousTraitCollection)
+            applyStyle()
+        }
+
         func applyStyle() {
             guard let window else { return }
             let root = window.rootViewController
@@ -285,8 +296,6 @@ private struct LocalInterfaceStyleHost: UIViewRepresentable {
             appliedVC = vc
             if vc.overrideUserInterfaceStyle != targetStyle {
                 vc.overrideUserInterfaceStyle = targetStyle
-                vc.setNeedsStatusBarAppearanceUpdate()
-                vc.navigationController?.setNeedsStatusBarAppearanceUpdate()
             }
         }
     }

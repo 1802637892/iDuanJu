@@ -41,19 +41,93 @@ internal fun keepScreenOn(activity: Activity?, on: Boolean) {
 private fun isAutoRotateEnabled(ctx: Context): Boolean =
     runCatching { android.provider.Settings.System.getInt(ctx.contentResolver, android.provider.Settings.System.ACCELEROMETER_ROTATION, 0) == 1 }.getOrDefault(false)
 
+/** Default non-player orientation: portrait on phones (matching iOS OrientationGate), unrestricted on tablets/foldables. */
+internal fun defaultAppOrientation(smallestScreenWidthDp: Int): Int =
+    if (smallestScreenWidthDp >= 600) ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+
+internal fun defaultAppOrientation(activity: Activity?): Int =
+    defaultAppOrientation(activity?.resources?.configuration?.smallestScreenWidthDp ?: 0)
+
+internal fun isPlayerWindowActive(): Boolean = windowOwner != null
+
+/**
+ * Pure orientation resolver for player playback:
+ * - explicit manual landscape uses `SCREEN_ORIENTATION_LANDSCAPE` (not raw `SENSOR_LANDSCAPE`) so holding
+ *   the phone upright or lying down never flaps 90° <-> 270°;
+ * - portrait media stays locked to portrait unless the user explicitly enters landscape.
+ */
+internal fun resolvePlayerOrientation(
+    locked: Boolean,
+    manual: Boolean?,
+    lockPortraitAutoRotate: Boolean,
+): Int = when {
+    locked -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
+    manual == true -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+    manual == false -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+    lockPortraitAutoRotate -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+    else -> ActivityInfo.SCREEN_ORIENTATION_USER
+}
+
 private fun requestOrientation(activity: Activity?, locked: Boolean, manual: Boolean?, lockPortraitAutoRotate: Boolean = false) {
-    activity?.requestedOrientation = when {
-        locked -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
-        manual == true -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        manual == false -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        lockPortraitAutoRotate -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        else -> ActivityInfo.SCREEN_ORIENTATION_USER
+    val act = activity ?: return
+    val target = resolvePlayerOrientation(locked, manual, lockPortraitAutoRotate)
+    if (act.requestedOrientation != target) {
+        act.requestedOrientation = target
     }
 }
 
 internal fun setLandscape(activity: Activity?, ui: PlayerUi, on: Boolean, lockPortraitAutoRotate: Boolean = false) {
     ui.manualLandscape = if (!on && lockPortraitAutoRotate) null else on
+    ui.manualLandscapeChangedAtMs = android.os.SystemClock.elapsedRealtime()
     requestOrientation(activity, ui.locked, ui.manualLandscape, lockPortraitAutoRotate)
+}
+
+/**
+ * Debounced sensor handoff tracker for returning from a manual orientation override back to `SCREEN_ORIENTATION_USER`.
+ *
+ * Uses tight inner angle bands (`<=20° / >=340°` for portrait, `75..105° / 255..285°` for landscape) that sit strictly
+ * inside Android WindowManager's own rotation hysteresis, plus a post-tap settle window and sustained-hold debounce so
+ * handing control back to `SCREEN_ORIENTATION_USER` never bounces the screen back and forth.
+ */
+internal class OrientationReleaseTracker(
+    private val settleCooldownMs: Long = 600L,
+    private val holdDurationMs: Long = 450L,
+) {
+    private var matchedSinceMs: Long = -1L
+
+    fun reset() {
+        matchedSinceMs = -1L
+    }
+
+    fun shouldReleaseManual(
+        orientationDeg: Int,
+        manualTargetLandscape: Boolean,
+        lockPortraitAutoRotate: Boolean,
+        autoRotateEnabled: Boolean,
+        nowMs: Long,
+        manualChangedAtMs: Long,
+    ): Boolean {
+        if (orientationDeg == OrientationEventListener.ORIENTATION_UNKNOWN || !autoRotateEnabled || lockPortraitAutoRotate) {
+            matchedSinceMs = -1L
+            return false
+        }
+        if (nowMs - manualChangedAtMs < settleCooldownMs) {
+            matchedSinceMs = -1L
+            return false
+        }
+        val portrait = orientationDeg <= 20 || orientationDeg >= 340
+        val sideways = orientationDeg in 75..105 || orientationDeg in 255..285
+        val matches = (manualTargetLandscape && sideways) || (!manualTargetLandscape && portrait)
+        if (!matches) {
+            matchedSinceMs = -1L
+            return false
+        }
+        if (matchedSinceMs < 0L) {
+            matchedSinceMs = nowMs
+            return false
+        }
+        return (nowMs - matchedSinceMs) >= holdDurationMs
+    }
 }
 
 /** The player the window belongs to: while one screen fades into the next, both are there for a moment. */
@@ -70,25 +144,39 @@ internal fun PlayerWindowEffects(
     landscape: Boolean,
     isTablet: Boolean = false,
 ) {
-    val lockPortraitAutoRotate = !isTablet && isPortraitMedia(session)
+    // Keep phones in portrait while video aspect is still unknown before first frame so portrait streams never
+    // rotate landscape -> portrait mid-load when system auto-rotate is enabled.
+    val lockPortraitAutoRotate = !isTablet && (isPortraitMedia(session) || (session.videoAspect <= 0f && !session.firstFrame))
     LaunchedEffect(ui.locked, ui.manualLandscape, lockPortraitAutoRotate, activity) {
         requestOrientation(activity, ui.locked, ui.manualLandscape, lockPortraitAutoRotate)
     }
-    // Only run the hardware orientation sensor while waiting for the device to match a manual rotation toggle.
-    val watchSensor = ui.manualLandscape != null && !ui.locked
+    // Only run the hardware orientation sensor for landscape-capable playback while waiting for the device to align
+    // with a manual toggle. For portrait media, keep manual landscape stable until the user exits fullscreen.
+    val watchSensor = ui.manualLandscape != null && !ui.locked && !lockPortraitAutoRotate
     val lockPortraitLatest by rememberUpdatedState(lockPortraitAutoRotate)
     DisposableEffect(activity, watchSensor) {
         if (!watchSensor) return@DisposableEffect onDispose {}
+        val tracker = OrientationReleaseTracker()
         val listener = object : OrientationEventListener(ctx) {
             override fun onOrientationChanged(orientation: Int) {
-                if (orientation == ORIENTATION_UNKNOWN || ui.locked) return
+                if (ui.locked) {
+                    tracker.reset()
+                    return
+                }
                 val target = ui.manualLandscape ?: return
-                val portrait = orientation <= 30 || orientation >= 330
-                val sideways = orientation in 60..120 || orientation in 240..300
-                // Back to the sensor (or portrait lock for portrait videos) once the device matches what the user asked for.
-                if (((target && sideways) || (!target && portrait)) && isAutoRotateEnabled(ctx)) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (tracker.shouldReleaseManual(
+                        orientationDeg = orientation,
+                        manualTargetLandscape = target,
+                        lockPortraitAutoRotate = lockPortraitLatest,
+                        autoRotateEnabled = isAutoRotateEnabled(ctx),
+                        nowMs = now,
+                        manualChangedAtMs = ui.manualLandscapeChangedAtMs,
+                    )
+                ) {
+                    tracker.reset()
                     ui.manualLandscape = null
-                    activity?.requestedOrientation = if (lockPortraitLatest) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_USER
+                    requestOrientation(activity, ui.locked, null, lockPortraitLatest)
                 }
             }
         }
@@ -101,7 +189,10 @@ internal fun PlayerWindowEffects(
             if (windowOwner !== me) return@onDispose
             windowOwner = null
             keepScreenOn(activity, false)
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            activity?.let { act ->
+                val restore = defaultAppOrientation(act)
+                if (act.requestedOrientation != restore) act.requestedOrientation = restore
+            }
             activity?.window?.let { w ->
                 applyWindowColorMode(w, false)
                 w.attributes = w.attributes.apply { screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE }

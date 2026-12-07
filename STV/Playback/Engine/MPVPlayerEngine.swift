@@ -125,6 +125,7 @@ final class MPVMetalView: UIView {
             var time = 0.0, duration = 0.0, buffered = 0.0, startTime = 0.0
             var size = CGSize.zero
             var pausedForCache = false, coreIdle = true, playbackStarted = false, eofReached = false, paused = true
+            var seeking = false, seekTarget = 0.0, seekStartedAt: CFTimeInterval = 0
             var backgroundSuspended = false
             /// Bumped by `load`: late events of the previous file must not overwrite the new file's state.
             var accepting = true
@@ -415,7 +416,12 @@ final class MPVMetalView: UIView {
                     Task { @MainActor [weak self] in self?.handleFileLoaded() }
 
                 case MPV_EVENT_PLAYBACK_RESTART:
-                    state.write { if $0.accepting { $0.playbackStarted = true } }
+                    state.write {
+                        if $0.accepting {
+                            $0.playbackStarted = true
+                            $0.seeking = false
+                        }
+                    }
 
                 case MPV_EVENT_SEEK:
                     state.write { if $0.accepting { $0.seekCount += 1 } }
@@ -488,12 +494,22 @@ final class MPVMetalView: UIView {
             switch tag {
             case 1:
                 if v.accepting {
-                    v.time = max(0, val)
-                    if !v.paused && !v.coreIdle && val > v.startTime + 0.05 {
+                    let clamped = max(0, val)
+                    if v.seeking {
+                        let elapsed = CACurrentMediaTime() - v.seekStartedAt
+                        if abs(clamped - v.seekTarget) <= 1.5 || elapsed > 8.0 {
+                            v.time = clamped
+                            v.seeking = false
+                        }
+                    } else {
+                        v.time = clamped
+                    }
+                    if !v.paused && !v.coreIdle && clamped > v.startTime + 0.05 {
                         v.playbackStarted = true
                     }
                 }
-            case 2: v.duration = max(0, val)
+            case 2:
+                if val > 0 { v.duration = val }
             case 3: v.buffered = max(0, val)
             default: break
             }
@@ -618,6 +634,9 @@ final class MPVMetalView: UIView {
             v.playbackStarted = false
             v.eofReached = false
             v.paused = true
+            v.seeking = false
+            v.seekTarget = 0
+            v.seekStartedAt = 0
             v.startTime = start ?? 0
             v.time = start ?? 0
             v.duration = 0
@@ -748,8 +767,16 @@ final class MPVMetalView: UIView {
     }
 
     func seek(to seconds: Double) async {
-        command(["seek", String(format: "%.3f", max(0, seconds)), "absolute"])
-        state.write { $0.time = max(0, seconds); $0.eofReached = false }
+        let clamped = max(0, seconds)
+        let now = CACurrentMediaTime()
+        state.write {
+            $0.seeking = true
+            $0.seekTarget = clamped
+            $0.seekStartedAt = now
+            $0.time = clamped
+            $0.eofReached = false
+        }
+        command(["seek", String(format: "%.3f", clamped), "absolute"])
     }
 
     func stop() {
@@ -763,6 +790,9 @@ final class MPVMetalView: UIView {
         state.write {
             $0.accepting = false
             $0.awaitingStartFile = false
+            $0.seeking = false
+            $0.seekTarget = 0
+            $0.seekStartedAt = 0
             $0.backgroundSuspended = false
             $0.minEntryID = max($0.minEntryID, $0.activeEntryID)
             $0.activeEntryID = -1
@@ -862,6 +892,10 @@ final class MPVMetalView: UIView {
         CGSize(width: getIntProperty("osd-width") ?? 0, height: getIntProperty("osd-height") ?? 0)
     }
     #endif
+    var isSeeking: Bool {
+        let now = CACurrentMediaTime()
+        return state.read { $0.seeking && (now - $0.seekStartedAt < 8.0) }
+    }
     var isWaiting: Bool {
         let masked = CACurrentMediaTime() < refitMaskUntil
         return state.read { v in

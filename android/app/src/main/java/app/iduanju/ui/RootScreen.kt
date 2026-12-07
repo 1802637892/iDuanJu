@@ -103,6 +103,13 @@ fun RootScreen(initialRoute: String? = null) {
     val webdav = app.iduanju.IdjApp.instance.webdav
     val rootScope = rememberCoroutineScope()
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    LaunchedEffect(Unit) {
+        // AGSL shaders compile on Frame 2+ asynchronously on RenderThread (and 120Hz frames are ~8ms each),
+        // so wait 5 frames + 1.2s of live UI before marking GPU glass/blur effects healthy for this OS build.
+        repeat(5) { androidx.compose.runtime.withFrameNanos { } }
+        kotlinx.coroutines.delay(1_200)
+        app.iduanju.ui.components.GlassRenderSafety.markStartupRenderHealthy()
+    }
     LaunchedEffect(Unit) { updater.autoCheck() }
     LaunchedEffect(Unit) {
         kotlinx.coroutines.delay(2_200)
@@ -241,7 +248,7 @@ fun RootScreen(initialRoute: String? = null) {
                 LocalLayoutMetrics provides metrics,
                 LocalReduceMotion provides reduceMotion,
                 LocalSharedTransitionScope provides this,
-                LocalGlassBackdrop provides if (metrics.useRail) null else rootBackdrop,
+                LocalGlassBackdrop provides if (metrics.useRail || !app.iduanju.ui.components.GlassRenderSafety.canUseBackdropBlur) null else rootBackdrop,
             ) {
                 Box(Modifier.fillMaxSize()) {
                     Row(
@@ -270,7 +277,7 @@ fun RootScreen(initialRoute: String? = null) {
                             nav,
                             startDestination = "home",
                             modifier = Modifier.weight(1f).fillMaxHeight().then(
-                                if (metrics.useRail) Modifier else Modifier.glassBackdropSource(rootBackdrop, rootBg)
+                                if (metrics.useRail || !app.iduanju.ui.components.GlassRenderSafety.canUseBackdropBlur) Modifier else Modifier.glassBackdropSource(rootBackdrop, rootBg)
                             ),
                             // Directional tab transitions + continuity push/pop (respects LocalReduceMotion).
                             // Keep underlying page 100% opaque when popping back from dark player / manga reader.

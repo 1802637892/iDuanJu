@@ -258,8 +258,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// Where a file stopped long before its end.
     var earlyEnd: (index: Int, at: Double)?
     var nextPrepared = false
-    /// A seek in flight: ticks keep showing the target until the core gets there, so the knob never jumps back.
-    var seekHold: (target: Double, until: CFTimeInterval)?
+    /// A seek in flight: ticks keep showing the target until the core settles there, so the knob never snaps back to 0.
+    var seekHold: (target: Double, until: CFTimeInterval, hardUntil: CFTimeInterval)?
     /// Serialized seek loop so rapid scrubber taps coalesce cleanly instead of firing overlapping core seeks.
     var seekTask: Task<Void, Never>?
     var seekTaskID: UUID?
@@ -275,9 +275,12 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// a jump (seek, stall, new episode) re-anchors immediately, small drift is pulled in gently.
     var playhead: Double {
         let raw = engine.currentTime, now = CACurrentMediaTime()
-        if let hold = seekHold, now <= hold.until, abs(raw - hold.target) >= 1.2 {
-            clockAnchor = (hold.target, now, raw)
-            return hold.target
+        if let hold = seekHold {
+            let inFlight = seekTask != nil || pendingSeekTarget != nil || engine.isSeeking || engine.isWaiting
+            if now <= hold.hardUntil && (inFlight || (now <= hold.until && abs(raw - hold.target) >= 1.5)) {
+                clockAnchor = (hold.target, now, raw)
+                return hold.target
+            }
         }
         let stalled = paused || waitingForMedia || !hasFirstFrame || readyIndex == nil || engine.isWaiting || engine.isPaused
         let rate = stalled ? 0 : effectiveRate

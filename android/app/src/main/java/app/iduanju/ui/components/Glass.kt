@@ -98,6 +98,9 @@ object GlassStylePref {
         if (style == newStyle) return
         style = newStyle
         prefs?.edit()?.putString(KEY, newStyle.name)?.apply()
+        if (newStyle == GlassStyle.LIQUID && GlassRenderSafety.hardwareBlurDisabled) {
+            GlassRenderSafety.resetSafeMode()
+        }
     }
 
     /**
@@ -238,7 +241,7 @@ fun GlassIconButton(
 ) {
     val onMedia = (dark && !IdjThemeColors.dark) || fallbackAlpha < 0.45f
     val useLiveGlass = backdrop != null &&
-        android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+        GlassRenderSafety.canUseBackdropBlur
     val surfaceMod = if (useLiveGlass) {
         Modifier.liquidGlass(
             backdrop = backdrop,

@@ -69,11 +69,13 @@ val DialogShape = RoundedCornerShape(26.dp)
 val MenuShape = RoundedCornerShape(18.dp)
 
 private fun Window.glassBehind(radiusPx: Int, dim: Float?) {
-    if (dim != null) setDimAmount(dim)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && windowManager.isCrossWindowBlurEnabled) {
-        addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
-        attributes = attributes.apply { blurBehindRadius = radiusPx }
-    }
+    runCatching {
+        if (dim != null) setDimAmount(dim)
+        if (GlassRenderSafety.canUseWindowBlur && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && windowManager.isCrossWindowBlurEnabled) {
+            addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+            attributes = attributes.apply { blurBehindRadius = radiusPx }
+        }
+    }.onFailure { GlassRenderSafety.tripHardwareBlur("Window.glassBehind", it) }
 }
 
 /** Blur what is behind the dialog / sheet window this is composed in. */
@@ -81,11 +83,14 @@ private fun Window.glassBehind(radiusPx: Int, dim: Float?) {
 private fun WindowGlass(radius: Dp, dim: Float? = null) {
     val view = LocalView.current
     val px = with(LocalDensity.current) { radius.roundToPx() }
-    LaunchedEffect(view, px, dim) { (view.parent as? DialogWindowProvider)?.window?.glassBehind(px, dim) }
+    LaunchedEffect(view, px, dim, GlassRenderSafety.hardwareBlurDisabled) {
+        (view.parent as? DialogWindowProvider)?.window?.glassBehind(px, dim)
+    }
 }
 
 @Composable
 private fun rememberWindowBlur(): Boolean {
+    if (!GlassRenderSafety.canUseWindowBlur) return false
     val ctx = LocalContext.current
     return remember(ctx) {
         // 泛型 getSystemService(Class) 是 API 23 才有的，Android 5 上要用字符串版本

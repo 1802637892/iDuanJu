@@ -29,6 +29,7 @@ import app.iduanju.music.MusicProviderHub.ChartCacheEntry
 import app.iduanju.music.MusicProviderHub.DailyRecCacheEntry
 import app.iduanju.music.MusicProviderHub.DailyRecResult
 import app.iduanju.music.MusicProviderHub.PersonalFMResult
+import app.iduanju.music.MusicProviderHub.QishuiQRParsedEvent
 import app.iduanju.music.MusicProviderHub.QishuiQRPoll
 import app.iduanju.music.MusicProviderHub.QishuiQRSession
 import app.iduanju.music.MusicProviderHub.QishuiSEOResult
@@ -302,42 +303,217 @@ internal fun MusicProviderHub.resolveQishuiStream(
     return null
 }
 
+private const val QISHUI_PASSPORT_UA = "LunaPC/3.0.0(290101097)"
+private const val QISHUI_PASSPORT_API_BASE = "https://api.qishui.com"
+private val QISHUI_LOGIN_COOKIE_NAMES = setOf("sessionid", "sessionid_ss", "sid_guard", "sid_tt")
+private val qishuiRandom = java.security.SecureRandom()
+@Volatile private var cachedQishuiDeviceProfile: Pair<String, String>? = null
+
+internal fun MusicProviderHub.qishuiDeviceProfile(): Pair<String, String> {
+    cachedQishuiDeviceProfile?.let { return it }
+    val prefs = runCatching {
+        app.iduanju.IdjApp.instance.getSharedPreferences("idj_music_qishui", android.content.Context.MODE_PRIVATE)
+    }.getOrNull()
+    val savedDid = prefs?.getString("qr_device_id", null).orEmpty()
+    val savedIid = prefs?.getString("qr_install_id", null).orEmpty()
+    if (savedDid.length == 16 && savedDid.all { it.isDigit() } && !savedDid.startsWith('0') &&
+        savedIid.length == 15 && savedIid.all { it.isDigit() } && !savedIid.startsWith('0')
+    ) {
+        return (savedDid to savedIid).also { cachedQishuiDeviceProfile = it }
+    }
+    fun digits(len: Int): String {
+        val sb = StringBuilder(len)
+        sb.append(1 + qishuiRandom.nextInt(8))
+        repeat(len - 1) { sb.append(qishuiRandom.nextInt(10)) }
+        return sb.toString()
+    }
+    val fresh = digits(16) to digits(15)
+    prefs?.edit()?.putString("qr_device_id", fresh.first)?.putString("qr_install_id", fresh.second)?.apply()
+    cachedQishuiDeviceProfile = fresh
+    return fresh
+}
+
+internal fun MusicProviderHub.randomQishuiMsToken(): String {
+    val bytes = ByteArray(88)
+    qishuiRandom.nextBytes(bytes)
+    val table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    val sb = StringBuilder((bytes.size + 2) / 3 * 4 + 2)
+    var i = 0
+    while (i < bytes.size) {
+        val b0 = bytes[i].toInt() and 0xFF
+        val b1 = if (i + 1 < bytes.size) bytes[i + 1].toInt() and 0xFF else 0
+        val b2 = if (i + 2 < bytes.size) bytes[i + 2].toInt() and 0xFF else 0
+        val triple = (b0 shl 16) or (b1 shl 8) or b2
+        sb.append(table[(triple ushr 18) and 0x3F])
+        sb.append(table[(triple ushr 12) and 0x3F])
+        if (i + 1 < bytes.size) sb.append(table[(triple ushr 6) and 0x3F])
+        if (i + 2 < bytes.size) sb.append(table[triple and 0x3F])
+        i += 3
+    }
+    sb.append("==")
+    return sb.toString()
+}
+
+internal fun MusicProviderHub.randomQishuiTraceId(): String {
+    val bytes = ByteArray(4)
+    qishuiRandom.nextBytes(bytes)
+    return bytes.joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 0xFF) }
+}
+
+internal fun MusicProviderHub.qishuiMd5Upper(input: String): String {
+    val digest = MessageDigest.getInstance("MD5").digest(input.toByteArray(Charsets.UTF_8))
+    return digest.joinToString("") { "%02X".format(Locale.ROOT, it.toInt() and 0xFF) }
+}
+
+internal fun MusicProviderHub.qishuiPassportCommonParams(
+    deviceId: String,
+    installId: String,
+    msToken: String,
+    bizTraceId: String,
+): LinkedHashMap<String, String> = linkedMapOf(
+    "passport_jssdk_version" to "2.4.13",
+    "passport_jssdk_type" to "normal",
+    "is_from_ttaccountsdk" to "1",
+    "aid" to "386088",
+    "language" to "zh",
+    "account_sdk_source" to "web",
+    "p_js_v" to "2.4.13",
+    "p_js_t" to "pro",
+    "p_zt" to "3.3.5",
+    "p_ver" to "1.0.29",
+    "request_host" to "app://resources",
+    "p_bd" to "1.0.0.41",
+    "is_new_login" to "1",
+    "is_from_iesaccountsaas" to "1",
+    "device_platform" to "PC",
+    "version_code" to "3.5.2",
+    "account_sdk_source_info" to "00",
+    "biz_trace_id" to bizTraceId,
+    "device_id" to deviceId,
+    "install_id" to installId,
+    "did" to deviceId,
+    "iid" to installId,
+    "msToken" to msToken,
+)
+
+internal fun MusicProviderHub.normalizeQishuiQrBase64(raw: String?): String? {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    val idx = trimmed.indexOf("base64,")
+    val body = (if (idx >= 0) trimmed.substring(idx + 7) else trimmed)
+        .replace("\r", "")
+        .replace("\n", "")
+        .replace(" ", "")
+    if (body.isEmpty()) return null
+    val pad = (4 - body.length % 4) % 4
+    return if (pad == 0) body else body + "=".repeat(pad)
+}
+
+internal fun MusicProviderHub.hasQishuiLoginCookie(jar: Map<String, String>): Boolean =
+    QISHUI_LOGIN_COOKIE_NAMES.any { !jar[it].isNullOrBlank() }
+
+internal fun MusicProviderHub.parseQishuiQRPollPayload(root: JSONObject?): QishuiQRParsedEvent {
+    val d = root?.optJSONObject("data") ?: return QishuiQRParsedEvent.Failed("汽水登录接口返回无效数据")
+    val errCode = d.optInt("error_code", 0)
+    val rawStatus = when (val raw = d.opt("status")) {
+        null, JSONObject.NULL -> ""
+        else -> raw.toString()
+    }.trim().lowercase(Locale.ROOT)
+    val desc = d.optString("description").trim()
+    val confirmed = rawStatus in setOf("3", "confirmed", "success") ||
+        d.optBoolean("logged_in", false) ||
+        d.optString("session_cookie").isNotBlank() ||
+        root.optString("session_cookie").isNotBlank()
+
+    if (errCode == 2046) return QishuiQRParsedEvent.SecondVerifyRequired(desc)
+    if (errCode == 2 || rawStatus in setOf("expired", "expire", "timeout", "5")) return QishuiQRParsedEvent.Expired
+    if (errCode == 7 && !confirmed) return QishuiQRParsedEvent.RateLimited
+    if (errCode != 0 && !confirmed && !desc.contains("访问太频繁") && !desc.contains("操作频繁")) {
+        return QishuiQRParsedEvent.Failed(desc.ifBlank { "汽水扫码失败（$errCode）" })
+    }
+    if (confirmed) {
+        val extra = LinkedHashMap<String, String>()
+        listOf(
+            d.optString("session_cookie"),
+            d.optString("cookie"),
+            root.optString("session_cookie"),
+        ).filter { it.isNotBlank() }.forEach { extra.putAll(parseCookiePairs(it)) }
+        listOf("sessionid", "session_id", "sessionid_ss").forEach { key ->
+            val v = d.optString(key).trim()
+            if (v.isNotEmpty()) extra[if (key == "session_id") "sessionid" else key] = v
+        }
+        d.optJSONObject("auth")?.let { auth ->
+            listOf("sessionid", "session_id").forEach { key ->
+                val v = auth.optString(key).trim()
+                if (v.isNotEmpty()) extra["sessionid"] = v
+            }
+        }
+        val redir = d.optString("redirect_url").ifBlank { d.optString("redirectUrl") }.trim()
+        return QishuiQRParsedEvent.Confirmed(extra, redir)
+    }
+    if (rawStatus in setOf("refused", "canceled", "cancelled")) return QishuiQRParsedEvent.Refused
+    if (rawStatus in setOf("1", "2", "scanned")) return QishuiQRParsedEvent.Scanned
+    return QishuiQRParsedEvent.Waiting
+}
+
 suspend fun MusicProviderHub.createQishuiQR(): QishuiQRSession? = withContext(Dispatchers.IO) {
-    val qp = linkedMapOf(
-        "passport_jssdk_version" to "2.4.13", "passport_jssdk_type" to "normal",
-        "is_from_ttaccountsdk" to "1", "aid" to "386088", "next" to "https://api.qishui.com",
-        "need_logo" to "false", "need_short_url" to "false", "is_new_login" to "1",
-    )
+    val (deviceId, installId) = qishuiDeviceProfile()
+    val msToken = randomQishuiMsToken()
+    val verifyPortraitId = "${UUID.randomUUID().toString().lowercase(Locale.ROOT)}.login"
+    val traceId = randomQishuiTraceId()
+    val qp = qishuiPassportCommonParams(deviceId, installId, msToken, traceId).apply {
+        put("next", QISHUI_PASSPORT_API_BASE)
+        put("need_logo", "false")
+        put("need_short_url", "false")
+        put("is_new_login", "1")
+    }
     val req = Request.Builder()
-        .url("https://api.qishui.com/passport/web/get_qrcode/?${kugouQuery(qp)}")
-        .header("User-Agent", DESKTOP_UA)
+        .url("$QISHUI_PASSPORT_API_BASE/passport/web/get_qrcode/?${kugouQuery(qp)}")
+        .header("User-Agent", QISHUI_PASSPORT_UA)
+        .header("Accept", "application/json, text/javascript")
+        .header("x-tt-passport-verify-portrait", verifyPortraitId)
+        .header("x-tt-passport-trace-id", traceId)
         .build()
     runCatching {
         client.newCall(req).execute().use { resp ->
-            val data = JSONObject(resp.body?.string().orEmpty()).optJSONObject("data") ?: return@use null
-            val token = data.optString("token").takeIf { it.isNotBlank() } ?: return@use null
-            val qrIdx = data.optString("qrcode_index_url").orEmpty()
-            val tokenFromUrl = runCatching { android.net.Uri.parse(qrIdx).getQueryParameter("token") }.getOrNull()
-            val scanToken = if (!tokenFromUrl.isNullOrBlank()) tokenFromUrl else token
-            // Official Qishui PC client builds `light/invoke/scan_login` QR (Passport's raw PNG points to 404 `sdk-next`).
-            val scanLoginUrl = "https://bff-pc.qishui.com/light/invoke/scan_login?token=${enc(scanToken)}&os=Windows&computer_name=iDuanJu"
+            val root = JSONObject(resp.body?.string().orEmpty())
+            val data = root.optJSONObject("data") ?: return@use null
+            val token = data.optString("token").trim().takeIf { it.isNotBlank() } ?: return@use null
+            if (data.optInt("error_code", 0) != 0) return@use null
+            // Keep the server's `qrcode_index_url` and PNG verbatim: rewriting to `light/invoke/scan_login`
+            // only reports `scanned` and never reaches `confirmed`.
+            val qrIdx = data.optString("qrcode_index_url").trim()
+            val qrImg = normalizeQishuiQrBase64(data.optString("qrcode"))
+            if (qrImg == null && qrIdx.isEmpty()) return@use null
+            val isFrontier = data.optBoolean("is_frontier", false)
             val initCk = resp.headers("Set-Cookie")
                 .mapNotNull { it.substringBefore(';').trim().takeIf { p -> p.contains('=') } }
                 .joinToString("; ")
-            QishuiQRSession(token = token, imageBase64 = null, qrText = scanLoginUrl, initialCookie = initCk)
+            QishuiQRSession(
+                token = token,
+                imageBase64 = qrImg,
+                qrText = qrIdx,
+                initialCookie = initCk,
+                deviceId = deviceId,
+                installId = installId,
+                msToken = msToken,
+                verifyPortraitId = verifyPortraitId,
+                isFrontier = isFrontier,
+            )
         }
     }.getOrNull()
 }
 
 internal fun MusicProviderHub.parseCookiePairs(raw: String): LinkedHashMap<String, String> {
     val out = LinkedHashMap<String, String>()
+    val skipAttrs = setOf("path", "domain", "expires", "max-age", "samesite", "secure", "httponly")
     for (part in raw.split(';')) {
         val p = part.trim()
         val eq = p.indexOf('=')
         if (eq > 0) {
             val k = p.substring(0, eq).trim()
             val v = p.substring(eq + 1).trim()
-            if (k.isNotEmpty() && v.isNotEmpty()) out[k] = v
+            if (k.isNotEmpty() && v.isNotEmpty() && k.lowercase(Locale.ROOT) !in skipAttrs) out[k] = v
         }
     }
     return out
@@ -346,9 +522,13 @@ internal fun MusicProviderHub.parseCookiePairs(raw: String): LinkedHashMap<Strin
 internal fun MusicProviderHub.followQishuiRedirectsCollectingCookies(startUrl: String, jar: LinkedHashMap<String, String>) {
     val noRedir = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
     var current = startUrl.trim()
+    val skipAttrs = setOf("path", "domain", "expires", "max-age", "samesite", "secure", "httponly")
     for (hop in 0 until 8) {
         if (current.isEmpty()) break
-        val rb = Request.Builder().url(current).header("User-Agent", DESKTOP_UA)
+        val rb = Request.Builder()
+            .url(current)
+            .header("User-Agent", QISHUI_PASSPORT_UA)
+            .header("Accept", "application/json, text/javascript")
         val ck = jar.entries.joinToString("; ") { "${it.key}=${it.value}" }
         if (ck.isNotEmpty()) rb.header("Cookie", ck)
         val next = runCatching {
@@ -359,7 +539,7 @@ internal fun MusicProviderHub.followQishuiRedirectsCollectingCookies(startUrl: S
                     if (eq > 0) {
                         val k = p.substring(0, eq).trim()
                         val v = p.substring(eq + 1).trim()
-                        if (k.isNotEmpty() && v.isNotEmpty()) jar[k] = v
+                        if (k.isNotEmpty() && v.isNotEmpty() && k.lowercase(Locale.ROOT) !in skipAttrs) jar[k] = v
                     }
                 }
                 val loc = resp.header("Location")
@@ -374,20 +554,31 @@ internal fun MusicProviderHub.followQishuiRedirectsCollectingCookies(startUrl: S
 }
 
 suspend fun MusicProviderHub.pollQishuiQR(session: QishuiQRSession): QishuiQRPoll = withContext(Dispatchers.IO) {
-    val qp = linkedMapOf(
-        "passport_jssdk_version" to "2.4.13", "passport_jssdk_type" to "normal",
-        "is_from_ttaccountsdk" to "1", "aid" to "386088", "iid" to "27960026095955",
-    )
+    session.activeCooldownResult()?.let { return@withContext it }
+    val traceId = randomQishuiTraceId()
+    val qp = qishuiPassportCommonParams(session.deviceId, session.installId, session.msToken, traceId)
     val bodyMap = linkedMapOf(
-        "need_logo" to "false", "need_short_url" to "false", "is_frontier" to "false",
-        "token" to session.token, "is_new_login" to "1", "next" to "https://api.qishui.com",
+        "need_logo" to "false",
+        "need_short_url" to "false",
+        "is_frontier" to if (session.isFrontier) "true" else "false",
+        "token" to session.token,
+        "is_new_login" to "1",
+        "next" to QISHUI_PASSPORT_API_BASE,
     )
     val form = kugouQuery(bodyMap)
+    val cookieHeader = session.currentCookieHeader()
     val postReq = Request.Builder()
-        .url("https://api.qishui.com/passport/web/check_qrconnect/?${kugouQuery(qp)}")
+        .url("$QISHUI_PASSPORT_API_BASE/passport/web/check_qrconnect/?${kugouQuery(qp)}")
         .post(form.toRequestBody("application/x-www-form-urlencoded".toMediaType()))
-        .header("User-Agent", DESKTOP_UA)
-        .apply { if (session.initialCookie.isNotBlank()) header("Cookie", session.initialCookie) }
+        .header("User-Agent", QISHUI_PASSPORT_UA)
+        .header("Accept", "application/json, text/javascript")
+        .header("x-ss-stub", qishuiMd5Upper(form))
+        .header("x-tt-passport-verify-portrait", session.verifyPortraitId)
+        .header("x-tt-passport-trace-id", traceId)
+        .apply {
+            session.csrfToken()?.takeIf { it.isNotBlank() }?.let { header("x-tt-passport-csrf-token", it) }
+            if (cookieHeader.isNotBlank()) header("Cookie", cookieHeader)
+        }
         .build()
     runCatching {
         val pair: Pair<JSONObject?, List<String>> = runCatching {
@@ -401,49 +592,46 @@ suspend fun MusicProviderHub.pollQishuiQR(session: QishuiQRSession): QishuiQRPol
             else {
                 val getParams = LinkedHashMap(qp).apply { putAll(bodyMap) }
                 val getReq = Request.Builder()
-                    .url("https://api.qishui.com/passport/web/check_qrconnect/?${kugouQuery(getParams)}")
-                    .header("User-Agent", DESKTOP_UA)
-                    .apply { if (session.initialCookie.isNotBlank()) header("Cookie", session.initialCookie) }
+                    .url("$QISHUI_PASSPORT_API_BASE/passport/web/check_qrconnect/?${kugouQuery(getParams)}")
+                    .header("User-Agent", QISHUI_PASSPORT_UA)
+                    .header("Accept", "application/json, text/javascript")
+                    .header("x-tt-passport-verify-portrait", session.verifyPortraitId)
+                    .header("x-tt-passport-trace-id", traceId)
+                    .apply { if (cookieHeader.isNotBlank()) header("Cookie", cookieHeader) }
                     .build()
                 client.newCall(getReq).execute().use { resp ->
                     runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull() to resp.headers("Set-Cookie")
                 }
             }
         }
-        val d = pair.first?.optJSONObject("data") ?: return@runCatching QishuiQRPoll.Waiting
-        val errCode = d.optInt("error_code", 0)
-        if (errCode == 2046) return@runCatching QishuiQRPoll.Scanned
-        if (errCode == 7) return@runCatching QishuiQRPoll.Waiting
-        when (d.optString("status").trim().lowercase(Locale.ROOT)) {
-            "new", "waiting", "" -> QishuiQRPoll.Waiting
-            "1", "scanned" -> QishuiQRPoll.Scanned
-            "2", "5", "expired" -> QishuiQRPoll.Expired
-            "refused", "canceled" -> QishuiQRPoll.Refused
-            "3", "confirmed", "success" -> {
-                val jar = parseCookiePairs(session.initialCookie)
-                for (sc in pair.second) {
-                    val p = sc.substringBefore(';').trim()
-                    val idx = p.indexOf('=')
-                    if (idx > 0) {
-                        val k = p.substring(0, idx).trim()
-                        val v = p.substring(idx + 1).trim()
-                        if (k.isNotEmpty() && v.isNotEmpty()) jar[k] = v
-                    }
-                }
-                d.optString("sessionid").takeIf { it.isNotBlank() }?.let { jar["sessionid"] = it }
-                val redir = d.optString("redirect_url").ifBlank { d.optString("redirectUrl") }.trim()
-                if (redir.isNotEmpty()) {
-                    followQishuiRedirectsCollectingCookies(redir, jar)
+        val root = pair.first ?: return@runCatching QishuiQRPoll.Failed("网络波动，等待重试…")
+        session.mergeSetCookies(pair.second)
+        when (val evt = parseQishuiQRPollPayload(root)) {
+            is QishuiQRParsedEvent.Waiting -> QishuiQRPoll.Waiting.also { session.recordResult(it) }
+            is QishuiQRParsedEvent.Scanned -> QishuiQRPoll.Scanned.also { session.recordResult(it) }
+            is QishuiQRParsedEvent.Expired -> QishuiQRPoll.Expired
+            is QishuiQRParsedEvent.Refused -> QishuiQRPoll.Refused
+            is QishuiQRParsedEvent.RateLimited -> session.markCooldown(5_000L, QishuiQRPoll.Waiting)
+            is QishuiQRParsedEvent.SecondVerifyRequired ->
+                QishuiQRPoll.NeedWebFallback("汽水音乐触发账号安全二次验证，请点击下方切换「桌面网页」完成登录")
+            is QishuiQRParsedEvent.Failed -> QishuiQRPoll.Failed(evt.message)
+            is QishuiQRParsedEvent.Confirmed -> {
+                session.mergeCookies(evt.extraCookies)
+                val jar = session.snapshotCookies()
+                if (!hasQishuiLoginCookie(jar) && evt.redirectUrl.isNotEmpty()) {
+                    followQishuiRedirectsCollectingCookies(evt.redirectUrl, jar)
+                    session.mergeCookies(jar)
                 }
                 if (jar["sessionid"].isNullOrBlank() && !jar["sessionid_ss"].isNullOrBlank()) {
                     jar["sessionid"] = jar["sessionid_ss"]!!
                 }
+                if (!hasQishuiLoginCookie(jar)) {
+                    return@runCatching QishuiQRPoll.NeedWebFallback("已确认但未收到汽水登录凭证，请重新扫码或切换「桌面网页」登录")
+                }
                 val merged = jar.entries.joinToString("; ") { "${it.key}=${it.value}" }
-                if (merged.isBlank()) return@runCatching QishuiQRPoll.Failed("已确认但未收到汽水 Cookie，请改用桌面网页")
                 val acc = fetchQishuiAccount(merged)
                 QishuiQRPoll.Authorized(merged, acc?.first, acc?.second)
             }
-            else -> QishuiQRPoll.Waiting
         }
     }.getOrElse { QishuiQRPoll.Failed("网络波动，等待重试…") }
 }

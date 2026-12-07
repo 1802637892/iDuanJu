@@ -152,7 +152,7 @@ fun BoardScreen(board: BoardSpec, onBack: () -> Unit, onOpenDetail: (String) -> 
             GridCells.Fixed(cols),
             Modifier
                 .fillMaxSize()
-                .then(if (android.os.Build.VERSION.SDK_INT >= 31) Modifier.hazeSource(haze) else Modifier),
+                .then(if (app.iduanju.ui.components.GlassRenderSafety.canUseHazeBlur) Modifier.hazeSource(haze) else Modifier),
             state = grid,
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = statusTop + 56.dp, bottom = bottom + 24.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),

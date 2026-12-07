@@ -26,6 +26,8 @@ class MainActivity : ComponentActivity() {
             return
         }
         enableEdgeToEdge()
+        val defaultOrientation = app.iduanju.ui.player.defaultAppOrientation(this)
+        if (requestedOrientation != defaultOrientation) runCatching { requestedOrientation = defaultOrientation }
         if(BuildConfig.DEBUG) {
             app.iduanju.ui.UiEvidence.keepChrome=intent?.getBooleanExtra("qaKeepChrome",false) ?: false
             app.iduanju.ui.UiEvidence.page=intent?.getStringExtra("qaPage").orEmpty()
@@ -35,6 +37,7 @@ class MainActivity : ComponentActivity() {
             app.iduanju.ui.UiEvidence.landscape=intent?.getBooleanExtra("qaLandscape",false) ?: false
             app.iduanju.ui.UiEvidence.switchEpisode=intent?.getBooleanExtra("qaSwitch",false) ?: false
         }
+        app.iduanju.ui.components.GlassRenderSafety.beginStartupRenderProbe()
         setContent {
             IdjTheme {
                 Surface(Modifier.fillMaxSize(), color = IdjThemeColors.bg) {
@@ -47,6 +50,19 @@ class MainActivity : ComponentActivity() {
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         PipHost.onUserLeaveHint?.invoke()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        app.iduanju.ui.components.GlassRenderSafety.cancelPendingStartupProbe()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!app.iduanju.ui.player.isPlayerWindowActive()) {
+            val want = app.iduanju.ui.player.defaultAppOrientation(newConfig.smallestScreenWidthDp)
+            if (requestedOrientation != want) runCatching { requestedOrientation = want }
+        }
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {

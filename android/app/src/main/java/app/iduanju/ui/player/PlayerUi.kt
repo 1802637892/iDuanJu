@@ -36,6 +36,8 @@ internal class PlayerUi(private val ctx: Context) {
     var channelDrawer by mutableStateOf(false)
     /** null = follow the sensor, true / false = chosen by hand. */
     var manualLandscape by mutableStateOf<Boolean?>(null)
+    /** Monotonic timestamp of the latest manual orientation toggle (prevents instant sensor bounce-back). */
+    var manualLandscapeChangedAtMs: Long = 0L
     /** Vertical offset (px) of the video while the centre zone is dragged; read in draw / layout only. */
     var dragY by mutableFloatStateOf(0f)
 

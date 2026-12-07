@@ -20,7 +20,6 @@ struct HomeView: View {
     @State private var showNewFolderSheet = false
     @State private var renamingSource: HomeSource? = nil
     @State private var aliasDraft = ""
-    @State private var pushSearchFolderID: String? = nil
     @State private var homeToast: String? = nil
     /// Lazy page mounting: only build the active page, its immediate ±1 swipe neighbors, and previously visited pages
     /// so jumping across tabs or installing a new plugin never instantiates all intermediate pages on the main thread.
@@ -39,8 +38,6 @@ struct HomeView: View {
     @State private var featuresBucketExpanded = false
     @AppStorage("stv.onboarding.done") private var onboardingDone = false
     @State private var showOnboarding = false
-    @State private var pushOnboardingPlugins = false
-    @State private var pushOnboardingWebDAV = false
     @Environment(\.layoutMetrics) private var layout
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.railLeadingInset) private var railInset
@@ -223,16 +220,9 @@ struct HomeView: View {
                 Text("原名：\(s.rawLabel)。仅修改首页与搜索栏显示名称，不影响插件底层配置。")
             }
         }
-        .navigationDestination(isPresented: Binding(get: { pushSearchFolderID != nil }, set: { if !$0 { pushSearchFolderID = nil } })) {
-            if let fid = pushSearchFolderID {
-                SearchView(pushed: true, initialFolderID: fid)
-            }
-        }
         .dsToast($homeToast, icon: "checkmark.circle.fill")
         .fullScreenCover(isPresented: $novelSearching) { NovelSearchView() }
         .sheet(isPresented: $showOnboarding, onDismiss: { onboardingDone = true }) { onboardingSheet }
-        .navigationDestination(isPresented: $pushOnboardingPlugins) { PluginsView() }
-        .navigationDestination(isPresented: $pushOnboardingWebDAV) { WebDAVSyncView() }
         .compatOnChange(of: sourceRevisionToken) { _ in refreshSources() }
         .compatOnChange(of: scrollSourceKey) { nextKey in
             guard let nextKey, nextKey != source.key, let next = sources.first(where: { $0.key == nextKey }) else { return }
@@ -495,7 +485,7 @@ struct HomeView: View {
         } label: { Label("添加 / 移出片源", systemImage: "plus.circle") }
 
         Button {
-            pushSearchFolderID = folder.id
+            Router.push(.searchInFolder(folder.id))
         } label: { Label("仅搜此文件夹", systemImage: "magnifyingglass") }
 
         let siteMembers = members.compactMap { item -> DramaSource? in
@@ -1404,7 +1394,7 @@ struct HomeView: View {
                             onboardingDone = true
                             showOnboarding = false
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-                                pushOnboardingPlugins = true
+                                Router.push(.plugins)
                             }
                         } label: {
                             PillButtonLabel(title: "去导入插件 / 订阅")
@@ -1417,7 +1407,7 @@ struct HomeView: View {
                             onboardingDone = true
                             showOnboarding = false
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-                                pushOnboardingWebDAV = true
+                                Router.push(.webdav)
                             }
                         } label: {
                             HStack(spacing: 6) {
