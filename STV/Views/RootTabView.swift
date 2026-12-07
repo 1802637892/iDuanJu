@@ -360,12 +360,18 @@ private struct NavRootLifecycleObserver: UIViewControllerRepresentable {
             super.viewWillAppear(animated)
             if let coord = navigationController?.transitionCoordinator {
                 coord.animate(alongsideTransition: nil) { [weak self] ctx in
+                    // Extract `isCancelled` synchronously: UIKit's `_UIViewControllerTransitionCoordinator`
+                    // holds an unretained `_mainContext` that is deallocated once the completion returns,
+                    // so capturing `ctx` into `DispatchQueue.main.async` crashes with SIGSEGV in objc_msgSend.
+                    let allowHeal = !ctx.isCancelled
                     DispatchQueue.main.async {
-                        self?.syncDepth(allowHeal: !ctx.isCancelled)
+                        self?.syncDepth(allowHeal: allowHeal)
                     }
                 }
             } else {
-                syncDepth(allowHeal: false)
+                DispatchQueue.main.async { [weak self] in
+                    self?.syncDepth(allowHeal: false)
+                }
             }
         }
 
@@ -380,13 +386,17 @@ private struct NavRootLifecycleObserver: UIViewControllerRepresentable {
             super.viewWillDisappear(animated)
             let count = navigationController?.viewControllers.count ?? 1
             if count > 1 {
-                onAtRootChange?(false)
+                DispatchQueue.main.async { [weak self] in
+                    self?.syncDepth(allowHeal: false)
+                }
             }
         }
 
         override func viewDidDisappear(_ animated: Bool) {
             super.viewDidDisappear(animated)
-            syncDepth(allowHeal: false)
+            DispatchQueue.main.async { [weak self] in
+                self?.syncDepth(allowHeal: false)
+            }
         }
 
         func syncDepth(allowHeal: Bool) {

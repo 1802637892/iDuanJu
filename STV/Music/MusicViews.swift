@@ -556,6 +556,7 @@ struct MusicHomeView: View {
                         dailyMixCard
                         fmCard
                     }
+                    .fixedSize(horizontal: false, vertical: true)
 
                     // 推荐歌单 (横向精选/个性推荐歌单卡片流)
                     if !visibleRecommendedPlaylists.isEmpty {
@@ -1022,7 +1023,7 @@ struct MusicHomeView: View {
                     .lineLimit(2)
             }
             .padding(14)
-            .frame(maxWidth: .infinity, minHeight: 104, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 108, maxHeight: .infinity, alignment: .topLeading)
             .ymCard(radius: 20)
         }
         .buttonStyle(.plain)
@@ -1102,7 +1103,7 @@ struct MusicHomeView: View {
                     .lineLimit(1)
             }
             .padding(14)
-            .frame(maxWidth: .infinity, minHeight: 104, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 108, maxHeight: .infinity, alignment: .topLeading)
             .ymCard(radius: 20)
         }
         .buttonStyle(.plain)

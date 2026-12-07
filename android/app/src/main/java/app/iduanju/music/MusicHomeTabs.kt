@@ -31,6 +31,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -524,12 +525,18 @@ internal fun DiscoverTab(
                     .ifBlank { if (dailyIsPersonalized) "账号私人日推 · 30 首" else "查看今日直连精选 30 首" }
                 val fmPreview = fmTracks.firstOrNull()?.let { "${it.title} · ${it.primaryArtistName}" }
                     ?: if (fmIsPersonalized) "账号私人 FM · 直连漫游" else "多源探索电台 · 自动换源"
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    YMDashedCard(Modifier.weight(1f).clickable { onPlayDaily() }) {
-                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    YMDashedCard(Modifier.weight(1f).fillMaxHeight().clickable { onPlayDaily() }) {
+                        Column(
+                            Modifier.fillMaxSize().padding(14.dp),
+                            verticalArrangement = Arrangement.SpaceBetween,
+                        ) {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    Text("每日推荐", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = fg)
+                                    Text("每日推荐", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     if (dailyIsPersonalized) {
                                         Text(
                                             "私人",
@@ -542,19 +549,29 @@ internal fun DiscoverTab(
                                 }
                                 Icon(Icons.Filled.ChevronRight, null, tint = YMColors.accent, modifier = Modifier.size(18.dp))
                             }
-                            Text(dailyPreview, fontSize = 11.5.sp, color = sec, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                dailyPreview,
+                                fontSize = 11.5.sp,
+                                color = sec,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
                         }
                     }
-                    YMDashedCard(Modifier.weight(1f).clickable { onPlayFM() }) {
+                    YMDashedCard(Modifier.weight(1f).fillMaxHeight().clickable { onPlayFM() }) {
                         val isPlayingFm = IdjApp.instance.musicPlayer.isPlaying
-                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(
+                            Modifier.fillMaxSize().padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                 if (loadingFM) {
                                     CircularProgressIndicator(Modifier.size(15.dp), color = YMColors.Pink, strokeWidth = 2.dp)
                                 } else {
                                     Icon(Icons.Filled.Radio, null, tint = YMColors.Pink, modifier = Modifier.size(17.dp))
                                 }
-                                Text("私人 FM", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = fg)
+                                Text("私人 FM", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 if (fmIsPersonalized) {
                                     Text(
                                         "私人",
