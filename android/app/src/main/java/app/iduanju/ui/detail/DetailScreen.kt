@@ -82,11 +82,16 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Same as iOS/spec: groups of 30 (≤300), 50 (≤600), 60; tablet portrait uses 50 per tab so 10-col grids fill naturally. */
 object EpisodeGroups {
@@ -1583,7 +1588,7 @@ private data class SwitchSourceCandidate(
     val tier: Int,
 )
 
-private fun sourceKeyOfSid(sid: String): String = when {
+internal fun sourceKeyOfSid(sid: String): String = when {
     sid.startsWith("plugin:") -> {
         val pid = app.iduanju.core.plugin.PluginVideo.pluginId(sid)
         if (pid != null) "plugin:$pid" else sid
@@ -1595,37 +1600,52 @@ private fun sourceKeyOfSid(sid: String): String = when {
     else -> sid
 }
 
-private fun collectSwitchableSources(ia: IdjApp, currentSid: String): List<Pair<String, String>> {
+internal fun mergeSwitchableSources(
+    currentSid: String,
+    pluginSources: List<Pair<String, String>>,
+    cmsSources: List<Pair<String, String>>,
+    tvboxSources: List<Pair<String, String>>,
+): List<Pair<String, String>> {
     val curKey = sourceKeyOfSid(currentSid)
-    val adult = ia.cms.adultUnlocked
-    val st = ia.settings
-    val out = ArrayList<Pair<String, String>>()
-    for (p in ia.plugins.visible(adult)) {
-        if (p.type == "video" || p.type == "shortdrama") {
-            val k = "plugin:${p.id}"
-            if (k != curKey) out += k to st.displayLabel(k, p.name)
-        }
-    }
-    if (st.enableCMS) {
-        for (s in ia.cms.visibleSites) {
-            val k = "cms:${s.key}"
-            if (k != curKey) out += k to st.displayLabel(k, s.name)
-        }
-    }
-    ia.tvbox.activeRepo?.let { repo ->
-        val tvSites = ia.tvbox.visibleSites(repo, adult).filter {
-            it.site.searchable &&
-                it.site.kind != app.iduanju.core.tvbox.SiteKind.Unsupported &&
-                (!it.site.kind.isCode || repo.trusted)
-        }
-        for (ref in tvSites) {
-            val k = "tvb:${ref.uid}"
-            if (k != curKey && out.none { it.first == k }) {
-                out += k to ref.site.name
+    val seen = HashSet<String>()
+    val out = ArrayList<Pair<String, String>>(pluginSources.size + cmsSources.size + tvboxSources.size)
+    for (group in listOf(pluginSources, cmsSources, tvboxSources)) {
+        for (entry in group) {
+            if (entry.first != curKey && seen.add(entry.first)) {
+                out += entry
             }
         }
     }
-    return out.take(12)
+    return out
+}
+
+private fun collectSwitchableSources(ia: IdjApp, currentSid: String): List<Pair<String, String>> {
+    val adult = ia.cms.adultUnlocked
+    val st = ia.settings
+    val pluginSources = ia.plugins.visible(adult)
+        .filter { it.type == "video" || it.type == "shortdrama" }
+        .map { p ->
+            val k = "plugin:${p.id}"
+            k to st.displayLabel(k, p.name)
+        }
+    val cmsSources = if (st.enableCMS) {
+        ia.cms.visibleSites.map { s ->
+            val k = "cms:${s.key}"
+            k to st.displayLabel(k, s.name)
+        }
+    } else {
+        emptyList()
+    }
+    val tvboxSources = ia.tvbox.activeRepo?.let { repo ->
+        ia.tvbox.visibleSites(repo, adult)
+            .filter {
+                it.site.searchable &&
+                    it.site.kind != app.iduanju.core.tvbox.SiteKind.Unsupported &&
+                    (!it.site.kind.isCode || repo.trusted)
+            }
+            .map { ref -> "tvb:${ref.uid}" to ref.site.name }
+    }.orEmpty()
+    return mergeSwitchableSources(currentSid, pluginSources, cmsSources, tvboxSources)
 }
 
 @Composable
@@ -1657,31 +1677,41 @@ private fun SwitchSourceSheet(
         val seen = java.util.Collections.synchronizedSet(HashSet<String>())
 
         withContext(Dispatchers.IO) {
+            val searchLimit = Semaphore(8)
             coroutineScope {
                 sources.forEach { (srcKey, srcLabel) ->
                     launch {
-                        val items: List<HGSeries> = runCatching {
-                            when {
-                                srcKey.startsWith("plugin:") -> ia.plugins.video(srcKey.removePrefix("plugin:")).search(q, 1, null).items
-                                srcKey.startsWith("cms:") -> ia.cms.site(srcKey.removePrefix("cms:"))?.let {
-                                    app.iduanju.core.cms.MacCMS.search(it, q, 1).items
-                                }.orEmpty()
-                                srcKey.startsWith("tvb:") -> {
-                                    val uid = srcKey.removePrefix("tvb:")
-                                    ia.tvbox.engine.search(uid, q, 1).items
-                                        .filter { !it.folder && it.action.isEmpty() }
-                                        .map { v ->
-                                            HGSeries(
-                                                seriesId = v.sid,
-                                                title = v.title,
-                                                cover = v.cover,
-                                                subtitle = v.remark.ifEmpty { null },
-                                            )
+                        val items: List<HGSeries> = searchLimit.withPermit {
+                            try {
+                                withTimeoutOrNull(12_000L) {
+                                    when {
+                                        srcKey.startsWith("plugin:") -> ia.plugins.video(srcKey.removePrefix("plugin:")).search(q, 1, null).items
+                                        srcKey.startsWith("cms:") -> ia.cms.site(srcKey.removePrefix("cms:"))?.let {
+                                            app.iduanju.core.cms.MacCMS.search(it, q, 1).items
+                                        }.orEmpty()
+                                        srcKey.startsWith("tvb:") -> {
+                                            val uid = srcKey.removePrefix("tvb:")
+                                            ia.tvbox.engine.search(uid, q, 1).items
+                                                .filter { !it.folder && it.action.isEmpty() }
+                                                .map { v ->
+                                                    HGSeries(
+                                                        seriesId = v.sid,
+                                                        title = v.title,
+                                                        cover = v.cover,
+                                                        subtitle = v.remark.ifEmpty { null },
+                                                    )
+                                                }
                                         }
-                                }
-                                else -> emptyList()
+                                        else -> emptyList()
+                                    }
+                                }.orEmpty()
+                            } catch (e: CancellationException) {
+                                currentCoroutineContext().ensureActive()
+                                emptyList()
+                            } catch (_: Throwable) {
+                                emptyList()
                             }
-                        }.getOrDefault(emptyList())
+                        }
 
                         for (it in items) {
                             if (it.seriesId != currentSid && seen.add(it.seriesId)) {
@@ -1698,10 +1728,9 @@ private fun SwitchSourceSheet(
                         }
                         val snap = synchronized(collected) { collected.toList() }
                             .sortedWith(compareBy<SwitchSourceCandidate> { it.tier }.thenByDescending { it.series.episodeCount })
-                        val display = snap.take(24)
                         withContext(Dispatchers.Main) {
                             searchedCount += 1
-                            candidates = display
+                            candidates = snap
                         }
                     }
                 }
