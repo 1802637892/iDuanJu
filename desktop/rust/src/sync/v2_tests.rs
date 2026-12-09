@@ -14,7 +14,10 @@ fn b64(bytes: &[u8]) -> String {
 #[test]
 fn canonical_json_sorts_keys_and_normalizes_numbers() {
     let value = json!({ "b": 1.0, "a": { "d": -0.0, "c": 1.5 }, "list": [2, 1] });
-    assert_eq!(String::from_utf8(canonical_bytes(&value)).unwrap(), r#"{"a":{"c":1.5,"d":0},"b":1,"list":[2,1]}"#);
+    assert_eq!(
+        String::from_utf8(canonical_bytes(&value)).unwrap(),
+        r#"{"a":{"c":1.5,"d":0},"b":1,"list":[2,1]}"#
+    );
 }
 
 #[test]
@@ -43,7 +46,12 @@ fn fileset_round_trips_in_path_order() {
     let encoded = v2_fileset::encode(&files).unwrap();
     assert!(encoded.starts_with(b"IDJS\x02"));
     assert_eq!(v2_fileset::decode(&encoded).unwrap(), files);
-    assert_eq!(v2_fileset::decode(&v2_fileset::encode(&FileSet::new()).unwrap()).unwrap().len(), 0);
+    assert_eq!(
+        v2_fileset::decode(&v2_fileset::encode(&FileSet::new()).unwrap())
+            .unwrap()
+            .len(),
+        0
+    );
 }
 
 #[test]
@@ -92,10 +100,18 @@ fn fileset_nests_and_flattens_base64_content() {
 #[test]
 fn plugin_paths_must_be_two_levels() {
     for path in ["p1/main.js", "p1/lib/util.js"] {
-        assert_eq!(v2_fileset::validate_plugin_path(path).is_ok(), path == "p1/main.js", "{path}");
+        assert_eq!(
+            v2_fileset::validate_plugin_path(path).is_ok(),
+            path == "p1/main.js",
+            "{path}"
+        );
     }
-    assert!(v2_fileset::validate_plugin_path("main.js").is_err(), "缺少 / 必须失败");
-    let flat = v2_fileset::flat(&v2_fileset::flatten(Some(&json!({ "p1": { "main.js": b64(b"a") } }))).unwrap());
+    assert!(
+        v2_fileset::validate_plugin_path("main.js").is_err(),
+        "缺少 / 必须失败"
+    );
+    let flat =
+        v2_fileset::flat(&v2_fileset::flatten(Some(&json!({ "p1": { "main.js": b64(b"a") } }))).unwrap());
     assert_eq!(flat["p1/main.js"], json!(b64(b"a")));
 }
 
@@ -117,7 +133,13 @@ fn manifest_rejects_unknown_or_missing_segments() {
     assert_eq!(Manifest::decode(&encoded).unwrap(), manifest);
 
     let mut with_extra = manifest.clone();
-    with_extra.segments.insert("extra".into(), SegmentRef { sha256: "a".repeat(64), bytes: 0 });
+    with_extra.segments.insert(
+        "extra".into(),
+        SegmentRef {
+            sha256: "a".repeat(64),
+            bytes: 0,
+        },
+    );
     assert!(with_extra.encode().is_err());
 
     let mut missing = manifest.clone();

@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../core/app_controller.dart';
+import '../core/models.dart';
 import '../core/search_grouper.dart';
 import '../theme/doodle_kit.dart';
 import '../theme/idj_theme.dart';
@@ -507,6 +508,27 @@ class _DesktopShellState extends State<DesktopShell> {
                                 onSelectRule: ctrl.resolvePendingDomainAuth,
                               ),
                             ),
+
+                          // App Update Prompt (macOS / Windows)
+                          if (ctrl.availableUpdate != null && ctrl.pendingDomainAuth == null)
+                            Positioned.fill(
+                              child: _UpdateAvailableModal(
+                                release: ctrl.availableUpdate!,
+                                currentVersion: ctrl.appVersion,
+                                onDownload: () {
+                                  final url = ctrl.availableUpdate!.downloadUrl;
+                                  ctrl.dismissAvailableUpdate();
+                                  unawaited(ctrl.openExternalUrl(url));
+                                },
+                                onOpenReleasePage: () {
+                                  final url = ctrl.availableUpdate!.htmlUrl;
+                                  ctrl.dismissAvailableUpdate();
+                                  unawaited(ctrl.openExternalUrl(url));
+                                },
+                                onLater: ctrl.dismissAvailableUpdate,
+                                onIgnore: () => unawaited(ctrl.ignoreAvailableUpdate()),
+                              ),
+                            ),
                         ],
                       );
                     },
@@ -783,6 +805,156 @@ class _DomainAuthModal extends StatelessWidget {
                     '拒绝 (Esc)',
                     style: TextStyle(color: c.secondary, fontSize: 12.5, fontWeight: FontWeight.w600),
                   ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _UpdateAvailableModal extends StatelessWidget {
+  final AppReleaseInfo release;
+  final String currentVersion;
+  final VoidCallback onDownload;
+  final VoidCallback onOpenReleasePage;
+  final VoidCallback onLater;
+  final VoidCallback onIgnore;
+
+  const _UpdateAvailableModal({
+    required this.release,
+    required this.currentVersion,
+    required this.onDownload,
+    required this.onOpenReleasePage,
+    required this.onLater,
+    required this.onIgnore,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.idj;
+    final sizeMb = release.assetSize > 0
+        ? '${(release.assetSize / 1048576.0).toStringAsFixed(1)} MB'
+        : '';
+    final notes = release.notes.trim().isEmpty ? release.name : release.notes.trim();
+    return ColoredBox(
+      color: Colors.black.withValues(alpha: 0.56),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 480, maxHeight: 560),
+          child: YMDockSurface(
+            radius: 22,
+            padding: const EdgeInsets.fromLTRB(24, 22, 24, 18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 44,
+                      height: 44,
+                      decoration: BoxDecoration(
+                        color: c.accent.withValues(alpha: 0.16),
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(Icons.system_update_alt_rounded, color: c.accent, size: 22),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '发现新版本 v${release.version}',
+                            style: TextStyle(color: c.text, fontSize: 17, fontWeight: FontWeight.w800),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            [
+                              '当前 v$currentVersion',
+                              if (release.assetName.isNotEmpty) release.assetName,
+                              if (sizeMb.isNotEmpty) sizeMb,
+                            ].join(' · '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: c.secondary, fontSize: 12),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Flexible(
+                  child: Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: c.bg.withValues(alpha: 0.65),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: c.hairline, width: 0.8),
+                    ),
+                    child: SingleChildScrollView(
+                      child: SelectableText(
+                        notes,
+                        style: TextStyle(color: c.text, fontSize: 13, height: 1.55),
+                      ),
+                    ),
+                  ),
+                ),
+                if (release.sha256 != null && release.sha256!.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    'SHA-256: ${release.sha256!.substring(0, release.sha256!.length.clamp(0, 24))}…',
+                    style: IdjFonts.monoStyle(color: c.tertiary, fontSize: 11),
+                  ),
+                ],
+                const SizedBox(height: 16),
+                SizedBox(
+                  height: 40,
+                  child: FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: c.accent,
+                      foregroundColor: c.onAccent,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+                    ),
+                    onPressed: onDownload,
+                    icon: const Icon(Icons.download_rounded, size: 18),
+                    label: Text(
+                      Platform.isMacOS ? '下载 macOS 安装包 (.dmg)' : '下载 Windows 安装包 (.zip)',
+                      style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                SizedBox(
+                  height: 36,
+                  child: OutlinedButton(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: c.text,
+                      side: BorderSide(color: c.hairline),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+                    ),
+                    onPressed: onOpenReleasePage,
+                    child: const Text('前往 GitHub 发布页', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    TextButton(
+                      onPressed: onLater,
+                      child: Text('稍后提醒', style: TextStyle(color: c.secondary, fontSize: 12.5, fontWeight: FontWeight.w600)),
+                    ),
+                    Text('·', style: TextStyle(color: c.tertiary)),
+                    TextButton(
+                      onPressed: onIgnore,
+                      child: Text('忽略此版本', style: TextStyle(color: c.tertiary, fontSize: 12.5, fontWeight: FontWeight.w600)),
+                    ),
+                  ],
                 ),
               ],
             ),

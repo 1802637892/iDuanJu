@@ -630,7 +630,7 @@ extension AppControllerComicMusicExt on AppController {
   }
 
   bool isMusicFavorited(MusicTrack t) =>
-      musicFavorites.any((x) => x.uid == t.uid);
+      musicFavorites.any((x) => x.canonicalKey == t.canonicalKey);
 
   Future<void> toggleMusicFavorite(MusicTrack t) async {
     if (core == null) return;

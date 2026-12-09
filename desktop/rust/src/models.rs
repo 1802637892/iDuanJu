@@ -1067,6 +1067,14 @@ pub struct AppSettings {
     pub pinned_search_sources: Vec<String>,
     #[serde(default = "default_audio_resume")]
     pub music_resume_policy: String, // "smart" | "always" | "manual"
+    #[serde(default = "default_true")]
+    pub auto_check_update: bool,
+    #[serde(default)]
+    pub update_mirror_prefix: String,
+    #[serde(default)]
+    pub ignored_update_tag: String,
+    #[serde(default)]
+    pub last_update_check_ms: i64,
     #[serde(default)]
     pub webdav: Option<WebDavConfig>,
 }
@@ -1137,6 +1145,10 @@ impl Default for AppSettings {
             home_aliases: HashMap::new(),
             pinned_search_sources: Vec::new(),
             music_resume_policy: default_audio_resume(),
+            auto_check_update: true,
+            update_mirror_prefix: String::new(),
+            ignored_update_tag: String::new(),
+            last_update_check_ms: 0,
             webdav: None,
         }
     }

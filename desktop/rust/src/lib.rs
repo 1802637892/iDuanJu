@@ -14,6 +14,7 @@ pub mod security;
 pub mod settings_patch;
 pub mod state;
 pub mod sync;
+pub mod updater;
 
 use crate::models::RpcResponse;
 use crate::state::CoreEngine;

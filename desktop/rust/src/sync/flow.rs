@@ -83,11 +83,20 @@ pub(crate) fn merge_round(
             interim.tombstones = merged.tombstones.clone();
             (merged, pulled, Some(hash_doc(&interim)))
         }
-        None => (merge(local, base, local, chrono::Utc::now().timestamp_millis()), Value::Null, None),
+        None => (
+            merge(local, base, local, chrono::Utc::now().timestamp_millis()),
+            Value::Null,
+            None,
+        ),
     };
     let fragment = desktop_fragment(store);
     let upload = store.build_archive(remote, &fragment, &merged.tombstones);
     let mut uploaded_view = project_portable(&fragment);
     uploaded_view.tombstones = merged.tombstones;
-    Ok(MergedRound { upload, interim_base, base: hash_doc(&uploaded_view), pulled })
+    Ok(MergedRound {
+        upload,
+        interim_base,
+        base: hash_doc(&uploaded_view),
+        pulled,
+    })
 }

@@ -144,7 +144,16 @@ fn u32_be(b: &[u8], o: usize) -> u32 {
     u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 fn u64_be(b: &[u8], o: usize) -> u64 {
-    u64::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]])
+    u64::from_be_bytes([
+        b[o],
+        b[o + 1],
+        b[o + 2],
+        b[o + 3],
+        b[o + 4],
+        b[o + 5],
+        b[o + 6],
+        b[o + 7],
+    ])
 }
 
 fn read_boxes(b: &[u8], start: usize, end: usize) -> Vec<Mp4Box> {
@@ -194,10 +203,16 @@ fn parse_trak(
     let Some(mdia) = children.iter().find(|x| &x.kind == b"mdia") else {
         return Ok(None);
     };
-    let Some(minf) = read_boxes(b, mdia.body, mdia.end).into_iter().find(|x| &x.kind == b"minf") else {
+    let Some(minf) = read_boxes(b, mdia.body, mdia.end)
+        .into_iter()
+        .find(|x| &x.kind == b"minf")
+    else {
         return Ok(None);
     };
-    let Some(stbl) = read_boxes(b, minf.body, minf.end).into_iter().find(|x| &x.kind == b"stbl") else {
+    let Some(stbl) = read_boxes(b, minf.body, minf.end)
+        .into_iter()
+        .find(|x| &x.kind == b"stbl")
+    else {
         return Ok(None);
     };
     let stbl_boxes = read_boxes(b, stbl.body, stbl.end);
@@ -245,7 +260,13 @@ fn parse_trak(
         jobs = parse_senc(b, senc, iv_sz, &sample_offsets)?;
         patches.push((senc.start + 4, b"free".to_vec()));
     }
-    Ok(Some((TrackEncInfo { track_id, iv_size: iv_sz }, jobs)))
+    Ok(Some((
+        TrackEncInfo {
+            track_id,
+            iv_size: iv_sz,
+        },
+        jobs,
+    )))
 }
 
 fn compute_stbl_sample_ranges(b: &[u8], stbl_boxes: &[Mp4Box]) -> Vec<(usize, usize)> {

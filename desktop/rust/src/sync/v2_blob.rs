@@ -1,10 +1,6 @@
 //! v2 段 blob：raw deflate（RFC 1951，不带 `IDJB` 头或 zlib 包装）与段哈希。
 
-use flate2::{
-    read::DeflateDecoder,
-    write::DeflateEncoder,
-    Compression,
-};
+use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
@@ -17,7 +13,9 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 pub fn deflate_raw(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(bytes).map_err(|e| format!("压缩同步段失败：{e}"))?;
+    encoder
+        .write_all(bytes)
+        .map_err(|e| format!("压缩同步段失败：{e}"))?;
     encoder.finish().map_err(|e| format!("压缩同步段失败：{e}"))
 }
 

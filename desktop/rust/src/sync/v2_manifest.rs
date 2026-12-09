@@ -11,8 +11,14 @@ pub const SEGMENT_TVBOX: &str = "tvbox";
 pub const SEGMENT_NOVELS: &str = "novels";
 pub const SEGMENT_LEGADO: &str = "legado";
 /// 六段必须全部出现，禁止额外段名。
-pub const SEGMENTS: [&str; 6] =
-    [SEGMENT_PREFS, SEGMENT_PORTABLE, SEGMENT_PLUGINS, SEGMENT_TVBOX, SEGMENT_NOVELS, SEGMENT_LEGADO];
+pub const SEGMENTS: [&str; 6] = [
+    SEGMENT_PREFS,
+    SEGMENT_PORTABLE,
+    SEGMENT_PLUGINS,
+    SEGMENT_TVBOX,
+    SEGMENT_NOVELS,
+    SEGMENT_LEGADO,
+];
 
 const SHA256_HEX_LEN: usize = 64;
 
@@ -38,16 +44,26 @@ impl Manifest {
             let Some(raw) = segments.get(name) else {
                 return Err(format!("缺少同步段：{name}"));
             };
-            refs.insert(name.to_string(), SegmentRef { sha256: super::v2_blob::sha256_hex(raw), bytes: raw.len() as u64 });
+            refs.insert(
+                name.to_string(),
+                SegmentRef {
+                    sha256: super::v2_blob::sha256_hex(raw),
+                    bytes: raw.len() as u64,
+                },
+            );
         }
         if segments.len() != SEGMENTS.len() {
             return Err("同步段数量不符".to_string());
         }
-        Ok(Self { version: VERSION, segments: refs })
+        Ok(Self {
+            version: VERSION,
+            segments: refs,
+        })
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        let manifest: Self = serde_json::from_slice(bytes).map_err(|e| format!("同步 manifest 解析失败：{e}"))?;
+        let manifest: Self =
+            serde_json::from_slice(bytes).map_err(|e| format!("同步 manifest 解析失败：{e}"))?;
         manifest.validate()?;
         Ok(manifest)
     }
@@ -80,10 +96,16 @@ impl Manifest {
     }
 
     pub fn shas(&self) -> Vec<String> {
-        self.segments.values().map(|segment| segment.sha256.clone()).collect()
+        self.segments
+            .values()
+            .map(|segment| segment.sha256.clone())
+            .collect()
     }
 }
 
 fn is_sha256_hex(text: &str) -> bool {
-    text.len() == SHA256_HEX_LEN && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    text.len() == SHA256_HEX_LEN
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }

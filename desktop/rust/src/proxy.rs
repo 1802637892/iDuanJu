@@ -1,10 +1,11 @@
 use crate::cenc::{decrypt_cenc_mp4, descramble_stripes, strip_fake_ts_header};
 use crate::crypto_host::{aes_crypt, decode_bytes};
+use crate::plugin_runtime::LogSink;
 use crate::security::is_safe_playback_url;
 use axum::{
     body::Body,
     extract::{Path, Query, State},
-    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::Response,
     routing::get,
     Router,
@@ -27,6 +28,75 @@ const IMAGE_CACHE_MAX_BYTES: usize = 96 * 1024 * 1024;
 const IMAGE_CACHE_MAX_ITEMS: usize = 180;
 const IMAGE_CACHE_SINGLE_CAP: usize = 16 * 1024 * 1024;
 const IMAGE_PREFETCH_CONCURRENCY: usize = 4;
+const STREAM_TICKETS_MAX: usize = 1024;
+const IMAGE_TICKETS_MAX: usize = 8192;
+
+#[derive(Debug)]
+struct LruMap<V> {
+    entries: HashMap<String, (u64, V)>,
+    seq: u64,
+    max_entries: usize,
+}
+
+impl<V> LruMap<V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            seq: 0,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn peek(&self, key: &str) -> Option<&V> {
+        self.entries.get(key).map(|(_, v)| v)
+    }
+
+    fn get_cloned(&mut self, key: &str) -> Option<V>
+    where
+        V: Clone,
+    {
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        let entry = self.entries.get_mut(key)?;
+        entry.0 = seq;
+        Some(entry.1.clone())
+    }
+
+    fn insert(&mut self, key: String, val: V) -> Option<String> {
+        let mut evicted = None;
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+                evicted = Some(oldest_key);
+            }
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.entries.insert(key, (self.seq, val));
+        evicted
+    }
+
+    fn remove(&mut self, key: &str) -> Option<V> {
+        self.entries.remove(key).map(|(_, v)| v)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 #[derive(Debug, Clone)]
 struct CachedImage {
@@ -64,8 +134,7 @@ impl ImageCacheState {
             self.total_bytes = self.total_bytes.saturating_sub(prev.bytes.len());
         }
         while !self.entries.is_empty()
-            && (self.entries.len() >= IMAGE_CACHE_MAX_ITEMS
-                || self.total_bytes + len > IMAGE_CACHE_MAX_BYTES)
+            && (self.entries.len() >= IMAGE_CACHE_MAX_ITEMS || self.total_bytes + len > IMAGE_CACHE_MAX_BYTES)
         {
             let oldest_key = self
                 .entries
@@ -91,6 +160,7 @@ impl ImageCacheState {
 }
 
 type ImageFetchResult = Result<(String, Bytes), String>;
+type CencFetchResult = Result<Arc<Vec<u8>>, String>;
 
 struct ImageInFlightGuard {
     map: Arc<RwLock<HashMap<String, broadcast::Sender<ImageFetchResult>>>>,
@@ -98,6 +168,17 @@ struct ImageInFlightGuard {
 }
 
 impl Drop for ImageInFlightGuard {
+    fn drop(&mut self) {
+        self.map.write().remove(&self.token);
+    }
+}
+
+struct CencInFlightGuard {
+    map: Arc<RwLock<HashMap<String, broadcast::Sender<CencFetchResult>>>>,
+    token: String,
+}
+
+impl Drop for CencInFlightGuard {
     fn drop(&mut self) {
         self.map.write().remove(&self.token);
     }
@@ -127,50 +208,73 @@ pub struct ProxyTicket {
 #[derive(Clone)]
 pub struct ProxyServer {
     pub port: u16,
-    tickets: Arc<RwLock<HashMap<String, ProxyTicket>>>,
+    stream_tickets: Arc<RwLock<LruMap<ProxyTicket>>>,
+    image_tickets: Arc<RwLock<LruMap<ProxyTicket>>>,
     image_dedup: Arc<RwLock<HashMap<String, String>>>,
     image_cache: Arc<RwLock<ImageCacheState>>,
     image_in_flight: Arc<RwLock<HashMap<String, broadcast::Sender<ImageFetchResult>>>>,
     image_prefetch_sem: Arc<Semaphore>,
-    cenc_cache: Arc<RwLock<HashMap<String, Arc<Vec<u8>>>>>,
-    hls_cache: Arc<RwLock<HashMap<String, String>>>,
-    seg_cache: Arc<RwLock<HashMap<String, (String, Bytes)>>>,
-    head_cache: Arc<RwLock<HashMap<String, PrefetchedHead>>>,
+    cenc_cache: Arc<RwLock<LruMap<Arc<Vec<u8>>>>>,
+    cenc_in_flight: Arc<RwLock<HashMap<String, broadcast::Sender<CencFetchResult>>>>,
+    hls_cache: Arc<RwLock<LruMap<String>>>,
+    seg_cache: Arc<RwLock<LruMap<(String, Bytes)>>>,
+    head_cache: Arc<RwLock<LruMap<PrefetchedHead>>>,
     in_flight: Arc<RwLock<HashSet<String>>>,
+    last_errors: Arc<RwLock<LruMap<String>>>,
+    log_sink: Option<LogSink>,
     client: reqwest::Client,
+    direct_client: reqwest::Client,
 }
 
 impl ProxyServer {
     pub async fn start() -> Result<Self, String> {
+        Self::start_with_logs(None).await
+    }
+
+    pub async fn start_with_logs(log_sink: Option<LogSink>) -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| format!("本地代理绑定端口失败：{}", e))?;
-        let port = listener
-            .local_addr()
-            .map_err(|e| e.to_string())?
-            .port();
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
 
         // Use connect_timeout + read_timeout instead of total request timeout so long video streams never drop at 30s!
+        // Keep idle pool timeout short (15s) to avoid reusing CDN keep-alive sockets closed by upstream edges.
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::limited(8))
             .connect_timeout(std::time::Duration::from_secs(12))
             .read_timeout(std::time::Duration::from_secs(25))
+            .pool_idle_timeout(std::time::Duration::from_secs(15))
+            .tcp_keepalive(std::time::Duration::from_secs(15))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let direct_client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::limited(8))
+            .connect_timeout(std::time::Duration::from_secs(12))
+            .read_timeout(std::time::Duration::from_secs(25))
+            .pool_idle_timeout(std::time::Duration::from_secs(15))
+            .tcp_keepalive(std::time::Duration::from_secs(15))
             .build()
             .map_err(|e| e.to_string())?;
 
         let server = Self {
             port,
-            tickets: Arc::new(RwLock::new(HashMap::new())),
+            stream_tickets: Arc::new(RwLock::new(LruMap::new(STREAM_TICKETS_MAX))),
+            image_tickets: Arc::new(RwLock::new(LruMap::new(IMAGE_TICKETS_MAX))),
             image_dedup: Arc::new(RwLock::new(HashMap::new())),
             image_cache: Arc::new(RwLock::new(ImageCacheState::default())),
             image_in_flight: Arc::new(RwLock::new(HashMap::new())),
             image_prefetch_sem: Arc::new(Semaphore::new(IMAGE_PREFETCH_CONCURRENCY)),
-            cenc_cache: Arc::new(RwLock::new(HashMap::new())),
-            hls_cache: Arc::new(RwLock::new(HashMap::new())),
-            seg_cache: Arc::new(RwLock::new(HashMap::new())),
-            head_cache: Arc::new(RwLock::new(HashMap::new())),
+            cenc_cache: Arc::new(RwLock::new(LruMap::new(6))),
+            cenc_in_flight: Arc::new(RwLock::new(HashMap::new())),
+            hls_cache: Arc::new(RwLock::new(LruMap::new(16))),
+            seg_cache: Arc::new(RwLock::new(LruMap::new(36))),
+            head_cache: Arc::new(RwLock::new(LruMap::new(10))),
             in_flight: Arc::new(RwLock::new(HashSet::new())),
+            last_errors: Arc::new(RwLock::new(LruMap::new(64))),
+            log_sink,
             client,
+            direct_client,
         };
 
         let app = Router::new()
@@ -188,15 +292,93 @@ impl ProxyServer {
         Ok(server)
     }
 
-    pub fn register_stream(&self, ticket: ProxyTicket) -> String {
-        let token = uuid::Uuid::new_v4().simple().to_string();
-        let mut map = self.tickets.write();
-        if map.len() > 256 {
-            let keys: Vec<String> = map.keys().take(64).cloned().collect();
-            for k in keys {
-                map.remove(&k);
+    fn record_stream_error(&self, token: &str, status: StatusCode, detail: &str, url: Option<&str>) {
+        let host = url
+            .and_then(|u| Url::parse(u).ok())
+            .and_then(|u| u.host_str().map(|h| h.to_string()))
+            .unwrap_or_default();
+        let msg = if host.is_empty() {
+            detail.to_string()
+        } else {
+            format!("{} ({})", detail, host)
+        };
+        self.last_errors.write().insert(token.to_string(), msg.clone());
+        if let Some(ref sink) = self.log_sink {
+            let short_tok = &token[..token.len().min(8)];
+            sink(
+                "proxy",
+                "WARN",
+                &format!("stream {} -> HTTP {}: {}", short_tok, status.as_u16(), msg),
+            );
+        }
+    }
+
+    fn clear_stream_error(&self, token: &str) {
+        self.last_errors.write().remove(token);
+    }
+
+    pub fn last_error_for_stream(&self, url_or_token: &str) -> Option<String> {
+        let token = extract_stream_token(url_or_token)?;
+        self.last_errors.read().peek(&token).cloned()
+    }
+
+    async fn send_upstream_with_retry(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        headers: &HashMap<String, String>,
+        incoming: &HeaderMap,
+        identity_encoding: bool,
+        max_attempts: usize,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let attempts = max_attempts.max(1);
+        let mut last_err = None;
+        for attempt in 0..attempts {
+            let req = apply_headers_ext(
+                self.client.request(method.clone(), url),
+                headers,
+                incoming,
+                identity_encoding,
+            );
+            match req.send().await {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    if matches!(code, 502..=504) && attempt + 1 < attempts {
+                        tokio::time::sleep(std::time::Duration::from_millis(200 * (attempt as u64 + 1)))
+                            .await;
+                        continue;
+                    }
+                    return Ok(resp);
+                }
+                Err(e) => {
+                    // If an environment HTTP_PROXY is stale/unreachable, fall back directly once.
+                    if e.is_connect() {
+                        let direct_req = apply_headers_ext(
+                            self.direct_client.request(method.clone(), url),
+                            headers,
+                            incoming,
+                            identity_encoding,
+                        );
+                        if let Ok(resp) = direct_req.send().await {
+                            let code = resp.status().as_u16();
+                            if !matches!(code, 502..=504) || attempt + 1 >= attempts {
+                                return Ok(resp);
+                            }
+                        }
+                    }
+                    last_err = Some(e);
+                    if attempt + 1 < attempts {
+                        tokio::time::sleep(std::time::Duration::from_millis(150 * (attempt as u64 + 1)))
+                            .await;
+                    }
+                }
             }
         }
+        Err(last_err.expect("send_upstream_with_retry ran >= 1 attempt"))
+    }
+
+    pub fn register_stream(&self, ticket: ProxyTicket) -> String {
+        let token = uuid::Uuid::new_v4().simple().to_string();
         let is_hls = ticket.format.eq_ignore_ascii_case("hls")
             || ticket.inline_manifest.is_some()
             || ticket.hls_key_bytes.is_some()
@@ -211,32 +393,23 @@ impl ProxyServer {
         } else {
             ""
         };
-        map.insert(token.clone(), ticket);
+        // Stream tickets live in their own LRU table so browsing hundreds/thousands of images
+        // can NEVER evict active or prebuffered playback tokens!
+        self.stream_tickets.write().insert(token.clone(), ticket);
         format!("http://127.0.0.1:{}/stream/{}{}", self.port, token, ext)
     }
 
     pub fn register_image(&self, ticket: ProxyTicket) -> String {
-        let dedup_key = format!(
-            "{}|{:?}|{:?}",
-            ticket.url, ticket.headers, ticket.image_transform
-        );
+        let dedup_key = format!("{}|{:?}|{:?}", ticket.url, ticket.headers, ticket.image_transform);
         if let Some(existing_token) = self.image_dedup.read().get(&dedup_key).cloned() {
-            if self.tickets.read().contains_key(&existing_token) {
+            if self.image_tickets.read().contains_key(&existing_token) {
                 return format!("http://127.0.0.1:{}/image/{}", self.port, existing_token);
             }
         }
         let token = uuid::Uuid::new_v4().simple().to_string();
-        let mut map = self.tickets.write();
-        if map.len() > 8192 {
-            let keys: Vec<String> = map.keys().take(512).cloned().collect();
-            for k in keys {
-                map.remove(&k);
-            }
-        }
-        map.insert(token.clone(), ticket);
-        drop(map);
+        self.image_tickets.write().insert(token.clone(), ticket);
         let mut dmap = self.image_dedup.write();
-        if dmap.len() > 8192 {
+        if dmap.len() > IMAGE_TICKETS_MAX {
             dmap.clear();
         }
         dmap.insert(dedup_key, token.clone());
@@ -245,7 +418,7 @@ impl ProxyServer {
 
     pub fn original_url_for_proxied(&self, proxied: &str) -> Option<String> {
         let token = extract_image_token(proxied)?;
-        self.tickets.read().get(&token).map(|t| t.url.clone())
+        self.image_tickets.read().peek(&token).map(|t| t.url.clone())
     }
 
     pub fn clear_prefetch_caches(&self) {
@@ -265,7 +438,7 @@ impl ProxyServer {
             };
             if self.image_cache.read().contains(&token)
                 || self.image_in_flight.read().contains_key(&token)
-                || !self.tickets.read().contains_key(&token)
+                || !self.image_tickets.read().contains_key(&token)
             {
                 continue;
             }
@@ -284,14 +457,11 @@ impl ProxyServer {
         queued
     }
 
-    async fn fetch_or_get_image(
-        &self,
-        token: &str,
-    ) -> Result<(String, Bytes, bool), (StatusCode, String)> {
+    async fn fetch_or_get_image(&self, token: &str) -> Result<(String, Bytes, bool), (StatusCode, String)> {
         if let Some((ct, bytes)) = self.image_cache.write().get(token) {
             return Ok((ct, bytes, true));
         }
-        let Some(ticket) = self.tickets.read().get(token).cloned() else {
+        let Some(ticket) = self.image_tickets.write().get_cloned(token) else {
             return Err((StatusCode::NOT_FOUND, "image token expired".to_string()));
         };
 
@@ -337,12 +507,16 @@ impl ProxyServer {
                     Ok(r) if r.status().is_success() => r,
                     Ok(r) => {
                         last_error = format!("upstream HTTP {}", r.status());
-                        if attempt < 2 { continue; }
+                        if attempt < 2 {
+                            continue;
+                        }
                         return Err(last_error);
                     }
                     Err(e) => {
                         last_error = e.to_string();
-                        if attempt < 2 { continue; }
+                        if attempt < 2 {
+                            continue;
+                        }
                         return Err(last_error);
                     }
                 };
@@ -361,7 +535,9 @@ impl ProxyServer {
                     Ok(b) => b.to_vec(),
                     Err(e) => {
                         last_error = e.to_string();
-                        if attempt < 2 { continue; }
+                        if attempt < 2 {
+                            continue;
+                        }
                         return Err(last_error);
                     }
                 };
@@ -371,14 +547,20 @@ impl ProxyServer {
                     || head.contains("<html");
                 if challenge {
                     last_error = "image upstream returned HTML challenge".to_string();
-                    if attempt < 2 { continue; }
+                    if attempt < 2 {
+                        continue;
+                    }
                     return Err(last_error);
                 }
                 fetched = Some((ct, data));
                 break;
             }
             let (mut ct, mut data) = fetched.ok_or_else(|| {
-                if last_error.is_empty() { "image load failed".to_string() } else { last_error }
+                if last_error.is_empty() {
+                    "image load failed".to_string()
+                } else {
+                    last_error
+                }
             })?;
             if data.len() > 25 * 1024 * 1024 {
                 return Err("image exceeds 25MB limit".to_string());
@@ -395,10 +577,7 @@ impl ProxyServer {
                     let mode = tf.get("mode").and_then(|v| v.as_str()).unwrap_or("cbc");
                     let k_str = tf.get("key").and_then(|v| v.as_str()).unwrap_or("");
                     let iv_str = tf.get("iv").and_then(|v| v.as_str());
-                    let key_enc = tf
-                        .get("keyEncoding")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("utf8");
+                    let key_enc = tf.get("keyEncoding").and_then(|v| v.as_str()).unwrap_or("utf8");
                     let data_enc = tf.get("encoding").and_then(|v| v.as_str()).unwrap_or("raw");
                     let padding = tf.get("padding").and_then(|v| v.as_str()).unwrap_or("pkcs7") != "none";
                     let input_bytes = if data_enc == "base64" {
@@ -442,13 +621,144 @@ impl ProxyServer {
         }
     }
 
+    /// Deduplicated CENC-CTR MP4 fetch + AES-128-CTR decryption shared between `prefetch_stream`
+    /// and `handle_stream` so concurrent opens/prefetches never race or double-download the same episode.
+    async fn fetch_or_decrypt_cenc(
+        &self,
+        token: &str,
+        ticket: &ProxyTicket,
+        key_hex: &str,
+    ) -> Result<Arc<Vec<u8>>, (StatusCode, String)> {
+        if let Some(cached) = self.cenc_cache.write().get_cloned(token) {
+            return Ok(cached);
+        }
+
+        let existing_rx = {
+            let mut map = self.cenc_in_flight.write();
+            if let Some(tx) = map.get(token) {
+                Some(tx.subscribe())
+            } else {
+                let (tx, _) = broadcast::channel(4);
+                map.insert(token.to_string(), tx);
+                None
+            }
+        };
+
+        if let Some(mut rx) = existing_rx {
+            if let Some(cached) = self.cenc_cache.write().get_cloned(token) {
+                return Ok(cached);
+            }
+            return match rx.recv().await {
+                Ok(Ok(clear)) => Ok(clear),
+                Ok(Err(msg)) => Err((StatusCode::BAD_GATEWAY, msg)),
+                Err(_) => {
+                    if let Some(cached) = self.cenc_cache.write().get_cloned(token) {
+                        Ok(cached)
+                    } else {
+                        Err((StatusCode::BAD_GATEWAY, "CENC 预加载中断".to_string()))
+                    }
+                }
+            };
+        }
+
+        let _guard = CencInFlightGuard {
+            map: self.cenc_in_flight.clone(),
+            token: token.to_string(),
+        };
+
+        let fetched: CencFetchResult = async {
+            let mut last_err = String::new();
+            let mut downloaded: Option<Vec<u8>> = None;
+            for attempt in 0..2 {
+                let resp = match self
+                    .send_upstream_with_retry(
+                        reqwest::Method::GET,
+                        &ticket.url,
+                        &ticket.headers,
+                        &HeaderMap::new(),
+                        true,
+                        3,
+                    )
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => r,
+                    Ok(r) => {
+                        return Err(format!("上游返回 HTTP {}", r.status().as_u16()));
+                    }
+                    Err(e) => {
+                        last_err = format!("上游连接失败: {}", e);
+                        if attempt == 0 {
+                            continue;
+                        }
+                        return Err(last_err);
+                    }
+                };
+                match resp.bytes().await {
+                    Ok(b) if !b.is_empty() => {
+                        downloaded = Some(b.to_vec());
+                        break;
+                    }
+                    Ok(_) => {
+                        last_err = "上游返回空视频数据".to_string();
+                        if attempt == 0 {
+                            continue;
+                        }
+                        return Err(last_err);
+                    }
+                    Err(e) => {
+                        last_err = format!("上游读取视频流中断: {}", e);
+                        if attempt == 0 {
+                            continue;
+                        }
+                        return Err(last_err);
+                    }
+                }
+            }
+            let mut data = downloaded.ok_or_else(|| {
+                if last_err.is_empty() {
+                    "上游视频下载失败".to_string()
+                } else {
+                    last_err
+                }
+            })?;
+            let key_owned = key_hex.to_string();
+            let decrypted = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+                decrypt_cenc_mp4(&mut data, &key_owned)?;
+                Ok(data)
+            })
+            .await
+            .map_err(|e| format!("CENC 解密线程异常: {}", e))?
+            .map_err(|e| format!("CENC 解密失败: {}", e))?;
+            Ok(Arc::new(decrypted))
+        }
+        .await;
+
+        if let Ok(ref clear) = fetched {
+            self.cenc_cache.write().insert(token.to_string(), clear.clone());
+        }
+        if let Some(tx) = self.cenc_in_flight.write().remove(token) {
+            let _ = tx.send(fetched.clone());
+        }
+        match fetched {
+            Ok(clear) => Ok(clear),
+            Err(msg) => {
+                let status = if msg.starts_with("CENC 解密") {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                Err((status, msg))
+            }
+        }
+    }
+
     /// Background pre-buffering for upcoming episodes (CENC MP4 full decrypt, HLS playlist + first 3 segments,
     /// or first 4MB head of direct MP4) so episode switching on Windows & macOS is instant.
     pub async fn prefetch_stream(&self, url_or_token: &str) {
         let Some(token) = extract_stream_token(url_or_token) else {
             return;
         };
-        let Some(ticket) = self.tickets.read().get(&token).cloned() else {
+        let Some(ticket) = self.stream_tickets.write().get_cloned(&token) else {
             return;
         };
         {
@@ -472,20 +782,32 @@ impl ProxyServer {
 
             // 1) HLS pre-buffer: playlist + first 3 segments
             if is_hls {
-                let cached_hls = { srv.hls_cache.read().get(&token).cloned() };
+                let cached_hls = { srv.hls_cache.write().get_cloned(&token) };
                 let rewritten = if let Some(cached) = cached_hls {
                     cached
                 } else if let Some(ref inline) = ticket.inline_manifest {
                     if let Ok(base_url) = Url::parse(&ticket.url) {
-                        let rw = rewrite_m3u8(inline, &base_url, srv.port, &token, effective_hls_key.as_deref());
-                        insert_bounded(&srv.hls_cache, 16, token.clone(), rw.clone());
+                        let rw =
+                            rewrite_m3u8(inline, &base_url, srv.port, &token, effective_hls_key.as_deref());
+                        srv.hls_cache.write().insert(token.clone(), rw.clone());
                         rw
                     } else {
                         return;
                     }
                 } else {
-                    let req = apply_headers(srv.client.get(&ticket.url), &ticket.headers, &HeaderMap::new());
-                    let Ok(resp) = req.send().await else { return };
+                    let Ok(resp) = srv
+                        .send_upstream_with_retry(
+                            reqwest::Method::GET,
+                            &ticket.url,
+                            &ticket.headers,
+                            &HeaderMap::new(),
+                            false,
+                            2,
+                        )
+                        .await
+                    else {
+                        return;
+                    };
                     if !resp.status().is_success() {
                         return;
                     }
@@ -498,7 +820,7 @@ impl ProxyServer {
                     };
                     let text = String::from_utf8_lossy(&decoded);
                     let rw = rewrite_m3u8(&text, &final_url, srv.port, &token, effective_hls_key.as_deref());
-                    insert_bounded(&srv.hls_cache, 16, token.clone(), rw.clone());
+                    srv.hls_cache.write().insert(token.clone(), rw.clone());
                     rw
                 };
 
@@ -524,8 +846,19 @@ impl ProxyServer {
                     if srv.seg_cache.read().contains_key(&cache_key) {
                         continue;
                     }
-                    let req = apply_headers(srv.client.get(&su), &ticket.headers, &HeaderMap::new());
-                    let Ok(resp) = req.send().await else { continue };
+                    let Ok(resp) = srv
+                        .send_upstream_with_retry(
+                            reqwest::Method::GET,
+                            &su,
+                            &ticket.headers,
+                            &HeaderMap::new(),
+                            true,
+                            2,
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
                     if !resp.status().is_success() {
                         continue;
                     }
@@ -558,27 +891,15 @@ impl ProxyServer {
                     } else {
                         (ct, raw)
                     };
-                    insert_bounded(&srv.seg_cache, 36, cache_key, (final_ct, final_bytes));
+                    srv.seg_cache.write().insert(cache_key, (final_ct, final_bytes));
                 }
                 return;
             }
 
-            // 2) CENC-CTR MP4 pre-buffer: fetch + decrypt full short drama episode
+            // 2) CENC-CTR MP4 pre-buffer: fetch + decrypt full short drama episode (shared with handle_stream)
             if let Some(ref key_hex) = ticket.cenc_key {
                 if !key_hex.is_empty() {
-                    if srv.cenc_cache.read().contains_key(&token) {
-                        return;
-                    }
-                    let req = apply_headers(srv.client.get(&ticket.url), &ticket.headers, &HeaderMap::new());
-                    let Ok(resp) = req.send().await else { return };
-                    if !resp.status().is_success() {
-                        return;
-                    }
-                    let Ok(raw) = resp.bytes().await else { return };
-                    let mut data = raw.to_vec();
-                    if decrypt_cenc_mp4(&mut data, key_hex).is_ok() {
-                        insert_bounded(&srv.cenc_cache, 6, token.clone(), Arc::new(data));
-                    }
+                    let _ = srv.fetch_or_decrypt_cenc(&token, &ticket, key_hex).await;
                     return;
                 }
             }
@@ -587,9 +908,23 @@ impl ProxyServer {
             if srv.head_cache.read().contains_key(&token) {
                 return;
             }
-            let mut req = apply_headers(srv.client.get(&ticket.url), &ticket.headers, &HeaderMap::new());
-            req = req.header(header::RANGE, format!("bytes=0-{}", HEAD_PREFETCH_BYTES - 1));
-            let Ok(resp) = req.send().await else { return };
+            let mut range_hdrs = HeaderMap::new();
+            if let Ok(hv) = HeaderValue::from_str(&format!("bytes=0-{}", HEAD_PREFETCH_BYTES - 1)) {
+                range_hdrs.insert(header::RANGE, hv);
+            }
+            let Ok(resp) = srv
+                .send_upstream_with_retry(
+                    reqwest::Method::GET,
+                    &ticket.url,
+                    &ticket.headers,
+                    &range_hdrs,
+                    true,
+                    2,
+                )
+                .await
+            else {
+                return;
+            };
             let status = resp.status();
             if !status.is_success() {
                 return;
@@ -601,8 +936,14 @@ impl ProxyServer {
                 .unwrap_or("video/mp4")
                 .to_string();
             let ct_low = ct.to_ascii_lowercase();
-            // Do NOT cache an HLS playlist served from an extensionless URL inside MP4 head_cache!
-            if ct_low.contains("mpegurl") || ct_low.starts_with("text/") {
+            // Do NOT cache playlists or error pages (HTML/JSON/XML) inside MP4 head_cache!
+            if ct_low.contains("mpegurl")
+                || ct_low.starts_with("text/")
+                || ct_low.contains("html")
+                || ct_low.contains("json")
+                || ct_low.contains("xml")
+                || ct_low.contains("javascript")
+            {
                 return;
             }
             let total_len = parse_content_range_total(resp.headers()).or_else(|| {
@@ -616,9 +957,13 @@ impl ProxyServer {
                 }
             });
             // If server ignored Range (200 OK) on a huge file > 12MB, read only first 4MB then drop stream
-            let mut buf = Vec::with_capacity(HEAD_PREFETCH_BYTES.min(total_len.unwrap_or(HEAD_PREFETCH_BYTES as u64) as usize));
+            let mut buf = Vec::with_capacity(
+                HEAD_PREFETCH_BYTES.min(total_len.unwrap_or(HEAD_PREFETCH_BYTES as u64) as usize),
+            );
             let mut stream = resp.bytes_stream();
-            let cap = if status == reqwest::StatusCode::OK && total_len.is_some_and(|t| (t as usize) <= FULL_SMALL_MP4_CAP) {
+            let cap = if status == reqwest::StatusCode::OK
+                && total_len.is_some_and(|t| (t as usize) <= FULL_SMALL_MP4_CAP)
+            {
                 FULL_SMALL_MP4_CAP
             } else {
                 HEAD_PREFETCH_BYTES
@@ -637,12 +982,15 @@ impl ProxyServer {
             if buf.is_empty() {
                 return;
             }
+            // Reject disguised WAF/HTML/JSON error bodies even if Content-Type was application/octet-stream
+            if let Some(&first_non_ws) = buf.iter().find(|b| !b.is_ascii_whitespace()) {
+                if first_non_ws == b'<' || first_non_ws == b'{' {
+                    return;
+                }
+            }
             let is_complete = !truncated
-                && (status == reqwest::StatusCode::OK
-                    || total_len.is_some_and(|t| buf.len() as u64 >= t));
-            insert_bounded(
-                &srv.head_cache,
-                10,
+                && (status == reqwest::StatusCode::OK || total_len.is_some_and(|t| buf.len() as u64 >= t));
+            srv.head_cache.write().insert(
                 token.clone(),
                 PrefetchedHead {
                     bytes: Arc::new(buf),
@@ -708,16 +1056,15 @@ fn parse_content_range_total(headers: &HeaderMap) -> Option<u64> {
     cr[slash + 1..].trim().parse::<u64>().ok()
 }
 
-fn insert_bounded<V>(cache: &RwLock<HashMap<String, V>>, max_entries: usize, key: String, val: V) {
-    let mut map = cache.write();
-    if map.len() >= max_entries {
-        let drop_n = (max_entries / 3).max(1);
-        let keys: Vec<String> = map.keys().take(drop_n).cloned().collect();
-        for k in keys {
-            map.remove(&k);
-        }
-    }
-    map.insert(key, val);
+fn parse_content_range_span(headers: &HeaderMap) -> Option<(u64, u64, u64)> {
+    let cr = headers.get(header::CONTENT_RANGE)?.to_str().ok()?;
+    let rest = cr.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_s, end_s) = range_part.split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    let total = total_part.trim().parse::<u64>().ok()?;
+    Some((start, end, total))
 }
 
 #[derive(Deserialize)]
@@ -731,27 +1078,45 @@ const DEFAULT_BROWSER_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 fn apply_headers(
-    mut req: reqwest::RequestBuilder,
+    req: reqwest::RequestBuilder,
     headers: &HashMap<String, String>,
     incoming: &HeaderMap,
 ) -> reqwest::RequestBuilder {
+    apply_headers_ext(req, headers, incoming, false)
+}
+
+fn apply_headers_ext(
+    mut req: reqwest::RequestBuilder,
+    headers: &HashMap<String, String>,
+    incoming: &HeaderMap,
+    identity_encoding: bool,
+) -> reqwest::RequestBuilder {
     let mut has_ua = false;
+    let mut has_accept = false;
+    let mut has_accept_encoding = false;
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("host") {
             continue;
         }
         if k.eq_ignore_ascii_case("user-agent") {
             has_ua = true;
+        } else if k.eq_ignore_ascii_case("accept") {
+            has_accept = true;
+        } else if k.eq_ignore_ascii_case("accept-encoding") {
+            has_accept_encoding = true;
         }
-        if let (Ok(hn), Ok(hv)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
+        if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
             req = req.header(hn, hv);
         }
     }
     if !has_ua {
         req = req.header(header::USER_AGENT, DEFAULT_BROWSER_UA);
+    }
+    if !has_accept {
+        req = req.header(header::ACCEPT, "*/*");
+    }
+    if identity_encoding && !has_accept_encoding {
+        req = req.header(header::ACCEPT_ENCODING, "identity");
     }
     if let Some(range) = incoming.get(header::RANGE) {
         req = req.header(header::RANGE, range.clone());
@@ -761,20 +1126,19 @@ fn apply_headers(
 
 async fn handle_stream(
     State(srv): State<ProxyServer>,
+    method: Method,
     Path(raw_token): Path<String>,
     incoming: HeaderMap,
 ) -> Response {
-    let token = raw_token
-        .split('.')
-        .next()
-        .unwrap_or(&raw_token)
-        .to_string();
-    let Some(ticket) = srv.tickets.read().get(&token).cloned() else {
+    let token = raw_token.split('.').next().unwrap_or(&raw_token).to_string();
+    let Some(ticket) = srv.stream_tickets.write().get_cloned(&token) else {
+        srv.record_stream_error(&token, StatusCode::NOT_FOUND, "本地代理流令牌已失效", None);
         return Response::builder()
             .status(StatusCode::NOT_FOUND)
             .body(Body::from("stream token expired"))
             .unwrap();
     };
+    let is_head = method == Method::HEAD;
 
     let effective_hls_key = if ticket.hls_key_bytes.is_some() {
         Some(format!("http://127.0.0.1:{}/key/{}", srv.port, token))
@@ -785,20 +1149,20 @@ async fn handle_stream(
     // Case 0: Inline pre-resolved HLS manifest (avoids redundant upstream fetch)
     if let Some(ref inline) = ticket.inline_manifest {
         if let Ok(base_url) = Url::parse(&ticket.url) {
-            let rewritten = rewrite_m3u8(
-                inline,
-                &base_url,
-                srv.port,
-                &token,
-                effective_hls_key.as_deref(),
-            );
+            let rewritten = rewrite_m3u8(inline, &base_url, srv.port, &token, effective_hls_key.as_deref());
+            srv.clear_stream_error(&token);
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(
                     header::CONTENT_TYPE,
                     "application/vnd.apple.mpegurl; charset=utf-8",
                 )
-                .body(Body::from(rewritten))
+                .header(header::CONTENT_LENGTH, rewritten.len().to_string())
+                .body(if is_head {
+                    Body::empty()
+                } else {
+                    Body::from(rewritten)
+                })
                 .unwrap();
         }
     }
@@ -808,30 +1172,49 @@ async fn handle_stream(
         || ticket.hls_key_bytes.is_some()
         || ticket.url.to_ascii_lowercase().contains(".m3u8");
     if is_hls {
-        let cached_hls = { srv.hls_cache.read().get(&token).cloned() };
+        let cached_hls = { srv.hls_cache.write().get_cloned(&token) };
         if let Some(cached) = cached_hls {
+            srv.clear_stream_error(&token);
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(
                     header::CONTENT_TYPE,
                     "application/vnd.apple.mpegurl; charset=utf-8",
                 )
-                .body(Body::from(cached))
+                .header(header::CONTENT_LENGTH, cached.len().to_string())
+                .body(if is_head {
+                    Body::empty()
+                } else {
+                    Body::from(cached)
+                })
                 .unwrap();
         }
-        let req = apply_headers(srv.client.get(&ticket.url), &ticket.headers, &HeaderMap::new());
-        let resp = match req.send().await {
+        let resp = match srv
+            .send_upstream_with_retry(
+                reqwest::Method::GET,
+                &ticket.url,
+                &ticket.headers,
+                &HeaderMap::new(),
+                false,
+                3,
+            )
+            .await
+        {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
+                let detail = format!("上游 HLS 返回 HTTP {}", r.status().as_u16());
+                srv.record_stream_error(&token, StatusCode::BAD_GATEWAY, &detail, Some(&ticket.url));
                 return Response::builder()
                     .status(StatusCode::BAD_GATEWAY)
-                    .body(Body::from(format!("upstream HTTP {}", r.status())))
+                    .body(Body::from(detail))
                     .unwrap();
             }
             Err(e) => {
+                let detail = format!("上游 HLS 连接失败: {}", e);
+                srv.record_stream_error(&token, StatusCode::BAD_GATEWAY, &detail, Some(&ticket.url));
                 return Response::builder()
                     .status(StatusCode::BAD_GATEWAY)
-                    .body(Body::from(e.to_string()))
+                    .body(Body::from(detail))
                     .unwrap();
             }
         };
@@ -839,9 +1222,11 @@ async fn handle_stream(
         let raw_bytes = match resp.bytes().await {
             Ok(b) => b.to_vec(),
             Err(e) => {
+                let detail = format!("读取上游 HLS 失败: {}", e);
+                srv.record_stream_error(&token, StatusCode::BAD_GATEWAY, &detail, Some(&ticket.url));
                 return Response::builder()
                     .status(StatusCode::BAD_GATEWAY)
-                    .body(Body::from(e.to_string()))
+                    .body(Body::from(detail))
                     .unwrap();
             }
         };
@@ -851,79 +1236,88 @@ async fn handle_stream(
             raw_bytes
         };
         let text = String::from_utf8_lossy(&decoded);
-        let rewritten = rewrite_m3u8(
-            &text,
-            &final_url,
-            srv.port,
-            &token,
-            effective_hls_key.as_deref(),
-        );
-        insert_bounded(&srv.hls_cache, 16, token.clone(), rewritten.clone());
+        let rewritten = rewrite_m3u8(&text, &final_url, srv.port, &token, effective_hls_key.as_deref());
+        srv.hls_cache.write().insert(token.clone(), rewritten.clone());
+        srv.clear_stream_error(&token);
         return Response::builder()
             .status(StatusCode::OK)
             .header(
                 header::CONTENT_TYPE,
                 "application/vnd.apple.mpegurl; charset=utf-8",
             )
-            .body(Body::from(rewritten))
+            .header(header::CONTENT_LENGTH, rewritten.len().to_string())
+            .body(if is_head {
+                Body::empty()
+            } else {
+                Body::from(rewritten)
+            })
             .unwrap();
     }
 
-    // Case 2: CENC-CTR MP4 decryption (fetch once, cache clear bytes, serve Range requests)
+    // Case 2: CENC-CTR MP4 decryption (deduplicated with prefetch, cached in LRU, supports Range & fast HEAD)
     if let Some(ref key_hex) = ticket.cenc_key {
         if !key_hex.is_empty() {
-            let cached_opt = { srv.cenc_cache.read().get(&token).cloned() };
-            let clear = if let Some(cached) = cached_opt {
-                cached
-            } else {
-                let req = apply_headers(srv.client.get(&ticket.url), &ticket.headers, &HeaderMap::new());
-                let resp = match req.send().await {
-                    Ok(r) if r.status().is_success() => r,
-                    Ok(r) => {
-                        return Response::builder()
-                            .status(StatusCode::BAD_GATEWAY)
-                            .body(Body::from(format!("upstream HTTP {}", r.status())))
-                            .unwrap();
-                    }
-                    Err(e) => {
-                        return Response::builder()
-                            .status(StatusCode::BAD_GATEWAY)
-                            .body(Body::from(e.to_string()))
-                            .unwrap();
-                    }
-                };
-                let mut data = match resp.bytes().await {
-                    Ok(b) => b.to_vec(),
-                    Err(e) => {
-                        return Response::builder()
-                            .status(StatusCode::BAD_GATEWAY)
-                            .body(Body::from(e.to_string()))
-                            .unwrap();
-                    }
-                };
-                if let Err(e) = decrypt_cenc_mp4(&mut data, key_hex) {
-                    return Response::builder()
-                        .status(StatusCode::INTERNAL_SERVER_ERROR)
-                        .body(Body::from(format!("CENC decrypt error: {}", e)))
-                        .unwrap();
+            if is_head {
+                if let Some(cached) = srv.cenc_cache.write().get_cloned(&token) {
+                    srv.clear_stream_error(&token);
+                    return serve_bytes_range(&cached, "video/mp4", &incoming, true);
                 }
-                let arc = Arc::new(data);
-                let mut cache = srv.cenc_cache.write();
-                if cache.len() > 8 {
-                    cache.clear();
+                // CENC decrypt is strictly in-place (identical byte length), so upstream HEAD answers instantly.
+                if let Ok(resp) = srv
+                    .send_upstream_with_retry(
+                        reqwest::Method::HEAD,
+                        &ticket.url,
+                        &ticket.headers,
+                        &HeaderMap::new(),
+                        true,
+                        2,
+                    )
+                    .await
+                {
+                    if resp.status().is_success() {
+                        let mut b = Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "video/mp4")
+                            .header(header::ACCEPT_RANGES, "bytes");
+                        if let Some(cl) = resp.headers().get(header::CONTENT_LENGTH) {
+                            b = b.header(header::CONTENT_LENGTH, cl.clone());
+                        }
+                        srv.clear_stream_error(&token);
+                        return b.body(Body::empty()).unwrap();
+                    }
                 }
-                cache.insert(token.clone(), arc.clone());
-                arc
-            };
-            return serve_bytes_range(&clear, "video/mp4", &incoming);
+            }
+            match srv.fetch_or_decrypt_cenc(&token, &ticket, key_hex).await {
+                Ok(clear) => {
+                    srv.clear_stream_error(&token);
+                    return serve_bytes_range(&clear, "video/mp4", &incoming, is_head);
+                }
+                Err((status, msg)) => {
+                    srv.record_stream_error(&token, status, &msg, Some(&ticket.url));
+                    return Response::builder().status(status).body(Body::from(msg)).unwrap();
+                }
+            }
         }
     }
 
     // Case 3: Direct streaming passthrough with RAM head pre-buffer cache + Range support
-    let cached_head = { srv.head_cache.read().get(&token).cloned() };
+    let cached_head = { srv.head_cache.write().get_cloned(&token) };
     if let Some(head) = cached_head {
         if head.is_complete {
-            return serve_bytes_range(&head.bytes, &head.content_type, &incoming);
+            srv.clear_stream_error(&token);
+            return serve_bytes_range(&head.bytes, &head.content_type, &incoming, is_head);
+        }
+        if is_head {
+            if let Some(total) = head.total_len {
+                srv.clear_stream_error(&token);
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, &head.content_type)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_LENGTH, total.to_string())
+                    .body(Body::empty())
+                    .unwrap();
+            }
         }
         let head_len = head.bytes.len() as u64;
         let range_spec = incoming
@@ -945,27 +1339,52 @@ async fn handle_stream(
                     if let Some(total) = head.total_len {
                         b = b.header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", s, e, total));
                     }
-                    return b.body(Body::from(slice)).unwrap();
+                    srv.clear_stream_error(&token);
+                    return b
+                        .body(if is_head { Body::empty() } else { Body::from(slice) })
+                        .unwrap();
                 }
             } else if let (Some(s), None) = (start, end) {
-                if s < head_len {
+                if !is_head && s < head_len {
                     if let Some(total) = head.total_len {
                         if total > head_len {
                             let prefix = Bytes::copy_from_slice(&head.bytes[s as usize..]);
-                            let tail_req = apply_headers(srv.client.get(&ticket.url), &ticket.headers, &HeaderMap::new())
-                                .header(header::RANGE, format!("bytes={}-", head_len));
-                            if let Ok(tail_resp) = tail_req.send().await {
-                                if tail_resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                            let mut tail_hdrs = HeaderMap::new();
+                            if let Ok(hv) = HeaderValue::from_str(&format!("bytes={}-", head_len)) {
+                                tail_hdrs.insert(header::RANGE, hv);
+                            }
+                            if let Ok(tail_resp) = srv
+                                .send_upstream_with_retry(
+                                    reqwest::Method::GET,
+                                    &ticket.url,
+                                    &ticket.headers,
+                                    &tail_hdrs,
+                                    true,
+                                    2,
+                                )
+                                .await
+                            {
+                                let expected_tail = total - head_len;
+                                let tail_covers_rest = tail_resp.status()
+                                    == reqwest::StatusCode::PARTIAL_CONTENT
+                                    && (parse_content_range_span(tail_resp.headers()).is_some_and(
+                                        |(ts, te, tt)| ts == head_len && te + 1 == total && tt == total,
+                                    ) || tail_resp.content_length() == Some(expected_tail));
+                                if tail_covers_rest {
                                     let combined = futures_util::stream::once(async move {
                                         Ok::<Bytes, reqwest::Error>(prefix)
                                     })
                                     .chain(tail_resp.bytes_stream());
+                                    srv.clear_stream_error(&token);
                                     return Response::builder()
                                         .status(StatusCode::PARTIAL_CONTENT)
                                         .header(header::CONTENT_TYPE, &head.content_type)
                                         .header(header::ACCEPT_RANGES, "bytes")
                                         .header(header::CONTENT_LENGTH, (total - s).to_string())
-                                        .header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", s, total - 1, total))
+                                        .header(
+                                            header::CONTENT_RANGE,
+                                            format!("bytes {}-{}/{}", s, total - 1, total),
+                                        )
                                         .body(Body::from_stream(combined))
                                         .unwrap();
                                 }
@@ -974,32 +1393,103 @@ async fn handle_stream(
                     }
                 }
             }
-        } else if let Some(total) = head.total_len {
-            if total > head_len {
-                let prefix = Bytes::copy_from_slice(&head.bytes);
-                let tail_req = apply_headers(srv.client.get(&ticket.url), &ticket.headers, &HeaderMap::new())
-                    .header(header::RANGE, format!("bytes={}-", head_len));
-                if let Ok(tail_resp) = tail_req.send().await {
-                    if tail_resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-                        let combined = futures_util::stream::once(async move {
-                            Ok::<Bytes, reqwest::Error>(prefix)
-                        })
-                        .chain(tail_resp.bytes_stream());
-                        return Response::builder()
-                            .status(StatusCode::OK)
-                            .header(header::CONTENT_TYPE, &head.content_type)
-                            .header(header::ACCEPT_RANGES, "bytes")
-                            .header(header::CONTENT_LENGTH, total.to_string())
-                            .body(Body::from_stream(combined))
-                            .unwrap();
+        } else if !is_head {
+            if let Some(total) = head.total_len {
+                if total > head_len {
+                    let prefix = Bytes::copy_from_slice(&head.bytes);
+                    let mut tail_hdrs = HeaderMap::new();
+                    if let Ok(hv) = HeaderValue::from_str(&format!("bytes={}-", head_len)) {
+                        tail_hdrs.insert(header::RANGE, hv);
+                    }
+                    if let Ok(tail_resp) = srv
+                        .send_upstream_with_retry(
+                            reqwest::Method::GET,
+                            &ticket.url,
+                            &ticket.headers,
+                            &tail_hdrs,
+                            true,
+                            2,
+                        )
+                        .await
+                    {
+                        let expected_tail = total - head_len;
+                        let tail_covers_rest = tail_resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                            && (parse_content_range_span(tail_resp.headers()).is_some_and(|(ts, te, tt)| {
+                                ts == head_len && te + 1 == total && tt == total
+                            }) || tail_resp.content_length() == Some(expected_tail));
+                        if tail_covers_rest {
+                            let combined =
+                                futures_util::stream::once(
+                                    async move { Ok::<Bytes, reqwest::Error>(prefix) },
+                                )
+                                .chain(tail_resp.bytes_stream());
+                            srv.clear_stream_error(&token);
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, &head.content_type)
+                                .header(header::ACCEPT_RANGES, "bytes")
+                                .header(header::CONTENT_LENGTH, total.to_string())
+                                .body(Body::from_stream(combined))
+                                .unwrap();
+                        }
                     }
                 }
             }
         }
     }
 
-    let req = apply_headers(srv.client.get(&ticket.url), &ticket.headers, &incoming);
-    match req.send().await {
+    if is_head {
+        match srv
+            .send_upstream_with_retry(
+                reqwest::Method::HEAD,
+                &ticket.url,
+                &ticket.headers,
+                &incoming,
+                true,
+                2,
+            )
+            .await
+        {
+            Ok(resp) if resp.status() != reqwest::StatusCode::METHOD_NOT_ALLOWED => {
+                let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+                if !status.is_success() {
+                    srv.record_stream_error(
+                        &token,
+                        status,
+                        &format!("上游返回 HTTP {}", status.as_u16()),
+                        Some(&ticket.url),
+                    );
+                } else {
+                    srv.clear_stream_error(&token);
+                }
+                let mut builder = Response::builder().status(status);
+                for key in [
+                    header::CONTENT_TYPE,
+                    header::CONTENT_LENGTH,
+                    header::CONTENT_RANGE,
+                    header::ACCEPT_RANGES,
+                ] {
+                    if let Some(val) = resp.headers().get(&key) {
+                        builder = builder.header(key, val.clone());
+                    }
+                }
+                return builder.body(Body::empty()).unwrap();
+            }
+            _ => {}
+        }
+    }
+
+    match srv
+        .send_upstream_with_retry(
+            reqwest::Method::GET,
+            &ticket.url,
+            &ticket.headers,
+            &incoming,
+            true,
+            3,
+        )
+        .await
+    {
         Ok(resp) => {
             let ct_low = resp
                 .headers()
@@ -1008,14 +1498,16 @@ async fn handle_stream(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             // Auto-detect HLS playlists served from extensionless URLs (e.g. SOOP / dynamic CDN gateways)
-            if ct_low.contains("mpegurl") {
+            if resp.status().is_success() && ct_low.contains("mpegurl") {
                 let final_url = resp.url().clone();
                 let raw_bytes = match resp.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
+                        let detail = format!("读取上游播放列表失败: {}", e);
+                        srv.record_stream_error(&token, StatusCode::BAD_GATEWAY, &detail, Some(&ticket.url));
                         return Response::builder()
                             .status(StatusCode::BAD_GATEWAY)
-                            .body(Body::from(e.to_string()))
+                            .body(Body::from(detail))
                             .unwrap();
                     }
                 };
@@ -1026,29 +1518,46 @@ async fn handle_stream(
                 };
                 let text = String::from_utf8_lossy(&decoded);
                 if text.contains("#EXTM3U") {
-                    let rewritten = rewrite_m3u8(
-                        &text,
-                        &final_url,
-                        srv.port,
-                        &token,
-                        effective_hls_key.as_deref(),
-                    );
+                    let rewritten =
+                        rewrite_m3u8(&text, &final_url, srv.port, &token, effective_hls_key.as_deref());
+                    srv.clear_stream_error(&token);
                     return Response::builder()
                         .status(StatusCode::OK)
                         .header(
                             header::CONTENT_TYPE,
                             "application/vnd.apple.mpegurl; charset=utf-8",
                         )
-                        .body(Body::from(rewritten))
+                        .header(header::CONTENT_LENGTH, rewritten.len().to_string())
+                        .body(if is_head {
+                            Body::empty()
+                        } else {
+                            Body::from(rewritten)
+                        })
                         .unwrap();
                 }
+                srv.clear_stream_error(&token);
                 return Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, ct_low)
-                    .body(Body::from(decoded))
+                    .header(header::CONTENT_LENGTH, decoded.len().to_string())
+                    .body(if is_head {
+                        Body::empty()
+                    } else {
+                        Body::from(decoded)
+                    })
                     .unwrap();
             }
             let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+            if !status.is_success() {
+                srv.record_stream_error(
+                    &token,
+                    status,
+                    &format!("上游返回 HTTP {}", status.as_u16()),
+                    Some(&ticket.url),
+                );
+            } else {
+                srv.clear_stream_error(&token);
+            }
             let mut builder = Response::builder().status(status);
             for key in [
                 header::CONTENT_TYPE,
@@ -1060,27 +1569,32 @@ async fn handle_stream(
                     builder = builder.header(key, val.clone());
                 }
             }
+            if is_head {
+                return builder.body(Body::empty()).unwrap();
+            }
             let stream = resp.bytes_stream();
             builder.body(Body::from_stream(stream)).unwrap()
         }
-        Err(e) => Response::builder()
-            .status(StatusCode::BAD_GATEWAY)
-            .body(Body::from(e.to_string()))
-            .unwrap(),
+        Err(e) => {
+            let detail = format!("上游连接失败: {}", e);
+            srv.record_stream_error(&token, StatusCode::BAD_GATEWAY, &detail, Some(&ticket.url));
+            Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .body(Body::from(detail))
+                .unwrap()
+        }
     }
 }
 
-async fn handle_key(
-    State(srv): State<ProxyServer>,
-    Path(token): Path<String>,
-) -> Response {
+async fn handle_key(State(srv): State<ProxyServer>, Path(token): Path<String>) -> Response {
     let key = {
-        srv.tickets
-            .read()
-            .get(&token)
-            .and_then(|t| t.hls_key_bytes.clone())
+        srv.stream_tickets
+            .write()
+            .get_cloned(&token)
+            .and_then(|t| t.hls_key_bytes)
     };
     let Some(bytes) = key else {
+        srv.record_stream_error(&token, StatusCode::NOT_FOUND, "HLS 密钥令牌已失效", None);
         return Response::builder()
             .status(StatusCode::NOT_FOUND)
             .body(Body::from("hls key not found"))
@@ -1100,7 +1614,8 @@ async fn handle_segment(
     Query(q): Query<SegQuery>,
     incoming: HeaderMap,
 ) -> Response {
-    let Some(ticket) = srv.tickets.read().get(&token).cloned() else {
+    let Some(ticket) = srv.stream_tickets.write().get_cloned(&token) else {
+        srv.record_stream_error(&token, StatusCode::NOT_FOUND, "本地代理分片令牌已失效", None);
         return Response::builder()
             .status(StatusCode::NOT_FOUND)
             .body(Body::from("segment token expired"))
@@ -1114,7 +1629,7 @@ async fn handle_segment(
     }
     let seg_cache_key = format!("{}|{}", token, q.u);
     if incoming.get(header::RANGE).is_none() {
-        let cached_seg = { srv.seg_cache.read().get(&seg_cache_key).cloned() };
+        let cached_seg = { srv.seg_cache.write().get_cloned(&seg_cache_key) };
         if let Some((cached_ct, cached_bytes)) = cached_seg {
             return Response::builder()
                 .status(StatusCode::OK)
@@ -1124,13 +1639,17 @@ async fn handle_segment(
                 .unwrap();
         }
     }
-    let req = apply_headers(srv.client.get(&q.u), &ticket.headers, &incoming);
-    let resp = match req.send().await {
+    let resp = match srv
+        .send_upstream_with_retry(reqwest::Method::GET, &q.u, &ticket.headers, &incoming, true, 3)
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
+            let detail = format!("上游分片连接失败: {}", e);
+            srv.record_stream_error(&token, StatusCode::BAD_GATEWAY, &detail, Some(&q.u));
             return Response::builder()
                 .status(StatusCode::BAD_GATEWAY)
-                .body(Body::from(e.to_string()))
+                .body(Body::from(detail))
                 .unwrap();
         }
     };
@@ -1179,13 +1698,7 @@ async fn handle_segment(
             || unwrapped.starts_with(b"#EXTM3U")
         {
             let text = String::from_utf8_lossy(&unwrapped);
-            let rewritten = rewrite_m3u8(
-                &text,
-                &final_url,
-                srv.port,
-                &token,
-                effective_hls_key.as_deref(),
-            );
+            let rewritten = rewrite_m3u8(&text, &final_url, srv.port, &token, effective_hls_key.as_deref());
             return Response::builder()
                 .status(status)
                 .header(
@@ -1213,7 +1726,9 @@ async fn handle_segment(
             .unwrap();
     }
 
-    let mut builder = Response::builder().status(status).header(header::CONTENT_TYPE, ct);
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, ct);
     for key in [
         header::CONTENT_LENGTH,
         header::CONTENT_RANGE,
@@ -1223,15 +1738,10 @@ async fn handle_segment(
             builder = builder.header(key, val.clone());
         }
     }
-    builder
-        .body(Body::from_stream(resp.bytes_stream()))
-        .unwrap()
+    builder.body(Body::from_stream(resp.bytes_stream())).unwrap()
 }
 
-async fn handle_image(
-    State(srv): State<ProxyServer>,
-    Path(token): Path<String>,
-) -> Response {
+async fn handle_image(State(srv): State<ProxyServer>, Path(token): Path<String>) -> Response {
     match srv.fetch_or_get_image(&token).await {
         Ok((ct, bytes, hit)) => Response::builder()
             .status(StatusCode::OK)
@@ -1240,20 +1750,11 @@ async fn handle_image(
             .header("X-Idj-Cache", if hit { "HIT" } else { "MISS" })
             .body(Body::from(bytes))
             .unwrap(),
-        Err((status, msg)) => Response::builder()
-            .status(status)
-            .body(Body::from(msg))
-            .unwrap(),
+        Err((status, msg)) => Response::builder().status(status).body(Body::from(msg)).unwrap(),
     }
 }
 
-fn rewrite_uri_attribute(
-    line: &str,
-    base: &Url,
-    port: u16,
-    token: &str,
-    is_playlist: bool,
-) -> String {
+fn rewrite_uri_attribute(line: &str, base: &Url, port: u16, token: &str, is_playlist: bool) -> String {
     if let Some(idx) = line.find("URI=\"") {
         let rest = &line[idx + 5..];
         if let Some(end_q) = rest.find('"') {
@@ -1280,13 +1781,7 @@ fn rewrite_uri_attribute(
     line.to_string()
 }
 
-fn rewrite_m3u8(
-    text: &str,
-    base: &Url,
-    port: u16,
-    token: &str,
-    hls_key_override: Option<&str>,
-) -> String {
+fn rewrite_m3u8(text: &str, base: &Url, port: u16, token: &str, hls_key_override: Option<&str>) -> String {
     let mut out = String::with_capacity(text.len() + 256);
     let mut expect_playlist = false;
     for raw_line in text.lines() {
@@ -1345,42 +1840,80 @@ fn urlencoding(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-fn serve_bytes_range(data: &[u8], content_type: &str, incoming: &HeaderMap) -> Response {
+fn serve_bytes_range(data: &[u8], content_type: &str, incoming: &HeaderMap, is_head: bool) -> Response {
     let total = data.len();
     if let Some(range_hdr) = incoming.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-        if let Some(spec) = range_hdr.strip_prefix("bytes=") {
-            let mut parts = spec.split('-');
-            let start = parts
-                .next()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0);
-            let end = parts
-                .next()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(total.saturating_sub(1))
-                .min(total.saturating_sub(1));
-            if start < total && start <= end {
-                let slice = Bytes::copy_from_slice(&data[start..=end]);
+        if let Some(spec) = range_hdr.trim().strip_prefix("bytes=") {
+            // Take the first range spec (multi-range not needed for media players)
+            let first = spec.split(',').next().unwrap_or("").trim();
+            if let Some((start_s, end_s)) = first.split_once('-') {
+                let range_bounds = if start_s.is_empty() {
+                    // Suffix byte range: `bytes=-N` -> last N bytes
+                    end_s.trim().parse::<usize>().ok().and_then(|suffix| {
+                        if total == 0 || suffix == 0 {
+                            None
+                        } else {
+                            let s = total.saturating_sub(suffix);
+                            Some((s, total - 1))
+                        }
+                    })
+                } else if let Ok(s) = start_s.trim().parse::<usize>() {
+                    if total == 0 || s >= total {
+                        None
+                    } else if end_s.trim().is_empty() {
+                        Some((s, total - 1))
+                    } else {
+                        end_s
+                            .trim()
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|&e| e >= s)
+                            .map(|e| (s, e.min(total - 1)))
+                    }
+                } else {
+                    None
+                };
+
+                if let Some((start, end)) = range_bounds {
+                    let slice_len = end - start + 1;
+                    let body = if is_head {
+                        Body::empty()
+                    } else {
+                        Body::from(Bytes::copy_from_slice(&data[start..=end]))
+                    };
+                    return Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_TYPE, content_type)
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .header(header::CONTENT_LENGTH, slice_len.to_string())
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {}-{}/{}", start, end, total),
+                        )
+                        .body(body)
+                        .unwrap();
+                }
+
                 return Response::builder()
-                    .status(StatusCode::PARTIAL_CONTENT)
-                    .header(header::CONTENT_TYPE, content_type)
-                    .header(header::ACCEPT_RANGES, "bytes")
-                    .header(header::CONTENT_LENGTH, slice.len().to_string())
-                    .header(
-                        header::CONTENT_RANGE,
-                        format!("bytes {}-{}/{}", start, end, total),
-                    )
-                    .body(Body::from(slice))
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{}", total))
+                    .header(header::CONTENT_LENGTH, "0")
+                    .body(Body::empty())
                     .unwrap();
             }
         }
     }
+    let body = if is_head {
+        Body::empty()
+    } else {
+        Body::from(Bytes::copy_from_slice(data))
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, total.to_string())
-        .body(Body::from(Bytes::copy_from_slice(data)))
+        .body(body)
         .unwrap()
 }
 
@@ -1483,7 +2016,10 @@ variant/720p_stream?token=abc
         let base = Url::parse("https://vod.sooplive.co.kr/hls/master.m3u8").unwrap();
         let out = rewrite_m3u8(master, &base, 59080, "tok123", None);
         assert!(out.contains("http://127.0.0.1:59080/seg/tok123?u="));
-        assert!(out.contains("&pl=1"), "extensionless variant and audio media playlist must carry pl=1:\n{out}");
+        assert!(
+            out.contains("&pl=1"),
+            "extensionless variant and audio media playlist must carry pl=1:\n{out}"
+        );
 
         let media = "\
 #EXTM3U
@@ -1495,8 +2031,14 @@ seg001.m4s
 ";
         let media_base = Url::parse("https://vod.sooplive.co.kr/hls/variant/720p.m3u8").unwrap();
         let out_media = rewrite_m3u8(media, &media_base, 59080, "tok123", None);
-        assert!(out_media.contains("#EXT-X-MAP:URI=\"http://127.0.0.1:59080/seg/tok123?u="), "EXT-X-MAP must be proxied:\n{out_media}");
-        assert!(out_media.contains("seg001.m4s"), "segment URL must be resolved & encoded:\n{out_media}");
+        assert!(
+            out_media.contains("#EXT-X-MAP:URI=\"http://127.0.0.1:59080/seg/tok123?u="),
+            "EXT-X-MAP must be proxied:\n{out_media}"
+        );
+        assert!(
+            out_media.contains("seg001.m4s"),
+            "segment URL must be resolved & encoded:\n{out_media}"
+        );
     }
 
     #[test]
@@ -1514,5 +2056,258 @@ seg001.m4s
         let hit = cache.get("t1").expect("t1 should hit");
         assert_eq!(hit.0, "image/jpeg");
         assert_eq!(hit.1.as_ref(), b"1111");
+    }
+
+    #[test]
+    fn test_lru_map_evicts_oldest_not_active_entry() {
+        let mut lru = LruMap::new(3);
+        lru.insert("a".into(), 1u32);
+        lru.insert("b".into(), 2u32);
+        lru.insert("c".into(), 3u32);
+        assert_eq!(lru.len(), 3);
+        // Touch `a` so `b` becomes the least recently used entry
+        assert_eq!(lru.get_cloned("a"), Some(1));
+        let evicted = lru.insert("d".into(), 4u32);
+        assert_eq!(evicted.as_deref(), Some("b"));
+        assert_eq!(lru.len(), 3);
+        assert!(lru.contains_key("a"));
+        assert!(!lru.contains_key("b"));
+        assert!(lru.contains_key("c"));
+        assert!(lru.contains_key("d"));
+    }
+
+    #[tokio::test]
+    async fn test_stream_tickets_isolated_from_image_burst() {
+        let srv = ProxyServer::start().await.expect("proxy start");
+        for i in 0..400 {
+            srv.register_image(ProxyTicket {
+                url: format!("https://img.example.com/before_{}.jpg", i),
+                format: "image".into(),
+                ..Default::default()
+            });
+        }
+        let mut stream_tokens = Vec::new();
+        for i in 0..16 {
+            let proxied = srv.register_stream(ProxyTicket {
+                url: format!("https://cdn.example.com/ep_{}.mp4", i),
+                format: "mp4".into(),
+                ..Default::default()
+            });
+            stream_tokens.push(extract_stream_token(&proxied).expect("stream token"));
+        }
+        for i in 0..400 {
+            srv.register_image(ProxyTicket {
+                url: format!("https://img.example.com/after_{}.jpg", i),
+                format: "image".into(),
+                ..Default::default()
+            });
+        }
+        // None of the stream tokens may be evicted by image registrations!
+        for tok in &stream_tokens {
+            assert!(
+                srv.stream_tickets.read().contains_key(tok),
+                "stream token {} was unexpectedly evicted by image registrations",
+                tok
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_serve_bytes_range_handles_closed_open_suffix_head_and_416() {
+        use axum::body::to_bytes;
+
+        let data = b"0123456789";
+
+        // 1) Closed range bytes=2-5
+        let mut h = HeaderMap::new();
+        h.insert(header::RANGE, HeaderValue::from_static("bytes=2-5"));
+        let r = serve_bytes_range(data, "video/mp4", &h, false);
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r.headers().get(header::CONTENT_RANGE).unwrap(), "bytes 2-5/10");
+        assert_eq!(to_bytes(r.into_body(), 64).await.unwrap().as_ref(), b"2345");
+
+        // 2) Open-ended range bytes=7-
+        let mut h = HeaderMap::new();
+        h.insert(header::RANGE, HeaderValue::from_static("bytes=7-"));
+        let r = serve_bytes_range(data, "video/mp4", &h, false);
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r.headers().get(header::CONTENT_RANGE).unwrap(), "bytes 7-9/10");
+        assert_eq!(to_bytes(r.into_body(), 64).await.unwrap().as_ref(), b"789");
+
+        // 3) Suffix range bytes=-3
+        let mut h = HeaderMap::new();
+        h.insert(header::RANGE, HeaderValue::from_static("bytes=-3"));
+        let r = serve_bytes_range(data, "video/mp4", &h, false);
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r.headers().get(header::CONTENT_RANGE).unwrap(), "bytes 7-9/10");
+        assert_eq!(to_bytes(r.into_body(), 64).await.unwrap().as_ref(), b"789");
+
+        // 4) Out-of-bounds range bytes=10- -> 416
+        let mut h = HeaderMap::new();
+        h.insert(header::RANGE, HeaderValue::from_static("bytes=10-"));
+        let r = serve_bytes_range(data, "video/mp4", &h, false);
+        assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(r.headers().get(header::CONTENT_RANGE).unwrap(), "bytes */10");
+
+        // 5) HEAD request -> empty body with full Content-Length
+        let r = serve_bytes_range(data, "video/mp4", &HeaderMap::new(), true);
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers().get(header::CONTENT_LENGTH).unwrap(), "10");
+        assert!(to_bytes(r.into_body(), 64).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_handle_stream_retries_503_dedups_cenc_and_records_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let flaky_hits = Arc::new(AtomicUsize::new(0));
+        let cenc_hits = Arc::new(AtomicUsize::new(0));
+
+        // Minimal valid non-encrypted MP4 (`ftyp` + empty `moov`) so decrypt_cenc_mp4 returns Ok(false)
+        let mut minimal_mp4 = Vec::new();
+        minimal_mp4.extend_from_slice(&16u32.to_be_bytes());
+        minimal_mp4.extend_from_slice(b"ftypisom");
+        minimal_mp4.extend_from_slice(&0u32.to_be_bytes());
+        minimal_mp4.extend_from_slice(&8u32.to_be_bytes());
+        minimal_mp4.extend_from_slice(b"moov");
+        let mp4_bytes = Bytes::from(minimal_mp4);
+
+        let flaky_c = flaky_hits.clone();
+        let flaky_body = mp4_bytes.clone();
+        let cenc_c = cenc_hits.clone();
+        let cenc_body = mp4_bytes.clone();
+
+        let upstream = Router::new()
+            .route(
+                "/flaky.mp4",
+                get(move || {
+                    let hits = flaky_c.clone();
+                    let body = flaky_body.clone();
+                    async move {
+                        let n = hits.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .body(Body::from("try again"))
+                                .unwrap()
+                        } else {
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "video/mp4")
+                                .header(header::CONTENT_LENGTH, body.len().to_string())
+                                .body(Body::from(body))
+                                .unwrap()
+                        }
+                    }
+                })
+                .head({
+                    let len = mp4_bytes.len();
+                    move || async move {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "video/mp4")
+                            .header(header::CONTENT_LENGTH, len.to_string())
+                            .body(Body::empty())
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/expired.mp4",
+                get(|| async {
+                    Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .body(Body::from("link expired"))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/cenc.mp4",
+                get(move || {
+                    let hits = cenc_c.clone();
+                    let body = cenc_body.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "video/mp4")
+                            .header(header::CONTENT_LENGTH, body.len().to_string())
+                            .body(Body::from(body))
+                            .unwrap()
+                    }
+                }),
+            );
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, upstream).await;
+        });
+
+        let srv = ProxyServer::start().await.unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1) Transient 503 is transparently retried and succeeds on attempt 2
+        let flaky_url = srv.register_stream(ProxyTicket {
+            url: format!("http://127.0.0.1:{}/flaky.mp4", up_port),
+            format: "mp4".into(),
+            ..Default::default()
+        });
+        let r = http.get(&flaky_url).send().await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        assert_eq!(r.bytes().await.unwrap(), mp4_bytes);
+        assert_eq!(flaky_hits.load(Ordering::SeqCst), 2);
+
+        // 2) HEAD answers cleanly with exact Content-Length
+        let hr = http.head(&flaky_url).send().await.unwrap();
+        assert_eq!(hr.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            hr.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &mp4_bytes.len().to_string()
+        );
+
+        // 3) Upstream 403 is recorded in last_error_for_stream
+        let expired_url = srv.register_stream(ProxyTicket {
+            url: format!("http://127.0.0.1:{}/expired.mp4", up_port),
+            format: "mp4".into(),
+            ..Default::default()
+        });
+        let er = http.get(&expired_url).send().await.unwrap();
+        assert_eq!(er.status(), reqwest::StatusCode::FORBIDDEN);
+        let last_err = srv
+            .last_error_for_stream(&expired_url)
+            .expect("403 error should be recorded");
+        assert!(last_err.contains("HTTP 403"), "unexpected err: {last_err}");
+
+        // 4) Unknown stream token records expired error
+        let missing_url = format!("http://127.0.0.1:{}/stream/deadbeefdeadbeef.mp4", srv.port);
+        let mr = http.get(&missing_url).send().await.unwrap();
+        assert_eq!(mr.status(), reqwest::StatusCode::NOT_FOUND);
+        assert!(srv.last_error_for_stream(&missing_url).is_some());
+
+        // 5) Concurrent CENC prefetch + 2 GET requests only hit upstream ONCE
+        let cenc_url = srv.register_stream(ProxyTicket {
+            url: format!("http://127.0.0.1:{}/cenc.mp4", up_port),
+            format: "mp4".into(),
+            cenc_key: Some("00112233445566778899aabbccddeeff".into()),
+            ..Default::default()
+        });
+        let ((), r1, r2) = tokio::join!(
+            srv.prefetch_stream(&cenc_url),
+            http.get(&cenc_url).send(),
+            http.get(&cenc_url).send(),
+        );
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        assert_eq!(r1.status(), reqwest::StatusCode::OK);
+        assert_eq!(r2.status(), reqwest::StatusCode::OK);
+        assert_eq!(r1.bytes().await.unwrap(), mp4_bytes);
+        assert_eq!(r2.bytes().await.unwrap(), mp4_bytes);
+        assert_eq!(
+            cenc_hits.load(Ordering::SeqCst),
+            1,
+            "concurrent CENC prefetch + GETs must deduplicate to 1 upstream fetch"
+        );
     }
 }

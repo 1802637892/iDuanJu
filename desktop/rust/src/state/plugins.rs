@@ -1,24 +1,22 @@
-use crate::maccms_tvbox::normalize_maccms_api;
-use crate::models::{InstalledPlugin, MacCmsSite, MediaItem, PluginArchive, PluginManifest, PluginSubscription, PluginType};
+use super::helpers::{opt_str_field, str_field, str_vec};
+use super::CoreEngine;
+use crate::maccms_tvbox::{cms_site_key, normalize_maccms_api};
+use crate::models::{
+    InstalledPlugin, MacCmsSite, MediaItem, PluginArchive, PluginManifest, PluginSubscription, PluginType,
+};
 use crate::plugin_runtime::{cookie_header_for_url, load_plugin_cookies};
 use crate::proxy::ProxyTicket;
-use crate::security::{is_blocked_private_host, validate_manifest};
+use crate::security::{is_blocked_private_host, plugin_directory_name, validate_manifest};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use url::Url;
-use super::helpers::{str_field, opt_str_field, str_vec};
-use super::CoreEngine;
 
 impl CoreEngine {
     // ==================== Image Proxy Helper ====================
 
     pub(super) fn plugin_dir_path(&self, plugin_id: &str) -> PathBuf {
-        let safe: String = plugin_id
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
-            .collect();
-        self.plugins_dir.join(safe)
+        self.plugins_dir.join(plugin_directory_name(plugin_id))
     }
 
     pub(crate) fn proxy_image_if_needed(
@@ -45,12 +43,7 @@ impl CoreEngine {
         let cookies = load_plugin_cookies(&dir);
         if !cookies.is_empty() {
             if let Ok(parsed) = Url::parse(u) {
-                let share = plugin
-                    .manifest
-                    .permissions
-                    .cookie_share
-                    .as_deref()
-                    .unwrap_or(&[]);
+                let share = plugin.manifest.permissions.cookie_share.as_deref().unwrap_or(&[]);
                 if let Some(ck) = cookie_header_for_url(&cookies, &parsed, share) {
                     headers.entry("Cookie".to_string()).or_insert(ck);
                 }
@@ -180,10 +173,7 @@ impl CoreEngine {
         let prev = s.state.plugins.iter().find(|p| p.id == id).cloned();
         let prev_enabled = prev.as_ref().map(|p| p.enabled).unwrap_or(true);
         let prev_settings = prev.as_ref().map(|p| p.settings.clone()).unwrap_or_default();
-        let prev_extra_domains = prev
-            .as_ref()
-            .map(|p| p.extra_domains.clone())
-            .unwrap_or_default();
+        let prev_extra_domains = prev.as_ref().map(|p| p.extra_domains.clone()).unwrap_or_default();
         let prev_origin = prev.as_ref().and_then(|p| p.origin_url.clone());
         s.write_plugin_files(&id, text, &archive.files)
             .map_err(|e| ("E_IO".into(), e))?;
@@ -205,14 +195,17 @@ impl CoreEngine {
         self.push_log(
             &id,
             "OK",
-            &format!("安装插件 {} v{}", installed.manifest.name, installed.manifest.version),
+            &format!(
+                "安装插件 {} v{}",
+                installed.manifest.name, installed.manifest.version
+            ),
         );
         Ok(json!({ "installed": [installed] }))
     }
 
     pub(super) async fn install_from_url(&self, url_str: &str) -> Result<Value, (String, String)> {
-        let parsed = Url::parse(url_str)
-            .map_err(|_| ("E_PARSE".into(), "请输入有效的 HTTP/HTTPS 链接".into()))?;
+        let parsed =
+            Url::parse(url_str).map_err(|_| ("E_PARSE".into(), "请输入有效的 HTTP/HTTPS 链接".into()))?;
         if is_blocked_private_host(parsed.host_str().unwrap_or("")) {
             return Err(("E_PERMISSION".into(), "禁止从本机或内网地址导入插件".into()));
         }
@@ -297,17 +290,22 @@ impl CoreEngine {
                     if is_blocked_private_host(u.host_str().unwrap_or("")) {
                         continue;
                     }
-                    if s.state.maccms_sites.iter().any(|x| x.api == api) {
+                    let raw_key = str_field(c.get("key"));
+                    let key = if raw_key.is_empty() {
+                        cms_site_key(&api)
+                    } else {
+                        raw_key
+                    };
+                    if s.state
+                        .maccms_sites
+                        .iter()
+                        .any(|x| x.key == key || normalize_maccms_api(&x.api) == api)
+                    {
                         continue;
                     }
                     let name = str_field(c.get("name"));
-                    let key = str_field(c.get("key"));
                     s.state.maccms_sites.push(MacCmsSite {
-                        key: if key.is_empty() {
-                            format!("cms_{}", uuid::Uuid::new_v4().simple())
-                        } else {
-                            key
-                        },
+                        key,
                         name: if name.is_empty() {
                             u.host_str().unwrap_or("采集站").to_string()
                         } else {
@@ -338,7 +336,6 @@ impl CoreEngine {
         }
         Err(("E_PARSE".into(), "无法识别的插件或订阅格式".into()))
     }
-
 
     pub(crate) fn load_plugin_bundle(
         &self,

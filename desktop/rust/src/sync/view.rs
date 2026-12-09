@@ -12,8 +12,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub const HOME_GROUP: &str = "homePrefs";
 pub const TOP_GROUP: &str = "portable";
 /// 桌面能表示的 `portable.homePrefs` 键（`homeFolders` 是集合，单独处理）。
-pub const HOME_KEYS: [&str; 6] =
-    ["showTVBoxTab", "enableCMS", "homeOrder", "homeHidden", "homeAliases", "pinnedSearchSources"];
+pub const HOME_KEYS: [&str; 6] = [
+    "showTVBoxTab",
+    "enableCMS",
+    "homeOrder",
+    "homeHidden",
+    "homeAliases",
+    "pinnedSearchSources",
+];
 /// 桌面能表示的 `portable` 顶层标量。
 pub const TOP_KEYS: [&str; 1] = ["adultUnlocked"];
 pub const TOMBSTONES_KEY: &str = "configTombstones";
@@ -58,7 +64,15 @@ pub const PLUGIN_SUBSCRIPTIONS: CollectionSpec = CollectionSpec {
 pub const PLUGIN_BUNDLES: CollectionSpec = CollectionSpec {
     name: "pluginBundles",
     id_field: "id",
-    fields: &["id", "enabled", "origin", "bundleText", "storageJson", "settings", "extraDomains"],
+    fields: &[
+        "id",
+        "enabled",
+        "origin",
+        "bundleText",
+        "storageJson",
+        "settings",
+        "extraDomains",
+    ],
     location: Location::Portable("pluginBundles"),
     legacy_key: None,
     accepts: accepts_plugin_bundle,
@@ -71,10 +85,13 @@ pub const HOME_FOLDERS: CollectionSpec = CollectionSpec {
     legacy_key: None,
     accepts: accepts_home_folder,
 };
-pub const COLLECTIONS: [&CollectionSpec; 4] = [&CMS_SITES, &PLUGIN_SUBSCRIPTIONS, &PLUGIN_BUNDLES, &HOME_FOLDERS];
+pub const COLLECTIONS: [&CollectionSpec; 4] =
+    [&CMS_SITES, &PLUGIN_SUBSCRIPTIONS, &PLUGIN_BUNDLES, &HOME_FOLDERS];
 
 fn str_field<'a>(f: &'a Fields, key: &str) -> Option<&'a str> {
-    f.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+    f.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
 }
 
 fn accepts_any(_: &Fields) -> bool {
@@ -86,15 +103,19 @@ fn accepts_cms_site(f: &Fields) -> bool {
 }
 
 fn accepts_plugin_bundle(f: &Fields) -> bool {
-    let Some(text) = str_field(f, "bundleText") else { return false };
-    serde_json::from_str::<PluginArchive>(text).is_ok_and(|a| Some(a.manifest.id.as_str()) == str_field(f, "id"))
+    let Some(text) = str_field(f, "bundleText") else {
+        return false;
+    };
+    serde_json::from_str::<PluginArchive>(text)
+        .is_ok_and(|a| Some(a.manifest.id.as_str()) == str_field(f, "id"))
 }
 
 fn accepts_home_folder(f: &Fields) -> bool {
-    let has_key = f
-        .get("sourceKeys")
-        .and_then(Value::as_array)
-        .is_some_and(|keys| keys.iter().filter_map(Value::as_str).any(|k| !strip_home_prefix(k).is_empty()));
+    let has_key = f.get("sourceKeys").and_then(Value::as_array).is_some_and(|keys| {
+        keys.iter()
+            .filter_map(Value::as_str)
+            .any(|k| !strip_home_prefix(k).is_empty())
+    });
     has_key && f.get("name").is_some_and(Value::is_string)
 }
 
@@ -109,7 +130,10 @@ pub fn strip_home_prefix(key: &str) -> String {
 
 /// 搜索置顶源 key 去掉移动端前缀（`plugin:` / `cms:`）。
 pub fn strip_search_prefix(key: &str) -> String {
-    key.trim().trim_start_matches("plugin:").trim_start_matches("cms:").to_string()
+    key.trim()
+        .trim_start_matches("plugin:")
+        .trim_start_matches("cms:")
+        .to_string()
 }
 
 /// 读取集合数组；主键缺失时退回旧键。
@@ -132,7 +156,11 @@ pub fn project_item(item: &Value, spec: &CollectionSpec) -> Option<(String, Fiel
     let mut fields: Fields = spec
         .fields
         .iter()
-        .filter_map(|k| obj.get(*k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v.clone())))
+        .filter_map(|k| {
+            obj.get(*k)
+                .filter(|v| !v.is_null())
+                .map(|v| (k.to_string(), v.clone()))
+        })
         .collect();
     if spec.name == HOME_FOLDERS.name {
         if let Some(arr) = fields.get("sourceKeys").and_then(Value::as_array) {
@@ -171,7 +199,10 @@ fn home_values(portable: &Value) -> BTreeMap<String, Value> {
     let home = portable.get(HOME_PREFS_KEY);
     let mut values = pick_values(home, &HOME_KEYS);
     if !values.contains_key("homeHidden") {
-        if let Some(v) = home.and_then(|h| h.get(LEGACY_HIDDEN_KEY)).filter(|v| !v.is_null()) {
+        if let Some(v) = home
+            .and_then(|h| h.get(LEGACY_HIDDEN_KEY))
+            .filter(|v| !v.is_null())
+        {
             values.insert("homeHidden".into(), v.clone());
         }
     }
@@ -210,7 +241,9 @@ fn read_tombstones(portable: &Value) -> Tombstones {
             let ids = all.get(spec.name)?.as_object()?;
             let parsed: BTreeMap<String, i64> = ids
                 .iter()
-                .filter_map(|(id, at)| Some((id.clone(), at.as_i64().or_else(|| at.as_f64().map(|f| f as i64))?)))
+                .filter_map(|(id, at)| {
+                    Some((id.clone(), at.as_i64().or_else(|| at.as_f64().map(|f| f as i64))?))
+                })
                 .collect();
             (!parsed.is_empty()).then(|| (spec.name.to_string(), parsed))
         })
@@ -220,10 +253,19 @@ fn read_tombstones(portable: &Value) -> Tombstones {
 /// 从 `portable` 段投影出桌面视图文档。分组都不是完整快照。
 pub fn project_portable(portable: &Value) -> SyncDoc {
     let mut doc = SyncDoc::default();
-    let groups = [(HOME_GROUP, home_values(portable)), (TOP_GROUP, pick_values(Some(portable), &TOP_KEYS))];
+    let groups = [
+        (HOME_GROUP, home_values(portable)),
+        (TOP_GROUP, pick_values(Some(portable), &TOP_KEYS)),
+    ];
     for (name, values) in groups {
         if !values.is_empty() {
-            doc.groups.insert(name.to_string(), Group { complete: false, values });
+            doc.groups.insert(
+                name.to_string(),
+                Group {
+                    complete: false,
+                    values,
+                },
+            );
         }
     }
     for spec in COLLECTIONS {
@@ -292,7 +334,11 @@ fn write_collection(portable: &mut Map<String, Value>, fragment: &Value, spec: &
 }
 
 fn write_tombstones(portable: &mut Map<String, Value>, tombstones: &Tombstones) {
-    let mut all = portable.get(TOMBSTONES_KEY).and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut all = portable
+        .get(TOMBSTONES_KEY)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     for spec in COLLECTIONS {
         match tombstones.get(spec.name) {
             Some(ids) => all.insert(spec.name.to_string(), serde_json::json!(ids)),
@@ -360,7 +406,11 @@ impl PrefixMap {
                 }
             }
         }
-        Self { home, search, cms_keys }
+        Self {
+            home,
+            search,
+            cms_keys,
+        }
     }
 
     fn restore_home(&self, raw: &str) -> String {
@@ -390,8 +440,10 @@ impl PrefixMap {
             return;
         }
         if let Some(aliases) = home.get("homeAliases").and_then(Value::as_object).cloned() {
-            let mapped: Map<String, Value> =
-                aliases.into_iter().map(|(k, v)| (self.restore_home(&k), v)).collect();
+            let mapped: Map<String, Value> = aliases
+                .into_iter()
+                .map(|(k, v)| (self.restore_home(&k), v))
+                .collect();
             home.insert("homeAliases".into(), Value::Object(mapped));
         }
         if let Some(pinned) = home.get("pinnedSearchSources").and_then(Value::as_array).cloned() {
@@ -417,7 +469,11 @@ impl PrefixMap {
                             .collect();
                         obj.insert("sourceKeys".into(), Value::Array(mapped));
                     }
-                    if let Some(last) = obj.get("lastActiveKey").and_then(Value::as_str).map(str::to_string) {
+                    if let Some(last) = obj
+                        .get("lastActiveKey")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                    {
                         obj.insert("lastActiveKey".into(), Value::String(self.restore_home(&last)));
                     }
                 }
@@ -429,7 +485,11 @@ impl PrefixMap {
 /// 把桌面导出（`fragment`，形状同 `portable`）写进归档的 `portable` 段。
 pub fn write_portable(portable: &mut Map<String, Value>, fragment: &Value, tombstones: &Tombstones) {
     let prefixes = PrefixMap::from_remote(portable, fragment);
-    let mut home = portable.get(HOME_PREFS_KEY).and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut home = portable
+        .get(HOME_PREFS_KEY)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     home.remove(LEGACY_HIDDEN_KEY);
     write_scalars(&mut home, fragment.get(HOME_PREFS_KEY), &HOME_KEYS);
     portable.insert(HOME_PREFS_KEY.into(), Value::Object(home));

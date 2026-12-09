@@ -1,6 +1,5 @@
 # Rust build artifacts
 rust/target/
-rust/Cargo.lock
 
 # Staged native libraries & release outputs
 macos/Frameworks/libidj_core.dylib

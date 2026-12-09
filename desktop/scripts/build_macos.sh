@@ -43,7 +43,7 @@ fi
 VERSION_LABEL="${VERSION_LABEL#v}"
 
 echo "==> [1/3] Building Rust idj_core (release)..."
-(cd "$ROOT/rust" && cargo build --release)
+(cd "$ROOT/rust" && cargo build --locked --release)
 
 echo "==> [2/3] Staging libidj_core.dylib for macOS..."
 mkdir -p "$ROOT/macos/Frameworks"

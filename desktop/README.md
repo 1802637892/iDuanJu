@@ -26,13 +26,13 @@ open desktop/build/macos/Build/Products/Release/iduanju_desktop.app
 ### Windows / Linux
 ```bash
 # 1. 编译 Rust 核心动态库
-cd desktop/rust && cargo build --release
+cd desktop/rust && cargo build --locked --release
 # 2. 运行或打包 Flutter 桌面端（确保生成的 idj_core.dll / libidj_core.so 位于可执行文件同级或 rust/target/release/）
 cd .. && flutter run -d windows   # 或 -d linux
 ```
 
 ## 测试
 ```bash
-cd desktop/rust && cargo test
+cd desktop/rust && cargo test --locked
 cd desktop && flutter analyze && flutter test
 ```

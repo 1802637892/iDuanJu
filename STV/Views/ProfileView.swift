@@ -5,9 +5,11 @@ struct ProfileView: View {
     @State private var loginPluginID: String?
     @State private var backupBusy: String?
     @State private var refreshTick = 0
+    @State private var showUpdateMirror = false
 
     @ObservedObject private var webdav = WebDAVSync.shared
     @ObservedObject private var theme = AppThemeStore.shared
+    @ObservedObject private var updater = AppUpdater.shared
     @Environment(\.layoutMetrics) private var layout
 
     var body: some View {
@@ -38,6 +40,7 @@ struct ProfileView: View {
                         VStack(alignment: .leading, spacing: 22) {
                             ProfileAppearanceSection()
                             ProfileLinks(refreshTick: refreshTick)
+                            updateSection
                             backupAndMaintenance
                             versionFooter
                         }
@@ -52,6 +55,7 @@ struct ProfileView: View {
                         ProfileLibrary()
                         ProfileAppearanceSection()
                         ProfileLinks(refreshTick: refreshTick)
+                        updateSection
                         backupAndMaintenance
                         versionFooter
                     }
@@ -76,10 +80,53 @@ struct ProfileView: View {
                 }
             }
         }
+        .sheet(isPresented: $showUpdateMirror) {
+            AppUpdateMirrorSheet(updater: updater) { toast in
+                message = toast
+            }
+        }
         .dsToast($message, icon: "checkmark.circle.fill", bottom: 16)
     }
 
     private struct LoginTarget: Identifiable { let id: String }
+
+    @ViewBuilder private var updateSection: some View {
+        DSSection("版本与更新", separatorInset: 58) {
+            DSRow(
+                "检查更新",
+                icon: "arrow.triangle.2.circlepath.circle",
+                value: updater.checking ? "检查中…" : updater.currentVersionString,
+                chevron: true
+            ) {
+                Task {
+                    if let msg = await updater.manualCheck() {
+                        message = msg
+                    }
+                }
+            }
+            DSToggleRow(
+                "自动检测更新",
+                isOn: Binding(
+                    get: { updater.autoCheckEnabled },
+                    set: { enabled in
+                        updater.setAutoCheckEnabled(enabled)
+                        message = enabled ? "已开启启动自动检测更新" : "已关闭自动检测更新"
+                    }
+                ),
+                icon: "sparkles",
+                subtitle: "启动时自动检查 GitHub 新版本，关闭后仍可手动检查"
+            )
+            DSRow(
+                "更新加速镜像",
+                icon: "network",
+                subtitle: "国内网络可配置 GitHub 加速前缀",
+                value: updater.mirrorLabel,
+                chevron: true
+            ) {
+                showUpdateMirror = true
+            }
+        }
+    }
 
     @ViewBuilder private var backupAndMaintenance: some View {
         DSSection(

@@ -33,11 +33,13 @@ class IdjCoreBridge {
 
   final String _libPath;
   int _proxyPort = 0;
+  String _appVersion = '';
   Future<bool> Function(String pluginId, String host)? onUnauthorizedDomain;
 
   IdjCoreBridge._(this._libPath);
 
   int get proxyPort => _proxyPort;
+  String get appVersion => _appVersion;
 
   static String resolveLibraryPath() {
     final exeDir = File(Platform.resolvedExecutable).parent.path;
@@ -86,6 +88,7 @@ class IdjCoreBridge {
     }
     final data = (parsed['data'] as Map?) ?? const {};
     bridge._proxyPort = (data['proxyPort'] as num?)?.toInt() ?? 0;
+    bridge._appVersion = (data['appVersion'] ?? '').toString().trim();
     return bridge;
   }
 

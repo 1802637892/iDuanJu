@@ -198,6 +198,9 @@ class AppController extends ChangeNotifier {
   String? activeLiveChannelTitle;
   int _playGen = 0;
   bool _openingVideo = false;
+  bool _awaitingOpenResult = false;
+  String? _pendingOpenError;
+  bool _retriedFreshPlay = false;
   Timer? _blackScreenWatchdog;
   final Map<String, _CachedEpisodePlay> _episodePlayCache = {};
   final Set<String> prebufferedEpisodeKeys = {};
@@ -208,10 +211,14 @@ class AppController extends ChangeNotifier {
   int importingElapsedSec = 0;
   Timer? _importTimer;
 
-  // First-launch onboarding guide state
+  // First-launch onboarding guide & update check state
   bool showOnboarding = false;
   bool sourceManageOpen = false;
   PendingDomainAuthRequest? pendingDomainAuth;
+  AppReleaseInfo? availableUpdate;
+  bool checkingUpdate = false;
+  String get appVersion =>
+      (core?.appVersion.isNotEmpty ?? false) ? core!.appVersion : '1.0.18';
   final Map<String, Future<bool>> _inflightDomainAuth = {};
   final Map<String, DateTime> _deniedDomainAuthUntil = {};
   Future<void> _domainDialogSerial = Future.value();
@@ -321,9 +328,11 @@ class AppController extends ChangeNotifier {
     musicPlayer = Player(
       configuration: const PlayerConfiguration(title: 'iDuanJu Music'),
     );
+    unawaited(_configureAudioMpvProperties(musicPlayer));
     novelAudioPlayer = Player(
       configuration: const PlayerConfiguration(title: 'iDuanJu 听书'),
     );
+    unawaited(_configureAudioMpvProperties(novelAudioPlayer));
     _subs.add(
       novelAudioPlayer.stream.playing.listen((p) {
         if (_disposed) return;
@@ -464,8 +473,14 @@ class AppController extends ChangeNotifier {
             videoPlayer.state.position.inMilliseconds > 1000) {
           return;
         }
-        if (!_openingVideo && hasActiveVideo && !floatingVideoActive) {
-          unawaited(_handlePlaybackFailure(trimmed, _playGen));
+        if (hasActiveVideo && !floatingVideoActive) {
+          if (_openingVideo) {
+            if (_awaitingOpenResult) {
+              _pendingOpenError = trimmed;
+            }
+          } else {
+            unawaited(_handlePlaybackFailure(trimmed, _playGen));
+          }
         }
       }),
     );
@@ -524,32 +539,115 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  Future<void> _setMpvProp(NativePlayer platform, String key, String value) async {
+    try {
+      await platform.setProperty(key, value);
+    } catch (_) {}
+  }
+
+  Future<void> _configureAudioMpvProperties(Player player) async {
+    try {
+      final platform = player.platform;
+      if (platform is NativePlayer) {
+        await _setMpvProp(platform, 'network-timeout', '30');
+        await _setMpvProp(
+          platform,
+          'stream-lavf-o',
+          'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3',
+        );
+      }
+    } catch (_) {}
+  }
+
   Future<void> _configureMpvProperties({required bool useHardware}) async {
     try {
       final platform = videoPlayer.platform;
       if (platform is NativePlayer) {
         // `auto-copy` keeps GPU hardware decode active while safely copying decoded frames
         // to Flutter's ANGLE/OpenGL surface — eliminating intermittent D3D11/VideoToolbox black screens.
-        await platform.setProperty('hwdec', useHardware ? 'auto-copy' : 'no');
+        await _setMpvProp(platform, 'hwdec', useHardware ? 'auto-copy' : 'no');
         // Keep A/V locked over multi-hour playback / HLS discontinuities / speed changes.
-        await platform.setProperty('video-sync', 'audio');
-        await platform.setProperty('framedrop', 'vo');
-        await platform.setProperty('autosync', '30');
-        await platform.setProperty('audio-pitch-correction', 'yes');
-        await platform.setProperty('hr-seek', 'yes');
-        await platform.setProperty('audio-stream-silence', 'yes');
-        await platform.setProperty('keep-open', 'no');
-        await platform.setProperty('cache', 'yes');
-        await platform.setProperty('demuxer-max-bytes', '67108864');
-        await platform.setProperty('demuxer-max-back-bytes', '33554432');
-        await platform.setProperty('demuxer-readahead-secs', '30');
-        await platform.setProperty('network-timeout', '15');
-        await platform.setProperty(
-          'demuxer-lavf-o',
-          'reconnect=1,reconnect_streamed=1,reconnect_delay_max=3',
-        );
+        await _setMpvProp(platform, 'video-sync', 'audio');
+        await _setMpvProp(platform, 'framedrop', 'vo');
+        await _setMpvProp(platform, 'autosync', '30');
+        await _setMpvProp(platform, 'audio-pitch-correction', 'yes');
+        await _setMpvProp(platform, 'hr-seek', 'yes');
+        await _setMpvProp(platform, 'audio-stream-silence', 'yes');
+        await _setMpvProp(platform, 'keep-open', 'no');
+        await _setMpvProp(platform, 'cache', 'yes');
+        await _setMpvProp(platform, 'demuxer-max-bytes', '67108864');
+        await _setMpvProp(platform, 'demuxer-max-back-bytes', '33554432');
+        await _setMpvProp(platform, 'demuxer-readahead-secs', '30');
+        await _setMpvProp(platform, 'network-timeout', '30');
+        const lavfReconnect =
+            'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=3';
+        await _setMpvProp(platform, 'demuxer-lavf-o', lavfReconnect);
+        await _setMpvProp(platform, 'stream-lavf-o', lavfReconnect);
       }
     } catch (_) {}
+  }
+
+  static bool isStreamOpenOrNetworkError(String err) {
+    final lower = err.toLowerCase();
+    return lower.contains('failed to open') ||
+        lower.contains('http') ||
+        lower.contains('connection') ||
+        lower.contains('timeout') ||
+        lower.contains('timed out') ||
+        lower.contains('end of file') ||
+        lower.contains('eof');
+  }
+
+  static bool isEpisodeCacheEntryValid(
+    PlayResult result,
+    DateTime fetchedAt,
+    DateTime now,
+  ) {
+    if (result.streams.isEmpty) return false;
+    if (now.difference(fetchedAt).inMinutes >= 8) return false;
+    if (result.isExpiredAt(now)) return false;
+    return true;
+  }
+
+  static String formatPlaybackFailureMessage(
+    String rawErr, {
+    String? proxyReason,
+  }) {
+    final trimmed = rawErr.trim();
+    final reason = proxyReason?.trim();
+    if (reason != null && reason.isNotEmpty) {
+      return '播放失败：$reason（$trimmed）';
+    }
+    return '播放失败：$trimmed';
+  }
+
+  void _flushPendingOpenError(int gen) {
+    final err = _pendingOpenError;
+    _pendingOpenError = null;
+    _awaitingOpenResult = false;
+    if (err != null &&
+        err.isNotEmpty &&
+        !_disposed &&
+        gen == _playGen &&
+        !floatingVideoActive) {
+      unawaited(_handlePlaybackFailure(err, gen));
+    }
+  }
+
+  Future<String?> _queryProxyLastError(String? url) async {
+    if (core == null || url == null || url.isEmpty) return null;
+    final isLocalProxy =
+        url.startsWith('http://127.0.0.1:') ||
+        url.startsWith('http://localhost:');
+    if (!isLocalProxy) return null;
+    try {
+      final res = await core!.invoke('proxy.last_error', {'url': url});
+      if (res is Map) {
+        final msg = res['error']?.toString().trim();
+        if (msg != null && msg.isNotEmpty) return msg;
+      }
+    } catch (_) {}
+    return null;
   }
 
   static bool shouldMarkFirstFrameReady({
@@ -684,8 +782,11 @@ class AppController extends ChangeNotifier {
     await _configureMpvProperties(useHardware: false);
     if (_disposed || gen != _playGen) return;
     _openingVideo = true;
+    _awaitingOpenResult = false;
+    _pendingOpenError = null;
     try {
       await videoPlayer.stop();
+      _awaitingOpenResult = true;
       await videoPlayer.open(
         _buildVideoMedia(_activeStreamUrl!, _activeStreamHeaders),
       );
@@ -693,28 +794,71 @@ class AppController extends ChangeNotifier {
     } catch (_) {}
     _openingVideo = false;
     if (_disposed || gen != _playGen) return;
+    _flushPendingOpenError(gen);
     showToast('检测到画面异常，已自动切换软解重试');
     _armBlackScreenWatchdog(gen);
   }
 
   Future<void> _handlePlaybackFailure(String err, int gen) async {
     if (_disposed || gen != _playGen) return;
-    if (!usingSoftwareFallback &&
+
+    final isOpenErr = isStreamOpenOrNetworkError(err);
+    final proxyReason = await _queryProxyLastError(_activeStreamUrl);
+    if (_disposed || gen != _playGen) return;
+
+    // 1) Pure hardware-decoder errors keep current quality and switch to software decode first.
+    if (!isOpenErr &&
+        !usingSoftwareFallback &&
         _activeStreamUrl != null &&
         _activeStreamUrl!.isNotEmpty) {
       await _fallbackToSoftwareDecode(gen);
       return;
     }
-    // If multiple streams exist, auto-try next fallback stream once
+
+    // 2) For Failed-to-open / HTTP / proxy failures on online episodes, evict stale play cache
+    //    and automatically re-resolve fresh URLs via plugin.play once before surfacing an error.
+    if (isOpenErr &&
+        activeDetail != null &&
+        activeDetail!.pluginId != 'local' &&
+        activeLiveChannelTitle == null) {
+      final cacheKey =
+          '${activeDetail!.sid}:$activeLineIndex:$activeEpisodeIndex';
+      _episodePlayCache.remove(cacheKey);
+      prebufferedEpisodeKeys.remove(cacheKey);
+      if (!_retriedFreshPlay) {
+        _retriedFreshPlay = true;
+        showToast('播放地址异常，正在自动刷新线路…');
+        await playEpisode(
+          activeLineIndex,
+          activeEpisodeIndex,
+          bypassCache: true,
+          forceSoftware: usingSoftwareFallback,
+          isAutoRefresh: true,
+        );
+        return;
+      }
+    }
+
+    // 3) If multiple streams exist, auto-try next fallback stream.
     final streams = activePlayResult?.streams ?? const [];
     if (activeStreamIndex + 1 < streams.length) {
       showToast('当前清晰度不可用，已自动切换备用流');
       await selectStream(activeStreamIndex + 1);
       return;
     }
+
+    // 4) Last-resort software decode fallback only when failure wasn't a confirmed proxy HTTP error.
+    if (!usingSoftwareFallback &&
+        proxyReason == null &&
+        _activeStreamUrl != null &&
+        _activeStreamUrl!.isNotEmpty) {
+      await _fallbackToSoftwareDecode(gen);
+      return;
+    }
+
     _blackScreenWatchdog?.cancel();
     playerBuffering = false;
-    playerError = '播放失败：$err';
+    playerError = formatPlaybackFailureMessage(err, proxyReason: proxyReason);
     notifyListeners();
   }
 
@@ -733,6 +877,9 @@ class AppController extends ChangeNotifier {
     _playGen++;
     _blackScreenWatchdog?.cancel();
     _openingVideo = true;
+    _awaitingOpenResult = false;
+    _pendingOpenError = null;
+    _retriedFreshPlay = false;
     _episodeWatchedMs = 0;
     _episodeWatchTickAt = null;
     _lastProgressSaveAt = null;
@@ -801,9 +948,12 @@ class AppController extends ChangeNotifier {
         notifyListeners();
         if (_activeStreamUrl != null && _activeStreamUrl!.isNotEmpty) {
           _interruptMusicForVideo();
+          _awaitingOpenResult = false;
+          _pendingOpenError = null;
           await videoPlayer.stop();
+          _awaitingOpenResult = true;
           await videoPlayer.open(
-            Media(_activeStreamUrl!, httpHeaders: _activeStreamHeaders),
+            _buildVideoMedia(_activeStreamUrl!, _activeStreamHeaders),
             play: playing,
           );
           await videoPlayer.setRate(effectiveVideoRate);
@@ -812,6 +962,7 @@ class AppController extends ChangeNotifier {
             await videoPlayer.seek(Duration(milliseconds: posMs));
           }
           _openingVideo = false;
+          _flushPendingOpenError(gen);
           _checkMarkFirstFrameReady();
           _armBlackScreenWatchdog(gen);
         } else {
@@ -844,12 +995,16 @@ class AppController extends ChangeNotifier {
         activeTab = NavTab.player;
         notifyListeners();
         if (_activeStreamUrl != null && _activeStreamUrl!.isNotEmpty) {
+          _awaitingOpenResult = false;
+          _pendingOpenError = null;
           await videoPlayer.stop();
+          _awaitingOpenResult = true;
           await videoPlayer.open(
-            Media(_activeStreamUrl!, httpHeaders: _activeStreamHeaders),
+            _buildVideoMedia(_activeStreamUrl!, _activeStreamHeaders),
           );
           await videoPlayer.setRate(effectiveVideoRate);
           _openingVideo = false;
+          _flushPendingOpenError(gen);
           _checkMarkFirstFrameReady();
           _armBlackScreenWatchdog(gen);
         } else {
@@ -892,6 +1047,15 @@ class AppController extends ChangeNotifier {
       }
       initialized = true;
       notifyListeners();
+      if (settings.autoCheckUpdate) {
+        unawaited(
+          Future<void>.delayed(const Duration(seconds: 2), () {
+            if (!_disposed && settings.autoCheckUpdate) {
+              unawaited(checkForUpdate(manual: false));
+            }
+          }),
+        );
+      }
       final first = videoSources.firstOrNull;
       if (first != null) {
         await selectHomeSource(first.$1);

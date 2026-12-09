@@ -111,13 +111,23 @@ pub fn same_as_base(local: Option<&Value>, base_hash: Option<&Value>) -> bool {
 /// 把文档的值替换成哈希，用作基线；删除记录保持原样。
 pub fn hash_doc(doc: &SyncDoc) -> SyncDoc {
     let hash_map = |m: &BTreeMap<String, Value>| -> BTreeMap<String, Value> {
-        m.iter().map(|(k, v)| (k.clone(), Value::String(value_hash(v)))).collect()
+        m.iter()
+            .map(|(k, v)| (k.clone(), Value::String(value_hash(v))))
+            .collect()
     };
     SyncDoc {
         groups: doc
             .groups
             .iter()
-            .map(|(name, g)| (name.clone(), Group { complete: g.complete, values: hash_map(&g.values) }))
+            .map(|(name, g)| {
+                (
+                    name.clone(),
+                    Group {
+                        complete: g.complete,
+                        values: hash_map(&g.values),
+                    },
+                )
+            })
             .collect(),
         collections: doc
             .collections

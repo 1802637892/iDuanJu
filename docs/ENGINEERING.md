@@ -22,7 +22,7 @@
 | 敏感信息防泄漏 | `.gitleaks.toml` | `gitleaks protect --staged --redact --config .gitleaks.toml` |
 | iOS (Swift) | `.swiftlint.yml` / `.swift-format` | `swiftlint lint --config .swiftlint.yml` |
 | Android (Kotlin) | `android/detekt.yml` / `android/app/lint-baseline.xml` | `./gradlew :core:test :app:lintDebug` & `detekt --config android/detekt.yml` |
-| Desktop (Rust) | `desktop/rust/rustfmt.toml` / `desktop/rust/clippy.toml` | `cargo fmt --all -- --check && cargo clippy --all-targets && cargo test` |
+| Desktop (Rust) | `desktop/rust/rustfmt.toml` / `desktop/rust/clippy.toml` | `cargo fmt --all -- --check && cargo clippy --locked --all-targets && cargo test --locked` |
 | Desktop (Flutter) | `desktop/analysis_options.yaml` | `dart format --output=none --set-exit-if-changed lib test && flutter analyze && flutter test` |
 
 ## 3. Git 提交与本地 Hooks
@@ -133,7 +133,7 @@ jobs:
         with:
           workspaces: desktop/rust
       - working-directory: desktop/rust
-        run: cargo clippy --all-targets -- -A clippy::too_many_arguments -A clippy::type_complexity && cargo test
+        run: cargo clippy --locked --all-targets -- -A clippy::too_many_arguments -A clippy::type_complexity && cargo test --locked
 
   flutter-quality:
     needs: changes-and-meta

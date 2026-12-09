@@ -1,7 +1,7 @@
 use crate::library::{read_file_bytes, LibraryStore};
 use crate::maccms_tvbox::{
-    extract_tvbox_depot_urls, normalize_maccms_api, parse_live_channels, parse_tvbox_json_with_base,
-    probe_stream_latency,
+    cms_site_key, extract_tvbox_depot_urls, normalize_maccms_api, parse_live_channels,
+    parse_tvbox_json_with_base, probe_stream_latency,
 };
 use crate::models::{
     CoreLogEntry, FavoriteMedia, LivePlaylistSource, MacCmsSite, MusicPluginConfig, MusicTrack,
@@ -15,6 +15,11 @@ use crate::security::is_blocked_private_host;
 use crate::settings_patch::apply_settings_patch;
 use crate::sync::base::delete_base;
 use crate::sync::flow::run_webdav_sync;
+use crate::sync::music::canonical_track_key;
+use crate::updater::{
+    fetch_newer_release, normalize_mirror_prefix, should_auto_check, UpdateCheckOutcome,
+    AUTO_CHECK_INTERVAL_MS,
+};
 use parking_lot::RwLock;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -47,8 +52,23 @@ impl CoreEngine {
             .map_err(|e| format!("Tokio 启动失败：{}", e))?;
         let store = LibraryStore::open(data_dir)?;
         let plugins_dir = store.plugins_dir.clone();
-        let proxy = rt.block_on(ProxyServer::start())?;
         let logs = Arc::new(RwLock::new(VecDeque::with_capacity(400)));
+        let proxy_log_sink: LogSink = {
+            let logs_c = logs.clone();
+            Arc::new(move |scope: &str, level: &str, msg: &str| {
+                let mut q = logs_c.write();
+                if q.len() >= 400 {
+                    q.pop_front();
+                }
+                q.push_back(CoreLogEntry {
+                    ts_ms: chrono::Utc::now().timestamp_millis(),
+                    scope: scope.to_string(),
+                    level: level.to_string(),
+                    message: msg.to_string(),
+                });
+            })
+        };
+        let proxy = rt.block_on(ProxyServer::start_with_logs(Some(proxy_log_sink)))?;
         let engine = Self {
             rt,
             store: Arc::new(RwLock::new(store)),
@@ -171,6 +191,106 @@ impl CoreEngine {
             "proxy.clear_cache" => {
                 self.proxy.clear_prefetch_caches();
                 Ok(json!(true))
+            }
+            "proxy.last_error" => {
+                let target = str_p("url");
+                let err = if target.is_empty() {
+                    self.proxy.last_error_for_stream(&str_p("token"))
+                } else {
+                    self.proxy.last_error_for_stream(&target)
+                };
+                Ok(json!({ "error": err }))
+            }
+            "app.check_update" => {
+                let manual = p.get("manual").and_then(|v| v.as_bool()).unwrap_or(false);
+                let platform = {
+                    let raw = str_p("platform");
+                    if raw.is_empty() {
+                        std::env::consts::OS.to_string()
+                    } else {
+                        raw
+                    }
+                };
+                let (auto_enabled, last_ms, ignored_tag, mirror) = {
+                    let s = self.store.read();
+                    (
+                        s.state.settings.auto_check_update,
+                        s.state.settings.last_update_check_ms,
+                        s.state.settings.ignored_update_tag.clone(),
+                        s.state.settings.update_mirror_prefix.clone(),
+                    )
+                };
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                if !manual {
+                    if !auto_enabled {
+                        return Ok(json!(UpdateCheckOutcome {
+                            current_version: APP_VERSION.to_string(),
+                            has_update: false,
+                            skipped: true,
+                            reason: Some("disabled".to_string()),
+                            release: None,
+                        }));
+                    }
+                    if !should_auto_check(true, last_ms, now_ms, AUTO_CHECK_INTERVAL_MS) {
+                        return Ok(json!(UpdateCheckOutcome {
+                            current_version: APP_VERSION.to_string(),
+                            has_update: false,
+                            skipped: true,
+                            reason: Some("throttled".to_string()),
+                            release: None,
+                        }));
+                    }
+                }
+                match fetch_newer_release(APP_VERSION, &platform, &mirror).await {
+                    Ok(maybe_release) => {
+                        {
+                            let mut s = self.store.write();
+                            s.state.settings.last_update_check_ms = now_ms;
+                            let _ = s.save();
+                        }
+                        if let Some(rel) = maybe_release {
+                            if !manual && !ignored_tag.is_empty() && rel.tag == ignored_tag {
+                                return Ok(json!(UpdateCheckOutcome {
+                                    current_version: APP_VERSION.to_string(),
+                                    has_update: false,
+                                    skipped: true,
+                                    reason: Some("ignored".to_string()),
+                                    release: None,
+                                }));
+                            }
+                            return Ok(json!(UpdateCheckOutcome {
+                                current_version: APP_VERSION.to_string(),
+                                has_update: true,
+                                skipped: false,
+                                reason: None,
+                                release: Some(rel),
+                            }));
+                        }
+                        Ok(json!(UpdateCheckOutcome {
+                            current_version: APP_VERSION.to_string(),
+                            has_update: false,
+                            skipped: false,
+                            reason: None,
+                            release: None,
+                        }))
+                    }
+                    Err(msg) => Err(("E_UPDATE".to_string(), msg)),
+                }
+            }
+            "app.ignore_update" => {
+                let tag = str_p("tag");
+                let mut s = self.store.write();
+                s.state.settings.ignored_update_tag = tag;
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!(s.state.settings))
+            }
+            "app.set_update_mirror" => {
+                let raw = p.get("mirror").and_then(|v| v.as_str()).unwrap_or("");
+                let norm = normalize_mirror_prefix(raw).map_err(|e| ("E_PARSE".into(), e))?;
+                let mut s = self.store.write();
+                s.state.settings.update_mirror_prefix = norm.clone();
+                s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
+                Ok(json!({ "mirror": norm, "settings": s.state.settings }))
             }
 
             // -------- Settings & Library --------
@@ -905,16 +1025,14 @@ impl CoreEngine {
                 let track: MusicTrack =
                     serde_json::from_value(p).map_err(|e| ("E_PARSE".into(), e.to_string()))?;
                 let mut s = self.store.write();
-                let key = format!("{}:{}", track.plugin_id, track.id);
+                let key = canonical_track_key(&track);
                 let existed = s
                     .state
                     .music_favorites
                     .iter()
-                    .any(|t| format!("{}:{}", t.plugin_id, t.id) == key);
+                    .any(|t| canonical_track_key(t) == key);
                 if existed {
-                    s.state
-                        .music_favorites
-                        .retain(|t| format!("{}:{}", t.plugin_id, t.id) != key);
+                    s.state.music_favorites.retain(|t| canonical_track_key(t) != key);
                 } else {
                     s.state.music_favorites.insert(0, track);
                 }
@@ -935,20 +1053,32 @@ impl CoreEngine {
                 if is_blocked_private_host(u.host_str().unwrap_or("")) {
                     return Err(("E_PERMISSION".into(), "禁止内网地址".into()));
                 }
-                let site = MacCmsSite {
-                    key: format!("cms_{}", uuid::Uuid::new_v4().simple()),
+                let key = cms_site_key(&api);
+                let mut site = MacCmsSite {
+                    key: key.clone(),
                     name: if name.is_empty() {
                         u.host_str().unwrap_or("采集站").to_string()
                     } else {
                         name
                     },
-                    api,
+                    api: api.clone(),
                     adult: p.get("adult").and_then(|v| v.as_bool()).unwrap_or(false),
                     enabled: true,
                     origin: Some("manual".into()),
                 };
                 let mut s = self.store.write();
-                s.state.maccms_sites.push(site.clone());
+                if let Some(ex) = s
+                    .state
+                    .maccms_sites
+                    .iter_mut()
+                    .find(|x| x.key == key || normalize_maccms_api(&x.api) == api)
+                {
+                    site.key = ex.key.clone();
+                    site.enabled = ex.enabled;
+                    *ex = site.clone();
+                } else {
+                    s.state.maccms_sites.push(site.clone());
+                }
                 s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
                 Ok(json!(site))
             }
@@ -1199,7 +1329,13 @@ impl CoreEngine {
         let existing_live_urls: std::collections::HashSet<String> = {
             let mut s = self.store.write();
             for site in sites {
-                if !s.state.maccms_sites.iter().any(|x| x.api == site.api) {
+                let norm = normalize_maccms_api(&site.api);
+                if !s
+                    .state
+                    .maccms_sites
+                    .iter()
+                    .any(|x| x.key == site.key || normalize_maccms_api(&x.api) == norm)
+                {
                     s.state.maccms_sites.push(site);
                     added_sites += 1;
                 }

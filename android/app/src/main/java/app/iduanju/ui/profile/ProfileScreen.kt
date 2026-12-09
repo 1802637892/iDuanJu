@@ -245,6 +245,16 @@ fun ProfileScreen(onOpenDetail: (String) -> Unit = {}) {
                 scope.launch { up.manualCheck()?.let(notify) }
             }
             RowDivider()
+            SwitchRow(
+                "自动检测更新",
+                ProfileIcons.update,
+                "启动时自动检查 GitHub 新版本，关闭后仍可手动检查",
+                up.autoCheckEnabled,
+            ) { enabled ->
+                up.updateAutoCheckEnabled(enabled)
+                notify(if (enabled) "已开启启动自动检测更新" else "已关闭自动检测更新")
+            }
+            RowDivider()
             LinkRow(
                 "更新加速镜像",
                 ProfileIcons.update,

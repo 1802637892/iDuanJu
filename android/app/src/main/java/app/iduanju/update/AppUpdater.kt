@@ -38,10 +38,17 @@ class AppUpdater(private val ctx: Context) {
     var phase by mutableStateOf<Phase>(Phase.Idle)
     var checking by mutableStateOf(false)
         private set
+    var autoCheckEnabled by mutableStateOf(sp.getBoolean(KEY_AUTO_CHECK, true))
+        private set
     var mirrorPrefix by mutableStateOf(
         runCatching { AppRelease.normalizeMirrorPrefix(sp.getString(KEY_MIRROR, "").orEmpty()).orEmpty() }.getOrDefault(""),
     )
         private set
+
+    fun updateAutoCheckEnabled(enabled: Boolean) {
+        autoCheckEnabled = enabled
+        sp.edit().putBoolean(KEY_AUTO_CHECK, enabled).apply()
+    }
 
     val mirrorLabel: String
         get() = mirrorPrefix.takeIf { it.isNotEmpty() }?.let { AppRelease.mirrorHost(it).ifEmpty { "已配置" } } ?: "直连 GitHub"
@@ -61,10 +68,10 @@ class AppUpdater(private val ctx: Context) {
         AppRelease.parseVersion(name) ?: emptyList()
     }
 
-    /** Launch check: at most every [AUTO_INTERVAL_MS], skips an ignored version, never reports errors. */
+    /** Launch check: respects [autoCheckEnabled], throttled to [AUTO_INTERVAL_MS], skips ignored tag, silent on failure. */
     suspend fun autoCheck() {
         val now = System.currentTimeMillis()
-        if (now - sp.getLong(KEY_LAST, 0) < AUTO_INTERVAL_MS) return
+        if (!AppRelease.shouldAutoCheck(autoCheckEnabled, sp.getLong(KEY_LAST, 0), now, AUTO_INTERVAL_MS)) return
         val r = runCatching { fetchNewer() }.getOrNull() ?: return
         sp.edit().putLong(KEY_LAST, now).apply()
         if (r.tag != sp.getString(KEY_IGNORED, null)) present(r)
@@ -198,6 +205,7 @@ class AppUpdater(private val ctx: Context) {
         private const val KEY_LAST = "update.lastCheck"
         private const val KEY_IGNORED = "update.ignoredTag"
         private const val KEY_MIRROR = "update.mirrorPrefix"
+        private const val KEY_AUTO_CHECK = "update.autoCheck"
         const val AUTO_INTERVAL_MS = 6 * 60 * 60 * 1000L
     }
 }

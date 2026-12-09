@@ -155,18 +155,18 @@ pub fn aes_crypt_aad(
             let mut buf = data.to_vec();
             match key.len() {
                 16 => {
-                    let mut c = ctr::Ctr128BE::<Aes128>::new_from_slices(key, iv)
-                        .map_err(|e| e.to_string())?;
+                    let mut c =
+                        ctr::Ctr128BE::<Aes128>::new_from_slices(key, iv).map_err(|e| e.to_string())?;
                     c.apply_keystream(&mut buf);
                 }
                 24 => {
-                    let mut c = ctr::Ctr128BE::<Aes192>::new_from_slices(key, iv)
-                        .map_err(|e| e.to_string())?;
+                    let mut c =
+                        ctr::Ctr128BE::<Aes192>::new_from_slices(key, iv).map_err(|e| e.to_string())?;
                     c.apply_keystream(&mut buf);
                 }
                 32 => {
-                    let mut c = ctr::Ctr128BE::<Aes256>::new_from_slices(key, iv)
-                        .map_err(|e| e.to_string())?;
+                    let mut c =
+                        ctr::Ctr128BE::<Aes256>::new_from_slices(key, iv).map_err(|e| e.to_string())?;
                     c.apply_keystream(&mut buf);
                 }
                 _ => return Err("AES key 长度必须是 16/24/32 字节".into()),
@@ -181,8 +181,8 @@ pub fn aes_crypt_aad(
             macro_rules! do_cbc {
                 ($aes:ty) => {
                     if encrypt {
-                        let c = cbc::Encryptor::<$aes>::new_from_slices(key, iv)
-                            .map_err(|e| e.to_string())?;
+                        let c =
+                            cbc::Encryptor::<$aes>::new_from_slices(key, iv).map_err(|e| e.to_string())?;
                         if padding {
                             Ok(c.encrypt_padded_vec_mut::<Pkcs7>(data))
                         } else {
@@ -192,8 +192,8 @@ pub fn aes_crypt_aad(
                             Ok(c.encrypt_padded_vec_mut::<NoPadding>(data))
                         }
                     } else {
-                        let c = cbc::Decryptor::<$aes>::new_from_slices(key, iv)
-                            .map_err(|e| e.to_string())?;
+                        let c =
+                            cbc::Decryptor::<$aes>::new_from_slices(key, iv).map_err(|e| e.to_string())?;
                         if padding {
                             c.decrypt_padded_vec_mut::<Pkcs7>(data)
                                 .map_err(|_| "AES-CBC 解密失败".into())
@@ -215,8 +215,7 @@ pub fn aes_crypt_aad(
             macro_rules! do_ecb {
                 ($aes:ty) => {
                     if encrypt {
-                        let c =
-                            ecb::Encryptor::<$aes>::new_from_slice(key).map_err(|e| e.to_string())?;
+                        let c = ecb::Encryptor::<$aes>::new_from_slice(key).map_err(|e| e.to_string())?;
                         if padding {
                             Ok(c.encrypt_padded_vec_mut::<Pkcs7>(data))
                         } else {
@@ -226,8 +225,7 @@ pub fn aes_crypt_aad(
                             Ok(c.encrypt_padded_vec_mut::<NoPadding>(data))
                         }
                     } else {
-                        let c =
-                            ecb::Decryptor::<$aes>::new_from_slice(key).map_err(|e| e.to_string())?;
+                        let c = ecb::Decryptor::<$aes>::new_from_slice(key).map_err(|e| e.to_string())?;
                         if padding {
                             c.decrypt_padded_vec_mut::<Pkcs7>(data)
                                 .map_err(|_| "AES-ECB 解密失败".into())
@@ -363,7 +361,9 @@ pub fn parse_m3u8(text: &str, base_url: &str) -> Value {
     let base = Url::parse(base_url).ok();
     let resolve = |raw: &str| -> String {
         if let Some(ref b) = base {
-            b.join(raw.trim()).map(|u| u.to_string()).unwrap_or_else(|_| raw.trim().to_string())
+            b.join(raw.trim())
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| raw.trim().to_string())
         } else {
             raw.trim().to_string()
         }

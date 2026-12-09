@@ -6,6 +6,7 @@ use super::view::{items_at, PLUGIN_BUNDLES};
 use crate::library::LibraryStore;
 use crate::models::{InstalledPlugin, PluginArchive};
 use crate::plugin_runtime::{load_plugin_cookies, save_plugin_cookies, StoredCookie};
+use crate::security::{is_safe_plugin_component, is_safe_plugin_entry};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
@@ -22,13 +23,24 @@ pub fn remove_plugin(store: &mut LibraryStore, id: &str) {
 }
 
 fn string_map(value: Option<&Value>) -> HashMap<String, String> {
-    let Some(obj) = value.and_then(Value::as_object) else { return HashMap::new() };
-    obj.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()
+    let Some(obj) = value.and_then(Value::as_object) else {
+        return HashMap::new();
+    };
+    obj.iter()
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+        .collect()
 }
 
 fn string_vec(value: Option<&Value>) -> Vec<String> {
-    let items = value.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-    items.iter().filter_map(Value::as_str).map(str::to_string).collect()
+    let items = value
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    items
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
 }
 
 /// `storageJson` 变化时写入，缺失时删除文件。
@@ -46,14 +58,31 @@ fn sync_storage(dir: &Path, next: Option<&Value>, current: Option<&Value>) -> Re
 
 /// 写回一个插件条目；脚本没变时不重写插件文件。返回是否写回成功。
 pub fn upsert_plugin(store: &mut LibraryStore, id: &str, fields: &Fields, current: Option<&Fields>) -> bool {
-    let Some(text) = fields.get("bundleText").and_then(Value::as_str) else { return false };
-    let Ok(archive) = serde_json::from_str::<PluginArchive>(text) else { return false };
+    let Some(text) = fields.get("bundleText").and_then(Value::as_str) else {
+        return false;
+    };
+    let Ok(archive) = serde_json::from_str::<PluginArchive>(text) else {
+        return false;
+    };
+    if archive.manifest.id != id
+        || !is_safe_plugin_component(id)
+        || !is_safe_plugin_entry(&archive.manifest.entry)
+        || !archive.files.contains_key(&archive.manifest.entry)
+    {
+        return false;
+    }
     let bundle_changed = current.and_then(|c| c.get("bundleText")) != fields.get("bundleText");
     if bundle_changed && store.write_plugin_files(id, text, &archive.files).is_err() {
         return false;
     }
     let dir = store.plugin_dir(id);
-    if sync_storage(&dir, fields.get("storageJson"), current.and_then(|c| c.get("storageJson"))).is_err() {
+    if sync_storage(
+        &dir,
+        fields.get("storageJson"),
+        current.and_then(|c| c.get("storageJson")),
+    )
+    .is_err()
+    {
         return false;
     }
     let incoming = IncomingPlugin {
@@ -128,17 +157,23 @@ fn parse_cookie(ck: &Value) -> Option<StoredCookie> {
 
 /// 云端插件条目里的 Cookie 并入本机已安装插件，同名同域同路径以云端为准。
 pub fn merge_remote_cookies(store: &LibraryStore, portable: &Value) {
-    let Some(items) = items_at(portable, &PLUGIN_BUNDLES) else { return };
+    let Some(items) = items_at(portable, &PLUGIN_BUNDLES) else {
+        return;
+    };
     for item in items {
         let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
-        let Some(list) = item.get("cookies").and_then(Value::as_array) else { continue };
+        let Some(list) = item.get("cookies").and_then(Value::as_array) else {
+            continue;
+        };
         if !store.state.plugins.iter().any(|p| p.id == id) {
             continue;
         }
         let dir = store.plugin_dir(id);
         let mut cookies = load_plugin_cookies(&dir);
         for incoming in list.iter().filter_map(parse_cookie) {
-            cookies.retain(|c| !(c.name == incoming.name && c.domain == incoming.domain && c.path == incoming.path));
+            cookies.retain(|c| {
+                !(c.name == incoming.name && c.domain == incoming.domain && c.path == incoming.path)
+            });
             cookies.push(incoming);
         }
         save_plugin_cookies(&dir, &cookies, true);

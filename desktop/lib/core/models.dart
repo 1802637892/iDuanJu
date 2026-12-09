@@ -695,8 +695,25 @@ class DanmakuItem {
 class PlayResult {
   final List<StreamItem> streams;
   final List<DanmakuItem> danmaku;
+  final int? expiresAt;
 
-  const PlayResult({required this.streams, required this.danmaku});
+  const PlayResult({
+    required this.streams,
+    required this.danmaku,
+    this.expiresAt,
+  });
+
+  /// Returns true when `expiresAt` (unix seconds or milliseconds) is already expired
+  /// or within [safetyMargin] of expiring.
+  bool isExpiredAt(
+    DateTime now, {
+    Duration safetyMargin = const Duration(seconds: 20),
+  }) {
+    final raw = expiresAt;
+    if (raw == null || raw <= 0) return false;
+    final expMs = raw > 10000000000 ? raw : raw * 1000;
+    return now.millisecondsSinceEpoch >= expMs - safetyMargin.inMilliseconds;
+  }
 
   factory PlayResult.fromJson(Map<String, dynamic> j) => PlayResult(
         streams: ((j['streams'] as List?) ?? const [])
@@ -705,6 +722,7 @@ class PlayResult {
         danmaku: ((j['danmaku'] as List?) ?? const [])
             .map((e) => DanmakuItem.fromJson(Map<String, dynamic>.from(e as Map)))
             .toList(),
+        expiresAt: (j['expiresAt'] as num?)?.toInt(),
       );
 }
 
@@ -849,6 +867,45 @@ class MusicTrack {
   });
 
   String get uid => '$pluginId:$id';
+
+  /// Cross-platform canonical key matching Rust `canonical_track_key`, so heart-state
+  /// highlights correctly for music favorites synced from iOS / Android.
+  String get canonicalKey {
+    final lower = platform.trim().toLowerCase();
+    final builtin = switch (lower) {
+      'netease' || 'qq' || 'kugou' || 'qishui' || 'navidrome' || 'emby' || 'fnos' || 'itunes' => lower,
+      'jellyfin' => 'emby',
+      _ when lower.contains('飞牛') => 'fnos',
+      _ => null,
+    };
+    final rawPid = pluginId.trim();
+    final rawId = id.trim();
+    if (builtin != null) {
+      var sid = rawId;
+      if (sid.startsWith('$builtin:')) {
+        sid = sid.substring(builtin.length + 1);
+      } else if (rawPid.isNotEmpty && sid.startsWith('$rawPid:')) {
+        sid = sid.substring(rawPid.length + 1);
+      }
+      return '$builtin:$sid';
+    }
+    String stripMarker(String s) {
+      if (s.startsWith('plugin:')) return s.substring(7);
+      if (s.startsWith('mf:')) return s.substring(3);
+      return s;
+    }
+
+    final full = rawId.contains(':') ? rawId : '$rawPid:$rawId';
+    final bareFull = stripMarker(full);
+    final barePid = stripMarker(rawPid);
+    if (barePid.isNotEmpty && bareFull.startsWith('$barePid:')) {
+      return bareFull;
+    }
+    if (barePid.isNotEmpty && !rawId.contains(':')) {
+      return '$barePid:$rawId';
+    }
+    return bareFull;
+  }
 
   MusicTrack copyWith({String? cover, String? album, String? qualityLabel}) => MusicTrack(
         id: id,
@@ -1236,6 +1293,10 @@ class AppSettings {
   final Map<String, String> homeAliases;
   final List<String> pinnedSearchSources;
   final String musicResumePolicy;
+  final bool autoCheckUpdate;
+  final String updateMirrorPrefix;
+  final String ignoredUpdateTag;
+  final int lastUpdateCheckMs;
   final Map<String, dynamic>? webdav;
 
   const AppSettings({
@@ -1265,6 +1326,10 @@ class AppSettings {
     this.homeAliases = const {},
     this.pinnedSearchSources = const [],
     this.musicResumePolicy = 'smart',
+    this.autoCheckUpdate = true,
+    this.updateMirrorPrefix = '',
+    this.ignoredUpdateTag = '',
+    this.lastUpdateCheckMs = 0,
     this.webdav,
   });
 
@@ -1295,6 +1360,10 @@ class AppSettings {
     Map<String, String>? homeAliases,
     List<String>? pinnedSearchSources,
     String? musicResumePolicy,
+    bool? autoCheckUpdate,
+    String? updateMirrorPrefix,
+    String? ignoredUpdateTag,
+    int? lastUpdateCheckMs,
     Map<String, dynamic>? webdav,
   }) =>
       AppSettings(
@@ -1324,6 +1393,10 @@ class AppSettings {
         homeAliases: homeAliases ?? this.homeAliases,
         pinnedSearchSources: pinnedSearchSources ?? this.pinnedSearchSources,
         musicResumePolicy: musicResumePolicy ?? this.musicResumePolicy,
+        autoCheckUpdate: autoCheckUpdate ?? this.autoCheckUpdate,
+        updateMirrorPrefix: updateMirrorPrefix ?? this.updateMirrorPrefix,
+        ignoredUpdateTag: ignoredUpdateTag ?? this.ignoredUpdateTag,
+        lastUpdateCheckMs: lastUpdateCheckMs ?? this.lastUpdateCheckMs,
         webdav: webdav ?? this.webdav,
       );
 
@@ -1354,6 +1427,10 @@ class AppSettings {
         'homeAliases': homeAliases,
         'pinnedSearchSources': pinnedSearchSources,
         'musicResumePolicy': musicResumePolicy,
+        'autoCheckUpdate': autoCheckUpdate,
+        'updateMirrorPrefix': updateMirrorPrefix,
+        'ignoredUpdateTag': ignoredUpdateTag,
+        'lastUpdateCheckMs': lastUpdateCheckMs,
         'webdav': webdav,
       };
 
@@ -1402,7 +1479,50 @@ class AppSettings {
             : const {},
         pinnedSearchSources: ((j['pinnedSearchSources'] as List?) ?? const []).map((e) => e.toString()).toList(),
         musicResumePolicy: (j['musicResumePolicy'] ?? 'smart').toString(),
+        autoCheckUpdate: j['autoCheckUpdate'] != false,
+        updateMirrorPrefix: (j['updateMirrorPrefix'] ?? '').toString(),
+        ignoredUpdateTag: (j['ignoredUpdateTag'] ?? '').toString(),
+        lastUpdateCheckMs: (j['lastUpdateCheckMs'] as num?)?.toInt() ?? 0,
         webdav: j['webdav'] is Map ? Map<String, dynamic>.from(j['webdav'] as Map) : null,
+      );
+}
+
+class AppReleaseInfo {
+  final String tag;
+  final String version;
+  final String name;
+  final String notes;
+  final String assetUrl;
+  final String downloadUrl;
+  final String assetName;
+  final int assetSize;
+  final String? sha256;
+  final String htmlUrl;
+
+  const AppReleaseInfo({
+    required this.tag,
+    required this.version,
+    required this.name,
+    required this.notes,
+    required this.assetUrl,
+    required this.downloadUrl,
+    required this.assetName,
+    required this.assetSize,
+    this.sha256,
+    required this.htmlUrl,
+  });
+
+  factory AppReleaseInfo.fromJson(Map<String, dynamic> j) => AppReleaseInfo(
+        tag: (j['tag'] ?? '').toString(),
+        version: (j['version'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+        notes: (j['notes'] ?? '').toString(),
+        assetUrl: (j['assetUrl'] ?? '').toString(),
+        downloadUrl: (j['downloadUrl'] ?? j['assetUrl'] ?? '').toString(),
+        assetName: (j['assetName'] ?? '').toString(),
+        assetSize: (j['assetSize'] as num?)?.toInt() ?? 0,
+        sha256: j['sha256']?.toString(),
+        htmlUrl: (j['htmlUrl'] ?? '').toString(),
       );
 }
 

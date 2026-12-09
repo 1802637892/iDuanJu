@@ -1,6 +1,6 @@
 use crate::crypto_host::{
-    aes_crypt_aad, decode_bytes, encode_bytes, gunzip_bytes, hash_bytes, hmac_bytes, parse_m3u8,
-    random_hex, rsa_encrypt, rsa_verify, unpack_packer,
+    aes_crypt_aad, decode_bytes, encode_bytes, gunzip_bytes, hash_bytes, hmac_bytes, parse_m3u8, random_hex,
+    rsa_encrypt, rsa_verify, unpack_packer,
 };
 use crate::html_host::HtmlSession;
 use crate::models::{CookieShareRule, InstalledPlugin, PLUGIN_COMPAT_VERSION};
@@ -110,8 +110,10 @@ fn parent_cookie_domain(host: &str) -> Option<String> {
         return None;
     }
     let last2 = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
-    let root = if matches!(last2.as_str(), "com.cn" | "net.cn" | "org.cn" | "co.kr" | "co.jp" | "co.uk")
-        && parts.len() >= 4
+    let root = if matches!(
+        last2.as_str(),
+        "com.cn" | "net.cn" | "org.cn" | "co.kr" | "co.jp" | "co.uk"
+    ) && parts.len() >= 4
     {
         format!("{}.{}", parts[parts.len() - 3], last2)
     } else {
@@ -180,17 +182,27 @@ pub fn import_raw_cookies(
                     .get("expirationDate")
                     .or_else(|| item.get("expires"))
                     .and_then(|v| v.as_f64())
-                    .map(|sec| if sec > 1e12 { sec as i64 } else { (sec * 1000.0) as i64 })
+                    .map(|sec| {
+                        if sec > 1e12 {
+                            sec as i64
+                        } else {
+                            (sec * 1000.0) as i64
+                        }
+                    })
                     .filter(|&ms| ms > now)
                     .or(Some(default_exp));
-                upsert(&mut jar, &mut added, StoredCookie {
-                    name: name.to_string(),
-                    value: value.to_string(),
-                    domain: dom,
-                    path,
-                    secure,
-                    expires_ms: exp,
-                });
+                upsert(
+                    &mut jar,
+                    &mut added,
+                    StoredCookie {
+                        name: name.to_string(),
+                        value: value.to_string(),
+                        domain: dom,
+                        path,
+                        secure,
+                        expires_ms: exp,
+                    },
+                );
             }
             if added > 0 {
                 save_plugin_cookies(dir, &jar, true);
@@ -207,7 +219,9 @@ pub fn import_raw_cookies(
     let parent_dom = parent_cookie_domain(&default_host);
     for seg in cleaned.split(|c| c == ';' || c == '\n' || c == '\r') {
         let part = seg.trim();
-        let Some((k, v)) = part.split_once('=') else { continue };
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
         let name = k.trim();
         let val = v.trim();
         if !is_valid_cookie_name(name) || val.is_empty() {
@@ -221,14 +235,18 @@ pub fn import_raw_cookies(
             continue;
         }
         let target_dom = parent_dom.clone().unwrap_or_else(|| default_host.clone());
-        upsert(&mut jar, &mut added, StoredCookie {
-            name: name.to_string(),
-            value: val.to_string(),
-            domain: target_dom,
-            path: "/".into(),
-            secure: false,
-            expires_ms: Some(default_exp),
-        });
+        upsert(
+            &mut jar,
+            &mut added,
+            StoredCookie {
+                name: name.to_string(),
+                value: val.to_string(),
+                domain: target_dom,
+                path: "/".into(),
+                secure: false,
+                expires_ms: Some(default_exp),
+            },
+        );
     }
 
     if added == 0 {
@@ -337,7 +355,9 @@ fn parse_and_store_set_cookies(
         let Ok(raw) = hv.to_str() else { continue };
         let mut parts = raw.split(';');
         let Some(first) = parts.next() else { continue };
-        let Some((name, value)) = first.split_once('=') else { continue };
+        let Some((name, value)) = first.split_once('=') else {
+            continue;
+        };
         let name = name.trim().to_string();
         let value = value.trim().to_string();
         if name.is_empty() {
@@ -384,7 +404,12 @@ fn parse_and_store_set_cookies(
                                 .ok()
                                 .or_else(|| {
                                     chrono::NaiveDateTime::parse_from_str(avt, "%a, %d-%b-%Y %H:%M:%S GMT")
-                                        .or_else(|_| chrono::NaiveDateTime::parse_from_str(avt, "%a, %d %b %Y %H:%M:%S GMT"))
+                                        .or_else(|_| {
+                                            chrono::NaiveDateTime::parse_from_str(
+                                                avt,
+                                                "%a, %d %b %Y %H:%M:%S GMT",
+                                            )
+                                        })
                                         .ok()
                                         .map(|ndt| ndt.and_utc().timestamp_millis())
                                 });
@@ -402,11 +427,7 @@ fn parse_and_store_set_cookies(
             }
         }
 
-        jar.retain(|c| {
-            !(c.name == name
-                && c.domain.eq_ignore_ascii_case(&domain)
-                && c.path == path)
-        });
+        jar.retain(|c| !(c.name == name && c.domain.eq_ignore_ascii_case(&domain) && c.path == path));
         if !expired {
             jar.push(StoredCookie {
                 name,
@@ -620,8 +641,7 @@ impl HostBridgeState {
                     .map_err(|e| ("E_INTERNAL".into(), e))?;
                 let data = decode_bytes(&s("data"), a.get("in").and_then(|v| v.as_str()))
                     .map_err(|e| ("E_INTERNAL".into(), e))?;
-                let mac =
-                    hmac_bytes(&s("alg"), &key, &data).map_err(|e| ("E_INTERNAL".into(), e))?;
+                let mac = hmac_bytes(&s("alg"), &key, &data).map_err(|e| ("E_INTERNAL".into(), e))?;
                 let out = encode_bytes(&mac, a.get("out").and_then(|v| v.as_str()))
                     .map_err(|e| ("E_INTERNAL".into(), e))?;
                 Ok(json!(out))
@@ -637,12 +657,11 @@ impl HostBridgeState {
                     ),
                     _ => None,
                 };
-                let in_enc = a
-                    .get("in")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(if enc { "utf8" } else { "base64" });
-                let data =
-                    decode_bytes(&s("data"), Some(in_enc)).map_err(|e| ("E_INTERNAL".into(), e))?;
+                let in_enc =
+                    a.get("in")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(if enc { "utf8" } else { "base64" });
+                let data = decode_bytes(&s("data"), Some(in_enc)).map_err(|e| ("E_INTERNAL".into(), e))?;
                 let aad = match a.get("aad").and_then(|v| v.as_str()) {
                     Some(v) if !v.is_empty() => Some(
                         decode_bytes(v, a.get("aadEncoding").and_then(|x| x.as_str()).or(kenc))
@@ -654,10 +673,10 @@ impl HostBridgeState {
                 let mode = a.get("mode").and_then(|v| v.as_str()).unwrap_or("cbc");
                 let res = aes_crypt_aad(enc, mode, &key, iv.as_deref(), &data, padding, aad.as_deref())
                     .map_err(|e| ("E_INTERNAL".into(), e))?;
-                let out_enc = a
-                    .get("out")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(if enc { "base64" } else { "utf8" });
+                let out_enc =
+                    a.get("out")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(if enc { "base64" } else { "utf8" });
                 let out = encode_bytes(&res, Some(out_enc)).map_err(|e| ("E_INTERNAL".into(), e))?;
                 Ok(json!(out))
             }
@@ -669,18 +688,13 @@ impl HostBridgeState {
                     let sig = decode_bytes(&s("signature"), Some("base64"))
                         .map_err(|e| ("E_INTERNAL".into(), e))?;
                     let hash = a.get("hash").and_then(|v| v.as_str()).unwrap_or("sha256");
-                    let ok =
-                        rsa_verify(&pem, &data, &sig, hash).map_err(|e| ("E_INTERNAL".into(), e))?;
+                    let ok = rsa_verify(&pem, &data, &sig, hash).map_err(|e| ("E_INTERNAL".into(), e))?;
                     Ok(json!(ok))
                 } else {
                     let oaep = s("padding").eq_ignore_ascii_case("oaep");
-                    let enc =
-                        rsa_encrypt(&pem, &data, oaep).map_err(|e| ("E_INTERNAL".into(), e))?;
-                    let out = encode_bytes(
-                        &enc,
-                        a.get("out").and_then(|v| v.as_str()).or(Some("base64")),
-                    )
-                    .map_err(|e| ("E_INTERNAL".into(), e))?;
+                    let enc = rsa_encrypt(&pem, &data, oaep).map_err(|e| ("E_INTERNAL".into(), e))?;
+                    let out = encode_bytes(&enc, a.get("out").and_then(|v| v.as_str()).or(Some("base64")))
+                        .map_err(|e| ("E_INTERNAL".into(), e))?;
                     Ok(json!(out))
                 }
             }
@@ -696,8 +710,7 @@ impl HostBridgeState {
                 Ok(json!(out))
             }
             "codec.gunzip" => {
-                let data =
-                    decode_bytes(&s("data"), Some("base64")).map_err(|e| ("E_INTERNAL".into(), e))?;
+                let data = decode_bytes(&s("data"), Some("base64")).map_err(|e| ("E_INTERNAL".into(), e))?;
                 let dec = gunzip_bytes(&data).map_err(|e| ("E_INTERNAL".into(), e))?;
                 Ok(json!(String::from_utf8_lossy(&dec).into_owned()))
             }
@@ -705,13 +718,19 @@ impl HostBridgeState {
             "m3u8.parse" => Ok(parse_m3u8(&s("text"), &s("base"))),
             "storage.get" => {
                 if !self.plugin.manifest.permissions.storage.unwrap_or(false) {
-                    return Err(("E_PERMISSION".into(), "manifest 未声明 permissions.storage".into()));
+                    return Err((
+                        "E_PERMISSION".into(),
+                        "manifest 未声明 permissions.storage".into(),
+                    ));
                 }
                 Ok(self.kv.get(&s("k")).cloned().unwrap_or(Value::Null))
             }
             "storage.set" | "storage.remove" => {
                 if !self.plugin.manifest.permissions.storage.unwrap_or(false) {
-                    return Err(("E_PERMISSION".into(), "manifest 未声明 permissions.storage".into()));
+                    return Err((
+                        "E_PERMISSION".into(),
+                        "manifest 未声明 permissions.storage".into(),
+                    ));
                 }
                 let k = s("k");
                 if name == "storage.remove" || a.get("v").map(|v| v.is_null()).unwrap_or(true) {
@@ -757,7 +776,10 @@ impl HostBridgeState {
 
     fn cookie_get(&self, a: &Value) -> Result<Value, (String, String)> {
         if self.plugin.manifest.permissions.login != Some(true) {
-            return Err(("E_PERMISSION".into(), "manifest 没有声明 permissions.login".into()));
+            return Err((
+                "E_PERMISSION".into(),
+                "manifest 没有声明 permissions.login".into(),
+            ));
         }
         let raw_url = a.get("url").and_then(|v| v.as_str()).unwrap_or("");
         let resolved_url = substitute_secrets(raw_url, &self.plugin.settings);
@@ -800,7 +822,10 @@ impl HostBridgeState {
 
     fn cookie_set(&mut self, a: &Value) -> Result<(), (String, String)> {
         if self.plugin.manifest.permissions.login != Some(true) {
-            return Err(("E_PERMISSION".into(), "manifest 没有声明 permissions.login".into()));
+            return Err((
+                "E_PERMISSION".into(),
+                "manifest 没有声明 permissions.login".into(),
+            ));
         }
         let raw_url = a.get("url").and_then(|v| v.as_str()).unwrap_or("");
         let resolved_url = substitute_secrets(raw_url, &self.plugin.settings);
@@ -836,9 +861,8 @@ impl HostBridgeState {
             return Err(("E_PARSE".into(), "Cookie 值不合法".into()));
         }
         let expires_ms = chrono::Utc::now().timestamp_millis() + 30 * 24 * 3600 * 1000;
-        self.cookies.retain(|c| {
-            !(c.name == name && c.domain.eq_ignore_ascii_case(&host) && c.path == "/")
-        });
+        self.cookies
+            .retain(|c| !(c.name == name && c.domain.eq_ignore_ascii_case(&host) && c.path == "/"));
         self.cookies.push(StoredCookie {
             name: name.to_string(),
             value: val,
@@ -900,10 +924,7 @@ impl HostBridgeState {
                 if k.eq_ignore_ascii_case("content-type") {
                     has_ct = true;
                 }
-                let val_str = substitute_secrets(
-                    v.as_str().unwrap_or(&v.to_string()),
-                    &self.plugin.settings,
-                );
+                let val_str = substitute_secrets(v.as_str().unwrap_or(&v.to_string()), &self.plugin.settings);
                 req_headers.push((k.clone(), val_str));
             }
         }
@@ -952,11 +973,8 @@ impl HostBridgeState {
                         Some(serde_json::to_vec(body).unwrap_or_default())
                     }
                     _ => Some(
-                        substitute_secrets(
-                            body.as_str().unwrap_or(&body.to_string()),
-                            &self.plugin.settings,
-                        )
-                        .into_bytes(),
+                        substitute_secrets(body.as_str().unwrap_or(&body.to_string()), &self.plugin.settings)
+                            .into_bytes(),
                     ),
                 }
             }
@@ -992,7 +1010,13 @@ impl HostBridgeState {
         let (res, updated_cookies, cookies_dirty) = self.rt_handle.block_on(async move {
             let mut cur_url = match Url::parse(&resolved_url) {
                 Ok(u) => u,
-                Err(e) => return (Err(("E_PERMISSION".to_string(), e.to_string())), cookies_local, false),
+                Err(e) => {
+                    return (
+                        Err(("E_PERMISSION".to_string(), e.to_string())),
+                        cookies_local,
+                        false,
+                    )
+                }
             };
             let mut cur_method = method;
             let mut cur_body = body_bytes;
@@ -1082,7 +1106,11 @@ impl HostBridgeState {
 
                 let status = resp.status().as_u16();
                 if follow && matches!(status, 301 | 302 | 303 | 307 | 308) && hop < 6 {
-                    if let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) {
+                    if let Some(loc) = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                    {
                         if let Ok(next_url) = cur_url.join(loc) {
                             if matches!(status, 301 | 302 | 303) {
                                 cur_method = reqwest::Method::GET;
@@ -1112,7 +1140,13 @@ impl HostBridgeState {
                 }
                 let bytes = match resp.bytes().await {
                     Ok(b) => b,
-                    Err(e) => return (Err(("E_NETWORK".to_string(), e.to_string())), cookies_local, dirty),
+                    Err(e) => {
+                        return (
+                            Err(("E_NETWORK".to_string(), e.to_string())),
+                            cookies_local,
+                            dirty,
+                        )
+                    }
                 };
                 (sink)(
                     &plugin_id,
@@ -1328,9 +1362,7 @@ fn extract_js_error<'js>(ctx: &rquickjs::Ctx<'js>, err: rquickjs::Error) -> (Str
     let exc = ctx.catch();
     if let Some(obj) = exc.as_object() {
         let code: String = obj.get("code").unwrap_or_else(|_| "E_INTERNAL".to_string());
-        let msg: String = obj
-            .get("message")
-            .unwrap_or_else(|_| format!("{}", err));
+        let msg: String = obj.get("message").unwrap_or_else(|_| format!("{}", err));
         return (code, msg);
     }
     ("E_INTERNAL".to_string(), format!("{}", err))

@@ -79,6 +79,8 @@ fun TvApp(activity: TvActivity) {
     SideEffect { activity.onBackKey = { dispatcher.preview(it, back) } }
     DisposableEffect(activity) { onDispose { activity.onBackKey = null } }
     LaunchedEffect(tab.route) { exit.reset() }
+    val updater = app.iduanju.IdjApp.instance.updater
+    LaunchedEffect(Unit) { updater.autoCheck() }
     TvAppShell(TvAppModel(registry, hooks, overlays, toast, nav, tab.current, tab.isAtRoot, dispatcher, back))
     // 在 NavHost 之后注册，系统返回也先处理弹层和当前页。
     BackHandler(onBack = back)
@@ -147,6 +149,7 @@ private fun TvAppShell(m: TvAppModel) {
             }
             TvOverlayLayer(m.overlays)
             TvToastView(m.toast)
+            app.iduanju.update.UpdateDialog(app.iduanju.IdjApp.instance.updater)
         }
     }
 }

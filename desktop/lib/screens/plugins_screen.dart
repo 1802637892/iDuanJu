@@ -33,6 +33,7 @@ class _PluginsScreenState extends State<PluginsScreen> {
   final _wdUrlCtrl = TextEditingController();
   final _wdUserCtrl = TextEditingController();
   final _wdPassCtrl = TextEditingController();
+  final _updateMirrorCtrl = TextEditingController();
   final _pluginSearchCtrl = TextEditingController();
   final _subSearchCtrl = TextEditingController();
   final _cmsSearchCtrl = TextEditingController();
@@ -71,6 +72,7 @@ class _PluginsScreenState extends State<PluginsScreen> {
       _wdUserCtrl.text = (wd['username'] ?? '').toString();
       _wdPassCtrl.text = (wd['password'] ?? '').toString();
     }
+    _updateMirrorCtrl.text = widget.ctrl.settings.updateMirrorPrefix;
   }
 
   @override
@@ -78,6 +80,7 @@ class _PluginsScreenState extends State<PluginsScreen> {
     _wdUrlCtrl.dispose();
     _wdUserCtrl.dispose();
     _wdPassCtrl.dispose();
+    _updateMirrorCtrl.dispose();
     _pluginSearchCtrl.dispose();
     _subSearchCtrl.dispose();
     _cmsSearchCtrl.dispose();

@@ -130,7 +130,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          (cd desktop/rust && cargo test && cargo build --release)
+          (cd desktop/rust && cargo test --locked && cargo build --locked --release)
           (cd desktop && flutter pub get && flutter analyze && flutter test test/widget_test.dart)
       - name: Build macOS release DMG
         env:
@@ -269,6 +269,10 @@ jobs:
               names = wz.namelist()
               assert any(n.endswith('iduanju_desktop.exe') for n in names), 'Missing iduanju_desktop.exe in Windows ZIP'
               assert any(n.endswith('idj_core.dll') for n in names), 'Missing idj_core.dll in Windows ZIP'
+              for required in ('flutter_windows.dll', 'libmpv-2.dll', 'msvcp140.dll',
+                               'vcruntime140.dll', 'vcruntime140_1.dll', 'data/icudtl.dat',
+                               'data/app.so', 'data/flutter_assets/AssetManifest.bin'):
+                  assert any(n.endswith('/' + required) for n in names), f'Missing {required} in Windows ZIP'
           win_dest = pathlib.Path('dist/ios') / win_zip.name
           win_zip.rename(win_dest)
 

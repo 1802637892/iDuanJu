@@ -13,13 +13,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
 /// Headers a plugin may attach to covers / chapter images / audio streams (mirrors PluginOut.allowedHeaders).
-const ALLOWED_MEDIA_HEADERS: [&str; 5] = [
-    "referer",
-    "user-agent",
-    "origin",
-    "accept",
-    "accept-language",
-];
+const ALLOWED_MEDIA_HEADERS: [&str; 5] = ["referer", "user-agent", "origin", "accept", "accept-language"];
 
 fn s(v: Option<&Value>) -> String {
     match v {
@@ -228,10 +222,7 @@ impl CoreEngine {
             remarks: s_max(v.get("remarks"), 40),
             tags: strings(v.get("tags"), 20),
             status: status_label(&s(v.get("status"))),
-            chapter_count: v
-                .get("chapterCount")
-                .and_then(|x| x.as_i64())
-                .map(|n| n as i32),
+            chapter_count: v.get("chapterCount").and_then(|x| x.as_i64()).map(|n| n as i32),
             score: {
                 let sc = s_max(v.get("score"), 16);
                 if sc.is_empty() {
@@ -311,12 +302,7 @@ impl CoreEngine {
     ) {
         let policy = allowed_media_policy(plugin);
         let cookies = load_plugin_cookies(dir);
-        let share = plugin
-            .manifest
-            .permissions
-            .cookie_share
-            .as_deref()
-            .unwrap_or(&[]);
+        let share = plugin.manifest.permissions.cookie_share.as_deref().unwrap_or(&[]);
         images.retain_mut(|img| {
             if img.url.is_empty()
                 || !policy.allows_url(&img.url)
@@ -456,12 +442,13 @@ impl CoreEngine {
                 .cloned()
                 .ok_or(("E_NOT_FOUND".into(), format!("插件 {} 不存在", pid)))?
         };
-        let raw = self.novel_call(
-            pid,
-            "search",
-            json!({ "keyword": keyword.trim(), "page": page.max(1) }),
-        )
-        .await?;
+        let raw = self
+            .novel_call(
+                pid,
+                "search",
+                json!({ "keyword": keyword.trim(), "page": page.max(1) }),
+            )
+            .await?;
         let items = self.novel_items(pid, &plugin, raw.get("items"));
         let has_more = raw.get("hasMore").and_then(|v| v.as_bool()).unwrap_or(false) && !items.is_empty();
         Ok(json!({ "items": items, "page": page.max(1), "hasMore": has_more }))
@@ -663,12 +650,7 @@ impl CoreEngine {
         Ok(json!(self.novel_review_page(pid, &plugin, &raw)))
     }
 
-    fn novel_review_page(
-        &self,
-        pid: &str,
-        plugin: &InstalledPlugin,
-        raw: &Value,
-    ) -> NovelReviewPage {
+    fn novel_review_page(&self, pid: &str, plugin: &InstalledPlugin, raw: &Value) -> NovelReviewPage {
         let mut items = Vec::new();
         if let Some(arr) = raw.get("items").and_then(|v| v.as_array()) {
             for r in arr.iter().take(200) {
@@ -825,10 +807,7 @@ impl CoreEngine {
                     sort_order: it.get("sortOrder").and_then(|v| v.as_i64()).map(|n| n as i32),
                     latest_chapter: opt_s(it.get("latestChapter")),
                     chapter_id: opt_s(it.get("chapterId")),
-                    chapter_index: it
-                        .get("chapterIndex")
-                        .and_then(|v| v.as_i64())
-                        .map(|n| n as i32),
+                    chapter_index: it.get("chapterIndex").and_then(|v| v.as_i64()).map(|n| n as i32),
                     progress_ratio: opt_f64(it.get("progressRatio")),
                     added_at_ms: i64_of(it.get("addedAtMs")),
                     updated_at_ms: i64_of(it.get("updatedAtMs")),
@@ -880,18 +859,19 @@ impl CoreEngine {
         progress_ratio: f64,
         read_at_ms: i64,
     ) -> Result<Value, (String, String)> {
-        let raw = self.novel_call(
-            pid,
-            "accountReportNovelProgress",
-            json!({
-                "bookId": book_id,
-                "chapterId": chapter_id,
-                "chapterIndex": chapter_index,
-                "progressRatio": progress_ratio.clamp(0.0, 1.0),
-                "readAtMs": read_at_ms,
-            }),
-        )
-        .await?;
+        let raw = self
+            .novel_call(
+                pid,
+                "accountReportNovelProgress",
+                json!({
+                    "bookId": book_id,
+                    "chapterId": chapter_id,
+                    "chapterIndex": chapter_index,
+                    "progressRatio": progress_ratio.clamp(0.0, 1.0),
+                    "readAtMs": read_at_ms,
+                }),
+            )
+            .await?;
         let ok = raw.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         let message = s_max(raw.get("message"), 200);
         if !ok {
@@ -1014,7 +994,11 @@ impl CoreEngine {
         Ok(json!({ "removed": removed }))
     }
 
-    pub(crate) fn novel_shelf_remove(&self, plugin_id: &str, book_id: &str) -> Result<Value, (String, String)> {
+    pub(crate) fn novel_shelf_remove(
+        &self,
+        plugin_id: &str,
+        book_id: &str,
+    ) -> Result<Value, (String, String)> {
         let mut s = self.store.write();
         let before = s.state.novel_shelf.len();
         s.state
@@ -1046,11 +1030,17 @@ mod tests {
         assert_eq!(status_label("ongoing"), "连载中");
         assert_eq!(status_label(""), "");
         assert_eq!(url_of(Some(&json!("javascript:alert(1)"))), "");
-        assert_eq!(url_of(Some(&json!("https://a.example/b.jpg"))), "https://a.example/b.jpg");
+        assert_eq!(
+            url_of(Some(&json!("https://a.example/b.jpg"))),
+            "https://a.example/b.jpg"
+        );
         let headers = media_headers(Some(&json!({
             "Referer": "https://a.example/", "Authorization": "x", "User-Agent": "u\r\nX: y"
         })));
-        assert_eq!(headers.get("Referer").map(|s| s.as_str()), Some("https://a.example/"));
+        assert_eq!(
+            headers.get("Referer").map(|s| s.as_str()),
+            Some("https://a.example/")
+        );
         assert!(!headers.contains_key("Authorization"));
         assert!(!headers.contains_key("User-Agent"));
         assert_eq!(opt_f64(Some(&Value::Null)), None);

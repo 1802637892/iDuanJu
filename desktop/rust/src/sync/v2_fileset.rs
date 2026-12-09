@@ -77,7 +77,8 @@ fn read_path(cursor: &mut Cursor<'_>, path_len: usize) -> Result<String, String>
     if path_len == 0 || path_len > MAX_PATH_BYTES {
         return Err("文件集路径长度非法".to_string());
     }
-    let path = std::str::from_utf8(cursor.take(path_len)?).map_err(|e| format!("文件集路径不是 UTF-8：{e}"))?;
+    let path =
+        std::str::from_utf8(cursor.take(path_len)?).map_err(|e| format!("文件集路径不是 UTF-8：{e}"))?;
     validate_path(path)?;
     Ok(path.to_string())
 }
@@ -89,7 +90,10 @@ pub fn validate_path(path: &str) -> Result<(), String> {
     if path.starts_with('/') || path.contains('\\') || path.contains('\0') {
         return Err(format!("文件集路径非法：{path}"));
     }
-    if path.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+    if path
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
         return Err(format!("文件集路径非法：{path}"));
     }
     Ok(())
@@ -129,11 +133,17 @@ pub fn flatten(value: Option<&Value>) -> Result<FileSet, String> {
 
 fn flatten_into(prefix: &str, map: &Map<String, Value>, out: &mut FileSet) -> Result<(), String> {
     for (name, item) in map {
-        let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
         match item {
             Value::Object(child) => flatten_into(&path, child, out)?,
             Value::String(text) => {
-                let content = B64.decode(text).map_err(|e| format!("{path} 不是有效的 base64：{e}"))?;
+                let content = B64
+                    .decode(text)
+                    .map_err(|e| format!("{path} 不是有效的 base64：{e}"))?;
                 out.insert(path, content);
             }
             Value::Null => {}
@@ -155,7 +165,9 @@ pub fn nest(files: &FileSet) -> Result<Value, String> {
 
 /// 路径表还原成扁平对象：键是完整相对路径，值是 base64（`tvboxFiles` / `novelFiles` 的形状）。
 pub fn flat(files: &FileSet) -> Value {
-    let map = files.iter().map(|(path, content)| (path.clone(), Value::String(B64.encode(content))));
+    let map = files
+        .iter()
+        .map(|(path, content)| (path.clone(), Value::String(B64.encode(content))));
     Value::Object(map.collect())
 }
 
@@ -170,7 +182,9 @@ fn insert_nested(node: &mut Map<String, Value>, parts: &[&str], content: &[u8]) 
         node.insert((*head).to_string(), Value::String(B64.encode(content)));
         return Ok(());
     }
-    let entry = node.entry((*head).to_string()).or_insert_with(|| Value::Object(Map::new()));
+    let entry = node
+        .entry((*head).to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
     let Some(child) = entry.as_object_mut() else {
         return Err(format!("文件集路径冲突：{head}"));
     };

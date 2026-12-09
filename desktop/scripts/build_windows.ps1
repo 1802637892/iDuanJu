@@ -23,9 +23,9 @@ $VersionLabel = $VersionLabel.TrimStart('v')
 Write-Host "==> [1/4] Building Rust idj_core.dll (release)..."
 Push-Location (Join-Path $Root "rust")
 try {
-  cargo test
+  cargo test --locked
   if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
-  cargo build --release
+  cargo build --locked --release
   if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
 } finally {
   Pop-Location
@@ -67,6 +67,26 @@ if (-not (Test-Path $ExePath)) {
 
 Write-Host "==> [3/4] Staging idj_core.dll alongside iduanju_desktop.exe..."
 Copy-Item -Path $DllSrc -Destination (Join-Path $ReleaseDir "idj_core.dll") -Force
+
+# A successful build on a developer/CI machine can hide missing runtime files.
+# Reject incomplete portable bundles before publishing them to clean Windows PCs.
+$RequiredFiles = @(
+  "iduanju_desktop.exe",
+  "idj_core.dll",
+  "flutter_windows.dll",
+  "libmpv-2.dll",
+  "msvcp140.dll",
+  "vcruntime140.dll",
+  "vcruntime140_1.dll",
+  "data\icudtl.dat",
+  "data\app.so",
+  "data\flutter_assets\AssetManifest.bin"
+)
+foreach ($RequiredFile in $RequiredFiles) {
+  if (-not (Test-Path -LiteralPath (Join-Path $ReleaseDir $RequiredFile) -PathType Leaf)) {
+    throw "Portable Windows bundle is missing required file: $RequiredFile"
+  }
+}
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $ZipName = "iDuanJu-$VersionLabel-windows-x64.zip"

@@ -504,6 +504,111 @@ extension _PluginsScreenSettingsExt on _PluginsScreenState {
           child: ListView(
             padding: const EdgeInsets.only(left: 12, bottom: 92),
             children: [
+              YMDoodleSectionHeader(
+                title: '软件更新',
+                note: 'v${ctrl.appVersion} · ${Platform.isMacOS ? "macOS" : (Platform.isWindows ? "Windows" : "Linux")}',
+                trailing: YMAsyncButton(
+                  label: ctrl.checkingUpdate ? '检查中…' : '检查更新',
+                  loadingLabel: '检查中…',
+                  icon: Icons.system_update_alt_rounded,
+                  focused: true,
+                  height: 32,
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  onPressed: () => ctrl.checkForUpdate(manual: true),
+                ),
+              ),
+              const SizedBox(height: 8),
+              _SettingSwitchRow(
+                title: '启动时自动检测更新',
+                subtitle: '开启后每次启动自动检测 GitHub Releases 新版本（每 6 小时至多一次），关闭后仍可随时手动检查',
+                value: ctrl.settings.autoCheckUpdate,
+                onChanged: (v) async {
+                  await ctrl.updateSettings(ctrl.settings.copyWith(autoCheckUpdate: v));
+                  ctrl.showToast(v ? '已开启启动自动检测更新' : '已关闭自动检测更新');
+                },
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                decoration: BoxDecoration(
+                  border: Border(bottom: BorderSide(color: c.hairline)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '更新加速镜像（可选）',
+                      style: TextStyle(color: c.text, fontSize: 14, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '留空则直连 GitHub；国内网络可填写公开 HTTPS 镜像前缀，仅对官方发布地址生效',
+                      style: TextStyle(color: c.secondary, fontSize: 12),
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: YMTextField(
+                            controller: _updateMirrorCtrl,
+                            placeholder: 'https://gh-proxy.com/（留空直连）',
+                            mono: true,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        YMAsyncButton(
+                          label: '保存',
+                          loadingLabel: '保存中…',
+                          height: 38,
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          onPressed: () async {
+                            final err = await ctrl.setUpdateMirrorPrefix(_updateMirrorCtrl.text);
+                            if (err != null) {
+                              ctrl.showToast(err);
+                            } else {
+                              _updateMirrorCtrl.text = ctrl.settings.updateMirrorPrefix;
+                            }
+                          },
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        for (final preset in const [
+                          ('直连', ''),
+                          ('gh-proxy.com', 'https://gh-proxy.com/'),
+                          ('ghfast.top', 'https://ghfast.top/'),
+                        ])
+                          YMControlSurface(
+                            radius: 999,
+                            height: 26,
+                            focused: ctrl.settings.updateMirrorPrefix == preset.$2,
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            onTap: () async {
+                              _updateMirrorCtrl.text = preset.$2;
+                              final err = await ctrl.setUpdateMirrorPrefix(preset.$2);
+                              if (err != null) ctrl.showToast(err);
+                            },
+                            child: Center(
+                              widthFactor: 1.0,
+                              child: Text(
+                                preset.$1,
+                                style: TextStyle(
+                                  color: ctrl.settings.updateMirrorPrefix == preset.$2 ? c.accent : c.secondary,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 24),
               const YMDoodleSectionHeader(title: '跨端备份（兼容 iOS / Android）'),
               const SizedBox(height: 12),
               Text(

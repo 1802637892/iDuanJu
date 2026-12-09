@@ -36,6 +36,7 @@ import app.iduanju.ui.tv.components.TvPosterCard
 import app.iduanju.ui.tv.components.TvShelf
 import app.iduanju.ui.tv.components.TvShelfMoreTile
 import app.iduanju.ui.tv.components.TvTag
+import app.iduanju.ui.tv.components.TvToggleSwitch
 import app.iduanju.ui.tv.focus.LocalTvNavigate
 import app.iduanju.ui.tv.focus.LocalTvToast
 import app.iduanju.ui.tv.focus.TvPage
@@ -162,6 +163,7 @@ private class MineActions(
     val onFavorites: () -> Unit,
     val onSources: () -> Unit,
     val onUpdate: () -> Unit,
+    val onToggleAutoUpdate: () -> Unit,
     val onUpdateMirror: () -> Unit,
     val onSwitchMobile: () -> Unit,
     val onWebdav: () -> Unit,
@@ -172,7 +174,12 @@ private fun mineActions(navigate: (String) -> Unit, scope: kotlinx.coroutines.Co
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val host = app.iduanju.ui.tv.components.LocalTvOverlayHost.current
     val up = IdjApp.instance.updater
-    val onUpdate: () -> Unit = { scope.launch { toast.show(up.manualCheck() ?: "已是最新版本") } }
+    val onUpdate: () -> Unit = { scope.launch { up.manualCheck()?.let(toast::show) } }
+    val onToggleAutoUpdate: () -> Unit = {
+        val next = !up.autoCheckEnabled
+        up.updateAutoCheckEnabled(next)
+        toast.show(if (next) "已开启自动检测更新" else "已关闭自动检测更新")
+    }
     val onUpdateMirror: () -> Unit = {
         app.iduanju.ui.tv.components.openTextEntry(
             host,
@@ -192,6 +199,7 @@ private fun mineActions(navigate: (String) -> Unit, scope: kotlinx.coroutines.Co
         onFavorites = { navigate(TvRoutes.FAVORITES) },
         onSources = { navigate(TvRoutes.SOURCES) },
         onUpdate = onUpdate,
+        onToggleAutoUpdate = onToggleAutoUpdate,
         onUpdateMirror = onUpdateMirror,
         onSwitchMobile = { app.iduanju.ui.tv.TvModePrefs.switchToMobileUi(ctx) },
         onWebdav = { navigate(TvRoutes.SYNC) },
@@ -224,6 +232,7 @@ private fun SourcesUpdateGroup(actions: MineActions) {
     MineGroup("片源与更新") {
         TvListRow("mine:row:sources", "片源管理", actions.onSources, icon = TvIcon.Extension, subtitle = "开关片源、扫码或输入网址添加订阅", trailing = { CountTrailing(IdjApp.instance.plugins.plugins.size, suffix = " 个片源") })
         TvListRow("mine:row:update", "检查更新", actions.onUpdate, icon = TvIcon.Refresh, subtitle = "当前版本", trailing = { TextTrailing(BuildConfig.VERSION_NAME) })
+        TvListRow("mine:row:auto-update", "自动检测更新", actions.onToggleAutoUpdate, icon = TvIcon.Refresh, subtitle = "启动时自动检查 GitHub 新版本", trailing = { TvToggleSwitch(IdjApp.instance.updater.autoCheckEnabled) })
         TvListRow("mine:row:update-mirror", "更新加速镜像", actions.onUpdateMirror, icon = TvIcon.CloudUpload, subtitle = "国内更新可填 https://gh-proxy.com/（强制 SHA-256 校验）", trailing = { TextTrailing(IdjApp.instance.updater.mirrorLabel) })
         TvListRow("mine:row:mobile-ui", "切换为触屏手机界面", actions.onSwitchMobile, icon = TvIcon.Grid, subtitle = "返回常规竖屏触控模式")
     }

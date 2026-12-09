@@ -78,4 +78,112 @@ void main() {
       expect(AppSettings.fromJson(const {}).videoVolume, 1.0);
     });
   });
+
+  group('Local stream open error detection, cache expiry & diagnostics', () {
+    test('PlayResult.isExpiredAt handles seconds, milliseconds and 20s margin', () {
+      final now = DateTime.fromMillisecondsSinceEpoch(1_700_000_000_000);
+      final stream = const StreamItem(
+        name: '1080P',
+        url: 'https://cdn.example.com/a.mp4',
+        format: 'mp4',
+        headers: {},
+      );
+      final freshSec = PlayResult.fromJson({
+        'streams': [
+          {'name': '1080P', 'url': stream.url, 'format': 'mp4'},
+        ],
+        'expiresAt': 1_700_000_120,
+      });
+      expect(freshSec.isExpiredAt(now), isFalse);
+
+      final almostExpiredSec = PlayResult(
+        streams: [stream],
+        danmaku: const [],
+        expiresAt: 1_700_000_010,
+      );
+      expect(almostExpiredSec.isExpiredAt(now), isTrue);
+
+      final expiredMs = PlayResult(
+        streams: [stream],
+        danmaku: const [],
+        expiresAt: 1_699_999_990_000,
+      );
+      expect(expiredMs.isExpiredAt(now), isTrue);
+
+      final noExpiry = PlayResult(streams: [stream], danmaku: const []);
+      expect(noExpiry.isExpiredAt(now), isFalse);
+    });
+
+    test('isEpisodeCacheEntryValid rejects expired, stale, or empty entries', () {
+      final now = DateTime.fromMillisecondsSinceEpoch(1_700_000_000_000);
+      final stream = const StreamItem(
+        name: '默认',
+        url: 'https://cdn.example.com/ep1.mp4',
+        format: 'mp4',
+        headers: {},
+      );
+      final valid = PlayResult(
+        streams: [stream],
+        danmaku: const [],
+        expiresAt: 1_700_000_300,
+      );
+      expect(
+        AppController.isEpisodeCacheEntryValid(
+          valid,
+          now.subtract(const Duration(minutes: 3)),
+          now,
+        ),
+        isTrue,
+      );
+      expect(
+        AppController.isEpisodeCacheEntryValid(
+          valid,
+          now.subtract(const Duration(minutes: 8)),
+          now,
+        ),
+        isFalse,
+      );
+      expect(
+        AppController.isEpisodeCacheEntryValid(
+          PlayResult(streams: [stream], danmaku: const [], expiresAt: 1_700_000_005),
+          now.subtract(const Duration(seconds: 5)),
+          now,
+        ),
+        isFalse,
+      );
+      expect(
+        AppController.isEpisodeCacheEntryValid(
+          const PlayResult(streams: [], danmaku: []),
+          now,
+          now,
+        ),
+        isFalse,
+      );
+    });
+
+    test('isStreamOpenOrNetworkError distinguishes open errors from hwdec errors', () {
+      expect(
+        AppController.isStreamOpenOrNetworkError(
+          'Failed to open http://127.0.0.1:50208/stream/f914ee1f122e4b6eb43a7117640b1b3a.mp4.',
+        ),
+        isTrue,
+      );
+      expect(AppController.isStreamOpenOrNetworkError('Connection timed out'), isTrue);
+      expect(AppController.isStreamOpenOrNetworkError('VideoToolbox hwdec init failed'), isFalse);
+    });
+
+    test('formatPlaybackFailureMessage includes proxy root cause when available', () {
+      expect(
+        AppController.formatPlaybackFailureMessage(
+          'Failed to open http://127.0.0.1:50208/stream/abc.mp4.',
+          proxyReason: '上游返回 HTTP 403 (cdn.example.com)',
+        ),
+        '播放失败：上游返回 HTTP 403 (cdn.example.com)（Failed to open http://127.0.0.1:50208/stream/abc.mp4.）',
+      );
+      expect(
+        AppController.formatPlaybackFailureMessage('Failed to open foo'),
+        '播放失败：Failed to open foo',
+      );
+    });
+  });
 }

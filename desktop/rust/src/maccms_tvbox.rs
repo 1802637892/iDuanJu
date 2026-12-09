@@ -4,6 +4,7 @@ use crate::models::{
 };
 use crate::security::is_blocked_private_host;
 use futures_util::future::join_all;
+use md5::{Digest as _, Md5};
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use regex::Regex;
@@ -20,12 +21,15 @@ static MACCMS_CHILDREN: Lazy<RwLock<HashMap<String, HashMap<String, Vec<String>>
     Lazy::new(|| RwLock::new(HashMap::new()));
 
 /// Strips transient MacCMS query parameters (`ac`, `t`, `pg`, `wd`, `ids`, `h`) and fragment from a site API URL,
-/// matching iOS `CMSStore.normalize` and Android `MacCMS.normalize`.
+/// and upgrades public `http://` URLs to `https://` matching iOS `CMSStore.normalize` and Android `MacCMS.normalize`.
 pub fn normalize_maccms_api(raw: &str) -> String {
     let trimmed = raw.trim();
     let Ok(mut u) = Url::parse(trimmed) else {
         return trimmed.to_string();
     };
+    if u.scheme() == "http" && !u.host_str().is_some_and(is_blocked_private_host) {
+        let _ = u.set_scheme("https");
+    }
     let kept: Vec<(String, String)> = u
         .query_pairs()
         .filter(|(k, _)| !matches!(k.as_ref(), "ac" | "t" | "pg" | "wd" | "ids" | "h"))
@@ -42,6 +46,20 @@ pub fn normalize_maccms_api(raw: &str) -> String {
         }
     }
     u.to_string()
+}
+
+/// Deterministic 10-char lowercase hex MD5 key for a normalized MacCMS API URL,
+/// matching iOS `CMSSite.key(for:)` and Android `CMSSite.key(api)`.
+pub fn cms_site_key(api: &str) -> String {
+    let norm = normalize_maccms_api(api);
+    let digest = Md5::digest(norm.as_bytes());
+    hex::encode(digest)[..10].to_string()
+}
+
+/// Legacy desktop random UUID CMS key (`cms_<32 hex chars>`).
+pub fn is_legacy_random_cms_key(key: &str) -> bool {
+    key.strip_prefix("cms_")
+        .is_some_and(|rest| rest.len() == 32 && rest.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn maccms_client() -> Result<reqwest::Client, String> {
@@ -654,7 +672,7 @@ pub fn parse_tvbox_json_with_base(
                 .unwrap_or("TVBox 站点")
                 .trim()
                 .to_string();
-            let key = format!("cms_{}", uuid::Uuid::new_v4().simple());
+            let key = cms_site_key(&api);
             sites.push(MacCmsSite {
                 key,
                 name,
@@ -1083,6 +1101,21 @@ mod tests {
             normalize_maccms_api("https://cms.example.com/api.php/provide/vod/?at=json&ac=detail&wd=abc"),
             "https://cms.example.com/api.php/provide/vod/?at=json"
         );
+        assert_eq!(
+            normalize_maccms_api("http://cms.example.com/api.php/provide/vod/?ac=list"),
+            "https://cms.example.com/api.php/provide/vod/"
+        );
+        assert_eq!(
+            normalize_maccms_api("http://127.0.0.1:8080/api.php/provide/vod/?ac=list"),
+            "http://127.0.0.1:8080/api.php/provide/vod/"
+        );
+        // Deterministic 10-char MD5 hex matching iOS CMSSite.key(for:) & Android CMSSite.key(api)
+        let k1 = cms_site_key("http://cms.example.com/api.php/provide/vod/?ac=list");
+        let k2 = cms_site_key("https://cms.example.com/api.php/provide/vod/");
+        assert_eq!(k1.len(), 10);
+        assert_eq!(k1, k2);
+        assert!(!is_legacy_random_cms_key(&k1));
+        assert!(is_legacy_random_cms_key("cms_0123456789abcdef0123456789abcdef"));
     }
 
     #[test]

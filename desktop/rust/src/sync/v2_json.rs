@@ -83,9 +83,15 @@ fn format_float(value: f64) -> String {
 
 /// 与 Android `BigDecimal.toPlainString` 对齐：原生最短往返文本若为科学计数法，最终展开成无指数十进制。
 fn expand_exponent(text: &str) -> String {
-    let Some((mantissa, exponent)) = text.split_once(['e', 'E']) else { return text.to_string() };
-    let Ok(exponent) = exponent.parse::<i32>() else { return text.to_string() };
-    let (sign, unsigned) = mantissa.strip_prefix('-').map_or(("", mantissa), |value| ("-", value));
+    let Some((mantissa, exponent)) = text.split_once(['e', 'E']) else {
+        return text.to_string();
+    };
+    let Ok(exponent) = exponent.parse::<i32>() else {
+        return text.to_string();
+    };
+    let (sign, unsigned) = mantissa
+        .strip_prefix('-')
+        .map_or(("", mantissa), |value| ("-", value));
     let mut digits = unsigned.replace('.', "");
     let point = unsigned.find('.').unwrap_or(unsigned.len()) as i32 + exponent;
     if point <= 0 {

@@ -14,7 +14,11 @@ pub struct TransferPlan {
 }
 
 /// `local` 为 `None` 表示本轮不导出（仅拉取）；`cached` 判断某段是否已在本地缓存。
-pub fn plan(remote: Option<&Manifest>, local: Option<&Manifest>, cached: &dyn Fn(&SegmentRef) -> bool) -> TransferPlan {
+pub fn plan(
+    remote: Option<&Manifest>,
+    local: Option<&Manifest>,
+    cached: &dyn Fn(&SegmentRef) -> bool,
+) -> TransferPlan {
     let uploads = match local {
         Some(local) => local
             .segments
@@ -25,11 +29,20 @@ pub fn plan(remote: Option<&Manifest>, local: Option<&Manifest>, cached: &dyn Fn
         None => Vec::new(),
     };
     let downloads = remote.map(|remote| downloads(remote, cached)).unwrap_or_default();
-    TransferPlan { manifest_put: remote.is_none() || !uploads.is_empty(), uploads, downloads }
+    TransferPlan {
+        manifest_put: remote.is_none() || !uploads.is_empty(),
+        uploads,
+        downloads,
+    }
 }
 
 pub fn downloads(remote: &Manifest, cached: &dyn Fn(&SegmentRef) -> bool) -> Vec<String> {
-    remote.segments.iter().filter(|(_, segment)| !cached(segment)).map(|(name, _)| name.clone()).collect()
+    remote
+        .segments
+        .iter()
+        .filter(|(_, segment)| !cached(segment))
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 /// 提交后的两代仍引用、必须留在云端的 blob：新当前与旧当前。
@@ -55,7 +68,11 @@ pub fn orphan_blobs(previous: Option<&Manifest>, current: Option<&Manifest>, nex
 }
 
 /// 本地缓存要保留的全部 blob：当前本地导出、当前远端、前一代 manifest 引用。
-pub fn retained_blobs(previous: Option<&Manifest>, current: Option<&Manifest>, next: &Manifest) -> BTreeSet<String> {
+pub fn retained_blobs(
+    previous: Option<&Manifest>,
+    current: Option<&Manifest>,
+    next: &Manifest,
+) -> BTreeSet<String> {
     let mut keep = kept_blobs(current, next);
     if let Some(previous) = previous {
         keep.extend(previous.shas());

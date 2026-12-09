@@ -51,22 +51,38 @@ impl FakeDav {
     }
 
     pub fn puts_under(&self, prefix: &str) -> Vec<String> {
-        self.puts.iter().filter(|key| key.starts_with(prefix)).cloned().collect()
+        self.puts
+            .iter()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect()
     }
 
     pub fn blob_keys(&self, prefix: &str) -> Vec<String> {
-        self.files.keys().filter(|key| key.starts_with(prefix)).cloned().collect()
+        self.files
+            .keys()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect()
     }
 
     pub fn header_of(&self, index: usize, name: &str) -> Option<String> {
         let (_, headers) = self.put_headers.get(index)?;
-        headers.get(name).and_then(|value| value.to_str().ok()).map(str::to_string)
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
     }
 }
 
 pub async fn start(dav: Shared) -> String {
-    let app = Router::new().fallback(handle).layer(DefaultBodyLimit::disable()).with_state(dav);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("监听测试端口");
+    let app = Router::new()
+        .fallback(handle)
+        .layer(DefaultBodyLimit::disable())
+        .with_state(dav);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("监听测试端口");
     let addr = listener.local_addr().expect("读取测试端口");
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
@@ -110,7 +126,12 @@ fn handle_get(dav: &FakeDav, key: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
     (StatusCode::OK, headers, bytes.clone())
 }
 
-fn handle_put(dav: &mut FakeDav, key: &str, headers: &HeaderMap, body: Vec<u8>) -> (StatusCode, HeaderMap, Vec<u8>) {
+fn handle_put(
+    dav: &mut FakeDav,
+    key: &str,
+    headers: &HeaderMap,
+    body: Vec<u8>,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
     dav.puts.push(key.to_string());
     dav.put_headers.push((key.to_string(), headers.clone()));
     let foreign_target = dav.foreign_path.as_deref().is_none_or(|path| path == key);

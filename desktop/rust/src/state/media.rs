@@ -1,6 +1,15 @@
+use super::helpers::{
+    infer_actor_gender, opt_str_field, parse_danmaku_value, parse_danmaku_xml, str_field, str_vec,
+};
+use super::CoreEngine;
 use crate::crypto_host::decode_bytes;
 use crate::maccms_tvbox::{maccms_category, maccms_detail, maccms_home, maccms_search};
-use crate::models::{ActorProfileResult, ActorRankPage, CategoryDef, CelebrityItem, ComicChapter, ComicImageItem, ComicPagesResult, DetailBlock, EpisodeItem, FilterOption, FilterPanelResult, FilterRow, HomeResult, InstalledPlugin, MacCmsSite, MediaDetail, PageResult, PlayLine, PlayResult, PluginType, RankedActorItem, StreamItem, SubtitleItem};
+use crate::models::{
+    ActorProfileResult, ActorRankPage, CategoryDef, CelebrityItem, ComicChapter, ComicImageItem,
+    ComicPagesResult, DetailBlock, EpisodeItem, FilterOption, FilterPanelResult, FilterRow, HomeResult,
+    InstalledPlugin, MacCmsSite, MediaDetail, PageResult, PlayLine, PlayResult, PluginType, RankedActorItem,
+    StreamItem, SubtitleItem,
+};
 use crate::plugin_runtime::{cookie_header_for_url, invoke_idj1, load_plugin_cookies};
 use crate::proxy::ProxyTicket;
 use crate::security::{is_safe_playback_url, DomainPolicy};
@@ -8,8 +17,6 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use url::Url;
-use super::helpers::{str_field, opt_str_field, str_vec, infer_actor_gender, parse_danmaku_value, parse_danmaku_xml};
-use super::CoreEngine;
 
 impl CoreEngine {
     // ==================== Video / ShortDrama / Actor / Filter ====================
@@ -54,8 +61,7 @@ impl CoreEngine {
                             id,
                             name,
                             is_rank: c.get("isRank").and_then(|v| v.as_bool()).unwrap_or(false),
-                            group: opt_str_field(c.get("group"))
-                                .map(|g| g.chars().take(30).collect()),
+                            group: opt_str_field(c.get("group")).map(|g| g.chars().take(30).collect()),
                             is_home: c.get("isHome").and_then(|v| v.as_bool()).unwrap_or(false),
                         })
                     })
@@ -316,8 +322,7 @@ impl CoreEngine {
             .map(|n| n as i32)
             .unwrap_or(offset + actors.len() as i32);
         let sess = str_field(raw.get("sessionId"));
-        let has_more = raw.get("hasMore").and_then(|v| v.as_bool()).unwrap_or(false)
-            && !actors.is_empty();
+        let has_more = raw.get("hasMore").and_then(|v| v.as_bool()).unwrap_or(false) && !actors.is_empty();
         Ok(json!(ActorRankPage {
             actors,
             rank_date: str_field(raw.get("rankDate")),
@@ -441,15 +446,8 @@ impl CoreEngine {
                         arg["cursor"] = json!(cur);
                     }
                 }
-                if let Ok(raw) = invoke_idj1(
-                    pl.clone(),
-                    script,
-                    dir,
-                    "search".into(),
-                    arg,
-                    self.log_sink(),
-                )
-                .await
+                if let Ok(raw) =
+                    invoke_idj1(pl.clone(), script, dir, "search".into(), arg, self.log_sink()).await
                 {
                     let parsed = self.normalize_media_items(raw.get("items"), &pl);
                     let pl_more = raw.get("hasMore").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -472,9 +470,7 @@ impl CoreEngine {
                     .maccms_sites
                     .iter()
                     .filter(|c| {
-                        c.enabled
-                            && (!c.adult || allow_adult)
-                            && (plugin_id.is_empty() || c.key == plugin_id)
+                        c.enabled && (!c.adult || allow_adult) && (plugin_id.is_empty() || c.key == plugin_id)
                     })
                     .cloned()
                     .collect()
@@ -532,8 +528,7 @@ impl CoreEngine {
                 arr.iter()
                     .enumerate()
                     .map(|(li, l)| PlayLine {
-                        name: opt_str_field(l.get("name"))
-                            .unwrap_or_else(|| format!("线路 {}", li + 1)),
+                        name: opt_str_field(l.get("name")).unwrap_or_else(|| format!("线路 {}", li + 1)),
                         episodes: l
                             .get("episodes")
                             .and_then(|v| v.as_array())
@@ -547,10 +542,7 @@ impl CoreEngine {
                                         }
                                         let ename = opt_str_field(e.get("name"))
                                             .unwrap_or_else(|| format!("第{}集", i + 1));
-                                        let dur = e
-                                            .get("duration")
-                                            .and_then(|v| v.as_i64())
-                                            .unwrap_or(0);
+                                        let dur = e.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
                                         Some(EpisodeItem {
                                             id: eid,
                                             name: ename,
@@ -576,10 +568,7 @@ impl CoreEngine {
                         if cid.is_empty() {
                             None
                         } else {
-                            Some(ComicChapter {
-                                id: cid,
-                                name: cname,
-                            })
+                            Some(ComicChapter { id: cid, name: cname })
                         }
                     })
                     .collect()
@@ -706,7 +695,9 @@ impl CoreEngine {
                     }
                     if let Some(vs) = v.as_str() {
                         let trimmed: String = vs.trim().chars().take(500).collect();
-                        if !trimmed.is_empty() && !trimmed.chars().any(|ch| (ch as u32) < 32 || (ch as u32) == 127) {
+                        if !trimmed.is_empty()
+                            && !trimmed.chars().any(|ch| (ch as u32) < 32 || (ch as u32) == 127)
+                        {
                             out.insert(k.clone(), trimmed);
                         }
                     }
@@ -763,12 +754,8 @@ impl CoreEngine {
                     }
                     let hdrs = clean_headers(item.get("headers"));
                     let hdr_val = if hdrs.is_empty() { None } else { Some(json!(hdrs)) };
-                    let img_url = self.proxy_image_if_needed(
-                        plugin,
-                        &raw_u,
-                        hdr_val.as_ref(),
-                        item.get("transform"),
-                    );
+                    let img_url =
+                        self.proxy_image_if_needed(plugin, &raw_u, hdr_val.as_ref(), item.get("transform"));
                     let caption = opt_str_field(item.get("caption")).map(|s| s.chars().take(300).collect());
                     blocks.push(DetailBlock {
                         kind: "image".into(),
@@ -803,7 +790,13 @@ impl CoreEngine {
                     let lower_u = raw_u.to_ascii_lowercase();
                     let fmt = opt_str_field(item.get("format"))
                         .map(|s| s.to_ascii_lowercase())
-                        .unwrap_or_else(|| if lower_u.contains(".m3u8") { "hls".into() } else { "mp4".into() });
+                        .unwrap_or_else(|| {
+                            if lower_u.contains(".m3u8") {
+                                "hls".into()
+                            } else {
+                                "mp4".into()
+                            }
+                        });
                     let mut headers = clean_headers(item.get("headers"));
                     let cookies = load_plugin_cookies(dir);
                     if !cookies.is_empty() {
@@ -831,7 +824,8 @@ impl CoreEngine {
                                 && pu.host_str().map(|h| policy.allows_host(h)).unwrap_or(false)
                                 && is_safe_playback_url(&p_raw, true)
                             {
-                                let ph = clean_headers(item.get("posterHeaders").or_else(|| item.get("headers")));
+                                let ph =
+                                    clean_headers(item.get("posterHeaders").or_else(|| item.get("headers")));
                                 let ph_val = if ph.is_empty() { None } else { Some(json!(ph)) };
                                 Some(self.proxy_image_if_needed(
                                     plugin,
@@ -938,12 +932,7 @@ impl CoreEngine {
                     let cookies = load_plugin_cookies(&dir);
                     if !cookies.is_empty() {
                         if let Ok(parsed_u) = Url::parse(&url) {
-                            let share = plugin
-                                .manifest
-                                .permissions
-                                .cookie_share
-                                .as_deref()
-                                .unwrap_or(&[]);
+                            let share = plugin.manifest.permissions.cookie_share.as_deref().unwrap_or(&[]);
                             if let Some(ck) = cookie_header_for_url(&cookies, &parsed_u, share) {
                                 headers.insert("Cookie".to_string(), ck);
                             }
@@ -994,7 +983,9 @@ impl CoreEngine {
                 let cenc_key = if is_hls {
                     if hls_key_bytes.is_none() {
                         if let Some(ref rk) = raw_key {
-                            if let Ok(kd) = decode_bytes(rk, Some("hex")).or_else(|_| decode_bytes(rk, Some("base64"))) {
+                            if let Ok(kd) =
+                                decode_bytes(rk, Some("hex")).or_else(|_| decode_bytes(rk, Some("base64")))
+                            {
                                 if kd.len() == 16 {
                                     hls_key_bytes = Some(kd);
                                 }
@@ -1018,7 +1009,8 @@ impl CoreEngine {
                     .map(|k| k.to_string());
 
                 let is_remote_http = lower_u.starts_with("http://") || lower_u.starts_with("https://");
-                let already_local = lower_u.starts_with("http://127.0.0.1:") || lower_u.starts_with("http://localhost:");
+                let already_local =
+                    lower_u.starts_with("http://127.0.0.1:") || lower_u.starts_with("http://localhost:");
                 let proxied_url = if is_remote_http && !already_local {
                     Some(self.proxy.register_stream(ProxyTicket {
                         url: url.clone(),
@@ -1055,8 +1047,7 @@ impl CoreEngine {
                         Some(SubtitleItem {
                             url: x.get("url")?.as_str()?.to_string(),
                             lang: opt_str_field(x.get("lang")).unwrap_or_else(|| "zh".to_string()),
-                            format: opt_str_field(x.get("format"))
-                                .unwrap_or_else(|| "vtt".to_string()),
+                            format: opt_str_field(x.get("format")).unwrap_or_else(|| "vtt".to_string()),
                         })
                     })
                     .collect()
@@ -1094,15 +1085,7 @@ impl CoreEngine {
 
     pub(super) async fn run_danmaku(&self, pid: &str, arg: Value) -> Result<Value, (String, String)> {
         let (plugin, script, dir) = self.load_plugin_bundle(pid)?;
-        let raw = invoke_idj1(
-            plugin,
-            script,
-            dir,
-            "danmaku".into(),
-            arg,
-            self.log_sink(),
-        )
-        .await?;
+        let raw = invoke_idj1(plugin, script, dir, "danmaku".into(), arg, self.log_sink()).await?;
         let mut items = parse_danmaku_value(Some(&raw));
         // Support `{ xml: "<i ...><d p=\"...\">text</d></i>" }` or direct XML string
         if items.is_empty() {
@@ -1146,12 +1129,7 @@ impl CoreEngine {
             }
         }
         let cookies = load_plugin_cookies(&dir);
-        let share_rules = plugin
-            .manifest
-            .permissions
-            .cookie_share
-            .as_deref()
-            .unwrap_or(&[]);
+        let share_rules = plugin.manifest.permissions.cookie_share.as_deref().unwrap_or(&[]);
         let mut images = Vec::new();
         if let Some(arr) = raw.get("images").and_then(|v| v.as_array()) {
             for item in arr {
@@ -1205,5 +1183,4 @@ impl CoreEngine {
         }
         Ok(json!(ComicPagesResult { images }))
     }
-
 }

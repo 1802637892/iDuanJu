@@ -37,13 +37,22 @@ async fn two_generation_cleanup_keeps_referenced_blobs() {
     for sha in shas(&first) {
         let key = format!("{BLOB_PREFIX}{sha}");
         if keep.contains(&sha) {
-            assert!(dav_guard.body_of(&key).is_some(), "两代仍引用的 blob 必须保留：{sha}");
+            assert!(
+                dav_guard.body_of(&key).is_some(),
+                "两代仍引用的 blob 必须保留：{sha}"
+            );
         } else {
-            assert!(dav_guard.body_of(&key).is_none(), "只剩前一代引用的 blob 必须回收：{sha}");
+            assert!(
+                dav_guard.body_of(&key).is_none(),
+                "只剩前一代引用的 blob 必须回收：{sha}"
+            );
         }
     }
     assert!(!dav_guard.deletes.is_empty(), "第三轮之后应有回收动作");
-    let previous = dav_guard.body_of(PREVIOUS_KEY).cloned().expect("previous 记录第二代");
+    let previous = dav_guard
+        .body_of(PREVIOUS_KEY)
+        .cloned()
+        .expect("previous 记录第二代");
     drop(dav_guard);
     assert_eq!(Manifest::decode(&previous).expect("previous 可解析"), second);
 }
@@ -73,9 +82,16 @@ async fn unchanged_round_does_not_advance_generations_or_delete() {
         let dav_guard = dav.lock();
         assert_eq!(dav_guard.puts.len(), puts_before, "无变化轮不写任何东西");
         assert!(dav_guard.deletes.is_empty(), "无变化轮不得触发两代回收");
-        assert_eq!(dav_guard.body_of(PREVIOUS_KEY).cloned(), previous_before, "previous 不得推进");
+        assert_eq!(
+            dav_guard.body_of(PREVIOUS_KEY).cloned(),
+            previous_before,
+            "previous 不得推进"
+        );
         for sha in &exclusive {
-            assert!(dav_guard.body_of(&format!("{BLOB_PREFIX}{sha}")).is_some(), "无变化轮不得删 previous 独占 blob");
+            assert!(
+                dav_guard.body_of(&format!("{BLOB_PREFIX}{sha}")).is_some(),
+                "无变化轮不得删 previous 独占 blob"
+            );
         }
     }
     assert_eq!(manifest_of(&dav), second, "manifest 不变");
@@ -98,7 +114,10 @@ async fn assert_next_change_reclaims(
     for sha in exclusive {
         let still_used = shas(second).contains(sha) || shas(&third).contains(sha);
         if !still_used {
-            assert!(dav_guard.body_of(&format!("{BLOB_PREFIX}{sha}")).is_none(), "提交新代后回收");
+            assert!(
+                dav_guard.body_of(&format!("{BLOB_PREFIX}{sha}")).is_none(),
+                "提交新代后回收"
+            );
         }
     }
 }
@@ -112,7 +131,10 @@ async fn corrupt_cache_entry_is_refetched() {
     let store = store_of(&t);
     store.write().state.maccms_sites = vec![cms("a", "A")];
     run_webdav_sync(&store, &cfg).await.expect("第一轮");
-    let sha = manifest_of(&dav).sha_of("portable").expect("portable 段").to_string();
+    let sha = manifest_of(&dav)
+        .sha_of("portable")
+        .expect("portable 段")
+        .to_string();
     let cached = t.store.data_dir.join("sync2").join("blobs").join(&sha);
     std::fs::write(&cached, b"broken").expect("破坏缓存");
     dav.lock().gets.clear();
@@ -121,10 +143,21 @@ async fn corrupt_cache_entry_is_refetched() {
     run_webdav_sync(&store, &cfg).await.expect("损坏缓存按未命中处理");
 
     let dav_guard = dav.lock();
-    assert_eq!(dav_guard.gets.iter().filter(|key| key.starts_with(BLOB_PREFIX)).count(), 1, "损坏缓存要重新下载");
+    assert_eq!(
+        dav_guard
+            .gets
+            .iter()
+            .filter(|key| key.starts_with(BLOB_PREFIX))
+            .count(),
+        1,
+        "损坏缓存要重新下载"
+    );
     assert!(dav_guard.puts.is_empty(), "缓存损坏不影响「无变化不 PUT」");
     drop(dav_guard);
-    assert!(std::fs::read(&cached).is_ok_and(|bytes| bytes != b"broken"), "缓存被覆盖修复");
+    assert!(
+        std::fs::read(&cached).is_ok_and(|bytes| bytes != b"broken"),
+        "缓存被覆盖修复"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -145,7 +178,9 @@ async fn manifest_conflict_retries_whole_round() {
     run_webdav_sync(&store, &cfg).await.expect("412 之后整轮重来");
 
     let dav_guard = dav.lock();
-    let tags: Vec<_> = dav_guard.put_headers.iter()
+    let tags: Vec<_> = dav_guard
+        .put_headers
+        .iter()
         .filter(|(key, _)| key == MANIFEST_KEY)
         .map(|(_, headers)| headers["if-match"].to_str().unwrap())
         .collect();
@@ -171,9 +206,16 @@ async fn gives_up_after_max_attempts() {
 
     let error = run_webdav_sync(&store, &cfg).await.expect_err("一直冲突必须放弃");
 
-    assert!(matches!(error, SyncError::Conflict(n) if n == MAX_SYNC_ATTEMPTS), "{error}");
+    assert!(
+        matches!(error, SyncError::Conflict(n) if n == MAX_SYNC_ATTEMPTS),
+        "{error}"
+    );
     assert_eq!(
-        dav.lock().puts.iter().filter(|key| key.as_str() == MANIFEST_KEY).count(),
+        dav.lock()
+            .puts
+            .iter()
+            .filter(|key| key.as_str() == MANIFEST_KEY)
+            .count(),
         MAX_SYNC_ATTEMPTS
     );
     assert_eq!(manifest_of(&dav), before, "没提交成功就不换 manifest");

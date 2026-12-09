@@ -61,16 +61,25 @@ impl DomainRule {
 
     pub fn suggested_wildcard(raw_host: &str) -> Option<String> {
         const MULTI_TENANT: &[&str] = &[
-            "github.io", "githubusercontent.com", "pages.dev", "workers.dev",
-            "vercel.app", "netlify.app", "fly.dev", "onrender.com",
-            "web.app", "firebaseapp.com", "jsdelivr.net", "cloudfront.net",
-            "azurewebsites.net", "herokuapp.com",
+            "github.io",
+            "githubusercontent.com",
+            "pages.dev",
+            "workers.dev",
+            "vercel.app",
+            "netlify.app",
+            "fly.dev",
+            "onrender.com",
+            "web.app",
+            "firebaseapp.com",
+            "jsdelivr.net",
+            "cloudfront.net",
+            "azurewebsites.net",
+            "herokuapp.com",
         ];
         const TWO_PART_TLDS: &[&str] = &[
-            "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
-            "co.jp", "ne.jp", "or.jp", "co.kr", "or.kr",
-            "co.uk", "org.uk", "com.hk", "com.tw", "org.tw", "idv.tw",
-            "com.au", "net.au", "com.sg", "com.my",
+            "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "co.jp", "ne.jp", "or.jp", "co.kr", "or.kr",
+            "co.uk", "org.uk", "com.hk", "com.tw", "org.tw", "idv.tw", "com.au", "net.au", "com.sg",
+            "com.my",
         ];
         let exact = Self::parse(raw_host).filter(|r| !r.wildcard)?;
         let parts: Vec<&str> = exact.suffix.split('.').collect();
@@ -150,7 +159,10 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
 
 /// Blocks localhost, loopback, link-local, RFC1918 private LAN IPs, and .local hosts from plugin SSRF.
 pub fn is_blocked_private_host(host: &str) -> bool {
-    let h = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    let h = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
     if h.is_empty()
         || h == "localhost"
         || h.ends_with(".localhost")
@@ -213,7 +225,10 @@ pub fn unauthorized_public_host(policy: &DomainPolicy, raw: &str) -> Option<Stri
     if port != 80 && port != 443 {
         return None;
     }
-    let host = u.host_str()?.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    let host = u
+        .host_str()?
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
     if is_blocked_private_host(&host) || host.parse::<IpAddr>().is_ok() {
         return None;
     }
@@ -244,17 +259,56 @@ pub fn format_unauth_domain_error(
     }
 }
 
+/// One portable directory/file component, including Windows device-name restrictions.
+pub(crate) fn is_safe_plugin_component(name: &str) -> bool {
+    if name.is_empty()
+        || name.ends_with('.')
+        || name.contains("..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !(stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
+pub(crate) fn is_safe_plugin_entry(entry: &str) -> bool {
+    entry.strip_suffix(".js").is_some_and(|stem| {
+        !stem.is_empty()
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }) && is_safe_plugin_component(entry)
+}
+
+/// Invalid legacy state must never turn a plugin directory into its parent.
+pub(crate) fn plugin_directory_name(plugin_id: &str) -> String {
+    if is_safe_plugin_component(plugin_id) {
+        plugin_id.to_string()
+    } else {
+        format!("_invalid-{}", hex::encode(Sha256::digest(plugin_id.as_bytes())))
+    }
+}
+
 pub fn validate_manifest(m: &PluginManifest, files: &HashMap<String, String>) -> Vec<String> {
     let mut errs = Vec::new();
     if m.schema != 1 {
         errs.push("schema 必须为 1".to_string());
     }
-    let id_ok = !m.id.is_empty()
+    let id_ok = is_safe_plugin_component(&m.id)
         && m.id.len() <= 100
         && m.id.split('.').count() >= 3
-        && m.id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
+        && m.id.split('.').enumerate().all(|(i, part)| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && b == b'-'))
+        });
     if !id_ok {
         errs.push("id 必须是反向域名格式（小写），如 com.yourname.site".to_string());
     }
@@ -264,7 +318,7 @@ pub fn validate_manifest(m: &PluginManifest, files: &HashMap<String, String>) ->
     if m.author.name.trim().is_empty() {
         errs.push("author.name 不能为空".to_string());
     }
-    if !m.entry.ends_with(".js") || m.entry.contains('/') || m.entry.contains('\\') {
+    if !is_safe_plugin_entry(&m.entry) {
         errs.push("entry 必须是同目录下的 .js 文件名".to_string());
     }
     if !files.contains_key(&m.entry) {
@@ -324,6 +378,54 @@ pub fn validate_manifest(m: &PluginManifest, files: &HashMap<String, String>) ->
         }
     }
     errs
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    use crate::models::PluginArchive;
+    use serde_json::json;
+
+    #[test]
+    fn manifest_rejects_traversal_ids_and_nonportable_entries() {
+        let mut archive: PluginArchive = serde_json::from_value(json!({
+            "manifest": {
+                "schema": 1, "id": "com.example.plugin", "name": "Test",
+                "version": "1.0.0", "author": { "name": "QA" }, "type": "video",
+                "entry": "main.js", "permissions": { "http": ["example.com"] },
+                "capabilities": ["detail", "play"]
+            },
+            "files": { "main.js": "export default {};" }
+        }))
+        .unwrap();
+        assert!(validate_manifest(&archive.manifest, &archive.files).is_empty());
+        for id in [
+            "..",
+            ".com.example",
+            "com..example",
+            "com.example.",
+            "con.example.plugin",
+        ] {
+            archive.manifest.id = id.to_string();
+            assert!(
+                validate_manifest(&archive.manifest, &archive.files)
+                    .iter()
+                    .any(|e| e.starts_with("id ")),
+                "{id}"
+            );
+        }
+        for entry in [
+            "../outside.js",
+            "..\\outside.js",
+            "C:outside.js",
+            "main.js:stream",
+            "CON.js",
+            ".js",
+        ] {
+            assert!(!is_safe_plugin_entry(entry), "{entry}");
+        }
+        assert!(is_safe_plugin_entry("main_v2-1.js"));
+    }
 }
 
 pub fn compare_semver(a: &str, b: &str) -> i32 {

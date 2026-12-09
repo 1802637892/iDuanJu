@@ -44,9 +44,14 @@ pub(super) fn extract_headers_map(val: Option<&Value>) -> HashMap<String, String
 }
 
 pub(super) fn infer_actor_gender(intro: &str) -> String {
-    if intro.contains("女演员") || intro.contains("女星") || intro.contains("女主角") || intro.contains("她") {
+    if intro.contains("女演员") || intro.contains("女星") || intro.contains("女主角") || intro.contains("她")
+    {
         "female".to_string()
-    } else if intro.contains("男演员") || intro.contains("男星") || intro.contains("男主角") || intro.contains("他") {
+    } else if intro.contains("男演员")
+        || intro.contains("男星")
+        || intro.contains("男主角")
+        || intro.contains("他")
+    {
         "male".to_string()
     } else {
         "all".to_string()
@@ -99,10 +104,7 @@ pub(super) fn parse_lyrics_value(raw: &Value, source: &str) -> Option<LyricsResu
 pub(super) fn parse_danmaku_value(val: Option<&Value>) -> Vec<DanmakuItem> {
     let mut items = Vec::new();
     let Some(v) = val else { return items };
-    let arr = v
-        .get("items")
-        .and_then(|x| x.as_array())
-        .or_else(|| v.as_array());
+    let arr = v.get("items").and_then(|x| x.as_array()).or_else(|| v.as_array());
     if let Some(list) = arr {
         for x in list.iter().take(12_000) {
             let text = x
@@ -117,11 +119,7 @@ pub(super) fn parse_danmaku_value(val: Option<&Value>) -> Vec<DanmakuItem> {
             let time = x
                 .get("time")
                 .and_then(|t| t.as_f64())
-                .or_else(|| {
-                    x.get("progress")
-                        .and_then(|p| p.as_f64())
-                        .map(|ms| ms / 1000.0)
-                })
+                .or_else(|| x.get("progress").and_then(|p| p.as_f64()).map(|ms| ms / 1000.0))
                 .unwrap_or(0.0);
             let color = match x.get("color") {
                 Some(Value::String(s)) if !s.is_empty() => s.clone(),
@@ -149,11 +147,7 @@ pub(super) fn parse_danmaku_value(val: Option<&Value>) -> Vec<DanmakuItem> {
             });
         }
     }
-    items.sort_by(|a, b| {
-        a.time
-            .partial_cmp(&b.time)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    items.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
     items
 }
 
@@ -175,14 +169,8 @@ pub(super) fn parse_danmaku_xml(xml: &str) -> Vec<DanmakuItem> {
             continue;
         }
         let parts: Vec<&str> = p.split(',').collect();
-        let time = parts
-            .first()
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(0.0);
-        let mode_num = parts
-            .get(1)
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(1);
+        let time = parts.first().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        let mode_num = parts.get(1).and_then(|s| s.parse::<i64>().ok()).unwrap_or(1);
         let mode = match mode_num {
             5 => "top",
             4 => "bottom",
@@ -201,10 +189,6 @@ pub(super) fn parse_danmaku_xml(xml: &str) -> Vec<DanmakuItem> {
             likes: 0,
         });
     }
-    items.sort_by(|a, b| {
-        a.time
-            .partial_cmp(&b.time)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    items.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
     items
 }

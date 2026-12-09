@@ -22,7 +22,11 @@ pub fn merge(local: &SyncDoc, base: Option<&SyncDoc>, remote: &SyncDoc, now_ms: 
     let groups = merge_groups(local, base, remote);
     let mut collections = BTreeMap::new();
     let mut fresh: Tombstones = BTreeMap::new();
-    for name in union_keys(&local.collections, base.map(|b| &b.collections), &remote.collections) {
+    for name in union_keys(
+        &local.collections,
+        base.map(|b| &b.collections),
+        &remote.collections,
+    ) {
         let (items, deleted) = merge_collection(&name, local, base, remote);
         if !deleted.is_empty() {
             fresh.insert(name.clone(), deleted.into_iter().map(|id| (id, now_ms)).collect());
@@ -31,12 +35,24 @@ pub fn merge(local: &SyncDoc, base: Option<&SyncDoc>, remote: &SyncDoc, now_ms: 
             collections.insert(name, items);
         }
     }
-    let sources = [base.map(|b| &b.tombstones), Some(&remote.tombstones), Some(&fresh)];
+    let sources = [
+        base.map(|b| &b.tombstones),
+        Some(&remote.tombstones),
+        Some(&fresh),
+    ];
     let tombstones = merge_tombstones(&sources, &collections, now_ms);
-    SyncDoc { groups, collections, tombstones }
+    SyncDoc {
+        groups,
+        collections,
+        tombstones,
+    }
 }
 
-fn union_keys<V>(a: &BTreeMap<String, V>, b: Option<&BTreeMap<String, V>>, c: &BTreeMap<String, V>) -> BTreeSet<String> {
+fn union_keys<V>(
+    a: &BTreeMap<String, V>,
+    b: Option<&BTreeMap<String, V>>,
+    c: &BTreeMap<String, V>,
+) -> BTreeSet<String> {
     let mut keys: BTreeSet<String> = a.keys().cloned().collect();
     keys.extend(c.keys().cloned());
     if let Some(b) = b {
@@ -53,7 +69,13 @@ fn merge_groups(local: &SyncDoc, base: Option<&SyncDoc>, remote: &SyncDoc) -> BT
         let r = remote.groups.get(&name);
         let values = merge_group_values(l, b, r, base.is_some());
         if !values.is_empty() {
-            out.insert(name, Group { complete: false, values });
+            out.insert(
+                name,
+                Group {
+                    complete: false,
+                    values,
+                },
+            );
         }
     }
     out
@@ -90,7 +112,12 @@ fn merge_group_values(
     out
 }
 
-fn merge_collection(name: &str, local: &SyncDoc, base: Option<&SyncDoc>, remote: &SyncDoc) -> (Items, Vec<String>) {
+fn merge_collection(
+    name: &str,
+    local: &SyncDoc,
+    base: Option<&SyncDoc>,
+    remote: &SyncDoc,
+) -> (Items, Vec<String>) {
     let empty = Items::new();
     let l = local.collections.get(name).unwrap_or(&empty);
     let b = base.map(|d| d.collections.get(name).unwrap_or(&empty));
@@ -113,7 +140,12 @@ fn merge_collection(name: &str, local: &SyncDoc, base: Option<&SyncDoc>, remote:
 }
 
 /// `b`：外层 `None` 表示没有基线，内层 `None` 表示基线里没有这条。
-fn merge_item(l: Option<&Fields>, b: Option<Option<&Fields>>, r: Option<&Fields>, has_t: bool) -> ItemOutcome {
+fn merge_item(
+    l: Option<&Fields>,
+    b: Option<Option<&Fields>>,
+    r: Option<&Fields>,
+    has_t: bool,
+) -> ItemOutcome {
     match b {
         None => match (r, l) {
             (Some(r), _) => ItemOutcome::Keep(r.clone()),
@@ -144,7 +176,11 @@ fn merge_fields(l: &Fields, b: Option<&Fields>, r: &Fields) -> Fields {
     let mut out = Fields::new();
     for key in union_keys(l, Some(b), r) {
         let lf = l.get(&key);
-        let picked = if !same_as_base(lf, b.get(&key)) { lf } else { r.get(&key).or(lf) };
+        let picked = if !same_as_base(lf, b.get(&key)) {
+            lf
+        } else {
+            r.get(&key).or(lf)
+        };
         if let Some(v) = picked {
             out.insert(key, v.clone());
         }
@@ -153,7 +189,11 @@ fn merge_fields(l: &Fields, b: Option<&Fields>, r: &Fields) -> Fields {
 }
 
 /// 合并删除记录：取较新时间 → 去掉仍存在的条目 → 清过期 → 每个集合限量。
-fn merge_tombstones(sources: &[Option<&Tombstones>], merged: &BTreeMap<String, Items>, now_ms: i64) -> Tombstones {
+fn merge_tombstones(
+    sources: &[Option<&Tombstones>],
+    merged: &BTreeMap<String, Items>,
+    now_ms: i64,
+) -> Tombstones {
     let cutoff = now_ms - TOMBSTONE_TTL_MS;
     let mut combined: Tombstones = BTreeMap::new();
     for (name, ids) in sources.iter().flatten().flat_map(|t| t.iter()) {

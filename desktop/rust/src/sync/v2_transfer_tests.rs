@@ -23,7 +23,8 @@ fn same_json(left: &Value, right: &Value) -> bool {
 fn archive_with_files() -> Value {
     let mut archive = phone_archive(json!({ "cmsSites": [] }));
     archive["pluginFiles"] = json!({ "p1": { "main.js": b64(b"// p1") } });
-    archive["tvboxFiles"] = json!({ "tvbox_store_v2.json": b64(b"{}"), "repos/main.json": b64(br#"{"a":1}"#) });
+    archive["tvboxFiles"] =
+        json!({ "tvbox_store_v2.json": b64(b"{}"), "repos/main.json": b64(br#"{"a":1}"#) });
     archive["novelFiles"] = json!({ "android-books/a/book.json": b64(b"{}") });
     archive["legadoSourcesBase64"] = json!(b64(br#"{"bookSourceUrl":"x"}"#));
     archive
@@ -40,11 +41,28 @@ fn temp_dir(tag: &str) -> PathBuf {
 fn segment_join_restores_exact_file_key_shapes() {
     let archive = archive_with_files();
     let joined = v2_segment::join(&v2_segment::split(&archive).expect("拆分段")).expect("还原归档");
-    assert_eq!(joined["pluginFiles"]["p1"]["main.js"], json!(b64(b"// p1")), "pluginFiles 必须是嵌套对象");
-    assert_eq!(joined["tvboxFiles"]["repos/main.json"], json!(b64(br#"{"a":1}"#)), "tvboxFiles 的键是完整路径");
-    assert!(joined["tvboxFiles"].get("repos").is_none(), "tvboxFiles 不能还原成嵌套对象");
-    assert_eq!(joined["novelFiles"]["android-books/a/book.json"], json!(b64(b"{}")));
-    assert!(joined["novelFiles"].get("android-books").is_none(), "novelFiles 不能还原成嵌套对象");
+    assert_eq!(
+        joined["pluginFiles"]["p1"]["main.js"],
+        json!(b64(b"// p1")),
+        "pluginFiles 必须是嵌套对象"
+    );
+    assert_eq!(
+        joined["tvboxFiles"]["repos/main.json"],
+        json!(b64(br#"{"a":1}"#)),
+        "tvboxFiles 的键是完整路径"
+    );
+    assert!(
+        joined["tvboxFiles"].get("repos").is_none(),
+        "tvboxFiles 不能还原成嵌套对象"
+    );
+    assert_eq!(
+        joined["novelFiles"]["android-books/a/book.json"],
+        json!(b64(b"{}"))
+    );
+    assert!(
+        joined["novelFiles"].get("android-books").is_none(),
+        "novelFiles 不能还原成嵌套对象"
+    );
     assert_eq!(joined["legadoSourcesBase64"], archive["legadoSourcesBase64"]);
     assert!(same_json(&joined["portable"], &archive["portable"]));
 }
@@ -57,7 +75,16 @@ fn segment_join_keeps_other_prefs_fields() {
     archive["pluginsIndexBase64"] = json!("SU5EWA==");
     archive["customTopLevel"] = json!({ "k": [1, 2.5] });
     let joined = v2_segment::join(&v2_segment::split(&archive).expect("拆分段")).expect("还原归档");
-    let kept = ["magic", "version", "appVersion", "createdAt", "defaultsPlistBase64", "androidPrefsBase64", "pluginsIndexBase64", "customTopLevel"];
+    let kept = [
+        "magic",
+        "version",
+        "appVersion",
+        "createdAt",
+        "defaultsPlistBase64",
+        "androidPrefsBase64",
+        "pluginsIndexBase64",
+        "customTopLevel",
+    ];
     for key in kept {
         assert!(same_json(&joined[key], &archive[key]), "prefs 必须保留 {key}");
     }
@@ -73,7 +100,8 @@ fn segment_split_excludes_jar_and_novel_local_content() {
         "local/config.json": b64(b"{}"),
         "tvbox_store_v2.json": b64(b"{}")
     });
-    archive["novelFiles"] = json!({ "novel-local.txt": b64(b"local"), "android-books/a/book.json": b64(b"{}") });
+    archive["novelFiles"] =
+        json!({ "novel-local.txt": b64(b"local"), "android-books/a/book.json": b64(b"{}") });
     let joined = v2_segment::join(&v2_segment::split(&archive).expect("拆分段")).expect("还原归档");
     let tvbox = joined["tvboxFiles"].as_object().expect("tvboxFiles 是对象");
     assert!(!tvbox.contains_key("local/spider.jar"));
@@ -105,7 +133,10 @@ fn blob_round_trips_and_verifies_length_and_hash() {
     let raw = br#"{"a":1}"#;
     let blob = deflate_raw(raw).expect("压缩段");
     assert!(!blob.starts_with(b"IDJB"), "blob 不带 IDJB 头");
-    assert_eq!(inflate_verified(&blob, &sha256_hex(raw), raw.len() as u64).expect("解压段"), raw.to_vec());
+    assert_eq!(
+        inflate_verified(&blob, &sha256_hex(raw), raw.len() as u64).expect("解压段"),
+        raw.to_vec()
+    );
     assert!(inflate_verified(&blob, &sha256_hex(b"other"), raw.len() as u64).is_err());
     assert!(inflate_verified(&blob, &sha256_hex(raw), raw.len() as u64 + 1).is_err());
 }
@@ -125,7 +156,11 @@ fn cache_round_trips_and_drops_corrupted_entry() {
     assert!(!cache.has(&sha), "损坏缓存文件会被删除");
 
     cache.store(&sha, &raw).expect("重写缓存");
-    assert_eq!(cache.load(&sha, raw.len() as u64 + 1), None, "长度不符按未命中处理");
+    assert_eq!(
+        cache.load(&sha, raw.len() as u64 + 1),
+        None,
+        "长度不符按未命中处理"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -151,15 +186,40 @@ fn cache_prune_keeps_listed_segments_and_clears_tmp() {
 fn manifest_from(tokens: &[(&str, &str)]) -> Manifest {
     let segments = tokens
         .iter()
-        .map(|(name, token)| (name.to_string(), SegmentRef { sha256: sha256_hex(token.as_bytes()), bytes: token.len() as u64 }))
+        .map(|(name, token)| {
+            (
+                name.to_string(),
+                SegmentRef {
+                    sha256: sha256_hex(token.as_bytes()),
+                    bytes: token.len() as u64,
+                },
+            )
+        })
         .collect::<BTreeMap<_, _>>();
-    Manifest { version: VERSION, segments }
+    Manifest {
+        version: VERSION,
+        segments,
+    }
 }
 
 #[test]
 fn plan_uploads_only_segments_whose_hash_changed() {
-    let remote = manifest_from(&[("prefs", "a"), ("portable", "old"), ("plugins", "c"), ("tvbox", "d"), ("novels", "e"), ("legado", "f")]);
-    let local = manifest_from(&[("prefs", "a"), ("portable", "new"), ("plugins", "c"), ("tvbox", "d"), ("novels", "e"), ("legado", "f")]);
+    let remote = manifest_from(&[
+        ("prefs", "a"),
+        ("portable", "old"),
+        ("plugins", "c"),
+        ("tvbox", "d"),
+        ("novels", "e"),
+        ("legado", "f"),
+    ]);
+    let local = manifest_from(&[
+        ("prefs", "a"),
+        ("portable", "new"),
+        ("plugins", "c"),
+        ("tvbox", "d"),
+        ("novels", "e"),
+        ("legado", "f"),
+    ]);
     let cached = |_: &SegmentRef| true;
     let plan = v2_plan::plan(Some(&remote), Some(&local), &cached);
     assert_eq!(plan.uploads, vec!["portable".to_string()]);
@@ -180,9 +240,30 @@ fn plan_skips_everything_when_all_segments_match() {
 
 #[test]
 fn orphan_blobs_are_previous_exclusive_only() {
-    let previous = manifest_from(&[("prefs", "old"), ("portable", "kept"), ("plugins", "gone"), ("tvbox", "tv"), ("novels", "n"), ("legado", "l")]);
-    let current = manifest_from(&[("prefs", "cur"), ("portable", "kept"), ("plugins", "cur-p"), ("tvbox", "tv"), ("novels", "n"), ("legado", "l")]);
-    let next = manifest_from(&[("prefs", "new"), ("portable", "new-port"), ("plugins", "cur-p"), ("tvbox", "tv2"), ("novels", "n"), ("legado", "l")]);
+    let previous = manifest_from(&[
+        ("prefs", "old"),
+        ("portable", "kept"),
+        ("plugins", "gone"),
+        ("tvbox", "tv"),
+        ("novels", "n"),
+        ("legado", "l"),
+    ]);
+    let current = manifest_from(&[
+        ("prefs", "cur"),
+        ("portable", "kept"),
+        ("plugins", "cur-p"),
+        ("tvbox", "tv"),
+        ("novels", "n"),
+        ("legado", "l"),
+    ]);
+    let next = manifest_from(&[
+        ("prefs", "new"),
+        ("portable", "new-port"),
+        ("plugins", "cur-p"),
+        ("tvbox", "tv2"),
+        ("novels", "n"),
+        ("legado", "l"),
+    ]);
     let orphans = v2_plan::orphan_blobs(Some(&previous), Some(&current), &next);
     let orphan_set: BTreeSet<String> = orphans.into_iter().collect();
     let sha = |token: &str| sha256_hex(token.as_bytes());
@@ -190,14 +271,38 @@ fn orphan_blobs_are_previous_exclusive_only() {
     assert!(orphan_set.contains(&sha("gone")));
     assert!(!orphan_set.contains(&sha("kept")), "current 仍引用的段不能删");
     assert!(!orphan_set.contains(&sha("cur")), "next 仍引用的段不能删");
-    assert!(v2_plan::orphan_blobs(None, Some(&current), &next).is_empty(), "没有前一代就不删任何 blob");
+    assert!(
+        v2_plan::orphan_blobs(None, Some(&current), &next).is_empty(),
+        "没有前一代就不删任何 blob"
+    );
 }
 
 #[test]
 fn retained_blobs_cover_three_generations() {
-    let previous = manifest_from(&[("prefs", "p"), ("portable", "only-prev"), ("plugins", "x"), ("tvbox", "y"), ("novels", "z"), ("legado", "w")]);
-    let current = manifest_from(&[("prefs", "c"), ("portable", "only-cur"), ("plugins", "x"), ("tvbox", "y"), ("novels", "z"), ("legado", "w")]);
-    let next = manifest_from(&[("prefs", "n"), ("portable", "only-next"), ("plugins", "x"), ("tvbox", "y"), ("novels", "z"), ("legado", "w")]);
+    let previous = manifest_from(&[
+        ("prefs", "p"),
+        ("portable", "only-prev"),
+        ("plugins", "x"),
+        ("tvbox", "y"),
+        ("novels", "z"),
+        ("legado", "w"),
+    ]);
+    let current = manifest_from(&[
+        ("prefs", "c"),
+        ("portable", "only-cur"),
+        ("plugins", "x"),
+        ("tvbox", "y"),
+        ("novels", "z"),
+        ("legado", "w"),
+    ]);
+    let next = manifest_from(&[
+        ("prefs", "n"),
+        ("portable", "only-next"),
+        ("plugins", "x"),
+        ("tvbox", "y"),
+        ("novels", "z"),
+        ("legado", "w"),
+    ]);
     let keep = v2_plan::retained_blobs(Some(&previous), Some(&current), &next);
     for token in ["only-prev", "only-cur", "only-next", "x"] {
         assert!(keep.contains(&sha256_hex(token.as_bytes())), "{token} 必须保留");
@@ -221,7 +326,10 @@ fn plugin_segment_requires_exactly_two_level_paths() {
     let mut tampered = segments.clone();
     let mut files = super::v2_fileset::FileSet::new();
     files.insert("p1/lib/a.js".into(), b"a".to_vec());
-    tampered.insert("plugins".into(), super::v2_fileset::encode(&files).expect("构造非法段"));
+    tampered.insert(
+        "plugins".into(),
+        super::v2_fileset::encode(&files).expect("构造非法段"),
+    );
     assert!(v2_segment::join(&tampered).is_err(), "读取也必须拒绝三层路径");
     assert!(v2_segment::join(&segments).is_ok());
 }

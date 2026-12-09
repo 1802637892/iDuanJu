@@ -7,7 +7,9 @@ use serde_json::Value;
 
 /// 把 `patch` 的顶层键覆盖到当前设置上；传入完整设置对象时等同整份替换。
 pub fn apply_settings_patch(current: &AppSettings, patch: &Value) -> Result<AppSettings, String> {
-    let fields = patch.as_object().ok_or_else(|| "设置参数必须是 JSON 对象".to_string())?;
+    let fields = patch
+        .as_object()
+        .ok_or_else(|| "设置参数必须是 JSON 对象".to_string())?;
     let mut merged = serde_json::to_value(current).map_err(|e| format!("序列化当前设置失败：{}", e))?;
     if let Some(target) = merged.as_object_mut() {
         target.extend(fields.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -22,7 +24,11 @@ mod tests {
 
     #[test]
     fn patch_only_touches_given_fields() {
-        let current = AppSettings { enable_tvbox: true, home_source_order: vec!["a".into()], ..Default::default() };
+        let current = AppSettings {
+            enable_tvbox: true,
+            home_source_order: vec!["a".into()],
+            ..Default::default()
+        };
         let next = apply_settings_patch(&current, &json!({ "darkMode": false })).unwrap();
         assert!(!next.dark_mode);
         assert!(next.enable_tvbox, "未传的字段保持不变");

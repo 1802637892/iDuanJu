@@ -22,7 +22,12 @@ impl V2Paths {
         let (dir, v1) = split_remote(&cfg.remote_path);
         let root = join(&dir, ROOT_DIR);
         let blobs = join(&root, BLOBS_DIR);
-        Self { v1, manifest: join(&root, MANIFEST_FILE), previous: join(&root, PREVIOUS_FILE), blobs }
+        Self {
+            v1,
+            manifest: join(&root, MANIFEST_FILE),
+            previous: join(&root, PREVIOUS_FILE),
+            blobs,
+        }
     }
 
     pub fn blob(&self, sha256: &str) -> String {

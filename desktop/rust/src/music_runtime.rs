@@ -20,7 +20,11 @@ pub fn parse_lx_header(script: &str, fallback_name: &str) -> (String, String, St
     };
     let name = extract("name");
     (
-        if name.is_empty() { fallback_name.to_string() } else { name },
+        if name.is_empty() {
+            fallback_name.to_string()
+        } else {
+            name
+        },
         extract("version"),
         extract("author"),
         extract("description"),
@@ -286,10 +290,7 @@ pub async fn nas_fetch_tracks(
     }
 }
 
-pub async fn nas_resolve_stream(
-    cfg: &NasMusicConfig,
-    track_id: &str,
-) -> Result<MusicResolveResult, String> {
+pub async fn nas_resolve_stream(cfg: &NasMusicConfig, track_id: &str) -> Result<MusicResolveResult, String> {
     match cfg.kind.to_ascii_lowercase().as_str() {
         "emby" => emby_resolve_stream(cfg, track_id, false).await,
         "jellyfin" => emby_resolve_stream(cfg, track_id, true).await,
@@ -358,7 +359,11 @@ async fn navidrome_fetch_tracks(
                 plugin_id: plugin_id.to_string(),
                 platform: "Navidrome".to_string(),
                 title: s.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                artist: s.get("artist").and_then(|v| v.as_str()).unwrap_or("未知歌手").to_string(),
+                artist: s
+                    .get("artist")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("未知歌手")
+                    .to_string(),
                 album: s.get("album").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 cover,
                 duration_ms: s.get("duration").and_then(|v| v.as_i64()).unwrap_or(0) * 1000,
@@ -394,11 +399,7 @@ async fn navidrome_fetch_tracks(
         .await
         .map_err(|e| format!("解析 Navidrome 响应失败：{}", e))?;
 
-    if resp
-        .pointer("/subsonic-response/status")
-        .and_then(|v| v.as_str())
-        == Some("failed")
-    {
+    if resp.pointer("/subsonic-response/status").and_then(|v| v.as_str()) == Some("failed") {
         let msg = resp
             .pointer("/subsonic-response/error/message")
             .and_then(|v| v.as_str())
@@ -490,10 +491,20 @@ async fn emby_authenticate(
             }))
             .send()
             .await
-            .map_err(|e| format!("连接 {} 失败：{}", if is_jellyfin { "Jellyfin" } else { "Emby" }, e))?;
+            .map_err(|e| {
+                format!(
+                    "连接 {} 失败：{}",
+                    if is_jellyfin { "Jellyfin" } else { "Emby" },
+                    e
+                )
+            })?;
         if resp.status().is_success() {
             let root: Value = resp.json().await.map_err(|e| e.to_string())?;
-            if let Some(tok) = root.get("AccessToken").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            if let Some(tok) = root
+                .get("AccessToken")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
                 let uid = root
                     .pointer("/User/Id")
                     .and_then(|v| v.as_str())
@@ -576,9 +587,18 @@ async fn emby_fetch_tracks(
         let artists_arr: Vec<&str> = it
             .get("Artists")
             .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str()).filter(|s| !s.is_empty()).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
             .unwrap_or_default();
-        let album_artist = it.get("AlbumArtist").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let album_artist = it
+            .get("AlbumArtist")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
         let artist = if !artists_arr.is_empty() {
             artists_arr.join(" / ")
         } else if !album_artist.is_empty() {
@@ -778,7 +798,11 @@ async fn fnos_fetch_tracks(
                 nas_url_encode(cover_id)
             )
         };
-        let stream_url = format!("{}/music/api/v1/track/stream?guid={}", base, nas_url_encode(&guid));
+        let stream_url = format!(
+            "{}/music/api/v1/track/stream?guid={}",
+            base,
+            nas_url_encode(&guid)
+        );
         out.push(MusicTrack {
             id: guid,
             plugin_id: plugin_id.to_string(),
@@ -803,7 +827,11 @@ async fn fnos_resolve_stream(cfg: &NasMusicConfig, track_id: &str) -> Result<Mus
     let base = cfg.server_url.trim().trim_end_matches('/');
     let client = nas_http_client()?;
     let token = fnos_login(&client, base, cfg).await?;
-    let url = format!("{}/music/api/v1/track/stream?guid={}", base, nas_url_encode(track_id));
+    let url = format!(
+        "{}/music/api/v1/track/stream?guid={}",
+        base,
+        nas_url_encode(track_id)
+    );
     let mut headers = HashMap::new();
     headers.insert("Cookie".to_string(), format!("music-token={}", token));
     headers.insert("X-Music-API".to_string(), "v1".to_string());

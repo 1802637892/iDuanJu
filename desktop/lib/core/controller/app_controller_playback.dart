@@ -272,6 +272,7 @@ extension AppControllerPlaybackExt on AppController {
     int epIdx, {
     bool bypassCache = false,
     bool forceSoftware = false,
+    bool isAutoRefresh = false,
   }) async {
     if (core == null || activeDetail == null) return;
     if (lineIdx >= activeDetail!.lines.length) return;
@@ -293,6 +294,9 @@ extension AppControllerPlaybackExt on AppController {
     final gen = _playGen;
     _blackScreenWatchdog?.cancel();
     _openingVideo = true;
+    _awaitingOpenResult = false;
+    _pendingOpenError = null;
+    _retriedFreshPlay = isAutoRefresh;
     _episodeWatchedMs = 0;
     _episodeWatchTickAt = null;
     _lastProgressSaveAt = null;
@@ -308,8 +312,11 @@ extension AppControllerPlaybackExt on AppController {
     final cached = bypassCache ? null : _episodePlayCache[cacheKey];
     final cacheValid =
         cached != null &&
-        DateTime.now().difference(cached.fetchedAt).inMinutes < 8 &&
-        cached.result.streams.isNotEmpty;
+        AppController.isEpisodeCacheEntryValid(
+          cached.result,
+          cached.fetchedAt,
+          DateTime.now(),
+        );
 
     loadingPlayer = !cacheValid;
     notifyListeners();
@@ -378,12 +385,15 @@ extension AppControllerPlaybackExt on AppController {
           });
           _schedulePrebufferNextEpisodes(gen);
         } else {
+          _awaitingOpenResult = true;
+          _pendingOpenError = null;
           await videoPlayer.open(
             _buildVideoMedia(stream.playableUrl, stream.headers),
           );
           if (_disposed || gen != _playGen) return;
           await videoPlayer.setRate(playbackSpeed);
           _openingVideo = false;
+          _flushPendingOpenError(gen);
           _checkMarkFirstFrameReady();
           _armBlackScreenWatchdog(gen);
           // Start warming upcoming episodes in parallel once current stream is opened
@@ -415,6 +425,9 @@ extension AppControllerPlaybackExt on AppController {
     } else if (_activeStreamUrl != null && _activeStreamUrl!.isNotEmpty) {
       final gen = ++_playGen;
       _openingVideo = true;
+      _awaitingOpenResult = false;
+      _pendingOpenError = null;
+      _retriedFreshPlay = false;
       videoFirstFrameReady = false;
       playerBuffering = true;
       playerError = null;
@@ -424,11 +437,13 @@ extension AppControllerPlaybackExt on AppController {
       await _configureMpvProperties(
         useHardware: forceSoftware ? false : settings.hardwareDecode,
       );
+      _awaitingOpenResult = true;
       await videoPlayer.open(
-        Media(_activeStreamUrl!, httpHeaders: _activeStreamHeaders),
+        _buildVideoMedia(_activeStreamUrl!, _activeStreamHeaders),
       );
       await videoPlayer.setRate(effectiveVideoRate);
       _openingVideo = false;
+      _flushPendingOpenError(gen);
       _armBlackScreenWatchdog(gen);
     }
   }
@@ -460,7 +475,11 @@ extension AppControllerPlaybackExt on AppController {
         PlayResult? playRes;
         final existing = _episodePlayCache[key];
         if (existing != null &&
-            DateTime.now().difference(existing.fetchedAt).inMinutes < 8) {
+            AppController.isEpisodeCacheEntryValid(
+              existing.result,
+              existing.fetchedAt,
+              DateTime.now(),
+            )) {
           playRes = existing.result;
         } else {
           try {
@@ -504,6 +523,8 @@ extension AppControllerPlaybackExt on AppController {
     final gen = ++_playGen;
     _blackScreenWatchdog?.cancel();
     _openingVideo = true;
+    _awaitingOpenResult = false;
+    _pendingOpenError = null;
     videoFirstFrameReady = false;
     playerBuffering = true;
     playerError = null;
@@ -514,10 +535,12 @@ extension AppControllerPlaybackExt on AppController {
     notifyListeners();
     try {
       await videoPlayer.stop();
+      _awaitingOpenResult = true;
       await videoPlayer.open(_buildVideoMedia(s.playableUrl, s.headers));
       if (_disposed || gen != _playGen) return;
       await videoPlayer.setRate(playbackSpeed);
       _openingVideo = false;
+      _flushPendingOpenError(gen);
       _checkMarkFirstFrameReady();
       _armBlackScreenWatchdog(gen);
     } catch (e) {
@@ -630,10 +653,13 @@ extension AppControllerPlaybackExt on AppController {
     notifyListeners();
     try {
       await _configureMpvProperties(useHardware: settings.hardwareDecode);
+      _awaitingOpenResult = true;
+      _pendingOpenError = null;
       await videoPlayer.open(_buildVideoMedia(playUrl, block.headers));
       if (_disposed || gen != _playGen) return;
       await videoPlayer.setRate(playbackSpeed);
       _openingVideo = false;
+      _flushPendingOpenError(gen);
       _checkMarkFirstFrameReady();
       _armBlackScreenWatchdog(gen);
     } catch (e) {
@@ -658,10 +684,13 @@ extension AppControllerPlaybackExt on AppController {
     _activeStreamUrl = ch.url;
     _activeStreamHeaders = const {};
     _interruptMusicForVideo();
+    _awaitingOpenResult = true;
+    _pendingOpenError = null;
     await videoPlayer.open(Media(ch.url));
     if (_disposed || gen != _playGen) return;
     await videoPlayer.setRate(1.0);
     _openingVideo = false;
+    _flushPendingOpenError(gen);
     _checkMarkFirstFrameReady();
     _armBlackScreenWatchdog(gen);
     notifyListeners();

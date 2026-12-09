@@ -4,7 +4,10 @@ use std::collections::HashMap;
 fn is_full_document(html: &str) -> bool {
     let head: String = html.trim_start().chars().take(256).collect();
     let low = head.to_ascii_lowercase();
-    low.starts_with("<!doctype") || low.starts_with("<html") || low.contains("<html ") || low.contains("<html>")
+    low.starts_with("<!doctype")
+        || low.starts_with("<html")
+        || low.contains("<html ")
+        || low.contains("<html>")
 }
 
 /// HTML5 fragment parsing drops bare table tags (`<tr>`, `<td>`, `<th>`, `<tbody>`, etc.) unless
@@ -22,15 +25,16 @@ fn wrap_table_fragment(src: &str) -> Option<(String, usize)> {
     match tag.as_str() {
         "tr" => Some((format!("<table><tbody>{}</tbody></table>", src), 2)),
         "td" | "th" => Some((format!("<table><tbody><tr>{}</tr></tbody></table>", src), 3)),
-        "tbody" | "thead" | "tfoot" | "caption" | "colgroup" => {
-            Some((format!("<table>{}</table>", src), 1))
-        }
+        "tbody" | "thead" | "tfoot" | "caption" | "colgroup" => Some((format!("<table>{}</table>", src), 1)),
         "col" => Some((format!("<table><colgroup>{}</colgroup></table>", src), 2)),
         _ => None,
     }
 }
 
-fn descend_first_element<'a>(mut el: scraper::ElementRef<'a>, depth: usize) -> Option<scraper::ElementRef<'a>> {
+fn descend_first_element<'a>(
+    mut el: scraper::ElementRef<'a>,
+    depth: usize,
+) -> Option<scraper::ElementRef<'a>> {
     for _ in 0..depth {
         let mut next = None;
         for child in el.children() {
@@ -145,7 +149,12 @@ impl HtmlSession {
             }
         }
         let doc = Html::parse_fragment(src);
-        doc.root_element().text().collect::<Vec<_>>().join("").trim().to_string()
+        doc.root_element()
+            .text()
+            .collect::<Vec<_>>()
+            .join("")
+            .trim()
+            .to_string()
     }
 
     pub fn html(&self, id: i64, outer: bool) -> String {

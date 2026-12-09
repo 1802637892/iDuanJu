@@ -12,8 +12,11 @@ fn parse_doc(v: &Value) -> SyncDoc {
 
 /// 转成用例 `expected` 的形状：分组只保留 values。
 fn to_expected_shape(doc: &SyncDoc) -> Value {
-    let groups: Map<String, Value> =
-        doc.groups.iter().map(|(k, g)| (k.clone(), json!(g.values))).collect();
+    let groups: Map<String, Value> = doc
+        .groups
+        .iter()
+        .map(|(k, g)| (k.clone(), json!(g.values)))
+        .collect();
     json!({ "groups": groups, "collections": doc.collections, "tombstones": doc.tombstones })
 }
 
@@ -40,7 +43,13 @@ fn shared_three_way_cases_all_pass() {
             failures.push(format!("{name}\n  期望: {}\n  实际: {}", case["expected"], got));
         }
     }
-    assert!(failures.is_empty(), "共 {} 条用例，失败 {} 条：\n{}", cases.len(), failures.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "共 {} 条用例，失败 {} 条：\n{}",
+        cases.len(),
+        failures.len(),
+        failures.join("\n")
+    );
     assert_eq!(cases.len(), 23, "共用用例条数变化，请同步检查规格");
 }
 
@@ -63,6 +72,12 @@ fn tombstones_are_capped_per_collection() {
 fn canonical_json_normalizes_integral_floats() {
     assert_eq!(canonical_json(&json!(2.0)), "2");
     assert_eq!(canonical_json(&json!(2)), "2");
-    assert_eq!(canonical_json(&json!({ "b": 2.0, "a": 1.5 })), r#"{"a":1.5,"b":2}"#);
-    assert_eq!(crate::sync::doc::value_hash(&json!(2.0)), crate::sync::doc::value_hash(&json!(2)));
+    assert_eq!(
+        canonical_json(&json!({ "b": 2.0, "a": 1.5 })),
+        r#"{"a":1.5,"b":2}"#
+    );
+    assert_eq!(
+        crate::sync::doc::value_hash(&json!(2.0)),
+        crate::sync::doc::value_hash(&json!(2))
+    );
 }

@@ -77,6 +77,14 @@ data class AppRelease(
             return 0
         }
 
+        /** True only when automatic update checks are enabled and the throttle window has elapsed. */
+        fun shouldAutoCheck(
+            autoCheckEnabled: Boolean,
+            lastCheckMs: Long,
+            nowMs: Long,
+            intervalMs: Long,
+        ): Boolean = autoCheckEnabled && (nowMs - lastCheckMs >= intervalMs)
+
         /** Newest non-draft `*-android` release that carries an .apk, from the GitHub releases list JSON. */
         fun newestAndroid(json: String): AppRelease? {
             val arr = JSONArray(json)

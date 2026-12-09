@@ -7,6 +7,7 @@ class MainFlutterWindow: NSWindow {
   private var floatingChannel: FlutterMethodChannel?
 
   override func awakeFromNib() {
+    ensureLoopbackNoProxy()
     let flutterViewController = FlutterViewController()
     let windowFrame = self.frame
     self.contentViewController = flutterViewController

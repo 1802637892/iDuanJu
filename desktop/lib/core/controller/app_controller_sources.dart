@@ -1103,4 +1103,99 @@ extension AppControllerSourcesExt on AppController {
     notifyListeners();
     await loadNovelShelf();
   }
+
+  // ==================== App Update Check ====================
+
+  Future<void> checkForUpdate({required bool manual}) async {
+    if (core == null || checkingUpdate) return;
+    if (!manual && !settings.autoCheckUpdate) return;
+    checkingUpdate = true;
+    notifyListeners();
+    try {
+      final res = await core!.invoke('app.check_update', {'manual': manual})
+          as Map<String, dynamic>;
+      if (_disposed) return;
+      final hasUpdate = res['hasUpdate'] == true;
+      final relMap = res['release'];
+      if (hasUpdate && relMap is Map) {
+        availableUpdate = AppReleaseInfo.fromJson(
+          Map<String, dynamic>.from(relMap),
+        );
+      } else if (manual) {
+        final ver = (res['currentVersion'] ?? appVersion).toString();
+        showToast('已是最新版本（v$ver）');
+      }
+    } catch (e) {
+      if (manual && !_disposed) {
+        final hint = settings.updateMirrorPrefix.isEmpty
+            ? '（国内网络可在下方配置更新加速镜像）'
+            : '';
+        showToast('检查更新失败：$e$hint');
+      }
+    } finally {
+      if (!_disposed) {
+        checkingUpdate = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  void dismissAvailableUpdate() {
+    if (availableUpdate == null) return;
+    availableUpdate = null;
+    notifyListeners();
+  }
+
+  Future<void> ignoreAvailableUpdate() async {
+    final tag = availableUpdate?.tag;
+    availableUpdate = null;
+    notifyListeners();
+    if (core == null || tag == null || tag.isEmpty) return;
+    try {
+      final res = await core!.invoke('app.ignore_update', {'tag': tag});
+      if (!_disposed && res is Map) {
+        settings = AppSettings.fromJson(Map<String, dynamic>.from(res));
+        notifyListeners();
+      }
+      showToast('已忽略此版本更新提醒');
+    } catch (_) {}
+  }
+
+  Future<String?> setUpdateMirrorPrefix(String raw) async {
+    if (core == null) return '核心尚未就绪';
+    try {
+      final res = await core!.invoke('app.set_update_mirror', {'mirror': raw})
+          as Map<String, dynamic>;
+      if (!_disposed && res['settings'] is Map) {
+        settings = AppSettings.fromJson(
+          Map<String, dynamic>.from(res['settings'] as Map),
+        );
+        notifyListeners();
+      }
+      final saved = (res['mirror'] ?? '').toString();
+      showToast(saved.isEmpty ? '已恢复直连 GitHub 更新' : '已保存更新加速镜像');
+      return null;
+    } catch (e) {
+      return e.toString().replaceFirst(RegExp(r'^\[[^\]]+\]\s*'), '');
+    }
+  }
+
+  Future<void> openExternalUrl(String rawUrl) async {
+    final uri = Uri.tryParse(rawUrl.trim());
+    if (uri == null || (uri.scheme != 'https' && uri.scheme != 'http')) {
+      showToast('无效的外部链接');
+      return;
+    }
+    try {
+      if (Platform.isMacOS) {
+        await Process.run('open', [uri.toString()]);
+      } else if (Platform.isWindows) {
+        await Process.run('rundll32', ['url.dll,FileProtocolHandler', uri.toString()]);
+      } else {
+        await Process.run('xdg-open', [uri.toString()]);
+      }
+    } catch (e) {
+      showToast('打开浏览器失败：$e');
+    }
+  }
 }

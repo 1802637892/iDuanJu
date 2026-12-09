@@ -30,4 +30,12 @@ class AppReleaseTest {
     }
 
     @Test fun noneWhenEmpty() { assertNull(AppRelease.newestAndroid("[]")) }
+
+    @Test fun autoCheckRespectsToggleAndInterval() {
+        val interval = 6 * 60 * 60 * 1000L
+        assertFalse(AppRelease.shouldAutoCheck(autoCheckEnabled = false, lastCheckMs = 0L, nowMs = interval * 2, intervalMs = interval))
+        assertFalse(AppRelease.shouldAutoCheck(autoCheckEnabled = true, lastCheckMs = 10_000L, nowMs = 10_000L + interval - 1, intervalMs = interval))
+        assertTrue(AppRelease.shouldAutoCheck(autoCheckEnabled = true, lastCheckMs = 0L, nowMs = interval, intervalMs = interval))
+        assertTrue(AppRelease.shouldAutoCheck(autoCheckEnabled = true, lastCheckMs = 10_000L, nowMs = 10_000L + interval, intervalMs = interval))
+    }
 }
