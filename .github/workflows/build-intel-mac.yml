@@ -1,0 +1,70 @@
+name: build macOS Intel DMG
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: 'Version label for DMG filename (e.g. 1.0.19). Blank reads pubspec.yaml'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build-intel:
+    name: build PC macOS DMG (Intel x86_64)
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/rust
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Assert runner is Intel x86_64
+        shell: bash
+        run: |
+          arch="$(uname -m)"
+          echo "Runner architecture: ${arch}"
+          test "${arch}" = "x86_64"
+
+      - name: Build macOS Intel release DMG
+        shell: bash
+        env:
+          VERSION_LABEL_INPUT: ${{ inputs.version_label }}
+        run: |
+          set -euo pipefail
+          chmod +x desktop/scripts/build_macos.sh
+          if [ -n "${VERSION_LABEL_INPUT}" ]; then
+            desktop/scripts/build_macos.sh --dmg "$RUNNER_TEMP/dist-macos-intel" "${VERSION_LABEL_INPUT}"
+          else
+            desktop/scripts/build_macos.sh --dmg "$RUNNER_TEMP/dist-macos-intel"
+          fi
+
+      - name: Verify Intel DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmg="$(ls "$RUNNER_TEMP"/dist-macos-intel/*.dmg)"
+          echo "DMG: ${dmg}"
+          ls -lh "${dmg}"
+          shasum -a 256 "${dmg}"
+          case "${dmg}" in
+            *x86_64.dmg) echo "Artifact name confirms x86_64 build." ;;
+            *) echo "ERROR: expected an x86_64 DMG name, got ${dmg}" >&2; exit 1 ;;
+          esac
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos-intel
+          path: ${{ runner.temp }}/dist-macos-intel/*.dmg
+          if-no-files-found: error
