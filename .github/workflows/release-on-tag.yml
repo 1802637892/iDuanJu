@@ -1,9 +1,9 @@
 name: release on tag
 
 # Pushing a release tag (e.g. v1.0.3-release) builds iOS unsigned IPA, signed Android APK,
-# macOS Apple Silicon DMG, and Windows x64 portable ZIP in parallel, verifies signatures/manifests/
-# checksums, and publishes GitHub Releases (main tag with iOS + macOS + Windows + companion *-android
-# tag for the Android in-app AppUpdater).
+# macOS DMGs for both Apple Silicon (arm64) and Intel (x86_64), and Windows x64 portable ZIP
+# in parallel, verifies signatures/manifests/checksums, and publishes GitHub Releases
+# (main tag with iOS + macOS + Windows + companion *-android tag for the Android in-app AppUpdater).
 on:
   push:
     tags:
@@ -146,6 +146,55 @@ jobs:
           path: ${{ runner.temp }}/dist-macos/*.dmg
           if-no-files-found: error
 
+  desktop-macos-intel:
+    name: build PC macOS DMG (Intel x86_64)
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/rust
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Assert runner is Intel x86_64
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          echo "Runner architecture: ${arch}"
+          test "${arch}" = "x86_64"
+      - name: Build macOS Intel release DMG
+        env:
+          PUSHED_TAG: ${{ inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x desktop/scripts/build_macos.sh
+          desktop/scripts/build_macos.sh --dmg "$RUNNER_TEMP/dist-macos-intel" "${PUSHED_TAG#v}"
+      - name: Verify Intel DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmg="$(ls "$RUNNER_TEMP"/dist-macos-intel/*.dmg)"
+          echo "DMG: ${dmg}"
+          ls -lh "${dmg}"
+          shasum -a 256 "${dmg}"
+          case "${dmg}" in
+            *x86_64.dmg) echo "Artifact name confirms x86_64 build." ;;
+            *) echo "ERROR: expected an x86_64 DMG name, got ${dmg}" >&2; exit 1 ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos-intel
+          path: ${{ runner.temp }}/dist-macos-intel/*.dmg
+          if-no-files-found: error
+
   desktop-windows:
     name: build PC Windows x64 ZIP
     runs-on: windows-latest
@@ -177,7 +226,7 @@ jobs:
 
   publish:
     name: verify and publish GitHub Releases
-    needs: [ios, apk, desktop-macos, desktop-windows]
+    needs: [ios, apk, desktop-macos, desktop-macos-intel, desktop-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -197,6 +246,10 @@ jobs:
         with:
           name: desktop-macos
           path: dist/desktop-macos
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-macos-intel
+          path: dist/desktop-macos-intel
       - uses: actions/download-artifact@v4
         with:
           name: desktop-windows
@@ -254,12 +307,21 @@ jobs:
           apk = pathlib.Path('dist/android/app-release.apk')
           apk = apk.rename(apk.with_name(f'iDuanJu-{android_version}{suffix_dash}-android.apk'))
 
-          dmg_files = list(pathlib.Path('dist/desktop-macos').glob('*.dmg'))
-          assert len(dmg_files) == 1, f'Expected one macOS DMG, found {dmg_files}'
-          dmg = dmg_files[0]
-          assert dmg.stat().st_size > 5 * 1024 * 1024, f'Unexpectedly small DMG: {dmg.stat().st_size}'
-          dmg_dest = pathlib.Path('dist/ios') / dmg.name
-          dmg.rename(dmg_dest)
+          dmg_files = []
+          for dmg_dir, expected_arch in (
+              ('dist/desktop-macos', 'arm64'),
+              ('dist/desktop-macos-intel', 'x86_64'),
+          ):
+              matches = list(pathlib.Path(dmg_dir).glob('*.dmg'))
+              assert len(matches) == 1, f'Expected one macOS DMG in {dmg_dir}, found {matches}'
+              dmg = matches[0]
+              assert f'-macos-{expected_arch}.dmg' in dmg.name, (
+                  f'Expected {expected_arch} DMG in {dmg_dir}, got {dmg.name}'
+              )
+              assert dmg.stat().st_size > 5 * 1024 * 1024, f'Unexpectedly small DMG: {dmg.stat().st_size}'
+              dmg_dest = pathlib.Path('dist/ios') / dmg.name
+              dmg.rename(dmg_dest)
+              dmg_files.append(dmg_dest)
 
           win_zips = list(pathlib.Path('dist/desktop-windows').glob('*.zip'))
           assert len(win_zips) == 1, f'Expected one Windows ZIP, found {win_zips}'
@@ -281,7 +343,7 @@ jobs:
           print(f'Verified {apk.name}: SHA256 {apk_digest}')
 
           main_sums = []
-          for package in (ipa, dmg_dest, win_dest):
+          for package in (ipa, *dmg_files, win_dest):
               digest = hashlib.sha256(package.read_bytes()).hexdigest()
               main_sums.append(f'{digest}  {package.name}\n')
               print(f'Verified {package.name}: SHA256 {digest}')
@@ -319,9 +381,10 @@ jobs:
             else
               tag="$IOS_TAG"
               title="i短剧 ${IOS_VERSION} (iOS / macOS / Windows · ${tag})"
-              install=$(printf '%s\n%s\n%s' \
+              install=$(printf '%s\n%s\n%s\n%s' \
                 "- **iOS**：包内版本 ${IOS_VERSION} build ${IOS_BUILD}（IPA 未签名，最低 iOS 16，请自签或巨魔安装）。" \
-                '- **macOS (Apple Silicon)**：下载 `.dmg` 后将「i短剧」拖入「应用程序」；首次启动如提示已损坏，在终端运行一次 `xattr -cr /Applications/i短剧.app`。' \
+                '- **macOS (Apple Silicon)**：下载文件名含 `arm64` 的 `.dmg`，将「i短剧」拖入「应用程序」；首次启动如提示已损坏，在终端运行一次 `xattr -cr /Applications/i短剧.app`。' \
+                '- **macOS (Intel)**：下载文件名含 `x86_64` 的 `.dmg`，安装方式同上。请根据芯片选择对应安装包，两者不可混用。' \
                 '- **Windows (x64)**：下载 `.zip` 解压后直接双击 `iduanju_desktop.exe` 运行（绿色便携包，内置 Rust 核心 `idj_core.dll` 与 `libmpv`）。')
             fi
 
