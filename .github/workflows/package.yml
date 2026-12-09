@@ -121,6 +121,39 @@ jobs:
           path: ${{ runner.temp }}/dist-macos/*.dmg
           if-no-files-found: error
 
+  desktop-macos-intel:
+    name: PC macOS DMG (Intel x86_64)
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/rust
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Assert runner is Intel x86_64
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          echo "Runner architecture: ${arch}"
+          test "${arch}" = "x86_64"
+      - name: Build macOS Intel release DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x desktop/scripts/build_macos.sh
+          desktop/scripts/build_macos.sh --dmg "$RUNNER_TEMP/dist-macos-intel"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos-intel
+          path: ${{ runner.temp }}/dist-macos-intel/*.dmg
+          if-no-files-found: error
+
   desktop-windows:
     name: PC Windows x64 ZIP
     runs-on: windows-latest
