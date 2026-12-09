@@ -218,7 +218,7 @@ class AppController extends ChangeNotifier {
   AppReleaseInfo? availableUpdate;
   bool checkingUpdate = false;
   String get appVersion =>
-      (core?.appVersion.isNotEmpty ?? false) ? core!.appVersion : '1.0.18';
+      (core?.appVersion.isNotEmpty ?? false) ? core!.appVersion : '1.0.19';
   final Map<String, Future<bool>> _inflightDomainAuth = {};
   final Map<String, DateTime> _deniedDomainAuthUntil = {};
   Future<void> _domainDialogSerial = Future.value();
