@@ -25,6 +25,8 @@ class HuangguoTest {
         val c = HuangguoClient.aiDetailCover(h, page, "")
         assertEquals("https://pic.drleao.cn/upload_01/upload/20261107/a.jpeg?auth_key=1-0-0-ab", c)
         assertEquals(CoverCrypto.Kind.aiAES, CoverCrypto.kind(c))
+        assertEquals(CoverCrypto.Kind.aiAES, CoverCrypto.kind("https://pic.gwvoos.com/upload_01/upload/20261107/a.jpeg"))
+        assertEquals("https://pic.gwvoos.com/u/b.jpg?auth_key=2", HuangguoClient.aiDetailCover("""<img data-src="https://pic.gwvoos.com/u/b.jpg?auth_key=2">""", page, ""))
         val onlyOG = """<meta property="og:image" content="https://expose.eisees.com/x.jpg">"""
         assertEquals("https://pic.drleao.cn/list.jpeg", HuangguoClient.aiDetailCover(onlyOG, page, "https://pic.drleao.cn/list.jpeg"))
         assertEquals("", HuangguoClient.aiDetailCover(onlyOG, page, ""))
