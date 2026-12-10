@@ -1187,7 +1187,7 @@ struct PluginNovelAudioView: View {
                 let p = AVPlayer(playerItem: item)
                 p.automaticallyWaitsToMinimizeStalling = true
                 if resumeAt > 1 {
-                    p.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600))
+                    _ = await p.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600))
                 }
                 player = p
                 endObserver = NotificationCenter.default.addObserver(
