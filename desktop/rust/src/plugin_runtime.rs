@@ -1221,10 +1221,11 @@ pub async fn invoke_idj1(
         all_domains.extend(plugin.extra_domains.clone());
         let policy = DomainPolicy::new(&all_domains);
 
-        let http_client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| ("E_INTERNAL".to_string(), e.to_string()))?;
+        let http_client = crate::net_proxy::apply_proxy_policy(
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
+        )
+        .build()
+        .map_err(|e| ("E_INTERNAL".to_string(), e.to_string()))?;
         let direct_client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

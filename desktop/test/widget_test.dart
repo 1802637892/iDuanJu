@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:iduanju_desktop/core/ffi_bridge.dart';
+import 'package:iduanju_desktop/core/http_proxy_override.dart';
 import 'package:iduanju_desktop/core/models.dart';
 import 'package:iduanju_desktop/core/novel_models.dart';
 import 'package:iduanju_desktop/theme/doodle_kit.dart';
@@ -265,6 +266,44 @@ void main() {
 
     textCtrl.dispose();
     focusNode.dispose();
+  });
+
+  test('Network proxy settings & HttpOverrides route external traffic while bypassing loopback/LAN', () {
+    const base = AppSettings();
+    expect(base.proxyMode, 'system');
+    expect(base.proxyUrl, '');
+
+    final manual = base.copyWith(proxyMode: 'manual', proxyUrl: 'http://127.0.0.1:7890');
+    final diff = manual.changedFieldsSince(base);
+    expect(diff, {'proxyMode': 'manual', 'proxyUrl': 'http://127.0.0.1:7890'});
+    final parsed = AppSettings.fromJson(manual.toJson());
+    expect(parsed.proxyMode, 'manual');
+    expect(parsed.proxyUrl, 'http://127.0.0.1:7890');
+
+    IdjDesktopHttpOverrides.configure(
+      mode: 'manual',
+      manualUrl: 'http://127.0.0.1:7890',
+    );
+    expect(
+      IdjDesktopHttpOverrides.resolveFindProxy(Uri.parse('https://api.github.com/releases')),
+      'PROXY 127.0.0.1:7890; DIRECT',
+    );
+    expect(
+      IdjDesktopHttpOverrides.resolveFindProxy(Uri.parse('http://127.0.0.1:54321/stream/abc.m3u8')),
+      'DIRECT',
+    );
+    expect(
+      IdjDesktopHttpOverrides.resolveFindProxy(Uri.parse('http://192.168.1.20:4533/rest/ping')),
+      'DIRECT',
+    );
+
+    IdjDesktopHttpOverrides.configure(mode: 'direct', manualUrl: 'http://127.0.0.1:7890');
+    expect(
+      IdjDesktopHttpOverrides.resolveFindProxy(Uri.parse('https://api.github.com/releases')),
+      'DIRECT',
+    );
+
+    IdjDesktopHttpOverrides.configure(mode: 'system', manualUrl: '');
   });
 
 }

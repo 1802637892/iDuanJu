@@ -33,7 +33,12 @@ impl CoreEngine {
         {
             return maccms_home(&site)
                 .await
-                .map(|r| json!(r))
+                .map(|mut r| {
+                    for it in &mut r.items {
+                        it.cover = self.proxy_plain_external_image_if_needed(&it.cover);
+                    }
+                    json!(r)
+                })
                 .map_err(|e| ("E_NETWORK".into(), e));
         }
         let (plugin, script, dir) = self.load_plugin_bundle(pid)?;
@@ -101,7 +106,12 @@ impl CoreEngine {
         {
             return maccms_category(&site, cat_id, page)
                 .await
-                .map(|r| json!(r))
+                .map(|mut r| {
+                    for it in &mut r.items {
+                        it.cover = self.proxy_plain_external_image_if_needed(&it.cover);
+                    }
+                    json!(r)
+                })
                 .map_err(|e| ("E_NETWORK".into(), e));
         }
         let (plugin, script, dir) = self.load_plugin_bundle(pid)?;
@@ -479,9 +489,12 @@ impl CoreEngine {
             }
         };
         for site in cms_sites {
-            if let Ok(r) = maccms_search(&site, keyword, page).await {
+            if let Ok(mut r) = maccms_search(&site, keyword, page).await {
                 if r.has_more {
                     any_has_more = true;
+                }
+                for it in &mut r.items {
+                    it.cover = self.proxy_plain_external_image_if_needed(&it.cover);
                 }
                 all_items.extend(r.items);
             }
@@ -508,7 +521,10 @@ impl CoreEngine {
         {
             return maccms_detail(&site, id)
                 .await
-                .map(|r| json!(r))
+                .map(|mut r| {
+                    r.cover = self.proxy_plain_external_image_if_needed(&r.cover);
+                    json!(r)
+                })
                 .map_err(|e| ("E_NETWORK".into(), e));
         }
         let (plugin, script, dir) = self.load_plugin_bundle(pid)?;

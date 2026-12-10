@@ -484,11 +484,13 @@ impl CoreEngine {
         if is_blocked_private_host(parsed.host_str().unwrap_or("")) {
             return Err(("E_PERMISSION".into(), "禁止内网地址".into()));
         }
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(25))
-            .build()
-            .map_err(|e| ("E_INTERNAL".into(), e.to_string()))?;
+        let client = crate::net_proxy::apply_proxy_policy(
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(25)),
+        )
+        .build()
+        .map_err(|e| ("E_INTERNAL".into(), e.to_string()))?;
         let text = client
             .get(parsed)
             .send()
@@ -736,8 +738,9 @@ impl CoreEngine {
     }
 
     pub(super) fn proxy_nas_track_covers(&self, tracks: &mut [MusicTrack]) {
+        let force_proxy = crate::net_proxy::should_proxy_external_media();
         for t in tracks.iter_mut() {
-            if !t.stream_headers.is_empty()
+            if (!t.stream_headers.is_empty() || force_proxy)
                 && (t.cover.starts_with("http://") || t.cover.starts_with("https://"))
             {
                 t.cover = self.proxy.register_image(ProxyTicket {
@@ -807,7 +810,7 @@ impl CoreEngine {
                 self.push_log(&plugin.id, "WARN", &format!("丢弃非公网/非法音乐流地址：{}", url));
                 continue;
             }
-            let proxied_url = if headers.is_empty() {
+            let proxied_url = if headers.is_empty() && !crate::net_proxy::should_proxy_external_streams() {
                 Some(url.clone())
             } else {
                 Some(self.proxy.register_stream(ProxyTicket {
@@ -861,7 +864,7 @@ impl CoreEngine {
         let direct_url = str_field(track.get("streamUrl"));
         if direct_url.starts_with("http://") || direct_url.starts_with("https://") {
             let hdrs = extract_headers_map(track.get("streamHeaders"));
-            let proxied = if hdrs.is_empty() {
+            let proxied = if hdrs.is_empty() && !crate::net_proxy::should_proxy_external_streams() {
                 Some(direct_url.clone())
             } else {
                 Some(self.proxy.register_stream(ProxyTicket {
@@ -945,16 +948,17 @@ impl CoreEngine {
                     let url = str_field(res.get("url"));
                     if !url.is_empty() {
                         let headers = extract_headers_map(res.get("headers"));
-                        let proxied_url = if headers.is_empty() {
-                            Some(url.clone())
-                        } else {
-                            Some(self.proxy.register_stream(ProxyTicket {
-                                url: url.clone(),
-                                headers: headers.clone(),
-                                format: "audio".into(),
-                                ..Default::default()
-                            }))
-                        };
+                        let proxied_url =
+                            if headers.is_empty() && !crate::net_proxy::should_proxy_external_streams() {
+                                Some(url.clone())
+                            } else {
+                                Some(self.proxy.register_stream(ProxyTicket {
+                                    url: url.clone(),
+                                    headers: headers.clone(),
+                                    format: "audio".into(),
+                                    ..Default::default()
+                                }))
+                            };
                         return Ok(json!(MusicResolveResult {
                             url,
                             proxied_url,
@@ -1147,7 +1151,9 @@ impl CoreEngine {
                             let url = str_field(res.get("url"));
                             if !url.is_empty() && is_safe_playback_url(&url, true) {
                                 let headers = extract_headers_map(res.get("headers"));
-                                let proxied_url = if headers.is_empty() {
+                                let proxied_url = if headers.is_empty()
+                                    && !crate::net_proxy::should_proxy_external_streams()
+                                {
                                     Some(url.clone())
                                 } else {
                                     Some(self.proxy.register_stream(ProxyTicket {
@@ -1395,16 +1401,17 @@ impl CoreEngine {
                     let url = str_field(res.get("url"));
                     if !url.is_empty() && is_safe_playback_url(&url, true) && seen_urls.insert(url.clone()) {
                         let headers = extract_headers_map(res.get("headers"));
-                        let proxied = if headers.is_empty() {
-                            url.clone()
-                        } else {
-                            self.proxy.register_stream(ProxyTicket {
-                                url: url.clone(),
-                                headers,
-                                format: "audio".into(),
-                                ..Default::default()
-                            })
-                        };
+                        let proxied =
+                            if headers.is_empty() && !crate::net_proxy::should_proxy_external_streams() {
+                                url.clone()
+                            } else {
+                                self.proxy.register_stream(ProxyTicket {
+                                    url: url.clone(),
+                                    headers,
+                                    format: "audio".into(),
+                                    ..Default::default()
+                                })
+                            };
                         alts.push(json!({
                             "id": format!("alt_mf_{}", mf.id),
                             "sourceLabel": format!("MusicFree · {}", mf.name),

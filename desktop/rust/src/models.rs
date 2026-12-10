@@ -681,6 +681,8 @@ pub struct NovelAudioTone {
 #[serde(rename_all = "camelCase")]
 pub struct NovelAudio {
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxied_url: Option<String>,
     #[serde(default)]
     pub headers: HashMap<String, String>,
     #[serde(default)]
@@ -1075,6 +1077,10 @@ pub struct AppSettings {
     pub ignored_update_tag: String,
     #[serde(default)]
     pub last_update_check_ms: i64,
+    #[serde(default = "default_proxy_mode")]
+    pub proxy_mode: String, // "system" | "manual" | "direct"
+    #[serde(default)]
+    pub proxy_url: String,
     #[serde(default)]
     pub webdav: Option<WebDavConfig>,
 }
@@ -1115,6 +1121,9 @@ fn default_music_play_mode() -> String {
 fn default_audio_resume() -> String {
     "smart".to_string()
 }
+fn default_proxy_mode() -> String {
+    "system".to_string()
+}
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -1149,6 +1158,8 @@ impl Default for AppSettings {
             update_mirror_prefix: String::new(),
             ignored_update_tag: String::new(),
             last_update_check_ms: 0,
+            proxy_mode: default_proxy_mode(),
+            proxy_url: String::new(),
             webdav: None,
         }
     }

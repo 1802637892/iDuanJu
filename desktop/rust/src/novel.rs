@@ -736,10 +736,26 @@ impl CoreEngine {
                 }
             }
         }
+        let format_str = s_max(raw.get("format"), 20);
+        let proxied_url = if !headers.is_empty() || crate::net_proxy::should_proxy_external_streams() {
+            Some(self.proxy.register_stream(crate::proxy::ProxyTicket {
+                url: url.clone(),
+                headers: headers.clone(),
+                format: if format_str.is_empty() {
+                    "audio".into()
+                } else {
+                    format_str.clone()
+                },
+                ..Default::default()
+            }))
+        } else {
+            None
+        };
         Ok(json!(NovelAudio {
             url,
+            proxied_url,
             headers,
-            format: s_max(raw.get("format"), 20),
+            format: format_str,
             duration_ms: i64_of(raw.get("durationMs")),
             tones,
         }))

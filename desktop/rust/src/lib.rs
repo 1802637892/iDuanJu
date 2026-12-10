@@ -7,6 +7,7 @@ pub mod library;
 pub mod maccms_tvbox;
 pub mod models;
 pub mod music_runtime;
+pub mod net_proxy;
 pub mod novel;
 pub mod plugin_runtime;
 pub mod proxy;

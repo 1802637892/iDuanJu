@@ -39,10 +39,11 @@ pub async fn invoke_musicfree(
 ) -> Result<Value, String> {
     let rt_handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(18))
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = crate::net_proxy::apply_proxy_policy(
+            reqwest::Client::builder().timeout(std::time::Duration::from_secs(18)),
+        )
+        .build()
+        .map_err(|e| e.to_string())?;
 
         let runtime = Runtime::new().map_err(|e| e.to_string())?;
         runtime.set_memory_limit(48 * 1024 * 1024);
@@ -244,11 +245,13 @@ pub async fn invoke_musicfree(
 
 /// Fetches synced karaoke/LRC lyrics from free public LRCLIB as serverless fallback.
 pub async fn fetch_lrclib_lyrics(title: &str, artist: &str) -> Result<LyricsResult, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .user_agent("iDuanJu-Desktop/1.0.0")
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::net_proxy::apply_proxy_policy(
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .user_agent("iDuanJu-Desktop/1.0.0"),
+    )
+    .build()
+    .map_err(|e| e.to_string())?;
     let resp = client
         .get("https://lrclib.net/api/search")
         .query(&[("track_name", title), ("artist_name", artist)])
@@ -304,10 +307,11 @@ fn nas_url_encode(s: &str) -> String {
 }
 
 fn nas_http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(16))
-        .build()
-        .map_err(|e| e.to_string())
+    crate::net_proxy::apply_proxy_policy(
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(16)),
+    )
+    .build()
+    .map_err(|e| e.to_string())
 }
 
 /// Navidrome / OpenSubsonic: supports keyword search AND full-library fetch (with `getRandomSongs` fallback).
@@ -856,10 +860,11 @@ pub async fn invoke_lx_source(
 ) -> Result<String, String> {
     let rt_handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = crate::net_proxy::apply_proxy_policy(
+            reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)),
+        )
+        .build()
+        .map_err(|e| e.to_string())?;
         let runtime = Runtime::new().map_err(|e| e.to_string())?;
         runtime.set_memory_limit(48 * 1024 * 1024);
         let ctx = Context::full(&runtime).map_err(|e| e.to_string())?;

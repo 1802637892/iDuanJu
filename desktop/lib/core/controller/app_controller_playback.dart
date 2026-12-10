@@ -681,12 +681,29 @@ extension AppControllerPlaybackExt on AppController {
     activeDetail = null;
     activePlayResult = null;
     activeLiveChannelTitle = ch.name;
-    _activeStreamUrl = ch.url;
+    var playUrl = ch.url;
+    final needsLocalProxy = (settings.proxyMode == 'manual' && settings.proxyUrl.isNotEmpty) ||
+        (settings.proxyMode == 'system' && detectedSystemProxy != null);
+    if (needsLocalProxy &&
+        core != null &&
+        (playUrl.startsWith('http://') || playUrl.startsWith('https://')) &&
+        !playUrl.startsWith('http://127.0.0.1:') &&
+        !playUrl.startsWith('http://localhost:')) {
+      try {
+        final wrapped = await core!.invoke('proxy.wrap_stream', {'url': playUrl});
+        if (_disposed || gen != _playGen) return;
+        if (wrapped is Map) {
+          final u = (wrapped['url'] ?? '').toString().trim();
+          if (u.isNotEmpty) playUrl = u;
+        }
+      } catch (_) {}
+    }
+    _activeStreamUrl = playUrl;
     _activeStreamHeaders = const {};
     _interruptMusicForVideo();
     _awaitingOpenResult = true;
     _pendingOpenError = null;
-    await videoPlayer.open(Media(ch.url));
+    await videoPlayer.open(Media(playUrl));
     if (_disposed || gen != _playGen) return;
     await videoPlayer.setRate(1.0);
     _openingVideo = false;

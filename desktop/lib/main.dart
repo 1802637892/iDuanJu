@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:window_manager/window_manager.dart';
 import 'core/app_controller.dart';
+import 'core/http_proxy_override.dart';
 import 'core/tray_service.dart';
 import 'screens/desktop_shell.dart';
 import 'theme/idj_theme.dart';
@@ -9,6 +10,7 @@ import 'widgets/desktop_chrome.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  IdjDesktopHttpOverrides.install();
   // Generous in-memory image cache so covers and comic pages never reload/flicker across tab switches
   PaintingBinding.instance.imageCache.maximumSize = 2000;
   PaintingBinding.instance.imageCache.maximumSizeBytes = 256 << 20;

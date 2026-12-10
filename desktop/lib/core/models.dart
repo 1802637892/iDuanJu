@@ -1297,6 +1297,8 @@ class AppSettings {
   final String updateMirrorPrefix;
   final String ignoredUpdateTag;
   final int lastUpdateCheckMs;
+  final String proxyMode; // 'system' | 'manual' | 'direct'
+  final String proxyUrl;
   final Map<String, dynamic>? webdav;
 
   const AppSettings({
@@ -1330,6 +1332,8 @@ class AppSettings {
     this.updateMirrorPrefix = '',
     this.ignoredUpdateTag = '',
     this.lastUpdateCheckMs = 0,
+    this.proxyMode = 'system',
+    this.proxyUrl = '',
     this.webdav,
   });
 
@@ -1364,6 +1368,8 @@ class AppSettings {
     String? updateMirrorPrefix,
     String? ignoredUpdateTag,
     int? lastUpdateCheckMs,
+    String? proxyMode,
+    String? proxyUrl,
     Map<String, dynamic>? webdav,
   }) =>
       AppSettings(
@@ -1397,6 +1403,8 @@ class AppSettings {
         updateMirrorPrefix: updateMirrorPrefix ?? this.updateMirrorPrefix,
         ignoredUpdateTag: ignoredUpdateTag ?? this.ignoredUpdateTag,
         lastUpdateCheckMs: lastUpdateCheckMs ?? this.lastUpdateCheckMs,
+        proxyMode: proxyMode ?? this.proxyMode,
+        proxyUrl: proxyUrl ?? this.proxyUrl,
         webdav: webdav ?? this.webdav,
       );
 
@@ -1431,6 +1439,8 @@ class AppSettings {
         'updateMirrorPrefix': updateMirrorPrefix,
         'ignoredUpdateTag': ignoredUpdateTag,
         'lastUpdateCheckMs': lastUpdateCheckMs,
+        'proxyMode': proxyMode,
+        'proxyUrl': proxyUrl,
         'webdav': webdav,
       };
 
@@ -1483,6 +1493,11 @@ class AppSettings {
         updateMirrorPrefix: (j['updateMirrorPrefix'] ?? '').toString(),
         ignoredUpdateTag: (j['ignoredUpdateTag'] ?? '').toString(),
         lastUpdateCheckMs: (j['lastUpdateCheckMs'] as num?)?.toInt() ?? 0,
+        proxyMode: () {
+          final m = (j['proxyMode'] ?? 'system').toString().trim().toLowerCase();
+          return (m == 'manual' || m == 'direct') ? m : 'system';
+        }(),
+        proxyUrl: (j['proxyUrl'] ?? '').toString().trim(),
         webdav: j['webdav'] is Map ? Map<String, dynamic>.from(j['webdav'] as Map) : null,
       );
 }

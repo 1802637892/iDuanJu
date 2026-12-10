@@ -56,8 +56,7 @@ fn strong_etag(headers: &header::HeaderMap) -> Option<String> {
 
 impl WebDavRemote {
     pub fn new(cfg: &WebDavConfig) -> Result<Self, String> {
-        let client = Client::builder()
-            .timeout(REQUEST_TIMEOUT)
+        let client = crate::net_proxy::apply_proxy_policy(Client::builder().timeout(REQUEST_TIMEOUT))
             .build()
             .map_err(|e| format!("创建 WebDAV 客户端失败：{}", e))?;
         Ok(Self {

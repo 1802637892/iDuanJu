@@ -1096,6 +1096,16 @@ extension AppControllerSourcesExt on AppController {
         Map<String, dynamic>.from(data['settings'] as Map),
       );
     }
+    if (data['proxyStatus'] is Map) {
+      final ps = Map<String, dynamic>.from(data['proxyStatus'] as Map);
+      final sys = ps['systemProxy']?.toString().trim();
+      detectedSystemProxy = (sys != null && sys.isNotEmpty) ? sys : null;
+    }
+    IdjDesktopHttpOverrides.configure(
+      mode: settings.proxyMode,
+      manualUrl: settings.proxyUrl,
+      detectedSystemUrl: detectedSystemProxy,
+    );
     if (novelPluginId == null ||
         !novelPlugins.any((p) => p.id == novelPluginId)) {
       novelPluginId = novelPlugins.isEmpty ? null : novelPlugins.first.id;
@@ -1127,8 +1137,8 @@ extension AppControllerSourcesExt on AppController {
       }
     } catch (e) {
       if (manual && !_disposed) {
-        final hint = settings.updateMirrorPrefix.isEmpty
-            ? '（国内网络可在下方配置更新加速镜像）'
+        final hint = (settings.updateMirrorPrefix.isEmpty && settings.proxyMode != 'manual')
+            ? '（可在下方配置网络代理或更新加速镜像）'
             : '';
         showToast('检查更新失败：$e$hint');
       }
@@ -1177,6 +1187,87 @@ extension AppControllerSourcesExt on AppController {
       return null;
     } catch (e) {
       return e.toString().replaceFirst(RegExp(r'^\[[^\]]+\]\s*'), '');
+    }
+  }
+
+  Future<String?> setNetworkProxy({
+    required String mode,
+    required String url,
+  }) async {
+    if (core == null) return '核心尚未就绪';
+    try {
+      final res = await core!.invoke('app.set_proxy', {
+        'mode': mode,
+        'url': url,
+      }) as Map<String, dynamic>;
+      if (_disposed) return null;
+      if (res['settings'] is Map) {
+        settings = AppSettings.fromJson(
+          Map<String, dynamic>.from(res['settings'] as Map),
+        );
+      }
+      if (res['status'] is Map) {
+        final st = Map<String, dynamic>.from(res['status'] as Map);
+        final sys = st['systemProxy']?.toString().trim();
+        detectedSystemProxy = (sys != null && sys.isNotEmpty) ? sys : null;
+      }
+      IdjDesktopHttpOverrides.configure(
+        mode: settings.proxyMode,
+        manualUrl: settings.proxyUrl,
+        detectedSystemUrl: detectedSystemProxy,
+      );
+      lastProxyTestOk = null;
+      lastProxyTestMessage = null;
+      notifyListeners();
+      final label = switch (settings.proxyMode) {
+        'manual' => '已启用手动代理：${settings.proxyUrl}',
+        'direct' => '已切换为强制直连（禁用代理）',
+        _ => detectedSystemProxy != null
+            ? '已跟随系统代理（$detectedSystemProxy）'
+            : '已切换为跟随系统代理',
+      };
+      showToast(label);
+      return null;
+    } catch (e) {
+      return e.toString().replaceFirst(RegExp(r'^\[[^\]]+\]\s*'), '');
+    }
+  }
+
+  Future<void> testNetworkProxy({
+    required String mode,
+    required String url,
+  }) async {
+    if (core == null || testingProxy) return;
+    testingProxy = true;
+    lastProxyTestOk = null;
+    lastProxyTestMessage = null;
+    notifyListeners();
+    try {
+      final res = await core!.invoke('app.test_proxy', {
+        'mode': mode,
+        'url': url,
+      }) as Map<String, dynamic>;
+      if (_disposed) return;
+      final ms = (res['elapsedMs'] as num?)?.toInt() ?? 0;
+      final status = (res['status'] as num?)?.toInt() ?? 200;
+      final sys = res['systemProxy']?.toString().trim();
+      if (sys != null && sys.isNotEmpty) {
+        detectedSystemProxy = sys;
+      }
+      lastProxyTestOk = true;
+      lastProxyTestMessage = '代理连通正常 · ${ms}ms（HTTP $status）';
+      showToast(lastProxyTestMessage!);
+    } catch (e) {
+      if (_disposed) return;
+      final clean = e.toString().replaceFirst(RegExp(r'^\[[^\]]+\]\s*'), '');
+      lastProxyTestOk = false;
+      lastProxyTestMessage = clean;
+      showToast(clean);
+    } finally {
+      if (!_disposed) {
+        testingProxy = false;
+        notifyListeners();
+      }
     }
   }
 

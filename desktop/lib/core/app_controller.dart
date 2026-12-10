@@ -10,6 +10,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'ffi_bridge.dart';
+import 'http_proxy_override.dart';
 import 'models.dart';
 import 'novel_models.dart';
 
@@ -300,6 +301,12 @@ class AppController extends ChangeNotifier {
   List<MediaItem> searchSuggestions = [];
   List<MediaItem> hotSearchItems = [];
   bool searchingMedia = false;
+
+  // Network Proxy diagnostics state
+  String? detectedSystemProxy;
+  bool testingProxy = false;
+  bool? lastProxyTestOk;
+  String? lastProxyTestMessage;
 
   final List<StreamSubscription<dynamic>> _subs = [];
   bool _disposed = false;

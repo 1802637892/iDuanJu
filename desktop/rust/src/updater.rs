@@ -289,11 +289,13 @@ pub async fn fetch_newer_release(
     mirror_prefix: &str,
 ) -> Result<Option<DesktopRelease>, String> {
     let cur_ver = parse_version(current_version).unwrap_or_default();
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("初始化网络客户端失败：{}", e))?;
+    let client = crate::net_proxy::apply_proxy_policy(
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(20)),
+    )
+    .build()
+    .map_err(|e| format!("初始化网络客户端失败：{}", e))?;
 
     let mut urls = Vec::new();
     let norm_mirror = normalize_mirror_prefix(mirror_prefix).unwrap_or_default();

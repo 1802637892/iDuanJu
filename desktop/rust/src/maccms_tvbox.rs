@@ -63,11 +63,13 @@ pub fn is_legacy_random_cms_key(key: &str) -> bool {
 }
 
 fn maccms_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent(MACCMS_UA)
-        .build()
-        .map_err(|e| e.to_string())
+    crate::net_proxy::apply_proxy_policy(
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .user_agent(MACCMS_UA),
+    )
+    .build()
+    .map_err(|e| e.to_string())
 }
 
 fn val_to_string(v: Option<&Value>) -> String {
@@ -1160,10 +1162,11 @@ mod tests {
 
 /// Probes an IPTV stream URL latency via HEAD/GET connect timing.
 pub async fn probe_stream_latency(url: &str) -> Option<u64> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-        .ok()?;
+    let client = crate::net_proxy::apply_proxy_policy(
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)),
+    )
+    .build()
+    .ok()?;
     let t0 = std::time::Instant::now();
     let resp = client.head(url).send().await.ok()?;
     if resp.status().is_success() || resp.status().as_u16() == 405 {

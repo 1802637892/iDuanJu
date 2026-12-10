@@ -31,6 +31,27 @@ const IMAGE_PREFETCH_CONCURRENCY: usize = 4;
 const STREAM_TICKETS_MAX: usize = 1024;
 const IMAGE_TICKETS_MAX: usize = 8192;
 
+/// Huangguo AI CDN covers (pic.drleao.cn, *.qnlycc.cn, pic.gwvoos.com) are the whole body encrypted with
+/// AES-128-CBC and no padding. Identical key material to the iOS `CoverCrypto.aiKey/aiIV`.
+const AI_COVER_KEY: &[u8] = b"f5d965df75336270";
+const AI_COVER_IV: &[u8] = b"97b60394abc2fbe1";
+
+fn is_ai_aes_cover(lower_url: &str) -> bool {
+    lower_url.contains("drleao.") || lower_url.contains("qnlycc.") || lower_url.contains("gwvoos.")
+}
+
+fn is_legacy_xor_cover(lower_url: &str) -> bool {
+    lower_url.contains("lkkwip.cn") || (lower_url.contains("/cf") && lower_url.contains("/image/"))
+}
+
+/// Whether a cover URL is ciphertext that only the local proxy can decode. Plugins that omit
+/// `coverTransform` (e.g. 黄果 v1.1.4) still need these URLs routed through the proxy instead of being
+/// handed to Flutter as-is, otherwise every poster renders as a broken image.
+pub fn cover_pipeline_required(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    is_ai_aes_cover(&lower) || is_legacy_xor_cover(&lower)
+}
+
 #[derive(Debug)]
 struct LruMap<V> {
     entries: HashMap<String, (u64, V)>,
@@ -222,8 +243,23 @@ pub struct ProxyServer {
     in_flight: Arc<RwLock<HashSet<String>>>,
     last_errors: Arc<RwLock<LruMap<String>>>,
     log_sink: Option<LogSink>,
-    client: reqwest::Client,
+    client: Arc<RwLock<reqwest::Client>>,
     direct_client: reqwest::Client,
+}
+
+fn build_proxy_upstream_client() -> Result<reqwest::Client, String> {
+    // Use connect_timeout + read_timeout instead of total request timeout so long video streams never drop at 30s!
+    // Keep idle pool timeout short (15s) to avoid reusing CDN keep-alive sockets closed by upstream edges.
+    crate::net_proxy::apply_proxy_policy(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::limited(8))
+            .connect_timeout(std::time::Duration::from_secs(12))
+            .read_timeout(std::time::Duration::from_secs(25))
+            .pool_idle_timeout(std::time::Duration::from_secs(15))
+            .tcp_keepalive(std::time::Duration::from_secs(15)),
+    )
+    .build()
+    .map_err(|e| e.to_string())
 }
 
 impl ProxyServer {
@@ -237,16 +273,7 @@ impl ProxyServer {
             .map_err(|e| format!("本地代理绑定端口失败：{}", e))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
 
-        // Use connect_timeout + read_timeout instead of total request timeout so long video streams never drop at 30s!
-        // Keep idle pool timeout short (15s) to avoid reusing CDN keep-alive sockets closed by upstream edges.
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(8))
-            .connect_timeout(std::time::Duration::from_secs(12))
-            .read_timeout(std::time::Duration::from_secs(25))
-            .pool_idle_timeout(std::time::Duration::from_secs(15))
-            .tcp_keepalive(std::time::Duration::from_secs(15))
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = build_proxy_upstream_client()?;
         let direct_client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::limited(8))
@@ -273,7 +300,7 @@ impl ProxyServer {
             in_flight: Arc::new(RwLock::new(HashSet::new())),
             last_errors: Arc::new(RwLock::new(LruMap::new(64))),
             log_sink,
-            client,
+            client: Arc::new(RwLock::new(client)),
             direct_client,
         };
 
@@ -322,6 +349,14 @@ impl ProxyServer {
         self.last_errors.read().peek(&token).cloned()
     }
 
+    /// Hot-reloads the upstream `reqwest::Client` whenever the user updates proxy settings.
+    pub fn reload_client(&self) -> Result<(), String> {
+        let fresh = build_proxy_upstream_client()?;
+        *self.client.write() = fresh;
+        self.last_errors.write().clear();
+        Ok(())
+    }
+
     async fn send_upstream_with_retry(
         &self,
         method: reqwest::Method,
@@ -333,9 +368,11 @@ impl ProxyServer {
     ) -> Result<reqwest::Response, reqwest::Error> {
         let attempts = max_attempts.max(1);
         let mut last_err = None;
+        let active_client = self.client.read().clone();
+        let manual_proxy = crate::net_proxy::is_manual_proxy_active();
         for attempt in 0..attempts {
             let req = apply_headers_ext(
-                self.client.request(method.clone(), url),
+                active_client.request(method.clone(), url),
                 headers,
                 incoming,
                 identity_encoding,
@@ -351,8 +388,9 @@ impl ProxyServer {
                     return Ok(resp);
                 }
                 Err(e) => {
-                    // If an environment HTTP_PROXY is stale/unreachable, fall back directly once.
-                    if e.is_connect() {
+                    // Only fall back to direct when using ambient env/system proxy (in case a stale HTTP_PROXY
+                    // was left behind); when the user explicitly chose manual proxy, surface proxy errors cleanly.
+                    if e.is_connect() && !manual_proxy {
                         let direct_req = apply_headers_ext(
                             self.direct_client.request(method.clone(), url),
                             headers,
@@ -501,8 +539,9 @@ impl ProxyServer {
         let fetched: ImageFetchResult = async {
             let mut fetched = None;
             let mut last_error = String::new();
+            let active_client = self.client.read().clone();
             for attempt in 0..3 {
-                let req = apply_headers(self.client.get(&ticket.url), &ticket.headers, &HeaderMap::new());
+                let req = apply_headers(active_client.get(&ticket.url), &ticket.headers, &HeaderMap::new());
                 let resp = match req.send().await {
                     Ok(r) if r.status().is_success() => r,
                     Ok(r) => {
@@ -597,9 +636,20 @@ impl ProxyServer {
                     apply_xor_transform(&mut data, key, cap);
                 }
             } else {
-                // Legacy CoverCrypto fallback for older plugins that omit explicit coverTransform
+                // Legacy CoverCrypto fallback for older plugins that omit explicit coverTransform.
+                // 黄果 v1.1.4 and older only declare AES for pic.drleao.cn / *.qnlycc.cn, so the new
+                // AI CDN host (pic.gwvoos.com) arrives here as raw ciphertext and must be decoded natively.
                 let lower_u = ticket.url.to_ascii_lowercase();
-                if lower_u.contains("lkkwip.cn") || (lower_u.contains("/cf") && lower_u.contains("/image/")) {
+                if is_ai_aes_cover(&lower_u) {
+                    if data.len() >= 16 && data.len() % 16 == 0 {
+                        if let Ok(dec) =
+                            aes_crypt(false, "cbc", AI_COVER_KEY, Some(AI_COVER_IV), &data, false)
+                        {
+                            data = dec;
+                            ct = "image/jpeg".to_string();
+                        }
+                    }
+                } else if is_legacy_xor_cover(&lower_u) {
                     apply_xor_transform(&mut data, b"2019ysapp7527", Some(100));
                 }
             }
@@ -2309,5 +2359,33 @@ seg001.m4s
             1,
             "concurrent CENC prefetch + GETs must deduplicate to 1 upstream fetch"
         );
+    }
+
+    /// 黄果 AI CDN 换到 pic.gwvoos.com 后，插件 1.1.4 及更早版本不声明 coverTransform；
+    /// 这些 URL 必须被识别为需要本机解密的密文，否则 Flutter 直接拿密文当图片渲染。
+    #[test]
+    fn covers_that_need_native_decryption_are_routed_through_the_proxy() {
+        assert!(cover_pipeline_required(
+            "https://pic.gwvoos.com/upload_01/upload/20260924/x.jpg?auth_key=1"
+        ));
+        assert!(cover_pipeline_required("https://pic.drleao.cn/u/a.jpg"));
+        assert!(cover_pipeline_required("https://p.qnlycc.cn/u/a.jpg"));
+        assert!(cover_pipeline_required(
+            "https://zzzznnn.lkkwip.cn/cf230705/image/d3/x.jpg"
+        ));
+        assert!(!cover_pipeline_required("https://example.com/a.jpg"));
+        assert!(!cover_pipeline_required(""));
+    }
+
+    /// 兜底解密必须和 iOS `CoverCrypto.aiKey/aiIV`、插件 coverTransformFor 用同一套 key 材料（无 padding）。
+    #[test]
+    fn ai_cover_aes_round_trip_matches_ios_key_material() {
+        let mut plain = vec![0xFFu8, 0xD8, 0xFF, 0xE0];
+        plain.extend(std::iter::repeat(0x41u8).take(12));
+        let enc = aes_crypt(true, "cbc", AI_COVER_KEY, Some(AI_COVER_IV), &plain, false).unwrap();
+        assert_eq!(enc.len(), plain.len());
+        assert_ne!(enc, plain);
+        let dec = aes_crypt(false, "cbc", AI_COVER_KEY, Some(AI_COVER_IV), &enc, false).unwrap();
+        assert_eq!(dec, plain);
     }
 }
