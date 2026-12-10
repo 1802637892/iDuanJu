@@ -27,3 +27,13 @@ xcuserdata/
 # Local scratch plugin output directory and unpacked plugin sources
 /local-plugins/
 /PluginsSrc/
+
+# Local design explorations / prototypes (not shipped)
+/music-redesign/
+/pc-redesign/
+/tablet-redesign/
+/suban/
+/vibe_images/
+
+# IDE (IntelliJ/Android Studio) Kotlin output kept alongside sources
+/android/core/bin/

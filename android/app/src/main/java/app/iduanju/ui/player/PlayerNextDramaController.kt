@@ -23,13 +23,15 @@ import kotlinx.coroutines.delay
 /** 播完连刷推荐 countdown before the recommended drama starts. */
 private const val NEXT_DRAMA_COUNTDOWN_MS = 3_000L
 
-/** 播完连刷推荐 for numeric catalogue series (never for chapter queues, live lists or fixtures). */
+/** 播完连刷推荐 for numeric catalogue series and plugin short dramas (never for chapter queues, live lists or fixtures). */
 @Stable
 internal class NextDramaController(private val ctx: Context, private val session: PlayerSession) {
     private val lib = IdjApp.instance.library
     internal var onSwitchSeries: (String) -> Unit = {}
 
-    val capable: Boolean get() = !session.queued && !session.fixture && !session.channelList && session.seriesId.isNotEmpty() && session.seriesId.all { it.isDigit() }
+    val capable: Boolean
+        get() = !session.queued && !session.fixture && !session.channelList && session.seriesId.isNotEmpty() &&
+            (session.seriesId.all { it.isDigit() } || PlayerNextDrama.isPluginShortDrama(session.seriesId))
     var enabled by mutableStateOf(PlayerPrefs.getAutoContinueNextDrama(ctx))
         private set
     var pick by mutableStateOf<NextDramaPick?>(null)

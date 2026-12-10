@@ -34,6 +34,7 @@ import app.iduanju.core.hongguo.HGRankSub
 import app.iduanju.core.hongguo.HGSeries
 import app.iduanju.core.hongguo.HGSeriesDetail
 import app.iduanju.core.hongguo.SeasonParser
+import app.iduanju.core.plugin.PluginVideo
 import app.iduanju.ui.components.DS
 import app.iduanju.ui.components.glassPill
 import app.iduanju.ui.components.glassSurface
@@ -82,6 +83,13 @@ object PlayerNextDrama {
     /** 换一部: never offer [seriesId] again in this session. */
     fun skip(seriesId: String) { skipped.add(seriesId) }
 
+    /** Plugin short dramas may auto-continue within their own plugin; long-video plugins use episodes instead. */
+    fun isPluginShortDrama(seriesId: String): Boolean {
+        if (!PluginVideo.isPlugin(seriesId)) return false
+        val pid = PluginVideo.pluginId(seriesId) ?: return false
+        return IdjApp.instance.plugins.plugins.any { it.id == pid && it.type == "shortdrama" }
+    }
+
     suspend fun pickNextDrama(cur: HGSeriesDetail, watched: Set<String>): NextDramaPick? = withContext(Dispatchers.IO) {
         fun allowed(s: HGSeries) = s.seriesId.isNotEmpty() && s.seriesId != cur.seriesId && s.seriesId !in watched && s.seriesId !in skipped
 
@@ -93,6 +101,11 @@ object PlayerNextDrama {
             .filter { it.second > curSeason }
             .minByOrNull { it.second }
             ?.let { return@withContext NextDramaPick(it.first, 1) }
+
+        // Plugin sources stay inside their own catalogue: the 红果 boards would open a different source.
+        if (PluginVideo.isPlugin(cur.seriesId)) {
+            return@withContext pickWithinPlugin(cur, curSeason, ::allowed)
+        }
 
         // Tier 2 — same category, tag-matched popular pool.
         val genre = genreOf(cur.tags.ifEmpty { selfEntry?.tags.orEmpty() }, cur.title)
@@ -111,6 +124,32 @@ object PlayerNextDrama {
         // Tier 3 — general hot / recommended feed.
         val tier3 = pool(HGRankGenre.all).filter(::allowed)
         if (tier3.isNotEmpty()) NextDramaPick(randomPopular(tier3), 3) else null
+    }
+
+    /**
+     * Same-plugin fallback when the plugin declares no `seasons`: search the current title, prefer the next
+     * season of the same show (season markers parsed by [SeasonParser]), else another drama from the plugin.
+     */
+    private suspend fun pickWithinPlugin(
+        cur: HGSeriesDetail,
+        curSeason: Int,
+        allowed: (HGSeries) -> Boolean,
+    ): NextDramaPick? {
+        val pid = PluginVideo.pluginId(cur.seriesId) ?: return null
+        val plugin = try { IdjApp.instance.plugins.video(pid) } catch (e: CancellationException) { throw e } catch (_: Exception) { null } ?: return null
+        val base = SeasonParser.parse(cur.title).base.ifBlank { cur.title }.trim()
+        if (base.isEmpty()) return null
+        val page = try { plugin.search(base, 1, null) } catch (e: CancellationException) { throw e } catch (_: Exception) { null } ?: return null
+        val candidates = page.items.filter(allowed)
+        if (candidates.isEmpty()) return null
+        fun sameShow(s: HGSeries) = SeasonParser.parse(s.title).base.trim().equals(base, ignoreCase = true)
+        candidates.asSequence().filter(::sameShow)
+            .map { it to SeasonParser.seasonNo(it.title) }
+            .filter { it.second > curSeason }
+            .minByOrNull { it.second }
+            ?.let { return NextDramaPick(it.first, 1) }
+        val others = candidates.filterNot(::sameShow)
+        return NextDramaPick(randomPopular(others.ifEmpty { candidates }), 2)
     }
 
     /** 漫剧 / AI剧 / 真人剧 from the drama's own tags; [HGRankGenre.all] when nothing is known. */
