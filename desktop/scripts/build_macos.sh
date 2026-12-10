@@ -2,7 +2,37 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-export PATH="/opt/homebrew/bin:$PATH"
+
+# Homebrew lives at /opt/homebrew on Apple Silicon and /usr/local on Intel.
+# Detect the actual prefix instead of hardcoding the Apple Silicon one, so the
+# same script works on both runners and on a local Intel Mac.
+if [[ -x /opt/homebrew/bin/brew ]]; then
+  export PATH="/opt/homebrew/bin:$PATH"
+elif [[ -x /usr/local/bin/brew ]]; then
+  export PATH="/usr/local/bin:$PATH"
+fi
+
+HOST_ARCH="$(uname -m)"
+
+# Fail fast when a native dylib only carries the opposite architecture. This is
+# the classic symptom of reusing an arm64-only libmpv/idj_core on an Intel Mac.
+# Universal (x86_64 + arm64) binaries contain the host slice and pass.
+assert_host_arch() {
+  local dylib="$1"
+  local label="$2"
+  local archs
+  archs="$(lipo -archs "$dylib" 2>/dev/null || true)"
+  if [[ -z "$archs" ]]; then
+    echo "WARNING: cannot read architectures from ${label} (${dylib}); skipping check" >&2
+    return 0
+  fi
+  if [[ " ${archs} " != *" ${HOST_ARCH} "* ]]; then
+    echo "ERROR: ${label} (${dylib}) has archs [${archs}] but this build needs '${HOST_ARCH}'." >&2
+    echo "       Use an Intel/x86_64 or universal (x86_64+arm64) build of the native library." >&2
+    exit 1
+  fi
+  echo "       ${label}: ${archs} (host ${HOST_ARCH}) OK"
+}
 
 MAKE_DMG=0
 OUT_DIR="$ROOT/dist"
@@ -42,12 +72,13 @@ if [[ -z "$VERSION_LABEL" ]]; then
 fi
 VERSION_LABEL="${VERSION_LABEL#v}"
 
-echo "==> [1/3] Building Rust idj_core (release)..."
+echo "==> [1/3] Building Rust idj_core (release) on ${HOST_ARCH}..."
 (cd "$ROOT/rust" && cargo build --locked --release)
 
 echo "==> [2/3] Staging libidj_core.dylib for macOS..."
 mkdir -p "$ROOT/macos/Frameworks"
 cp "$ROOT/rust/target/release/libidj_core.dylib" "$ROOT/macos/Frameworks/libidj_core.dylib"
+assert_host_arch "$ROOT/rust/target/release/libidj_core.dylib" "libidj_core.dylib"
 
 echo "==> [3/3] Building Flutter macOS desktop app..."
 (cd "$ROOT" && flutter pub get && flutter build macos --release)
@@ -58,6 +89,12 @@ if [[ ! -d "$APP_BUNDLE" ]]; then
   exit 1
 fi
 
+# Verify every native dylib bundled by Flutter (notably libmpv from
+# media_kit_libs_macos_video) contains a slice for this architecture.
+while IFS= read -r -d '' _dylib; do
+  assert_host_arch "$_dylib" "$(basename "$_dylib")"
+done < <(find "$APP_BUNDLE/Contents" \( -type f -o -type L \) -name '*.dylib' -print0)
+
 mkdir -p "$APP_BUNDLE/Contents/Frameworks"
 cp "$ROOT/rust/target/release/libidj_core.dylib" "$APP_BUNDLE/Contents/Frameworks/libidj_core.dylib"
 install_name_tool -id "@rpath/libidj_core.dylib" "$APP_BUNDLE/Contents/Frameworks/libidj_core.dylib" || true
@@ -66,6 +103,8 @@ codesign --force --deep --sign - "$APP_BUNDLE" || true
 echo "==> Built macOS bundle cleanly: $APP_BUNDLE"
 
 if [[ "$MAKE_DMG" -eq 1 ]]; then
+  # uname -m yields x86_64 on Intel and arm64 on Apple Silicon, so the artifact
+  # name automatically distinguishes the two builds.
   ARCH="$(uname -m)"
   mkdir -p "$OUT_DIR"
   STAGE_DIR="$(mktemp -d)"
