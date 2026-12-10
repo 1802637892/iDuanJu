@@ -722,12 +722,26 @@ extension AppControllerSourcesExt on AppController {
   }
 
   Future<void> quitApp() async {
+    if (_quitting) return;
+    _quitting = true;
     try {
       await persistMiniWindowBounds();
     } catch (_) {}
     try {
       await videoPlayer.stop();
       await musicPlayer.stop();
+    } catch (_) {}
+    // Always remove the system tray icon before exiting so Windows (Shell_NotifyIcon NIM_DELETE)
+    // and macOS (NSStatusBar) never leave a ghost icon until hovered (#112 / #118).
+    try {
+      await trayManager.destroy();
+    } catch (_) {}
+    if (Platform.isWindows || Platform.isMacOS) {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
+    try {
+      await windowManager.setPreventClose(false);
+      await windowManager.destroy();
     } catch (_) {}
     exit(0);
   }

@@ -929,6 +929,7 @@ extension AppControllerPlaybackExt on AppController {
           windowFullScreen = false;
         }
         _savedWindowBounds = await windowManager.getBounds();
+        _verticalModeBeforeMini = verticalDramaMode;
         miniDramaWindowMode = true;
         verticalDramaMode = true;
         await windowManager.setAlwaysOnTop(true);
@@ -949,6 +950,12 @@ extension AppControllerPlaybackExt on AppController {
         // Remember where/size the mini window was so the next 9:16 session reopens identically.
         unawaited(persistMiniWindowBounds());
         miniDramaWindowMode = false;
+        if (_verticalModeBeforeMini != null) {
+          verticalDramaMode = _verticalModeBeforeMini!;
+          _verticalModeBeforeMini = null;
+        } else {
+          verticalDramaMode = settings.playerVerticalMode;
+        }
         await windowManager.setAlwaysOnTop(false);
         await windowManager.setMinimumSize(const Size(960, 640));
         if (_savedWindowBounds != null) {

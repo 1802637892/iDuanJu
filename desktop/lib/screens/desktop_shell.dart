@@ -1156,7 +1156,7 @@ class _ReleaseListModal extends StatelessWidget {
                                 )
                               : ListView.separated(
                                   itemCount: releases.length,
-                                  separatorBuilder: (_, __) => const SizedBox(height: 10),
+                                  separatorBuilder: (_, _) => const SizedBox(height: 10),
                                   itemBuilder: (context, idx) {
                                     final rel = releases[idx];
                                     final cmp = _compareVersionStrings(rel.version, currentVersion);

@@ -123,21 +123,6 @@ class TrayService with TrayListener, WindowListener {
   }
 
   Future<void> _forceExit() async {
-    try {
-      await ctrl.persistMiniWindowBounds();
-    } catch (_) {}
-    try {
-      await trayManager.destroy();
-    } catch (_) {}
-    // macOS removes the status item asynchronously on the platform thread; exiting immediately
-    // leaves a stale icon in the menu bar until the next hover/redraw.
-    if (Platform.isMacOS) {
-      await Future<void>.delayed(const Duration(milliseconds: 250));
-    }
-    try {
-      await windowManager.setPreventClose(false);
-      await windowManager.destroy();
-    } catch (_) {}
     await ctrl.quitApp();
   }
 

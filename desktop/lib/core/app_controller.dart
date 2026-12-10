@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'ffi_bridge.dart';
@@ -55,6 +56,8 @@ class AppController extends ChangeNotifier {
   bool musicNowPlayingOpen = false;
   int musicSubTab = 0; // 0: 发现, 1: 排行, 2: 典藏, 3: 正在播放, 4: 音源
   Rect? _savedWindowBounds;
+  bool? _verticalModeBeforeMini;
+  bool _quitting = false;
   String? toastMessage;
   Timer? _toastTimer;
   String? _activeStreamUrl;
