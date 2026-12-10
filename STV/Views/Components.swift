@@ -186,16 +186,15 @@ struct NumberedGrid: View {
     }
 
     private var rowSkeleton: some View {
-        HStack(alignment: .top, spacing: GridRowMetrics.coverToText) {
+        VStack(alignment: .leading, spacing: 10) {
             ShimmerBlock(corner: GridRowMetrics.coverCorner)
-                .frame(width: landscape ? GridRowMetrics.wideW : GridRowMetrics.posterW, height: GridRowMetrics.coverH)
+                .frame(maxWidth: .infinity)
+                .aspectRatio(16.0 / 10.0, contentMode: .fit)
             VStack(alignment: .leading, spacing: 7) {
-                ShimmerBlock(corner: 5).frame(height: 15).frame(maxWidth: .infinity, alignment: .leading)
-                ShimmerBlock(corner: 5).frame(width: 110, height: 11)
-                Spacer(minLength: 0)
+                ShimmerBlock(corner: 5).frame(height: 17).frame(maxWidth: .infinity, alignment: .leading)
+                ShimmerBlock(corner: 5).frame(width: 140, height: 11)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: GridRowMetrics.coverH)
         }
         .padding(GridRowMetrics.cardPad)
         .background(RoundedRectangle(cornerRadius: GridRowMetrics.cardCorner, style: .continuous).fill(STVTheme.glass))
@@ -226,7 +225,7 @@ struct NumberedGrid: View {
     }
 }
 
-// MARK: 单行横卡：左封面（含 rank / 新剧角标）+ 右信息
+// MARK: 单行大图：封面在上（含 rank / 新剧角标）+ 标题信息在下
 private struct NumberedRowCell: View {
     let series: HGSeries
     let rank: Int?
@@ -236,32 +235,33 @@ private struct NumberedRowCell: View {
 
     var body: some View {
         NavigationLink(value: Route.series(series)) {
-            HStack(alignment: .top, spacing: GridRowMetrics.coverToText) {
+            VStack(alignment: .leading, spacing: 10) {
                 Color.clear
-                    .frame(width: coverW, height: GridRowMetrics.coverH)
-                    .overlay { CoverView(url: series.cover, corner: 0, maxPixelSize: series.isLandscapeCover ? CoverPixels.wide : CoverPixels.poster) }
+                    .frame(maxWidth: .infinity)
+                    .aspectRatio(16.0 / 10.0, contentMode: .fit)
+                    .overlay { CoverView(url: series.cover, corner: 0, maxPixelSize: CoverPixels.wide) }
                     .overlay(alignment: .bottomLeading) {
                         if let rank {
                             Text(String(format: "%02d", rank))
                                 .font(.system(size: 20, weight: .black, design: .rounded)).italic()
                                 .foregroundStyle(rank <= 3 ? RankStyle.color(rank) : .white.opacity(0.85))
                                 .shadow(color: .black.opacity(0.65), radius: 2, x: 0, y: 1)
-                                .padding(.leading, 6).padding(.bottom, 3)
+                                .padding(.leading, 8).padding(.bottom, 5)
                         }
                     }
                     .overlay(alignment: .topTrailing) {
                         if series.isNew {
                             Text("新剧").font(.system(size: 10, weight: .semibold)).foregroundStyle(.white)
                                 .padding(.horizontal, 5).padding(.vertical, 2)
-                                .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 4)).padding(4)
+                                .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 4)).padding(6)
                         }
                     }
                     .clipShape(RoundedRectangle(cornerRadius: GridRowMetrics.coverCorner, style: .continuous))
                     .zoomSource(series.id, ns)
 
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 6) {
                     Text(series.title)
-                        .dsFont(15.5, .semibold, relativeTo: .subheadline)
+                        .dsFont(17, .semibold, relativeTo: .headline)
                         .foregroundStyle(STVTheme.text)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
@@ -281,21 +281,16 @@ private struct NumberedRowCell: View {
                                 .foregroundStyle(STVTheme.tertiary).lineLimit(1)
                         }
                         Spacer(minLength: 0)
-                    }
-
-                    Spacer(minLength: 0)
-
-                    // 单源没有分组「选择线路」入口，底部放热度补位，避免右侧大片空白
-                    if series.playCount > 0 {
-                        HStack(spacing: 4) {
-                            Image(systemName: "play.rectangle.fill").font(.system(size: 9))
-                            Text(Fmt.count(series.playCount)).dsFont(11.5, .medium, relativeTo: .caption)
+                        if series.playCount > 0 {
+                            HStack(spacing: 4) {
+                                Image(systemName: "play.rectangle.fill").font(.system(size: 10))
+                                Text(Fmt.count(series.playCount)).dsFont(11.5, .medium, relativeTo: .caption)
+                            }
+                            .foregroundStyle(STVTheme.accentWarm)
                         }
-                        .foregroundStyle(STVTheme.accentWarm)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: GridRowMetrics.coverH)   // 与封面等高，行基线不乱跳
             }
             .padding(GridRowMetrics.cardPad)
             .background(RoundedRectangle(cornerRadius: GridRowMetrics.cardCorner, style: .continuous).fill(STVTheme.glass))
