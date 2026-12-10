@@ -546,10 +546,10 @@ struct SearchView: View {
                         loadMore: { pager.loadMore() }
                     )
                 } else {
-                    NumberedGrid(items: pager.items, numbered: false, hasMore: pager.hasMore, loading: pager.isLoading) { pager.loadMore() }
+                    NumberedGrid(items: pager.items, numbered: false, hasMore: pager.hasMore, loading: pager.isLoading, displayName: displayName(for:)) { pager.loadMore() }
                 }
             } else {
-                NumberedGrid(items: pager.items, numbered: false, hasMore: pager.hasMore, loading: pager.isLoading) { pager.loadMore() }
+                NumberedGrid(items: pager.items, numbered: false, hasMore: pager.hasMore, loading: pager.isLoading, displayName: displayName(for:)) { pager.loadMore() }
             }
         }.padding(.vertical, 8)
     }
@@ -878,15 +878,28 @@ private struct GroupedSearchGrid: View {
     var loading = false
     let onOpenMulti: (SearchResultGroup) -> Void
     var loadMore: () -> Void = {}
-    @Environment(\.layoutMetrics) private var layout
     @Environment(\.zoomNS) private var ns
 
+    // MARK: 横卡尺寸令牌（与 Components.swift 的 GridRowMetrics 同一套数值，调参两处要对齐）
+    private enum M {
+        static let coverH: CGFloat = 108        // 左右封面对齐的基准高度
+        static let posterW: CGFloat = 81        // 3:4 -> 108 * 3/4
+        static let wideW: CGFloat = 173         // 16:10 -> 108 * 16/10
+        static let coverCorner: CGFloat = 10
+        static let cardCorner: CGFloat = 14
+        static let cardPad: CGFloat = 10
+        static let coverToText: CGFloat = 12
+        static let rowSpacing: CGFloat = 10
+        static let hInset: CGFloat = 16
+        static let prefetch: Int = 4            // 距底 N 行触发加载，别设得比一屏行数小
+    }
+
     private var landscape: Bool { groups.first?.primary.isLandscapeCover ?? false }
-    private var cols: [GridItem] { landscape ? layout.wideGridItems(spacing: 10) : layout.posterGridItems(spacing: 10) }
 
     var body: some View {
-        let trigger = groups.dropLast(max(0, min(groups.count - 1, cols.count * 3))).last?.id
-        LazyVGrid(columns: cols, spacing: 16) {
+        // 单列布局：按固定行数预加载，避免触底才发请求
+        let trigger = groups.dropLast(max(0, min(groups.count - 1, M.prefetch))).last?.id
+        LazyVStack(spacing: M.rowSpacing) {
             ForEach(Array(groups.enumerated()), id: \.element.id) { i, g in
                 Group {
                     if g.sourceCount > 1 {
@@ -894,75 +907,101 @@ private struct GroupedSearchGrid: View {
                             DS.tick()
                             onOpenMulti(g)
                         } label: {
-                            cardBody(for: g)
+                            rowCard(for: g)
                         }
-                        .buttonStyle(PressScale(scale: 0.97))
+                        .buttonStyle(PressScale(scale: 0.985))
                     } else {
                         NavigationLink(value: Route.series(g.primary)) {
-                            cardBody(for: g)
+                            rowCard(for: g)
                         }
-                        .buttonStyle(PressScale(scale: 0.97))
+                        .buttonStyle(PressScale(scale: 0.985))
                     }
                 }
                 .onAppear { if hasMore, !loading, g.id == trigger || i == groups.count - 1 { loadMore() } }
             }
             if loading {
-                ForEach(0..<cols.count, id: \.self) { _ in
-                    VStack(alignment: .leading, spacing: 6) {
-                        ShimmerBlock().aspectRatio(landscape ? 16/10 : 3/4, contentMode: .fit)
-                        ShimmerBlock(corner: 5).frame(height: 12)
-                    }
-                }
+                ForEach(0..<M.prefetch, id: \.self) { _ in rowSkeleton }
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, M.hInset)
+        .padding(.vertical, 2)
         if !hasMore && !loading && !groups.isEmpty {
             Text("没有更多了").font(.caption).foregroundStyle(STVTheme.tertiary).frame(maxWidth: .infinity).padding()
         }
     }
 
-    private func cardBody(for g: SearchResultGroup) -> some View {
+    // MARK: 单行横卡：左封面 + 右信息
+    private func rowCard(for g: SearchResultGroup) -> some View {
         let series = g.primary
-        return VStack(alignment: .leading, spacing: 6) {
+        let coverW = series.isLandscapeCover ? M.wideW : M.posterW
+        return HStack(alignment: .top, spacing: M.coverToText) {
             Color.clear
-                .aspectRatio(series.isLandscapeCover ? 16/10 : 3/4, contentMode: .fit)
+                .frame(width: coverW, height: M.coverH)
                 .overlay { CoverView(url: series.cover, corner: 0, maxPixelSize: series.isLandscapeCover ? CoverPixels.wide : CoverPixels.poster) }
-                .overlay(alignment: .bottom) {
-                    LinearGradient(colors: [.clear, .black.opacity(0.55)], startPoint: .center, endPoint: .bottom).allowsHitTesting(false)
-                }
-                .overlay(alignment: .topLeading) {
-                    if g.sourceCount > 1 {
-                        HStack(spacing: 3) {
-                            Image(systemName: "square.stack.3d.up.fill").font(.system(size: 9, weight: .bold))
-                            Text("\(g.sourceCount) 源").font(.system(size: 10.5, weight: .bold))
-                        }
-                        .foregroundStyle(STVTheme.onAccent)
-                        .padding(.horizontal, 6.5).padding(.vertical, 3)
-                        .background(STVTheme.accent, in: Capsule())
-                        .padding(6)
-                    } else {
-                        Text(displayName(series.source))
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .padding(.horizontal, 6).padding(.vertical, 2.5)
-                            .background(.black.opacity(0.58), in: Capsule())
-                            .padding(6)
-                    }
-                }
-                .overlay(alignment: .bottomTrailing) {
+                .clipShape(RoundedRectangle(cornerRadius: M.coverCorner, style: .continuous))
+                .zoomSource(series.id, ns)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(series.title)
+                    .dsFont(15.5, .semibold, relativeTo: .subheadline)
+                    .foregroundStyle(STVTheme.text)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+
+                // 副信息：来源 + meta（原先压在封面上的两处文字挪到这里）
+                HStack(spacing: 6) {
+                    Text(displayName(series.source))
+                        .dsFont(11, .medium, relativeTo: .caption2)
+                        .foregroundStyle(STVTheme.secondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(STVTheme.glass, in: Capsule())
                     let m = Fmt.meta(series)
                     if !m.isEmpty {
-                        Text(m).font(.caption2).foregroundStyle(.white.opacity(0.9)).lineLimit(1)
-                            .padding(.horizontal, 6).padding(.vertical, 4)
+                        Text(m).dsFont(11.5, relativeTo: .caption)
+                            .foregroundStyle(STVTheme.tertiary).lineLimit(1)
                     }
+                    Spacer(minLength: 0)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .zoomSource(series.id, ns)
-            Text(series.title).font(.subheadline.weight(.medium)).foregroundStyle(STVTheme.text).lineLimit(series.isLandscapeCover ? 2 : 1)
-                .multilineTextAlignment(.leading)
+
+                Spacer(minLength: 0)
+
+                // 多源入口：横卡有横向空间，做成明确引导而非小角标
+                if g.sourceCount > 1 {
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.stack.3d.up.fill").font(.system(size: 9, weight: .bold))
+                        Text("\(g.sourceCount) 个源 · 选择线路").dsFont(11.5, .semibold, relativeTo: .caption)
+                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(STVTheme.accent)
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(STVTheme.accentSoft, in: Capsule())
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: M.coverH)          // 与封面等高，右侧基线不跳行
         }
+        .padding(M.cardPad)
+        .background(RoundedRectangle(cornerRadius: M.cardCorner, style: .continuous).fill(STVTheme.glass))
+        .overlay(RoundedRectangle(cornerRadius: M.cardCorner, style: .continuous).strokeBorder(STVTheme.cardBorder, lineWidth: 0.8))
         .contentShape(Rectangle())
+    }
+
+    private var rowSkeleton: some View {
+        HStack(alignment: .top, spacing: M.coverToText) {
+            ShimmerBlock(corner: M.coverCorner)
+                .frame(width: landscape ? M.wideW : M.posterW, height: M.coverH)
+            VStack(alignment: .leading, spacing: 7) {
+                ShimmerBlock(corner: 5).frame(height: 15).frame(maxWidth: .infinity, alignment: .leading)
+                ShimmerBlock(corner: 5).frame(width: 110, height: 11)
+                Spacer(minLength: 0)
+                ShimmerBlock(corner: 9).frame(width: 96, height: 18)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: M.coverH)
+        }
+        .padding(M.cardPad)
+        .background(RoundedRectangle(cornerRadius: M.cardCorner, style: .continuous).fill(STVTheme.glass))
     }
 }
 
