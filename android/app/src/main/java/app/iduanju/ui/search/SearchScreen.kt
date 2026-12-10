@@ -69,7 +69,6 @@ import app.iduanju.core.hongguo.HGSeries
 import app.iduanju.core.util.SearchResultGrouper
 import app.iduanju.ui.components.*
 import app.iduanju.ui.home.HomeFmt
-import app.iduanju.ui.home.HomePosterCard
 import app.iduanju.ui.theme.IdjThemeColors
 import coil.compose.AsyncImage
 import androidx.compose.animation.AnimatedVisibility
@@ -518,12 +517,11 @@ fun SearchScreen(
                         }
                     }
                     LazyVerticalGrid(
-                        columns = GridCells.Fixed(cols),
+                        columns = GridCells.Fixed(1),
                         modifier = Modifier.fillMaxSize(),
                         state = grid,
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = topBarH + 8.dp, bottom = bottomPad),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         if (isMultiSource && items.isNotEmpty()) {
                             item("group_header", full, "group_header") {
@@ -551,7 +549,7 @@ fun SearchScreen(
                                 val primarySrcId = vm.itemSources[g.primary.seriesId] ?: SearchResultGrouper.inferSourceId(g.primary.seriesId)
                                 val badgeLabel = if (g.sourceCount > 1) "${g.sourceCount} 源" else (sourceLabelById[primarySrcId] ?: "")
                                 Box(Modifier.animateItem()) {
-                                    GroupedSearchPosterCard(
+                                    SearchResultRow(
                                         series = g.primary,
                                         badgeLabel = badgeLabel,
                                         isMulti = g.sourceCount > 1,
@@ -568,12 +566,23 @@ fun SearchScreen(
                             }
                         } else {
                             items(items, key = { it.seriesId + "|" + it.title }, contentType = { "poster" }) { s ->
-                                Box(Modifier.animateItem()) { HomePosterCard(s, openFromList) }
+                                Box(Modifier.animateItem()) {
+                                    val srcId = vm.itemSources[s.seriesId] ?: SearchResultGrouper.inferSourceId(s.seriesId)
+                                    SearchResultRow(
+                                        series = s,
+                                        badgeLabel = sourceLabelById[srcId] ?: "",
+                                        isMulti = false,
+                                        onClick = {
+                                            app.iduanju.data.Catalog.rememberPreview(s.seriesId, s.title, s.cover)
+                                            openFromList(s.seriesId)
+                                        },
+                                    )
+                                }
                             }
                         }
                         val v = verify
                         if (items.isEmpty()) when {
-                            loading -> items(cols * 3, key = { "skeleton$it" }, contentType = { "skeleton" }) { PosterSkeleton() }
+                            loading -> items(6, key = { "skeleton$it" }, contentType = { "skeleton" }) { SearchRowSkeleton() }
                             v != null -> item("state", full, "state") { app.iduanju.huangguo.VerifyRequiredState(v) { loadMore(true) } }
                             err != null -> item("state", full, "state") { ErrorState("加载失败", note = err) { loadMore(true) } }
                             else -> item("state", full, "state") {
@@ -925,27 +934,38 @@ fun SearchScreen(
 }
 
 @Composable
-private fun GroupedSearchPosterCard(
+private fun SearchResultRow(
     series: HGSeries,
     badgeLabel: String,
     isMulti: Boolean,
     onClick: () -> Unit,
 ) {
     val c = IdjThemeColors
-    Column(Modifier.pressClick(0.97f, onClick = onClick)) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .pressClick(0.98f, onClick = onClick)
+            .clip(RoundedCornerShape(12.dp))
+            .background(c.card)
+            .padding(10.dp),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
         Box(
-            Modifier.fillMaxWidth().aspectRatio(3f / 4f)
-                .clip(RoundedCornerShape(10.dp))
+            Modifier
+                .width(132.dp)
+                .aspectRatio(16f / 10f)
+                .clip(RoundedCornerShape(8.dp))
                 .background(c.glass)
-                .border(0.6.dp, c.text.copy(0.12f), RoundedCornerShape(10.dp)),
+                .border(0.6.dp, c.text.copy(0.12f), RoundedCornerShape(8.dp)),
         ) {
             AsyncImage(series.cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
             if (badgeLabel.isNotEmpty()) {
                 Row(
-                    Modifier.align(Alignment.TopStart).padding(6.dp)
+                    Modifier.align(Alignment.TopStart).padding(5.dp)
                         .clip(CircleShape)
                         .background(if (isMulti) c.accent else Color.Black.copy(0.60f))
-                        .padding(horizontal = 6.dp, vertical = 2.5.dp),
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
@@ -974,18 +994,49 @@ private fun GroupedSearchPosterCard(
                 )
             }
         }
-        Text(
-            series.title,
-            color = c.text,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(top = 6.dp),
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                series.title,
+                color = c.text,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            series.subtitle?.takeIf { it.isNotBlank() }?.let {
+                Text(it, color = c.secondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            val meta = HomeFmt.meta(series)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (series.episodeCount > 0) {
+                    Text("全 ${series.episodeCount} 集", color = c.secondary, fontSize = 11.5.sp, maxLines = 1)
+                }
+                if (meta.isNotEmpty()) {
+                    Text(meta, color = c.secondary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchRowSkeleton() {
+    val c = IdjThemeColors
+    Row(
+        Modifier.fillMaxWidth().padding(10.dp),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            Modifier
+                .width(132.dp)
+                .aspectRatio(16f / 10f)
+                .clip(RoundedCornerShape(8.dp))
+                .background(c.glass),
         )
-        val meta = HomeFmt.meta(series)
-        if (meta.isNotEmpty()) {
-            Text(meta, color = c.secondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
+        Column(Modifier.weight(1f).padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.fillMaxWidth(0.72f).height(14.dp).clip(RoundedCornerShape(6.dp)).background(c.glass))
+            Box(Modifier.fillMaxWidth(0.45f).height(12.dp).clip(RoundedCornerShape(6.dp)).background(c.glass))
         }
     }
 }
