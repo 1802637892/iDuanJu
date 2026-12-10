@@ -930,25 +930,37 @@ private struct GroupedSearchGrid: View {
         }
     }
 
-    // MARK: 单行横卡：左封面 + 右信息
+    // MARK: 单行大图：封面在上 + 标题信息在下
     private func rowCard(for g: SearchResultGroup) -> some View {
         let series = g.primary
-        let coverW = series.isLandscapeCover ? M.wideW : M.posterW
-        return HStack(alignment: .top, spacing: M.coverToText) {
+        return VStack(alignment: .leading, spacing: 10) {
             Color.clear
-                .frame(width: coverW, height: M.coverH)
-                .overlay { CoverView(url: series.cover, corner: 0, maxPixelSize: series.isLandscapeCover ? CoverPixels.wide : CoverPixels.poster) }
+                .frame(maxWidth: .infinity)
+                .aspectRatio(16.0 / 10.0, contentMode: .fit)
+                .overlay { CoverView(url: series.cover, corner: 0, maxPixelSize: CoverPixels.wide) }
+                .overlay(alignment: .topTrailing) {
+                    if g.sourceCount > 1 {
+                        HStack(spacing: 3) {
+                            Image(systemName: "square.stack.3d.up.fill").font(.system(size: 9, weight: .bold))
+                            Text("\(g.sourceCount) 源").dsFont(11, .semibold, relativeTo: .caption)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(.black.opacity(0.55), in: Capsule())
+                        .padding(8)
+                    }
+                }
                 .clipShape(RoundedRectangle(cornerRadius: M.coverCorner, style: .continuous))
                 .zoomSource(series.id, ns)
 
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 6) {
                 Text(series.title)
-                    .dsFont(15.5, .semibold, relativeTo: .subheadline)
+                    .dsFont(17, .semibold, relativeTo: .headline)
                     .foregroundStyle(STVTheme.text)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
 
-                // 副信息：来源 + meta（原先压在封面上的两处文字挪到这里）
+                // 副信息：来源 + meta，统一放到图片下方
                 HStack(spacing: 6) {
                     Text(displayName(series.source))
                         .dsFont(11, .medium, relativeTo: .caption2)
@@ -964,22 +976,16 @@ private struct GroupedSearchGrid: View {
                     Spacer(minLength: 0)
                 }
 
-                Spacer(minLength: 0)
-
-                // 多源入口：横卡有横向空间，做成明确引导而非小角标
+                // 多源入口：图上文下布局下做成图片下方的一行文字引导
                 if g.sourceCount > 1 {
                     HStack(spacing: 4) {
-                        Image(systemName: "square.stack.3d.up.fill").font(.system(size: 9, weight: .bold))
-                        Text("\(g.sourceCount) 个源 · 选择线路").dsFont(11.5, .semibold, relativeTo: .caption)
-                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                        Text("选择线路 · 共 \(g.sourceCount) 个源").dsFont(12, .semibold, relativeTo: .subheadline)
+                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
                     }
                     .foregroundStyle(STVTheme.accent)
-                    .padding(.horizontal, 7).padding(.vertical, 3)
-                    .background(STVTheme.accentSoft, in: Capsule())
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: M.coverH)          // 与封面等高，右侧基线不跳行
         }
         .padding(M.cardPad)
         .background(RoundedRectangle(cornerRadius: M.cardCorner, style: .continuous).fill(STVTheme.glass))
@@ -988,17 +994,15 @@ private struct GroupedSearchGrid: View {
     }
 
     private var rowSkeleton: some View {
-        HStack(alignment: .top, spacing: M.coverToText) {
+        VStack(alignment: .leading, spacing: 10) {
             ShimmerBlock(corner: M.coverCorner)
-                .frame(width: landscape ? M.wideW : M.posterW, height: M.coverH)
+                .frame(maxWidth: .infinity)
+                .aspectRatio(16.0 / 10.0, contentMode: .fit)
             VStack(alignment: .leading, spacing: 7) {
-                ShimmerBlock(corner: 5).frame(height: 15).frame(maxWidth: .infinity, alignment: .leading)
-                ShimmerBlock(corner: 5).frame(width: 110, height: 11)
-                Spacer(minLength: 0)
-                ShimmerBlock(corner: 9).frame(width: 96, height: 18)
+                ShimmerBlock(corner: 5).frame(height: 17).frame(maxWidth: .infinity, alignment: .leading)
+                ShimmerBlock(corner: 5).frame(width: 140, height: 11)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: M.coverH)
         }
         .padding(M.cardPad)
         .background(RoundedRectangle(cornerRadius: M.cardCorner, style: .continuous).fill(STVTheme.glass))
