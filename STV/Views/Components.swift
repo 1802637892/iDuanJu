@@ -263,7 +263,6 @@ private struct NumberedRowCell: View {
                     Text(series.title)
                         .dsFont(17, .semibold, relativeTo: .headline)
                         .foregroundStyle(STVTheme.text)
-                        .lineLimit(2)
                         .multilineTextAlignment(.leading)
 
                     HStack(spacing: 6) {
