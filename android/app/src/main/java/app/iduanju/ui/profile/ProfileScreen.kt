@@ -67,6 +67,7 @@ fun ProfileScreen(onOpenDetail: (String) -> Unit = {}) {
     var loginPluginId by remember { mutableStateOf<String?>(null) }
     var confirmLogoutPlugin by remember { mutableStateOf<Pair<String, String>?>(null) }
     var editUpdateMirror by remember { mutableStateOf(false) }
+    var showReleaseList by remember { mutableStateOf(false) }
     var backupBusy by remember { mutableStateOf(false) }
     // Most rows sit far above the footer that shows the outcome, so it is also announced as a toast.
     val notify: (String) -> Unit = { message = it; GlassToast.show(it, long = true) }
@@ -245,6 +246,12 @@ fun ProfileScreen(onOpenDetail: (String) -> Unit = {}) {
                 scope.launch { up.manualCheck()?.let(notify) }
             }
             RowDivider()
+            LinkRow(
+                "版本列表与回退",
+                ProfileIcons.update,
+                sub = "查看所有 Android 历史版本，更新异常时可下载旧版回退",
+            ) { showReleaseList = true }
+            RowDivider()
             SwitchRow(
                 "自动检测更新",
                 ProfileIcons.update,
@@ -406,6 +413,10 @@ fun ProfileScreen(onOpenDetail: (String) -> Unit = {}) {
                 }
             },
         )
+    }
+
+    if (showReleaseList) {
+        app.iduanju.update.ReleaseListDialog(ia.updater) { showReleaseList = false }
     }
 
     if (editUpdateMirror) {

@@ -513,28 +513,54 @@ extension _PluginsScreenSettingsExt on _PluginsScreenState {
               _buildNetworkProxySection(c, ctrl),
               const SizedBox(height: 24),
               YMDoodleSectionHeader(
-                title: '软件更新',
+                title: Platform.isWindows ? '软件更新与版本' : '版本列表',
                 note: 'v${ctrl.appVersion} · ${Platform.isMacOS ? "macOS" : (Platform.isWindows ? "Windows" : "Linux")}',
-                trailing: YMAsyncButton(
-                  label: ctrl.checkingUpdate ? '检查中…' : '检查更新',
-                  loadingLabel: '检查中…',
-                  icon: Icons.system_update_alt_rounded,
-                  focused: true,
-                  height: 32,
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                  onPressed: () => ctrl.checkForUpdate(manual: true),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    YMControlSurface(
+                      radius: 999,
+                      height: 32,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      onTap: () => ctrl.openReleaseListModal(),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.history_rounded, size: 15, color: c.text),
+                          const SizedBox(width: 5),
+                          Text(
+                            '版本列表',
+                            style: TextStyle(color: c.text, fontSize: 12.5, fontWeight: FontWeight.w600),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (Platform.isWindows) ...[
+                      const SizedBox(width: 8),
+                      YMAsyncButton(
+                        label: ctrl.checkingUpdate ? '检查中…' : '检查更新',
+                        loadingLabel: '检查中…',
+                        icon: Icons.system_update_alt_rounded,
+                        focused: true,
+                        height: 32,
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        onPressed: () => ctrl.checkForUpdate(manual: true),
+                      ),
+                    ],
+                  ],
                 ),
               ),
               const SizedBox(height: 8),
-              _SettingSwitchRow(
-                title: '启动时自动检测更新',
-                subtitle: '开启后每次启动自动检测 GitHub Releases 新版本（每 6 小时至多一次），关闭后仍可随时手动检查',
-                value: ctrl.settings.autoCheckUpdate,
-                onChanged: (v) async {
-                  await ctrl.updateSettings(ctrl.settings.copyWith(autoCheckUpdate: v));
-                  ctrl.showToast(v ? '已开启启动自动检测更新' : '已关闭自动检测更新');
-                },
-              ),
+              if (Platform.isWindows)
+                _SettingSwitchRow(
+                  title: '启动时自动检测更新',
+                  subtitle: '开启后每次启动自动检测 Windows 安装版新版本（每 6 小时至多一次），支持一键自动覆盖安装与版本回退',
+                  value: ctrl.settings.autoCheckUpdate,
+                  onChanged: (v) async {
+                    await ctrl.updateSettings(ctrl.settings.copyWith(autoCheckUpdate: v));
+                    ctrl.showToast(v ? '已开启启动自动检测更新' : '已关闭自动检测更新');
+                  },
+                ),
               Container(
                 padding: const EdgeInsets.symmetric(vertical: 12),
                 decoration: BoxDecoration(

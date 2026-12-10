@@ -94,13 +94,17 @@ class AppUpdater(private val ctx: Context) {
     fun ignore(r: AppRelease) { sp.edit().putString(KEY_IGNORED, r.tag).apply(); dismiss() }
     fun dismiss() { offer = null; if (phase !is Phase.Downloading) phase = Phase.Idle }
 
+    fun selectRelease(r: AppRelease) {
+        present(r)
+    }
+
     private fun present(r: AppRelease) {
         offer = r
         val f = apkFile(r)
         phase = if (f.isFile && f.length() == r.apkSize) Phase.Ready(f) else Phase.Idle
     }
 
-    private suspend fun fetchNewer(): AppRelease? = withContext(Dispatchers.IO) {
+    private suspend fun fetchReleasesJson(): String = withContext(Dispatchers.IO) {
         val mirror = mirrorPrefix
         val urls = buildList {
             if (mirror.isNotEmpty()) add(AppRelease.applyMirror(AppRelease.API, mirror))
@@ -116,14 +120,19 @@ class AppUpdater(private val ctx: Context) {
                 return@withContext http.newCall(req).execute().use { resp ->
                     if (resp.code == 403 || resp.code == 429) error("GitHub 请求过于频繁，请稍后再试")
                     if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                    AppRelease.newestAndroid(resp.body!!.string())
-                }?.takeIf { AppRelease.compare(it.version, currentVersion) > 0 }
+                    resp.body!!.string()
+                }
             } catch (e: Exception) {
                 lastError = e
             }
         }
         throw lastError ?: IllegalStateException("无法连接更新服务器")
     }
+
+    suspend fun fetchReleaseList(): List<AppRelease> = AppRelease.allAndroid(fetchReleasesJson())
+
+    private suspend fun fetchNewer(): AppRelease? =
+        AppRelease.newestAndroid(fetchReleasesJson())?.takeIf { AppRelease.compare(it.version, currentVersion) > 0 }
 
     private fun apkFile(r: AppRelease) = File(dir, "iDuanJu-${r.versionName}-android.apk")
 

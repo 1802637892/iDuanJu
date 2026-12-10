@@ -16,6 +16,7 @@ data class AppRelease(
     /** Lower-case hex SHA-256 from the asset's `digest` ("sha256:…"), when GitHub provides it. */
     val sha256: String?,
     val htmlUrl: String,
+    val publishedAt: String = "",
 ) {
     val versionName get() = version.joinToString(".")
 
@@ -85,8 +86,8 @@ data class AppRelease(
             intervalMs: Long,
         ): Boolean = autoCheckEnabled && (nowMs - lastCheckMs >= intervalMs)
 
-        /** Newest non-draft release that carries an .apk (supports both unified releases and legacy `*-android` tags). */
-        fun newestAndroid(json: String): AppRelease? {
+        /** All non-draft releases that carry an .apk, sorted by version descending. */
+        fun allAndroid(json: String): List<AppRelease> {
             val arr = JSONArray(json)
             val out = mutableListOf<AppRelease>()
             for (i in 0 until arr.length()) {
@@ -106,10 +107,14 @@ data class AppRelease(
                     apkSize = apk.optLong("size"),
                     sha256 = apk.optString("digest").takeIf { it.startsWith("sha256:") }?.removePrefix("sha256:")?.lowercase(),
                     htmlUrl = r.optString("html_url"),
+                    publishedAt = r.optString("published_at"),
                 )
             }
-            return out.maxWithOrNull { a, b -> compare(a.version, b.version) }
+            return out.sortedWith { a, b -> compare(b.version, a.version) }
         }
+
+        /** Newest non-draft release that carries an .apk (supports both unified releases and legacy `*-android` tags). */
+        fun newestAndroid(json: String): AppRelease? = allAndroid(json).firstOrNull()
 
         /** Strips markdown noise (headings, bold, code fences, the 校验 block) so the notes read cleanly in a dialog. */
         fun plainNotes(md: String): String = md.substringBefore("### 校验").lines()

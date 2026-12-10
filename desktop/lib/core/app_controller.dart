@@ -218,6 +218,12 @@ class AppController extends ChangeNotifier {
   PendingDomainAuthRequest? pendingDomainAuth;
   AppReleaseInfo? availableUpdate;
   bool checkingUpdate = false;
+  bool showReleaseListModal = false;
+  bool loadingReleaseList = false;
+  String? releaseListError;
+  List<AppReleaseInfo> releaseList = const [];
+  bool isInstalledWindows = false;
+  String? installingReleaseTag;
   String get appVersion =>
       (core?.appVersion.isNotEmpty ?? false) ? core!.appVersion : '1.0.20';
   final Map<String, Future<bool>> _inflightDomainAuth = {};
@@ -1055,13 +1061,15 @@ class AppController extends ChangeNotifier {
       initialized = true;
       notifyListeners();
       if (settings.autoCheckUpdate) {
-        unawaited(
-          Future<void>.delayed(const Duration(seconds: 2), () {
-            if (!_disposed && settings.autoCheckUpdate) {
-              unawaited(checkForUpdate(manual: false));
-            }
-          }),
-        );
+        if (Platform.isWindows) {
+          unawaited(
+            Future<void>.delayed(const Duration(seconds: 2), () {
+              if (!_disposed && settings.autoCheckUpdate) {
+                unawaited(checkForUpdate(manual: false));
+              }
+            }),
+          );
+        }
       }
       final first = videoSources.firstOrNull;
       if (first != null) {

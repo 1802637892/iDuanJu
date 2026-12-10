@@ -1,6 +1,7 @@
 param(
   [string]$OutDir = "",
-  [string]$VersionLabel = ""
+  [string]$VersionLabel = "",
+  [switch]$SkipInstaller
 )
 
 $ErrorActionPreference = "Stop"
@@ -95,7 +96,7 @@ if (Test-Path $ZipPath) {
   Remove-Item $ZipPath -Force
 }
 
-Write-Host "==> [4/4] Packaging portable ZIP: $ZipPath ..."
+Write-Host "==> [4/5] Packaging portable ZIP: $ZipPath ..."
 $StageRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("idj_win_stage_" + [System.Guid]::NewGuid().ToString("N"))
 $AppFolder = Join-Path $StageRoot "iDuanJu-$VersionLabel-windows-x64"
 New-Item -ItemType Directory -Force -Path $AppFolder | Out-Null
@@ -111,3 +112,52 @@ try {
 $Hash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 Set-Content -Path "$ZipPath.sha256" -Value "$Hash  $ZipName" -Encoding Ascii
 Write-Host "==> Created Windows portable package: $ZipPath (SHA256: $Hash)"
+
+if (-not $SkipInstaller) {
+  Write-Host "==> [5/5] Building Windows installer EXE (Inno Setup)..."
+  $IsccCmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+  $IsccPath = if ($IsccCmd) { $IsccCmd.Source } else { "" }
+  if (-not $IsccPath) {
+    foreach ($Candidate in @(
+      "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+      "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+      "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe"
+    )) {
+      if (Test-Path -LiteralPath $Candidate -PathType Leaf) {
+        $IsccPath = $Candidate
+        break
+      }
+    }
+  }
+  if (-not $IsccPath) {
+    throw "Inno Setup compiler (ISCC.exe) not found. Install Inno Setup 6 or pass -SkipInstaller."
+  }
+
+  $InstallerBase = "iDuanJu-$VersionLabel-windows-x64-setup"
+  $InstallerName = "$InstallerBase.exe"
+  $InstallerPath = Join-Path $OutDir $InstallerName
+  if (Test-Path $InstallerPath) {
+    Remove-Item $InstallerPath -Force
+  }
+
+  $InstallerStage = Join-Path ([System.IO.Path]::GetTempPath()) ("idj_win_inst_" + [System.Guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Force -Path $InstallerStage | Out-Null
+  try {
+    Copy-Item -Path (Join-Path $ReleaseDir "*") -Destination $InstallerStage -Recurse -Force
+    Set-Content -Path (Join-Path $InstallerStage ".iduanju-installed") -Value $VersionLabel -Encoding Ascii
+    $IssPath = Join-Path $PSScriptRoot "installer.iss"
+    & $IsccPath "/DAppVersion=$VersionLabel" "/DSourceDir=$InstallerStage" "/DOutputDir=$OutDir" "/DOutputBaseName=$InstallerBase" $IssPath
+    if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
+  } finally {
+    if (Test-Path $InstallerStage) {
+      Remove-Item $InstallerStage -Recurse -Force
+    }
+  }
+
+  if (-not (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) {
+    throw "Expected installer executable not found at $InstallerPath"
+  }
+  $InstallerHash = (Get-FileHash -Path $InstallerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+  Set-Content -Path "$InstallerPath.sha256" -Value "$InstallerHash  $InstallerName" -Encoding Ascii
+  Write-Host "==> Created Windows installer: $InstallerPath (SHA256: $InstallerHash)"
+}

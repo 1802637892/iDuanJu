@@ -17,7 +17,8 @@ use crate::sync::base::delete_base;
 use crate::sync::flow::run_webdav_sync;
 use crate::sync::music::canonical_track_key;
 use crate::updater::{
-    fetch_newer_release, normalize_mirror_prefix, should_auto_check, UpdateCheckOutcome,
+    download_and_launch_windows_installer, fetch_newer_release, fetch_release_list,
+    is_installed_windows_build, normalize_mirror_prefix, should_auto_check, UpdateCheckOutcome,
     AUTO_CHECK_INTERVAL_MS,
 };
 use parking_lot::RwLock;
@@ -314,6 +315,15 @@ impl CoreEngine {
                             release: None,
                         }));
                     }
+                    if !platform.eq_ignore_ascii_case("windows") {
+                        return Ok(json!(UpdateCheckOutcome {
+                            current_version: APP_VERSION.to_string(),
+                            has_update: false,
+                            skipped: true,
+                            reason: Some("unsupported_platform".to_string()),
+                            release: None,
+                        }));
+                    }
                     if !should_auto_check(true, last_ms, now_ms, AUTO_CHECK_INTERVAL_MS) {
                         return Ok(json!(UpdateCheckOutcome {
                             current_version: APP_VERSION.to_string(),
@@ -374,6 +384,47 @@ impl CoreEngine {
                 s.state.settings.update_mirror_prefix = norm.clone();
                 s.save().map_err(|e| ("E_INTERNAL".into(), e))?;
                 Ok(json!({ "mirror": norm, "settings": s.state.settings }))
+            }
+            "app.list_releases" => {
+                let platform = {
+                    let raw = str_p("platform");
+                    if raw.is_empty() {
+                        std::env::consts::OS.to_string()
+                    } else {
+                        raw
+                    }
+                };
+                let mirror = self.store.read().state.settings.update_mirror_prefix.clone();
+                let releases = fetch_release_list(&platform, &mirror)
+                    .await
+                    .map_err(|e| ("E_NETWORK".into(), e))?;
+                Ok(json!({
+                    "currentVersion": APP_VERSION,
+                    "platform": platform,
+                    "isInstalledWindows": is_installed_windows_build(),
+                    "releases": releases,
+                }))
+            }
+            "app.install_windows_release" => {
+                let asset_url = str_p("assetUrl");
+                let asset_name = str_p("assetName");
+                let sha256 = p
+                    .get("sha256")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let mirror = self.store.read().state.settings.update_mirror_prefix.clone();
+                let path = download_and_launch_windows_installer(
+                    &asset_url,
+                    &asset_name,
+                    sha256.as_deref(),
+                    &mirror,
+                )
+                .await
+                .map_err(|e| ("E_UPDATE".into(), e))?;
+                Ok(json!({
+                    "launched": true,
+                    "installerPath": path,
+                }))
             }
 
             // -------- Settings & Library --------

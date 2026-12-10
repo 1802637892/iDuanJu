@@ -47,6 +47,9 @@ class AppReleaseTest {
         assertEquals("1.0.21", r.versionName)
         assertEquals("https://dl/1.0.21.apk", r.apkUrl)
         assertEquals("beef", r.sha256)
+
+        val all = AppRelease.allAndroid(json)
+        assertEquals(listOf("v1.0.21-release", "v1.0.20-release-android"), all.map { it.tag })
     }
 
     @Test fun noneWhenEmpty() { assertNull(AppRelease.newestAndroid("[]")) }

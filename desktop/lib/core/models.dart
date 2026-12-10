@@ -1572,6 +1572,8 @@ class AppReleaseInfo {
   final int assetSize;
   final String? sha256;
   final String htmlUrl;
+  final String publishedAt;
+  final bool isInstaller;
 
   const AppReleaseInfo({
     required this.tag,
@@ -1584,6 +1586,8 @@ class AppReleaseInfo {
     required this.assetSize,
     this.sha256,
     required this.htmlUrl,
+    this.publishedAt = '',
+    this.isInstaller = false,
   });
 
   factory AppReleaseInfo.fromJson(Map<String, dynamic> j) => AppReleaseInfo(
@@ -1597,6 +1601,9 @@ class AppReleaseInfo {
         assetSize: (j['assetSize'] as num?)?.toInt() ?? 0,
         sha256: j['sha256']?.toString(),
         htmlUrl: (j['htmlUrl'] ?? '').toString(),
+        publishedAt: (j['publishedAt'] ?? '').toString(),
+        isInstaller: j['isInstaller'] == true ||
+            (j['assetName'] ?? '').toString().toLowerCase().endsWith('.exe'),
       );
 }
 

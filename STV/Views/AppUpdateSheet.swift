@@ -199,3 +199,160 @@ struct AppUpdateMirrorSheet: View {
         .buttonStyle(.plain)
     }
 }
+
+
+/// Sheet displaying all published iOS `.ipa` releases so users can manually download or roll back.
+struct AppReleaseListSheet: View {
+    @ObservedObject var updater: AppUpdater
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+
+    @State private var loading = true
+    @State private var errorMessage: String?
+    @State private var releases: [AppReleaseInfo] = []
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if loading && releases.isEmpty {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("正在拉取 iOS 版本列表…")
+                            .dsFont(13, relativeTo: .footnote)
+                            .foregroundStyle(STVTheme.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let errorMessage, releases.isEmpty {
+                    VStack(spacing: 14) {
+                        Text(errorMessage)
+                            .dsFont(14, relativeTo: .body)
+                            .foregroundStyle(STVTheme.secondary)
+                            .multilineTextAlignment(.center)
+                        Button("重试") { Task { await reload() } }
+                            .buttonStyle(.borderedProminent)
+                            .tint(STVTheme.accent)
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if releases.isEmpty {
+                    Text("暂无可用的 iOS 发布版本")
+                        .dsFont(14, relativeTo: .body)
+                        .foregroundStyle(STVTheme.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 12) {
+                            ForEach(Array(releases.enumerated()), id: \.element.id) { idx, rel in
+                                releaseCard(rel, isLatest: idx == 0)
+                            }
+                        }
+                        .padding(16)
+                    }
+                }
+            }
+            .background(STVTheme.bg.ignoresSafeArea())
+            .navigationTitle("iOS 版本列表")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        Task { await reload() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled(loading)
+                }
+            }
+        }
+        .task { await reload() }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    @ViewBuilder
+    private func releaseCard(_ rel: AppReleaseInfo, isLatest: Bool) -> some View {
+        let cmp = AppReleaseInfo.compare(rel.version, updater.currentVersion)
+        let isCurrent = cmp == 0
+        let isOlder = cmp < 0
+        let notes = AppReleaseInfo.plainNotes(rel.notes)
+        let dateStr = String(rel.publishedAt.prefix(10))
+        let mb = rel.ipaSize > 0 ? String(format: "%.1f MB", Double(rel.ipaSize) / 1_048_576.0) : ""
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("v\(rel.versionName)")
+                    .dsFont(16, .bold, relativeTo: .headline)
+                    .foregroundStyle(STVTheme.text)
+                if isCurrent {
+                    badge("当前版本")
+                } else if isLatest {
+                    badge("最新")
+                }
+                Spacer(minLength: 0)
+                if !dateStr.isEmpty {
+                    Text(dateStr)
+                        .dsFont(12, relativeTo: .caption)
+                        .foregroundStyle(STVTheme.tertiary)
+                }
+            }
+            Text([rel.ipaName, mb].filter { !$0.isEmpty }.joined(separator: " · "))
+                .dsFont(11, relativeTo: .caption2)
+                .foregroundStyle(STVTheme.tertiary)
+                .lineLimit(1)
+            if !notes.isEmpty {
+                Text(notes)
+                    .dsFont(13, relativeTo: .subheadline)
+                    .foregroundStyle(STVTheme.secondary)
+                    .lineLimit(3)
+            }
+            HStack(spacing: 10) {
+                if let pageURL = updater.releasePageURL(for: rel) {
+                    Button("发布页") { openURL(pageURL) }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(STVTheme.secondary)
+                }
+                Spacer(minLength: 0)
+                Button {
+                    if let url = updater.downloadURL(for: rel) {
+                        openURL(url)
+                    }
+                } label: {
+                    Text(isOlder ? "下载旧版 IPA" : (isCurrent ? "重新下载 IPA" : "下载 IPA"))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(STVTheme.onAccent)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(STVTheme.accent, in: Capsule())
+                }
+                .buttonStyle(PressScale(scale: 0.97))
+            }
+            .padding(.top, 2)
+        }
+        .padding(14)
+        .dsCard(16)
+    }
+
+    private func badge(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(STVTheme.accent)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(STVTheme.accent.opacity(0.14), in: Capsule())
+    }
+
+    private func reload() async {
+        loading = true
+        errorMessage = nil
+        do {
+            releases = try await updater.fetchReleaseList()
+        } catch {
+            let hint = updater.mirrorPrefix.isEmpty ? "（国内网络可在「下载加速镜像」配置加速前缀）" : ""
+            errorMessage = "获取版本列表失败：\(error.localizedDescription)\(hint)"
+        }
+        loading = false
+    }
+}

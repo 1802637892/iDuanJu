@@ -1121,6 +1121,7 @@ extension AppControllerSourcesExt on AppController {
 
   Future<void> checkForUpdate({required bool manual}) async {
     if (core == null || checkingUpdate) return;
+    if (!Platform.isWindows) return;
     if (!manual && !settings.autoCheckUpdate) return;
     checkingUpdate = true;
     notifyListeners();
@@ -1151,6 +1152,84 @@ extension AppControllerSourcesExt on AppController {
         notifyListeners();
       }
     }
+  }
+
+  Future<void> openReleaseListModal() async {
+    showReleaseListModal = true;
+    notifyListeners();
+    await loadReleaseList();
+  }
+
+  void closeReleaseListModal() {
+    if (!showReleaseListModal) return;
+    showReleaseListModal = false;
+    notifyListeners();
+  }
+
+  Future<void> loadReleaseList() async {
+    if (core == null || loadingReleaseList) return;
+    loadingReleaseList = true;
+    releaseListError = null;
+    notifyListeners();
+    try {
+      final res = await core!.invoke('app.list_releases', {}) as Map<String, dynamic>;
+      if (_disposed) return;
+      isInstalledWindows = res['isInstalledWindows'] == true;
+      final raw = res['releases'];
+      if (raw is List) {
+        releaseList = raw
+            .whereType<Map>()
+            .map((e) => AppReleaseInfo.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
+      } else {
+        releaseList = const [];
+      }
+    } catch (e) {
+      if (!_disposed) {
+        releaseListError = e.toString().replaceFirst(RegExp(r'^\[[^\]]+\]\s*'), '');
+      }
+    } finally {
+      if (!_disposed) {
+        loadingReleaseList = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> installOrDownloadRelease(AppReleaseInfo release) async {
+    if (Platform.isWindows && release.isInstaller && core != null) {
+      if (installingReleaseTag != null) return;
+      installingReleaseTag = release.tag;
+      notifyListeners();
+      try {
+        showToast('正在下载 v${release.version} 安装包并校验 SHA-256…');
+        await core!.invoke('app.install_windows_release', {
+          'assetUrl': release.assetUrl,
+          'assetName': release.assetName,
+          if (release.sha256 != null && release.sha256!.isNotEmpty)
+            'sha256': release.sha256,
+        });
+        if (_disposed) return;
+        showToast('安装程序已启动，即将自动覆盖安装并重启…');
+        availableUpdate = null;
+        showReleaseListModal = false;
+        notifyListeners();
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        exit(0);
+      } catch (e) {
+        if (!_disposed) {
+          final msg = e.toString().replaceFirst(RegExp(r'^\[[^\]]+\]\s*'), '');
+          showToast('下载或启动安装程序失败：$msg');
+        }
+      } finally {
+        if (!_disposed) {
+          installingReleaseTag = null;
+          notifyListeners();
+        }
+      }
+      return;
+    }
+    await openExternalUrl(release.downloadUrl);
   }
 
   void dismissAvailableUpdate() {

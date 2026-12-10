@@ -4,7 +4,6 @@ import SwiftUI
 struct STVApp: App {
     @UIApplicationDelegateAdaptor(OrientationGate.self) private var orientation
     @ObservedObject private var theme = AppThemeStore.shared
-    @ObservedObject private var updater = AppUpdater.shared
     @ObservedObject private var statusBar = StatusBarGate.shared
     init() {
         CFSolver.install()
@@ -55,9 +54,6 @@ struct STVApp: App {
                     await CFCookies.restoreFromWebKit()
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
                     await WebDAVSync.shared.autoSyncIfNeeded()
-                    if DebugRoute.current == nil && !shotMode && !detailShot && !probeResolve && !probeRelated && playSeries.isEmpty && actorShot.isEmpty {
-                        await AppUpdater.shared.autoCheck()
-                    }
                     #if DEBUG
                     // `STV_CF_SELFTEST=<url>`: run the silent solver against a public CF JS-challenge page and
                     // re-request it with URLSession (synced cookie + learned UA); results go to 站点诊断日志.
@@ -82,9 +78,6 @@ struct STVApp: App {
                     }
                 }
                 .background(STVTheme.bg)
-                .sheet(item: $updater.offer) { release in
-                    AppUpdateSheet(release: release, updater: updater)
-                }
             }
             .ignoresSafeArea()
             .persistentSystemOverlays(statusBar.homeIndicatorAutoHidden ? .hidden : .automatic)

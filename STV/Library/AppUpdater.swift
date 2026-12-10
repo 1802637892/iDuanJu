@@ -12,6 +12,7 @@ struct AppReleaseInfo: Identifiable, Equatable {
     let ipaSize: Int64
     let sha256: String?
     let htmlUrl: String
+    var publishedAt: String = ""
 
     var id: String { tag }
     var versionName: String { version.map(String.init).joined(separator: ".") }
@@ -144,10 +145,10 @@ struct AppReleaseInfo: Identifiable, Equatable {
         autoCheckEnabled && (now - lastCheckAt >= interval)
     }
 
-    /// Picks the newest non-draft, non-`-android` GitHub release that carries an `.ipa` asset.
-    static func newestIOS(from data: Data) -> AppReleaseInfo? {
+    /// All non-draft, non-`-android` GitHub releases carrying an `.ipa` asset, sorted by version descending.
+    static func allIOS(from data: Data) -> [AppReleaseInfo] {
         guard let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            return nil
+            return []
         }
         var candidates: [AppReleaseInfo] = []
         for r in arr {
@@ -166,6 +167,7 @@ struct AppReleaseInfo: Identifiable, Equatable {
                 ? String(digest.dropFirst("sha256:".count)).lowercased()
                 : nil
             let title = ((r["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let publishedAt = (r["published_at"] as? String) ?? ""
             candidates.append(AppReleaseInfo(
                 tag: tag,
                 version: ver,
@@ -175,10 +177,16 @@ struct AppReleaseInfo: Identifiable, Equatable {
                 ipaName: (ipa["name"] as? String) ?? "iDuanJu.ipa",
                 ipaSize: (ipa["size"] as? NSNumber)?.int64Value ?? 0,
                 sha256: sha256,
-                htmlUrl: (r["html_url"] as? String) ?? "https://github.com/\(repo)/releases/tag/\(tag)"
+                htmlUrl: (r["html_url"] as? String) ?? "https://github.com/\(repo)/releases/tag/\(tag)",
+                publishedAt: publishedAt
             ))
         }
-        return candidates.max { compare($0.version, $1.version) < 0 }
+        return candidates.sorted { compare($0.version, $1.version) > 0 }
+    }
+
+    /// Picks the newest non-draft, non-`-android` GitHub release that carries an `.ipa` asset.
+    static func newestIOS(from data: Data) -> AppReleaseInfo? {
+        allIOS(from: data).first
     }
 
     static func plainNotes(_ md: String) -> String {
@@ -335,7 +343,12 @@ final class AppUpdater: ObservableObject {
         URL(string: release.htmlUrl)
     }
 
-    private func fetchNewer() async throws -> AppReleaseInfo? {
+    func fetchReleaseList() async throws -> [AppReleaseInfo] {
+        let data = try await fetchReleasesData()
+        return AppReleaseInfo.allIOS(from: data)
+    }
+
+    private func fetchReleasesData() async throws -> Data {
         var candidates: [String] = []
         if !mirrorPrefix.isEmpty {
             candidates.append(AppReleaseInfo.applyMirror(AppReleaseInfo.apiURL, mirrorPrefix: mirrorPrefix))
@@ -354,16 +367,21 @@ final class AppUpdater: ObservableObject {
                 guard (200..<300).contains(status) else {
                     throw NSError(domain: "AppUpdater", code: status, userInfo: [NSLocalizedDescriptionKey: "HTTP \(status)"])
                 }
-                if let latest = AppReleaseInfo.newestIOS(from: data),
-                   AppReleaseInfo.compare(latest.version, currentVersion) > 0 {
-                    return latest
-                }
-                return nil
+                return data
             } catch {
                 lastError = error
             }
         }
         throw lastError ?? NSError(domain: "AppUpdater", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法连接更新服务器"])
+    }
+
+    private func fetchNewer() async throws -> AppReleaseInfo? {
+        let data = try await fetchReleasesData()
+        if let latest = AppReleaseInfo.newestIOS(from: data),
+           AppReleaseInfo.compare(latest.version, currentVersion) > 0 {
+            return latest
+        }
+        return nil
     }
 
     private static func defaultFetch(_ url: URL) async throws -> (Data, Int) {

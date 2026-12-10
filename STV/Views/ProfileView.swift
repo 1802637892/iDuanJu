@@ -6,6 +6,7 @@ struct ProfileView: View {
     @State private var backupBusy: String?
     @State private var refreshTick = 0
     @State private var showUpdateMirror = false
+    @State private var showReleaseList = false
 
     @ObservedObject private var webdav = WebDAVSync.shared
     @ObservedObject private var theme = AppThemeStore.shared
@@ -85,39 +86,27 @@ struct ProfileView: View {
                 message = toast
             }
         }
+        .sheet(isPresented: $showReleaseList) {
+            AppReleaseListSheet(updater: updater)
+        }
         .dsToast($message, icon: "checkmark.circle.fill", bottom: 16)
     }
 
     private struct LoginTarget: Identifiable { let id: String }
 
     @ViewBuilder private var updateSection: some View {
-        DSSection("版本与更新", separatorInset: 58) {
+        DSSection("版本列表", separatorInset: 58) {
             DSRow(
-                "检查更新",
-                icon: "arrow.triangle.2.circlepath.circle",
-                value: updater.checking ? "检查中…" : updater.currentVersionString,
+                "iOS 版本列表",
+                icon: "clock.arrow.circlepath",
+                subtitle: "查看全部 iOS 历史版本，可按需手动下载 IPA 升级或回退",
+                value: updater.currentVersionString,
                 chevron: true
             ) {
-                Task {
-                    if let msg = await updater.manualCheck() {
-                        message = msg
-                    }
-                }
+                showReleaseList = true
             }
-            DSToggleRow(
-                "自动检测更新",
-                isOn: Binding(
-                    get: { updater.autoCheckEnabled },
-                    set: { enabled in
-                        updater.setAutoCheckEnabled(enabled)
-                        message = enabled ? "已开启启动自动检测更新" : "已关闭自动检测更新"
-                    }
-                ),
-                icon: "sparkles",
-                subtitle: "启动时自动检查 GitHub 新版本，关闭后仍可手动检查"
-            )
             DSRow(
-                "更新加速镜像",
+                "下载加速镜像",
                 icon: "network",
                 subtitle: "国内网络可配置 GitHub 加速前缀",
                 value: updater.mirrorLabel,

@@ -247,17 +247,22 @@ jobs:
         with:
           channel: stable
           cache: true
-      - name: Build Windows release portable ZIP
+      - name: Build Windows release installer EXE and portable ZIP
         env:
           PUSHED_TAG: ${{ inputs.tag || github.ref_name }}
         shell: pwsh
         run: |
+          if (-not (Get-Command iscc.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
           $ver = $env:PUSHED_TAG.TrimStart('v')
           .\desktop\scripts\build_windows.ps1 -OutDir "$env:RUNNER_TEMP\dist-windows" -VersionLabel $ver
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-windows
-          path: ${{ runner.temp }}/dist-windows/*.zip
+          path: |
+            ${{ runner.temp }}/dist-windows/*.zip
+            ${{ runner.temp }}/dist-windows/*-setup.exe
           if-no-files-found: error
 
   publish:
@@ -378,8 +383,17 @@ jobs:
           win_dest = stage / win_zip.name
           win_zip.rename(win_dest)
 
+          win_exes = list(pathlib.Path('dist/desktop-windows').glob('*-setup.exe'))
+          assert len(win_exes) == 1, f'Expected one Windows installer EXE, found {win_exes}'
+          win_exe = win_exes[0]
+          assert win_exe.stat().st_size > 5 * 1024 * 1024, f'Unexpectedly small Windows installer EXE: {win_exe.stat().st_size}'
+          with win_exe.open('rb') as f:
+              assert f.read(2) == b'MZ', 'Windows installer EXE missing MZ PE header'
+          win_exe_dest = stage / win_exe.name
+          win_exe.rename(win_exe_dest)
+
           sums = []
-          for package in (ipa_dest, apk_dest, *dmg_files, win_dest):
+          for package in (ipa_dest, apk_dest, *dmg_files, win_exe_dest, win_dest):
               digest = hashlib.sha256(package.read_bytes()).hexdigest()
               sums.append(f'{digest}  {package.name}\n')
               print(f'Verified {package.name}: SHA256 {digest}')
@@ -413,18 +427,19 @@ jobs:
             "- **Android**：包内版本 ${ANDROID_VERSION}-android（versionCode ${ANDROID_CODE}）。使用统一分发证书签名，可直接覆盖同签名旧版。" \
             '- **macOS (Apple Silicon)**：下载文件名含 `arm64` 的 `.dmg`，将「i短剧」拖入「应用程序」；首次启动如提示已损坏，在终端运行一次 `xattr -cr /Applications/i短剧.app`。' \
             '- **macOS (Intel)**：下载文件名含 `x86_64` 的 `.dmg`，安装方式同上。请根据芯片选择对应安装包，两者不可混用。' \
-            '- **Windows (x64)**：下载 `.zip` 解压后直接双击 `iduanju_desktop.exe` 运行（绿色便携包，内置 Rust 核心 `idj_core.dll` 与 `libmpv`）。')
+            '- **Windows (x64 安装版，推荐)**：下载 `*-windows-x64-setup.exe` 双击安装，支持应用内自动更新与历史版本一键回退。' \
+            '- **Windows (x64 便携版)**：下载 `.zip` 解压后直接双击 `iduanju_desktop.exe` 运行（绿色便携包，内置 Rust 核心 `idj_core.dll` 与 `libmpv`）。')
 
           if [ -n "$NOTES_SRC" ]; then
             cp -- "$NOTES_SRC" release-notes.md
-            printf '\n---\n%s\n\n请选择 Assets 中的对应平台安装包（IPA / APK / DMG / ZIP），不要下载 Source code。SHA-256 见附件。\n构建源码：%s\n自动构建：%s\n' "$INSTALL" "$BUILD_SHA" "$RUN_URL" >> release-notes.md
+            printf '\n---\n%s\n\n请选择 Assets 中的对应平台安装包（IPA / APK / DMG / EXE / ZIP），不要下载 Source code。SHA-256 见附件。\n构建源码：%s\n自动构建：%s\n' "$INSTALL" "$BUILD_SHA" "$RUN_URL" >> release-notes.md
           else
             cat > release-notes.md <<EOF
           $TITLE
 
           $INSTALL
 
-          请选择 Assets 中的对应平台安装包（IPA / APK / DMG / ZIP），不要下载 Source code。SHA-256 见附件。
+          请选择 Assets 中的对应平台安装包（IPA / APK / DMG / EXE / ZIP），不要下载 Source code。SHA-256 见附件。
           构建源码：$BUILD_SHA
           自动构建：$RUN_URL
           EOF

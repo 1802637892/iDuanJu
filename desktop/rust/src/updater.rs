@@ -1,7 +1,9 @@
 use crate::models::APP_VERSION;
 use crate::security::is_blocked_private_host;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::net::IpAddr;
 use url::Url;
@@ -32,6 +34,10 @@ pub struct DesktopRelease {
     pub asset_size: u64,
     pub sha256: Option<String>,
     pub html_url: String,
+    #[serde(default)]
+    pub published_at: String,
+    #[serde(default)]
+    pub is_installer: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,7 +230,22 @@ fn select_platform_asset_for_arch<'a>(
             .find(|a| {
                 a.get("name").and_then(|v| v.as_str()).is_some_and(|n| {
                     let low = n.to_ascii_lowercase();
-                    low.ends_with(".zip") && low.contains("win")
+                    low.ends_with(".exe") && (low.contains("setup") || low.contains("win"))
+                })
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    a.get("name")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".exe"))
+                })
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    a.get("name").and_then(|v| v.as_str()).is_some_and(|n| {
+                        let low = n.to_ascii_lowercase();
+                        low.ends_with(".zip") && low.contains("win")
+                    })
                 })
             })
             .or_else(|| {
@@ -243,14 +264,15 @@ fn select_platform_asset_for_arch<'a>(
     }
 }
 
-/// Picks the newest non-draft, non-`-android` GitHub release carrying an installer for `target_os`.
-pub fn newest_desktop_release(
+/// Lists all non-draft GitHub releases carrying an installer/package for `target_os`,
+/// sorted by version descending (newest first).
+pub fn list_desktop_releases(
     json_str: &str,
     target_os: &str,
     mirror_prefix: &str,
-) -> Result<Option<DesktopRelease>, String> {
+) -> Result<Vec<DesktopRelease>, String> {
     let arr: Vec<Value> = serde_json::from_str(json_str).map_err(|e| format!("解析发布列表失败：{}", e))?;
-    let mut best: Option<(Vec<u64>, DesktopRelease)> = None;
+    let mut items: Vec<(Vec<u64>, DesktopRelease)> = Vec::new();
     for r in &arr {
         if r.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
             continue;
@@ -302,38 +324,49 @@ pub fn newest_desktop_release(
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("https://github.com/{}/releases/tag/{}", GITHUB_REPO, tag));
+        let published_at = r
+            .get("published_at")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let is_installer = asset_name.to_ascii_lowercase().ends_with(".exe");
         let version_str = ver.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".");
         let download_url = apply_mirror(&asset_url, mirror_prefix);
-        let candidate = DesktopRelease {
-            tag: tag.to_string(),
-            version: version_str,
-            name,
-            notes,
-            asset_url,
-            download_url,
-            asset_name,
-            asset_size,
-            sha256,
-            html_url,
-        };
-        let is_newer = best
-            .as_ref()
-            .map(|(cur_ver, _)| compare_versions(&ver, cur_ver) == Ordering::Greater)
-            .unwrap_or(true);
-        if is_newer {
-            best = Some((ver, candidate));
-        }
+        items.push((
+            ver,
+            DesktopRelease {
+                tag: tag.to_string(),
+                version: version_str,
+                name,
+                notes,
+                asset_url,
+                download_url,
+                asset_name,
+                asset_size,
+                sha256,
+                html_url,
+                published_at,
+                is_installer,
+            },
+        ));
     }
-    Ok(best.map(|(_, r)| r))
+    items.sort_by(|(va, _), (vb, _)| compare_versions(vb, va));
+    Ok(items.into_iter().map(|(_, r)| r).collect())
 }
 
-/// Queries GitHub Releases (with optional validated mirror fallback) and compares against `current_version`.
-pub async fn fetch_newer_release(
-    current_version: &str,
+/// Picks the newest non-draft, non-`-android` GitHub release carrying an installer for `target_os`.
+pub fn newest_desktop_release(
+    json_str: &str,
     target_os: &str,
     mirror_prefix: &str,
 ) -> Result<Option<DesktopRelease>, String> {
-    let cur_ver = parse_version(current_version).unwrap_or_default();
+    Ok(list_desktop_releases(json_str, target_os, mirror_prefix)?
+        .into_iter()
+        .next())
+}
+
+async fn fetch_releases_json(mirror_prefix: &str) -> Result<(String, String), String> {
     let client = crate::net_proxy::apply_proxy_policy(
         reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -378,22 +411,13 @@ pub async fn fetch_newer_release(
             last_err = format!("更新服务器返回 HTTP {}", status);
             continue;
         }
-        let body = match resp.text().await {
-            Ok(t) => t,
+        match resp.text().await {
+            Ok(body) => return Ok((body, norm_mirror)),
             Err(e) => {
                 last_err = format!("读取更新列表失败：{}", e);
                 continue;
             }
-        };
-        let latest = newest_desktop_release(&body, target_os, &norm_mirror)?;
-        if let Some(rel) = latest {
-            if let Some(rel_ver) = parse_version(&rel.tag) {
-                if compare_versions(&rel_ver, &cur_ver) == Ordering::Greater {
-                    return Ok(Some(rel));
-                }
-            }
         }
-        return Ok(None);
     }
 
     Err(if last_err.is_empty() {
@@ -401,6 +425,212 @@ pub async fn fetch_newer_release(
     } else {
         last_err
     })
+}
+
+/// Queries GitHub Releases (with optional validated mirror fallback) and returns all releases for `target_os`.
+pub async fn fetch_release_list(
+    target_os: &str,
+    mirror_prefix: &str,
+) -> Result<Vec<DesktopRelease>, String> {
+    let (body, norm_mirror) = fetch_releases_json(mirror_prefix).await?;
+    list_desktop_releases(&body, target_os, &norm_mirror)
+}
+
+/// Queries GitHub Releases (with optional validated mirror fallback) and compares against `current_version`.
+pub async fn fetch_newer_release(
+    current_version: &str,
+    target_os: &str,
+    mirror_prefix: &str,
+) -> Result<Option<DesktopRelease>, String> {
+    let cur_ver = parse_version(current_version).unwrap_or_default();
+    let (body, norm_mirror) = fetch_releases_json(mirror_prefix).await?;
+    let latest = newest_desktop_release(&body, target_os, &norm_mirror)?;
+    if let Some(rel) = latest {
+        if let Some(rel_ver) = parse_version(&rel.tag) {
+            if compare_versions(&rel_ver, &cur_ver) == Ordering::Greater {
+                return Ok(Some(rel));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Detects whether the current Windows executable is running from an Inno Setup installation.
+pub fn is_installed_windows_build() -> bool {
+    if cfg!(target_os = "windows") {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                return dir.join(".iduanju-installed").is_file();
+            }
+        }
+    }
+    false
+}
+
+/// Downloads a Windows installer `.exe` (with SHA-256 verification when digest is provided)
+/// and launches Inno Setup in silent mode (`/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS`).
+pub async fn download_and_launch_windows_installer(
+    asset_url: &str,
+    asset_name: &str,
+    expected_sha256: Option<&str>,
+    mirror_prefix: &str,
+) -> Result<String, String> {
+    if !cfg!(target_os = "windows") {
+        return Err("自动安装更新仅支持 Windows 安装版".to_string());
+    }
+    let clean_name = asset_name.trim();
+    if clean_name.is_empty()
+        || !clean_name.to_ascii_lowercase().ends_with(".exe")
+        || clean_name.contains('/')
+        || clean_name.contains('\\')
+        || clean_name.contains("..")
+    {
+        return Err("无效的 Windows 安装包文件名".to_string());
+    }
+    let parsed_url = Url::parse(asset_url.trim()).map_err(|_| "无效的安装包下载地址".to_string())?;
+    let host_ok = parsed_url.scheme() == "https"
+        && parsed_url
+            .host_str()
+            .map(|h| GITHUB_HOSTS.contains(&h.to_ascii_lowercase().as_str()))
+            .unwrap_or(false);
+    if !host_ok {
+        return Err("拒绝从非官方 GitHub 地址下载安装包".to_string());
+    }
+
+    let expected_sha = expected_sha256
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let norm_mirror = normalize_mirror_prefix(mirror_prefix).unwrap_or_default();
+
+    // Only use third-party mirror when an official SHA-256 digest is available to verify integrity.
+    let mut candidates: Vec<String> = Vec::new();
+    if !norm_mirror.is_empty() && expected_sha.is_some() {
+        candidates.push(apply_mirror(asset_url.trim(), &norm_mirror));
+    }
+    if !candidates.iter().any(|u| u == asset_url.trim()) {
+        candidates.push(asset_url.trim().to_string());
+    }
+
+    let client = crate::net_proxy::apply_proxy_policy(
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(600)),
+    )
+    .build()
+    .map_err(|e| format!("初始化下载客户端失败：{}", e))?;
+
+    let update_dir = std::env::temp_dir().join("iDuanJu-updates");
+    tokio::fs::create_dir_all(&update_dir)
+        .await
+        .map_err(|e| format!("创建临时更新目录失败：{}", e))?;
+    let part_path = update_dir.join(format!("{}.part", clean_name));
+    let final_path = update_dir.join(clean_name);
+
+    let mut last_err = String::new();
+    let mut downloaded = false;
+    for url in candidates {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        let resp = match client
+            .get(&url)
+            .header(
+                reqwest::header::USER_AGENT,
+                format!("iDuanJu-Desktop/{}", APP_VERSION),
+            )
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                last_err = format!("下载安装包失败（HTTP {}）", r.status().as_u16());
+                continue;
+            }
+            Err(e) => {
+                last_err = format!("下载安装包失败：{}", e);
+                continue;
+            }
+        };
+
+        let mut file = match tokio::fs::File::create(&part_path).await {
+            Ok(f) => f,
+            Err(e) => {
+                last_err = format!("创建安装包临时文件失败：{}", e);
+                continue;
+            }
+        };
+        let mut hasher = Sha256::new();
+        let mut header = [0u8; 2];
+        let mut header_len = 0usize;
+        let mut stream = resp.bytes_stream();
+        let mut write_err: Option<String> = None;
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    if header_len < 2 {
+                        let take = (2 - header_len).min(bytes.len());
+                        header[header_len..header_len + take].copy_from_slice(&bytes[..take]);
+                        header_len += take;
+                    }
+                    hasher.update(&bytes);
+                    if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut file, &bytes).await {
+                        write_err = Some(format!("写入安装包失败：{}", e));
+                        break;
+                    }
+                }
+                Err(e) => {
+                    write_err = Some(format!("下载中断：{}", e));
+                    break;
+                }
+            }
+        }
+        drop(file);
+        if let Some(err) = write_err {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            last_err = err;
+            continue;
+        }
+        if header_len < 2 || &header != b"MZ" {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            last_err = "下载的文件不是有效的 Windows 安装程序（缺少 MZ 头）".to_string();
+            continue;
+        }
+        let actual_sha = hex::encode(hasher.finalize());
+        if let Some(ref want) = expected_sha {
+            if actual_sha != *want {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                last_err = "安装包 SHA-256 校验失败，已丢弃文件".to_string();
+                continue;
+            }
+        }
+        let _ = tokio::fs::remove_file(&final_path).await;
+        if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            last_err = format!("保存安装包失败：{}", e);
+            continue;
+        }
+        downloaded = true;
+        break;
+    }
+
+    if !downloaded {
+        return Err(if last_err.is_empty() {
+            "下载安装包失败".to_string()
+        } else {
+            last_err
+        });
+    }
+
+    std::process::Command::new(&final_path)
+        .args([
+            "/SILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/CLOSEAPPLICATIONS",
+            "/RESTARTAPPLICATIONS",
+        ])
+        .spawn()
+        .map_err(|e| format!("启动安装程序失败：{}", e))?;
+
+    Ok(final_path.to_string_lossy().to_string())
 }
 
 #[cfg(test)]
@@ -491,6 +721,50 @@ mod tests {
         assert_eq!(win.asset_name, "iDuanJu-1.0.19-windows-x64.zip");
         assert_eq!(win.download_url, win.asset_url);
         assert_eq!(win.sha256.as_deref(), Some("ccdd"));
+        assert!(!win.is_installer);
+    }
+
+    #[test]
+    fn test_windows_prefers_setup_exe_and_lists_history_descending() {
+        let json = r####"[
+            {
+                "tag_name": "v1.0.19-release",
+                "name": "i短剧 1.0.19",
+                "draft": false,
+                "published_at": "2026-12-09T04:00:00Z",
+                "body": "old zip only",
+                "assets": [
+                    {"name": "iDuanJu-1.0.19-windows-x64.zip", "size": 52000000, "browser_download_url": "https://github.com/my-name-is-alan/iDuanJu/releases/download/v1.0.19-release/z.zip"}
+                ]
+            },
+            {
+                "tag_name": "v1.0.21-release",
+                "name": "i短剧 1.0.21",
+                "draft": false,
+                "published_at": "2026-12-10T10:00:00Z",
+                "body": "new exe + zip",
+                "assets": [
+                    {"name": "iDuanJu-1.0.21-windows-x64.zip", "size": 52000000, "browser_download_url": "https://github.com/my-name-is-alan/iDuanJu/releases/download/v1.0.21-release/z.zip"},
+                    {"name": "iDuanJu-1.0.21-windows-x64-setup.exe", "size": 48000000, "digest": "sha256:1234", "browser_download_url": "https://github.com/my-name-is-alan/iDuanJu/releases/download/v1.0.21-release/s.exe"}
+                ]
+            },
+            {
+                "tag_name": "v1.0.22-ios",
+                "name": "iOS only",
+                "draft": false,
+                "assets": [
+                    {"name": "iDuanJu-1.0.22.ipa", "size": 20000000, "browser_download_url": "https://github.com/my-name-is-alan/iDuanJu/releases/download/v1.0.22-ios/a.ipa"}
+                ]
+            }
+        ]"####;
+        let list = list_desktop_releases(json, "windows", "").unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].tag, "v1.0.21-release");
+        assert_eq!(list[0].asset_name, "iDuanJu-1.0.21-windows-x64-setup.exe");
+        assert!(list[0].is_installer);
+        assert_eq!(list[1].tag, "v1.0.19-release");
+        assert_eq!(list[1].asset_name, "iDuanJu-1.0.19-windows-x64.zip");
+        assert!(!list[1].is_installer);
     }
 
     #[test]
