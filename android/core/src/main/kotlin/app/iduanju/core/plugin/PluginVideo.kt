@@ -48,7 +48,11 @@ class PluginVideo(val inst: PluginInstance, private val extraDomains: List<Strin
     private fun cover(u: String, headers: Map<String, String> = emptyMap(), transform: JSONObject? = null): String {
         val h = runCatching { java.net.URI(u).host }.getOrNull() ?: return ""
         if (!allowsMediaHost(h)) return ""
-        return if (headers.isNotEmpty() || transform != null) PluginMedia.ref(pid, u, headers, transform) else u
+        // Ciphertext CDNs (黄果 pic.gwvoos.com 等) must go through PluginMedia so the fetcher can decrypt even
+        // when an older plugin omits coverTransform; handing the raw URL to Coil renders a broken poster.
+        val encrypted = transform != null ||
+            app.iduanju.core.huangguo.CoverCrypto.kind(u) != app.iduanju.core.huangguo.CoverCrypto.Kind.plain
+        return if (headers.isNotEmpty() || encrypted) PluginMedia.ref(pid, u, headers, transform) else u
     }
 
     private fun series(o: JSONObject): HGSeries? {
