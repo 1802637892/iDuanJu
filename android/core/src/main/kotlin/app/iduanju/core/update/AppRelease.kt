@@ -85,14 +85,14 @@ data class AppRelease(
             intervalMs: Long,
         ): Boolean = autoCheckEnabled && (nowMs - lastCheckMs >= intervalMs)
 
-        /** Newest non-draft `*-android` release that carries an .apk, from the GitHub releases list JSON. */
+        /** Newest non-draft release that carries an .apk (supports both unified releases and legacy `*-android` tags). */
         fun newestAndroid(json: String): AppRelease? {
             val arr = JSONArray(json)
             val out = mutableListOf<AppRelease>()
             for (i in 0 until arr.length()) {
                 val r = arr.optJSONObject(i) ?: continue
                 val tag = r.optString("tag_name")
-                if (r.optBoolean("draft") || !tag.endsWith("-android")) continue
+                if (r.optBoolean("draft") || tag.isBlank()) continue
                 val ver = parseVersion(tag) ?: continue
                 val assets = r.optJSONArray("assets") ?: continue
                 val apk = (0 until assets.length()).mapNotNull { assets.optJSONObject(it) }

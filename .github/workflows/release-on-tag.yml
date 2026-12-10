@@ -1,9 +1,9 @@
 name: release on tag
 
-# Pushing a release tag (e.g. v1.0.3-release) builds iOS unsigned IPA, signed Android APK,
+# Pushing a release tag (e.g. v1.0.21-release) builds iOS unsigned IPA, signed Android APK,
 # macOS DMGs for both Apple Silicon (arm64) and Intel (x86_64), and Windows x64 portable ZIP
-# in parallel, verifies signatures/manifests/checksums, and publishes GitHub Releases
-# (main tag with iOS + macOS + Windows + companion *-android tag for the Android in-app AppUpdater).
+# in parallel, verifies signatures/manifests/checksums, and publishes one unified GitHub Release
+# containing all platform packages and a combined SHA256SUMS.txt.
 on:
   push:
     tags:
@@ -261,7 +261,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: verify and publish GitHub Releases
+    name: verify and publish GitHub Release
     needs: [ios, apk, desktop-macos, desktop-macos-intel, desktop-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -306,7 +306,7 @@ jobs:
             grep -qi 'a0750fb0907f21febe1ea3658ac595f4578d18cf9a8627ad59adfea37037c9c4' apk-signature.txt
           fi
           "$TOOLS/aapt" dump badging dist/android/app-release.apk > apk-manifest.txt
-      - name: Verify IPA, derive tags, and compute checksums
+      - name: Verify packages, stage unified assets, and compute checksums
         shell: bash
         run: |
           python3 - <<'PY'
@@ -337,11 +337,15 @@ jobs:
           suffix_match = re.match(r'^v\d+(?:\.\d+)*(?:b\d+)?-([a-zA-Z0-9][a-zA-Z0-9._-]*)$', pushed_tag)
           suffix = suffix_match.group(1) if suffix_match else ''
           suffix_dash = f'-{suffix}' if suffix else ''
-          ios_tag = pushed_tag
-          android_tag = f'v{android_version}{suffix_dash}-android'
 
-          apk = pathlib.Path('dist/android/app-release.apk')
-          apk = apk.rename(apk.with_name(f'iDuanJu-{android_version}{suffix_dash}-android.apk'))
+          stage = pathlib.Path('dist/release')
+          stage.mkdir(parents=True, exist_ok=True)
+
+          ipa_dest = stage / ipa.name
+          ipa.rename(ipa_dest)
+
+          apk_dest = stage / f'iDuanJu-{android_version}{suffix_dash}-android.apk'
+          pathlib.Path('dist/android/app-release.apk').rename(apk_dest)
 
           dmg_files = []
           for dmg_dir, expected_arch in (
@@ -355,7 +359,7 @@ jobs:
                   f'Expected {expected_arch} DMG in {dmg_dir}, got {dmg.name}'
               )
               assert dmg.stat().st_size > 5 * 1024 * 1024, f'Unexpectedly small DMG: {dmg.stat().st_size}'
-              dmg_dest = pathlib.Path('dist/ios') / dmg.name
+              dmg_dest = stage / dmg.name
               dmg.rename(dmg_dest)
               dmg_files.append(dmg_dest)
 
@@ -371,90 +375,72 @@ jobs:
                                'vcruntime140.dll', 'vcruntime140_1.dll', 'data/icudtl.dat',
                                'data/app.so', 'data/flutter_assets/AssetManifest.bin'):
                   assert any(n.endswith('/' + required) for n in names), f'Missing {required} in Windows ZIP'
-          win_dest = pathlib.Path('dist/ios') / win_zip.name
+          win_dest = stage / win_zip.name
           win_zip.rename(win_dest)
 
-          apk_digest = hashlib.sha256(apk.read_bytes()).hexdigest()
-          apk.with_name('SHA256SUMS.txt').write_text(f'{apk_digest}  {apk.name}\n')
-          print(f'Verified {apk.name}: SHA256 {apk_digest}')
-
-          main_sums = []
-          for package in (ipa, *dmg_files, win_dest):
+          sums = []
+          for package in (ipa_dest, apk_dest, *dmg_files, win_dest):
               digest = hashlib.sha256(package.read_bytes()).hexdigest()
-              main_sums.append(f'{digest}  {package.name}\n')
+              sums.append(f'{digest}  {package.name}\n')
               print(f'Verified {package.name}: SHA256 {digest}')
-          pathlib.Path('dist/ios/SHA256SUMS.txt').write_text(''.join(main_sums))
+          (stage / 'SHA256SUMS.txt').write_text(''.join(sums))
 
           with open(os.environ['GITHUB_ENV'], 'a') as out:
               out.write(f'ANDROID_VERSION={android_version}\nANDROID_CODE={android_code}\n')
               out.write(f'IOS_VERSION={ios_version}\nIOS_BUILD={ios_build}\n')
-              out.write(f'IOS_TAG={ios_tag}\nANDROID_TAG={android_tag}\n')
+              out.write(f'RELEASE_TAG={pushed_tag}\n')
           PY
-      - name: Stage and publish both Releases
+      - name: Stage and publish unified Release
         shell: bash
         run: |
           set -euo pipefail
           BUILD_SHA=$(git rev-parse HEAD)
           RUN_URL="https://github.com/$GH_REPO/actions/runs/${GITHUB_RUN_ID}"
 
-          for tag in "$ANDROID_TAG" "$IOS_TAG"; do
-            if gh release view "$tag" >/dev/null 2>&1; then
-              echo "Release $tag already exists; refusing to overwrite." >&2
-              exit 1
-            fi
-          done
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; refusing to overwrite." >&2
+            exit 1
+          fi
 
           NOTES_SRC=""
           if [ -f "docs/releases/${PUSHED_TAG}.md" ]; then
             NOTES_SRC="docs/releases/${PUSHED_TAG}.md"
           fi
 
-          for platform in android ios; do
-            if [ "$platform" = android ]; then
-              tag="$ANDROID_TAG"
-              title="i短剧 Android ${ANDROID_VERSION} (${tag})"
-              install="包内版本为 ${ANDROID_VERSION}-android（versionCode ${ANDROID_CODE}）。使用统一分发证书签名，可直接覆盖同签名旧版。"
-            else
-              tag="$IOS_TAG"
-              title="i短剧 ${IOS_VERSION} (iOS / macOS / Windows · ${tag})"
-              install=$(printf '%s\n%s\n%s\n%s' \
-                "- **iOS**：包内版本 ${IOS_VERSION} build ${IOS_BUILD}（IPA 未签名，最低 iOS 16，请自签或巨魔安装）。" \
-                '- **macOS (Apple Silicon)**：下载文件名含 `arm64` 的 `.dmg`，将「i短剧」拖入「应用程序」；首次启动如提示已损坏，在终端运行一次 `xattr -cr /Applications/i短剧.app`。' \
-                '- **macOS (Intel)**：下载文件名含 `x86_64` 的 `.dmg`，安装方式同上。请根据芯片选择对应安装包，两者不可混用。' \
-                '- **Windows (x64)**：下载 `.zip` 解压后直接双击 `iduanju_desktop.exe` 运行（绿色便携包，内置 Rust 核心 `idj_core.dll` 与 `libmpv`）。')
-            fi
+          TITLE="i短剧 ${IOS_VERSION} (iOS / Android / macOS / Windows · ${RELEASE_TAG})"
+          INSTALL=$(printf '%s\n%s\n%s\n%s\n%s' \
+            "- **iOS**：包内版本 ${IOS_VERSION} build ${IOS_BUILD}（IPA 未签名，最低 iOS 16，请自签或巨魔安装）。" \
+            "- **Android**：包内版本 ${ANDROID_VERSION}-android（versionCode ${ANDROID_CODE}）。使用统一分发证书签名，可直接覆盖同签名旧版。" \
+            '- **macOS (Apple Silicon)**：下载文件名含 `arm64` 的 `.dmg`，将「i短剧」拖入「应用程序」；首次启动如提示已损坏，在终端运行一次 `xattr -cr /Applications/i短剧.app`。' \
+            '- **macOS (Intel)**：下载文件名含 `x86_64` 的 `.dmg`，安装方式同上。请根据芯片选择对应安装包，两者不可混用。' \
+            '- **Windows (x64)**：下载 `.zip` 解压后直接双击 `iduanju_desktop.exe` 运行（绿色便携包，内置 Rust 核心 `idj_core.dll` 与 `libmpv`）。')
 
-            if [ -n "$NOTES_SRC" ]; then
-              cp -- "$NOTES_SRC" "$platform-notes.md"
-              printf '\n---\n%s\n\n请选择 Assets 中的对应平台安装包（APK / IPA / DMG / ZIP），不要下载 Source code。SHA-256 见附件。\n构建源码：%s\n自动构建：%s\n' "$install" "$BUILD_SHA" "$RUN_URL" >> "$platform-notes.md"
-            else
-              cat > "$platform-notes.md" <<EOF
-          $title
+          if [ -n "$NOTES_SRC" ]; then
+            cp -- "$NOTES_SRC" release-notes.md
+            printf '\n---\n%s\n\n请选择 Assets 中的对应平台安装包（IPA / APK / DMG / ZIP），不要下载 Source code。SHA-256 见附件。\n构建源码：%s\n自动构建：%s\n' "$INSTALL" "$BUILD_SHA" "$RUN_URL" >> release-notes.md
+          else
+            cat > release-notes.md <<EOF
+          $TITLE
 
-          $install
+          $INSTALL
 
-          请选择 Assets 中的对应平台安装包（APK / IPA / DMG / ZIP），不要下载 Source code。SHA-256 见附件。
+          请选择 Assets 中的对应平台安装包（IPA / APK / DMG / ZIP），不要下载 Source code。SHA-256 见附件。
           构建源码：$BUILD_SHA
           自动构建：$RUN_URL
           EOF
-            fi
+          fi
 
-            gh release create "$tag" dist/"$platform"/* --target "$BUILD_SHA" --title "$title" --notes-file "$platform-notes.md" --draft
-            gh release view "$tag" --json assets > "$platform-assets.json"
-            PLATFORM="$platform" python3 - <<'PY'
-          import hashlib, json, os, pathlib
-          platform = os.environ['PLATFORM']
-          assets = {a['name']: a for a in json.load(open(platform + '-assets.json'))['assets']}
-          for file in pathlib.Path('dist', platform).iterdir():
+          gh release create "$RELEASE_TAG" dist/release/* --target "$BUILD_SHA" --title "$TITLE" --notes-file release-notes.md --draft
+          gh release view "$RELEASE_TAG" --json assets > release-assets.json
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          assets = {a['name']: a for a in json.load(open('release-assets.json'))['assets']}
+          for file in pathlib.Path('dist/release').iterdir():
               asset = assets[file.name]
               assert asset['size'] == file.stat().st_size
               digest = asset.get('digest')
               if digest:
                   assert digest == 'sha256:' + hashlib.sha256(file.read_bytes()).hexdigest()
           PY
-          done
 
-          # Publish both platforms atomically after both uploads and digests verify.
-          for tag in "$ANDROID_TAG" "$IOS_TAG"; do
-            gh release edit "$tag" --draft=false --prerelease=false
-          done
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease=false

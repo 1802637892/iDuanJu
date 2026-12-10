@@ -19,14 +19,34 @@ class AppReleaseTest {
     }
 
     @Test fun picksNewestAndroidWithApk() {
-        val json = "[" + listOf(rel("v1.5b3-45d3971"), rel("v1.5.3-android"), rel("v1.5.10-android", apk = false),
-            rel("v1.6.0-android", draft = true), rel("v1.5.4-android"), rel("v1.5.2-android")).joinToString(",") + "]"
+        val json = "[" + listOf(
+            rel("v1.5b3-45d3971", apk = false),
+            rel("v1.5.3-android"),
+            rel("v1.5.10-android", apk = false),
+            rel("v1.6.0-android", draft = true),
+            rel("v1.5.4-android"),
+            rel("v1.5.2-android"),
+        ).joinToString(",") + "]"
         val r = AppRelease.newestAndroid(json)!!
         assertEquals("v1.5.4-android", r.tag)
         assertEquals("1.5.4", r.versionName)
         assertEquals("https://dl/v1.5.4-android.apk", r.apkUrl)
         assertEquals("abcd", r.sha256)
         assertEquals("修复\n- a", AppRelease.plainNotes(r.notes))
+    }
+
+    @Test fun picksUnifiedMultiPlatformReleaseWithApk() {
+        val unified = """{"tag_name":"v1.0.21-release","name":"i短剧 1.0.21","draft":false,"prerelease":false,
+            "body":"统一发版","html_url":"https://github.com/x/v1.0.21-release",
+            "assets":[{"name":"iDuanJu-1.0.21.ipa","size":456,"browser_download_url":"https://dl/1.0.21.ipa"},
+                      {"name":"iDuanJu-1.0.21-release-android.apk","size":789,"digest":"sha256:BEEF","browser_download_url":"https://dl/1.0.21.apk"}]}"""
+        val iosOnly = rel("v1.0.22-ios", apk = false)
+        val json = "[" + listOf(rel("v1.0.20-release-android"), unified, iosOnly).joinToString(",") + "]"
+        val r = AppRelease.newestAndroid(json)!!
+        assertEquals("v1.0.21-release", r.tag)
+        assertEquals("1.0.21", r.versionName)
+        assertEquals("https://dl/1.0.21.apk", r.apkUrl)
+        assertEquals("beef", r.sha256)
     }
 
     @Test fun noneWhenEmpty() { assertNull(AppRelease.newestAndroid("[]")) }
