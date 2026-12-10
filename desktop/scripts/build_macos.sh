@@ -89,11 +89,16 @@ if [[ ! -d "$APP_BUNDLE" ]]; then
   exit 1
 fi
 
-# Verify every native dylib bundled by Flutter (notably libmpv from
-# media_kit_libs_macos_video) contains a slice for this architecture.
-while IFS= read -r -d '' _dylib; do
-  assert_host_arch "$_dylib" "$(basename "$_dylib")"
-done < <(find "$APP_BUNDLE/Contents" \( -type f -o -type L \) -name '*.dylib' -print0)
+# Verify every native binary bundled by Flutter (notably libmpv from
+# media_kit_libs_macos_video) contains a slice for this architecture. Some
+# frameworks (e.g. *.framework/Versions/A/Foo) are Mach-O binaries without a
+# `.dylib` suffix, so `.framework` contents are checked too and non-Mach-O
+# resources (plists, headers) are skipped.
+while IFS= read -r -d '' _bin; do
+  if file -b "$_bin" | grep -q 'Mach-O'; then
+    assert_host_arch "$_bin" "$(basename "$_bin")"
+  fi
+done < <(find "$APP_BUNDLE/Contents" \( -type f -o -type L \) \( -name '*.dylib' -o -path '*.framework/*' \) -print0)
 
 mkdir -p "$APP_BUNDLE/Contents/Frameworks"
 cp "$ROOT/rust/target/release/libidj_core.dylib" "$APP_BUNDLE/Contents/Frameworks/libidj_core.dylib"

@@ -166,14 +166,59 @@ pub fn plain_notes(md: &str) -> String {
     out.trim().to_string()
 }
 
-fn select_platform_asset<'a>(assets: &'a [Value], target_os: &str) -> Option<&'a Value> {
+/// Architecture tokens that identify a macOS DMG built for `arch` (`std::env::consts::ARCH`).
+fn macos_dmg_arch_tokens(arch: &str) -> &'static [&'static str] {
+    match arch {
+        "aarch64" => &["arm64", "aarch64"],
+        "x86_64" => &["x86_64", "amd64", "intel"],
+        _ => &[],
+    }
+}
+
+fn asset_name_lower<'a>(asset: &'a Value) -> Option<String> {
+    asset
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|n| n.to_ascii_lowercase())
+}
+
+/// Selects the macOS `.dmg` matching `host_arch`.
+///
+/// Releases now ship one DMG per CPU architecture; picking the first `.dmg` would hand Intel users the
+/// arm64 package (and vice versa). Rules:
+/// 1. a `.dmg` carrying the host arch token wins;
+/// 2. a `.dmg` without any known arch token (legacy/universal naming) is the fallback;
+/// 3. a `.dmg` that only carries the *other* arch token is skipped so the release is treated as
+///    incompatible instead of downloading an installer that cannot launch.
+fn select_macos_dmg<'a>(assets: &'a [Value], host_arch: &str) -> Option<&'a Value> {
+    let dmgs: Vec<&Value> = assets
+        .iter()
+        .filter(|a| asset_name_lower(a).is_some_and(|n| n.ends_with(".dmg")))
+        .collect();
+    let host_tokens = macos_dmg_arch_tokens(host_arch);
+    let other_tokens: &[&str] = match host_arch {
+        "aarch64" => &["x86_64", "amd64", "intel"],
+        "x86_64" => &["arm64", "aarch64"],
+        _ => &[],
+    };
+    let has_token = |asset: &Value, tokens: &[&str]| {
+        let name = asset_name_lower(asset).unwrap_or_default();
+        tokens.iter().any(|t| name.contains(t))
+    };
+    if let Some(found) = dmgs.iter().find(|a| has_token(a, host_tokens)) {
+        return Some(found);
+    }
+    dmgs.iter().find(|a| !has_token(a, other_tokens)).copied()
+}
+
+fn select_platform_asset_for_arch<'a>(
+    assets: &'a [Value],
+    target_os: &str,
+    host_arch: &str,
+) -> Option<&'a Value> {
     let os = target_os.trim().to_ascii_lowercase();
     match os.as_str() {
-        "macos" => assets.iter().find(|a| {
-            a.get("name")
-                .and_then(|v| v.as_str())
-                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".dmg"))
-        }),
+        "macos" => select_macos_dmg(assets, host_arch),
         "windows" => assets
             .iter()
             .find(|a| {
@@ -220,7 +265,7 @@ pub fn newest_desktop_release(
         let Some(assets) = r.get("assets").and_then(|v| v.as_array()) else {
             continue;
         };
-        let Some(asset) = select_platform_asset(assets, target_os) else {
+        let Some(asset) = select_platform_asset_for_arch(assets, target_os, std::env::consts::ARCH) else {
             continue;
         };
         let asset_url = asset
@@ -393,6 +438,7 @@ mod tests {
                 "assets": [
                     {"name": "iDuanJu-1.0.19.ipa", "size": 2000, "browser_download_url": "https://github.com/my-name-is-alan/iDuanJu/releases/download/v1.0.19-release/a.ipa"},
                     {"name": "iDuanJu-1.0.19-macos-arm64.dmg", "size": 45000000, "digest": "sha256:AABB", "browser_download_url": "https://github.com/my-name-is-alan/iDuanJu/releases/download/v1.0.19-release/iDuanJu-1.0.19-macos-arm64.dmg"},
+                    {"name": "iDuanJu-1.0.19-macos-x86_64.dmg", "size": 46000000, "digest": "sha256:EEFF", "browser_download_url": "https://github.com/my-name-is-alan/iDuanJu/releases/download/v1.0.19-release/iDuanJu-1.0.19-macos-x86_64.dmg"},
                     {"name": "iDuanJu-1.0.19-windows-x64.zip", "size": 52000000, "digest": "sha256:CCDD", "browser_download_url": "https://github.com/my-name-is-alan/iDuanJu/releases/download/v1.0.19-release/iDuanJu-1.0.19-windows-x64.zip"}
                 ]
             },
@@ -427,8 +473,13 @@ mod tests {
             .expect("mac release");
         assert_eq!(mac.tag, "v1.0.19-release");
         assert_eq!(mac.version, "1.0.19");
-        assert_eq!(mac.asset_name, "iDuanJu-1.0.19-macos-arm64.dmg");
-        assert_eq!(mac.sha256.as_deref(), Some("aabb"));
+        let (expected_name, expected_sha) = if cfg!(target_arch = "aarch64") {
+            ("iDuanJu-1.0.19-macos-arm64.dmg", "aabb")
+        } else {
+            ("iDuanJu-1.0.19-macos-x86_64.dmg", "eeff")
+        };
+        assert_eq!(mac.asset_name, expected_name);
+        assert_eq!(mac.sha256.as_deref(), Some(expected_sha));
         assert!(mac
             .download_url
             .starts_with("https://gh-proxy.com/https://github.com/"));
@@ -440,6 +491,56 @@ mod tests {
         assert_eq!(win.asset_name, "iDuanJu-1.0.19-windows-x64.zip");
         assert_eq!(win.download_url, win.asset_url);
         assert_eq!(win.sha256.as_deref(), Some("ccdd"));
+    }
+
+    #[test]
+    fn test_macos_dmg_selection_respects_host_arch_regardless_of_order() {
+        let assets: Vec<Value> = serde_json::from_str(
+            r#"[
+                {"name": "iDuanJu-1.0.20-macos-arm64.dmg", "browser_download_url": "https://e/a.dmg"},
+                {"name": "iDuanJu-1.0.20-macos-x86_64.dmg", "browser_download_url": "https://e/i.dmg"}
+            ]"#,
+        )
+        .unwrap();
+        let name = |v: &Value| v["name"].as_str().unwrap().to_string();
+        assert_eq!(
+            name(select_macos_dmg(&assets, "aarch64").unwrap()),
+            "iDuanJu-1.0.20-macos-arm64.dmg"
+        );
+        assert_eq!(
+            name(select_macos_dmg(&assets, "x86_64").unwrap()),
+            "iDuanJu-1.0.20-macos-x86_64.dmg"
+        );
+
+        let reversed: Vec<Value> = assets.iter().rev().cloned().collect();
+        assert_eq!(
+            name(select_macos_dmg(&reversed, "x86_64").unwrap()),
+            "iDuanJu-1.0.20-macos-x86_64.dmg"
+        );
+        assert_eq!(
+            name(select_macos_dmg(&reversed, "aarch64").unwrap()),
+            "iDuanJu-1.0.20-macos-arm64.dmg"
+        );
+    }
+
+    #[test]
+    fn test_macos_dmg_selection_skips_opposite_arch_and_falls_back_to_untagged() {
+        let only_arm: Vec<Value> =
+            serde_json::from_str(r#"[{"name": "iDuanJu-1.0.20-macos-arm64.dmg"}]"#).unwrap();
+        assert!(
+            select_macos_dmg(&only_arm, "x86_64").is_none(),
+            "Intel host must never download an arm64-only DMG"
+        );
+        assert!(select_macos_dmg(&only_arm, "aarch64").is_some());
+
+        let untagged: Vec<Value> = serde_json::from_str(r#"[{"name": "iDuanJu-1.0.20-macos.dmg"}]"#).unwrap();
+        assert!(select_macos_dmg(&untagged, "x86_64").is_some());
+        assert!(select_macos_dmg(&untagged, "aarch64").is_some());
+
+        let amd: Vec<Value> =
+            serde_json::from_str(r#"[{"name": "iDuanJu-1.0.20-macos-amd64.dmg"}]"#).unwrap();
+        assert!(select_macos_dmg(&amd, "x86_64").is_some());
+        assert!(select_macos_dmg(&amd, "aarch64").is_none());
     }
 
     #[test]

@@ -142,6 +142,12 @@ jobs:
           arch="$(uname -m)"
           echo "Runner architecture: ${arch}"
           test "${arch}" = "x86_64"
+      - name: Run Rust & Flutter desktop checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd desktop/rust && cargo test --locked)
+          (cd desktop && flutter pub get && flutter analyze && flutter test test/widget_test.dart)
       - name: Build macOS Intel release DMG
         shell: bash
         run: |
