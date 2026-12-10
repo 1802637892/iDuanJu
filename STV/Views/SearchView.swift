@@ -957,7 +957,6 @@ private struct GroupedSearchGrid: View {
                 Text(series.title)
                     .dsFont(17, .semibold, relativeTo: .headline)
                     .foregroundStyle(STVTheme.text)
-                    .lineLimit(2)
                     .multilineTextAlignment(.leading)
 
                 // 副信息：来源 + meta，统一放到图片下方
