@@ -941,20 +941,19 @@ private fun SearchResultRow(
     onClick: () -> Unit,
 ) {
     val c = IdjThemeColors
-    Row(
+    Column(
         Modifier
             .fillMaxWidth()
             .pressClick(0.98f, onClick = onClick)
             .clip(RoundedCornerShape(12.dp))
             .background(c.card)
-            .padding(10.dp),
-        verticalAlignment = Alignment.Top,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Box(
             Modifier
-                .width(132.dp)
-                .aspectRatio(16f / 10f)
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
                 .clip(RoundedCornerShape(8.dp))
                 .background(c.glass)
                 .border(0.6.dp, c.text.copy(0.12f), RoundedCornerShape(8.dp)),
@@ -962,7 +961,7 @@ private fun SearchResultRow(
             AsyncImage(series.cover, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
             if (badgeLabel.isNotEmpty()) {
                 Row(
-                    Modifier.align(Alignment.TopStart).padding(5.dp)
+                    Modifier.align(Alignment.TopEnd).padding(6.dp)
                         .clip(CircleShape)
                         .background(if (isMulti) c.accent else Color.Black.copy(0.60f))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
@@ -987,29 +986,34 @@ private fun SearchResultRow(
                     color = Color.White,
                     fontSize = 10.sp,
                     maxLines = 1,
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(5.dp)
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp)
                         .clip(RoundedCornerShape(4.dp))
                         .background(Color.Black.copy(0.58f))
                         .padding(horizontal = 5.dp, vertical = 2.dp),
                 )
             }
         }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
             Text(
                 series.title,
                 color = c.text,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
             )
             series.subtitle?.takeIf { it.isNotBlank() }?.let {
-                Text(it, color = c.secondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(it, color = c.secondary, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             val meta = HomeFmt.meta(series)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 if (series.episodeCount > 0) {
-                    Text("全 ${series.episodeCount} 集", color = c.secondary, fontSize = 11.5.sp, maxLines = 1)
+                    Text("全 " + series.episodeCount + " 集", color = c.secondary, fontSize = 11.5.sp, maxLines = 1)
                 }
                 if (meta.isNotEmpty()) {
                     Text(meta, color = c.secondary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1022,20 +1026,22 @@ private fun SearchResultRow(
 @Composable
 private fun SearchRowSkeleton() {
     val c = IdjThemeColors
-    Row(
-        Modifier.fillMaxWidth().padding(10.dp),
-        verticalAlignment = Alignment.Top,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    Column(
+        Modifier.fillMaxWidth().padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Box(
             Modifier
-                .width(132.dp)
-                .aspectRatio(16f / 10f)
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
                 .clip(RoundedCornerShape(8.dp))
                 .background(c.glass),
         )
-        Column(Modifier.weight(1f).padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Box(Modifier.fillMaxWidth(0.72f).height(14.dp).clip(RoundedCornerShape(6.dp)).background(c.glass))
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(Modifier.fillMaxWidth(0.72f).height(16.dp).clip(RoundedCornerShape(6.dp)).background(c.glass))
             Box(Modifier.fillMaxWidth(0.45f).height(12.dp).clip(RoundedCornerShape(6.dp)).background(c.glass))
         }
     }
