@@ -547,6 +547,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     return MouseRegion(
       onHover: (_) => _flashChrome(),
       onEnter: (_) => _flashChrome(),
+      // Hide the pointer together with the auto-hidden controls so the stage is truly chrome-free.
+      cursor: _chromeVisible ? SystemMouseCursors.basic : SystemMouseCursors.none,
       child: Listener(
         onPointerSignal: (sig) {
           if (ctrl.verticalDramaMode && sig is PointerScrollEvent) {

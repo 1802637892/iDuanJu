@@ -52,7 +52,9 @@ extension AppControllerPlaybackExt on AppController {
           }) as Map<String, dynamic>;
         }
       }
-      inspectingDetail = MediaDetail.fromJson(detailJson);
+      final detail = MediaDetail.fromJson(detailJson);
+      inspectingDetail = detail;
+      _backfillCoverBySid(item.pluginId, item.id, detail.cover);
     } catch (e) {
       detailError = e.toString();
     } finally {
@@ -156,6 +158,14 @@ extension AppControllerPlaybackExt on AppController {
     }
   }
 
+  /// Saved user preference wins over the source's default layout so choosing 16:9 影院
+  /// is remembered across opens instead of snapping back to 9:16 for shortdramas.
+  bool _preferredVerticalDrama(bool contentDefault) => switch (settings.dramaAspectMode) {
+        'vertical' => true,
+        'landscape' => false,
+        _ => contentDefault,
+      };
+
   Future<void> playFromDetail(
     MediaDetail detail, {
     int lineIndex = 0,
@@ -168,10 +178,11 @@ extension AppControllerPlaybackExt on AppController {
     musicNowPlayingOpen = false;
     final isNewDrama = activeDetail?.sid != detail.sid;
     await _resetVideoStageForNewPlayback(clearPlayCache: isNewDrama);
+    _backfillCoverBySid(detail.pluginId, detail.id, detail.cover);
     final isShort = plugins.any(
       (p) => p.id == detail.pluginId && p.type == 'shortdrama',
     );
-    verticalDramaMode = isShort;
+    verticalDramaMode = _preferredVerticalDrama(isShort);
     activeLiveChannelTitle = null;
     activeDetail = detail;
     inspectingDetail = null;
@@ -213,7 +224,7 @@ extension AppControllerPlaybackExt on AppController {
     final isShort =
         item.kind == 'shortdrama' ||
         plugins.any((p) => p.id == item.pluginId && p.type == 'shortdrama');
-    verticalDramaMode = isShort;
+    verticalDramaMode = _preferredVerticalDrama(isShort);
     activeLiveChannelTitle = null;
     inspectingDetail = null;
     inspectingActor = null;
@@ -241,6 +252,7 @@ extension AppControllerPlaybackExt on AppController {
       }) as Map<String, dynamic>;
       if (_disposed || gen != _playGen) return;
       activeDetail = MediaDetail.fromJson(detailJson);
+      _backfillCoverBySid(item.pluginId, item.id, activeDetail!.cover);
       activeLineIndex = 0;
       final prev = history.where((h) => h.sid == activeDetail!.sid).firstOrNull;
       activeEpisodeIndex = prev?.epIndex ?? 0;
@@ -764,8 +776,27 @@ extension AppControllerPlaybackExt on AppController {
     notifyListeners();
   }
 
+  /// Some sources (e.g. 红果 `category/landpage`) return empty/broken covers in list APIs while the
+  /// detail API has a usable one. Push the detail cover back so the filter/search grids stop showing
+  /// blank posters after the user has opened the drama.
+  void _backfillCoverBySid(String pluginId, String id, String cover) {
+    if (cover.isEmpty) return;
+    final idx = filterItems.indexWhere(
+      (e) => e.pluginId == pluginId && e.id == id,
+    );
+    if (idx < 0 || filterItems[idx].cover == cover) return;
+    final next = List<MediaItem>.from(filterItems);
+    next[idx] = next[idx].withCover(cover);
+    filterItems = next;
+  }
+
   void toggleVerticalDramaMode(bool vertical) {
     verticalDramaMode = vertical;
+    unawaited(
+      updateSettings(
+        settings.copyWith(dramaAspectMode: vertical ? 'vertical' : 'landscape'),
+      ),
+    );
     notifyListeners();
   }
 
@@ -894,8 +925,33 @@ extension AppControllerPlaybackExt on AppController {
         verticalDramaMode = true;
         await windowManager.setAlwaysOnTop(true);
         await windowManager.setMinimumSize(const Size(320, 560));
-        await windowManager.setSize(const Size(360, 640));
+        final savedW = settings.miniWindowWidth >= 320
+            ? settings.miniWindowWidth.toDouble()
+            : 360.0;
+        final savedH = settings.miniWindowHeight >= 560
+            ? settings.miniWindowHeight.toDouble()
+            : 640.0;
+        await windowManager.setSize(Size(savedW, savedH));
+        if (settings.miniWindowWidth > 0 &&
+            settings.miniWindowHeight > 0 &&
+            (settings.miniWindowX != 0 || settings.miniWindowY != 0)) {
+          await windowManager.setPosition(
+            Offset(settings.miniWindowX.toDouble(), settings.miniWindowY.toDouble()),
+          );
+        }
       } else {
+        // Remember where/size the mini window was so the next 9:16 session reopens identically.
+        final miniBounds = await windowManager.getBounds();
+        unawaited(
+          updateSettings(
+            settings.copyWith(
+              miniWindowWidth: miniBounds.width.round(),
+              miniWindowHeight: miniBounds.height.round(),
+              miniWindowX: miniBounds.left.round(),
+              miniWindowY: miniBounds.top.round(),
+            ),
+          ),
+        );
         miniDramaWindowMode = false;
         await windowManager.setAlwaysOnTop(false);
         await windowManager.setMinimumSize(const Size(960, 640));

@@ -1081,6 +1081,18 @@ pub struct AppSettings {
     pub proxy_mode: String, // "system" | "manual" | "direct"
     #[serde(default)]
     pub proxy_url: String,
+    /// Drama aspect preference: "" follows the source type, "vertical" = 9:16, "landscape" = 16:9.
+    #[serde(default)]
+    pub drama_aspect_mode: String,
+    /// Last mini-window bounds (0 = never recorded) so 9:16 小窗 reopens where it was closed.
+    #[serde(default)]
+    pub mini_window_width: i32,
+    #[serde(default)]
+    pub mini_window_height: i32,
+    #[serde(default)]
+    pub mini_window_x: i32,
+    #[serde(default)]
+    pub mini_window_y: i32,
     #[serde(default)]
     pub webdav: Option<WebDavConfig>,
 }
@@ -1160,6 +1172,11 @@ impl Default for AppSettings {
             last_update_check_ms: 0,
             proxy_mode: default_proxy_mode(),
             proxy_url: String::new(),
+            drama_aspect_mode: String::new(),
+            mini_window_width: 0,
+            mini_window_height: 0,
+            mini_window_x: 0,
+            mini_window_y: 0,
             webdav: None,
         }
     }

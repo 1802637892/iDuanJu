@@ -316,6 +316,26 @@ class MediaItem {
   String get sid => '$pluginId:$id';
   bool get isLandscape => orientation == 'landscape';
 
+  MediaItem withCover(String newCover) => MediaItem(
+        id: id,
+        pluginId: pluginId,
+        title: title,
+        cover: newCover,
+        remarks: remarks,
+        subtitle: subtitle,
+        score: score,
+        year: year,
+        rank: rank,
+        playCount: playCount,
+        episodeCount: episodeCount,
+        isNew: isNew,
+        orientation: orientation,
+        tags: tags,
+        actors: actors,
+        badges: badges,
+        kind: kind,
+      );
+
   String get formattedPlayCount =>
       (playCount != null && playCount!.isNotEmpty) ? formatCnCount(playCount!, suffix: '热度') : '';
 
@@ -1299,6 +1319,11 @@ class AppSettings {
   final int lastUpdateCheckMs;
   final String proxyMode; // 'system' | 'manual' | 'direct'
   final String proxyUrl;
+  final String dramaAspectMode; // '' 跟随片源 | 'vertical' 9:16 | 'landscape' 16:9
+  final int miniWindowWidth;
+  final int miniWindowHeight;
+  final int miniWindowX;
+  final int miniWindowY;
   final Map<String, dynamic>? webdav;
 
   const AppSettings({
@@ -1334,6 +1359,11 @@ class AppSettings {
     this.lastUpdateCheckMs = 0,
     this.proxyMode = 'system',
     this.proxyUrl = '',
+    this.dramaAspectMode = '',
+    this.miniWindowWidth = 0,
+    this.miniWindowHeight = 0,
+    this.miniWindowX = 0,
+    this.miniWindowY = 0,
     this.webdav,
   });
 
@@ -1370,6 +1400,11 @@ class AppSettings {
     int? lastUpdateCheckMs,
     String? proxyMode,
     String? proxyUrl,
+    String? dramaAspectMode,
+    int? miniWindowWidth,
+    int? miniWindowHeight,
+    int? miniWindowX,
+    int? miniWindowY,
     Map<String, dynamic>? webdav,
   }) =>
       AppSettings(
@@ -1405,6 +1440,11 @@ class AppSettings {
         lastUpdateCheckMs: lastUpdateCheckMs ?? this.lastUpdateCheckMs,
         proxyMode: proxyMode ?? this.proxyMode,
         proxyUrl: proxyUrl ?? this.proxyUrl,
+        dramaAspectMode: dramaAspectMode ?? this.dramaAspectMode,
+        miniWindowWidth: miniWindowWidth ?? this.miniWindowWidth,
+        miniWindowHeight: miniWindowHeight ?? this.miniWindowHeight,
+        miniWindowX: miniWindowX ?? this.miniWindowX,
+        miniWindowY: miniWindowY ?? this.miniWindowY,
         webdav: webdav ?? this.webdav,
       );
 
@@ -1441,6 +1481,11 @@ class AppSettings {
         'lastUpdateCheckMs': lastUpdateCheckMs,
         'proxyMode': proxyMode,
         'proxyUrl': proxyUrl,
+        'dramaAspectMode': dramaAspectMode,
+        'miniWindowWidth': miniWindowWidth,
+        'miniWindowHeight': miniWindowHeight,
+        'miniWindowX': miniWindowX,
+        'miniWindowY': miniWindowY,
         'webdav': webdav,
       };
 
@@ -1498,6 +1543,14 @@ class AppSettings {
           return (m == 'manual' || m == 'direct') ? m : 'system';
         }(),
         proxyUrl: (j['proxyUrl'] ?? '').toString().trim(),
+        dramaAspectMode: () {
+          final m = (j['dramaAspectMode'] ?? '').toString().trim().toLowerCase();
+          return (m == 'vertical' || m == 'landscape') ? m : '';
+        }(),
+        miniWindowWidth: (j['miniWindowWidth'] as num?)?.toInt() ?? 0,
+        miniWindowHeight: (j['miniWindowHeight'] as num?)?.toInt() ?? 0,
+        miniWindowX: (j['miniWindowX'] as num?)?.toInt() ?? 0,
+        miniWindowY: (j['miniWindowY'] as num?)?.toInt() ?? 0,
         webdav: j['webdav'] is Map ? Map<String, dynamic>.from(j['webdav'] as Map) : null,
       );
 }
