@@ -224,7 +224,7 @@ struct NovelMediaPlayer: View {
             next.automaticallyWaitsToMinimizeStalling = true
             next.currentItem?.preferredForwardBufferDuration = 12
             if resumeAt > 1 {
-                await next.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600))
+                next.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600))
                 clock.elapsed = resumeAt
             }
             player = next; clock.player = next

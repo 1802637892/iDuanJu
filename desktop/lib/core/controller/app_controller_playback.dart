@@ -954,7 +954,7 @@ extension AppControllerPlaybackExt on AppController {
           verticalDramaMode = _verticalModeBeforeMini!;
           _verticalModeBeforeMini = null;
         } else {
-          verticalDramaMode = settings.playerVerticalMode;
+          verticalDramaMode = _preferredVerticalDrama(verticalDramaMode);
         }
         await windowManager.setAlwaysOnTop(false);
         await windowManager.setMinimumSize(const Size(960, 640));

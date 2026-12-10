@@ -187,9 +187,8 @@ struct HomeView: View {
                     insertNearKey: creatingFolderSeedKey
                 )
                 refreshSources()
-                    if !f.locked, let firstKey = f.sourceKeys.first, let target = sources.first(where: { $0.key == firstKey }) {
-                        source = target
-                    }
+                if !f.locked, let firstKey = f.sourceKeys.first, let target = sources.first(where: { $0.key == firstKey }) {
+                    source = target
                 }
             }
         }
