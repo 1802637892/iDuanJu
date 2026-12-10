@@ -5,6 +5,7 @@ struct STVApp: App {
     @UIApplicationDelegateAdaptor(OrientationGate.self) private var orientation
     @ObservedObject private var theme = AppThemeStore.shared
     @ObservedObject private var updater = AppUpdater.shared
+    @ObservedObject private var statusBar = StatusBarGate.shared
     init() {
         CFSolver.install()
         // Load plugin / 采集站 indexes & theme before anything reads `Sites.all`, `SourceGate`, or `STVTheme`.
@@ -86,6 +87,7 @@ struct STVApp: App {
                 }
             }
             .ignoresSafeArea()
+            .persistentSystemOverlays(statusBar.homeIndicatorAutoHidden ? .hidden : .automatic)
         }
     }
 }

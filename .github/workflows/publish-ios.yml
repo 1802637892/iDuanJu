@@ -1,91 +1,148 @@
 name: publish iOS
 
+# Builds only the unsigned iOS IPA on macOS and publishes an iOS-only GitHub Release
+# without triggering Android / macOS / Windows builds.
 on:
   workflow_dispatch:
     inputs:
-      build_run:
-        description: Successful package workflow run ID on main
-        required: true
       tag:
-        description: New release tag (for example v1.5b8)
+        description: New iOS-only release tag (for example v1.0.21-ios)
         required: true
-        default: v1.5b8
+        default: v1.0.21-ios
 
 permissions:
-  actions: read
   contents: write
 
 jobs:
+  ios:
+    name: build unsigned iOS IPA
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            DerivedDataRelease/SourcePackages
+          key: ${{ runner.os }}-swift-packages-${{ hashFiles('project.yml', 'Packages/**/Package.swift') }}
+          restore-keys: ${{ runner.os }}-swift-packages-
+      - name: Build unsigned IPA
+        env:
+          STV_RUN_TESTS: '0'
+          STV_BUILD_SIMULATOR: '0'
+        run: scripts/package.sh "$RUNNER_TEMP/dist"
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-logs
+          path: ${{ runner.temp }}/dist/logs/*.log
+          if-no-files-found: ignore
+      - name: Save resolved Swift packages
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            DerivedDataRelease/SourcePackages
+          key: ${{ runner.os }}-swift-packages-${{ hashFiles('project.yml', 'Packages/**/Package.swift') }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-unsigned
+          path: |
+            ${{ runner.temp }}/dist/*.ipa
+          if-no-files-found: error
+
   publish:
+    name: publish iOS Release
+    needs: [ios]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      BUILD_RUN: ${{ inputs.build_run }}
       RELEASE_TAG: ${{ inputs.tag }}
     steps:
       - uses: actions/checkout@v4
-      - name: Verify source build and download IPA
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-unsigned
+          path: dist/ios
+      - name: Validate IPA and calculate checksum
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$BUILD_RUN" =~ ^[0-9]+$ ]]
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+b[0-9]+$ ]]
-          gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN" > run.json
-          python3 - <<'PY'
-          import json, os
-          run = json.load(open('run.json'))
-          assert run['conclusion'] == 'success', 'Build must succeed'
-          assert run['head_branch'] == 'main', 'Build must be from main'
-          assert run['path'] == '.github/workflows/package.yml', 'Unexpected workflow'
-          with open(os.environ['GITHUB_ENV'], 'a') as out:
-              out.write('BUILD_SHA=' + run['head_sha'] + '\n')
-          PY
-          gh run download "$BUILD_RUN" -n ios-unsigned -D dist
-      - name: Validate bundle and calculate checksum
-        shell: bash
-        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?-ios$ ]]
           python3 - <<'PY'
           import hashlib, os, pathlib, plistlib, re, zipfile
-          files = list(pathlib.Path('dist').glob('*.ipa'))
-          assert len(files) == 1, 'Expected one IPA'
+          files = list(pathlib.Path('dist/ios').glob('*.ipa'))
+          assert len(files) == 1, f'Expected one IPA, found {files}'
           ipa = files[0]
-          version, build = re.fullmatch(r'v(\d+\.\d+)b(\d+)', os.environ['RELEASE_TAG']).groups()
+          tag_version = re.fullmatch(r'v(\d+\.\d+(?:\.\d+)?)-ios', os.environ['RELEASE_TAG']).group(1)
           with zipfile.ZipFile(ipa) as archive:
               assert archive.testzip() is None, 'Corrupt IPA'
               info = plistlib.loads(archive.read('Payload/STV.app/Info.plist'))
               assert info['CFBundleIdentifier'] == 'com.local.STV'
-              assert info['CFBundleShortVersionString'] == version
-              assert info['CFBundleVersion'] == build
+              assert info['CFBundleShortVersionString'] == tag_version, (
+                  f"IPA version {info['CFBundleShortVersionString']} != tag version {tag_version}"
+              )
               assert 'iPhoneOS' in info['CFBundleSupportedPlatforms']
               assert archive.getinfo('Payload/STV.app/STV').file_size > 0
+              ios_version = info['CFBundleShortVersionString']
+              ios_build = info['CFBundleVersion']
           digest = hashlib.sha256(ipa.read_bytes()).hexdigest()
-          pathlib.Path('dist/SHA256SUMS.txt').write_text(f'{digest}  {ipa.name}\n')
-          print(f'Validated {ipa.name}: iOS {version} build {build}; SHA256 {digest}')
+          pathlib.Path('dist/ios/SHA256SUMS.txt').write_text(f'{digest}  {ipa.name}\n')
+          print(f'Validated {ipa.name}: iOS {ios_version} build {ios_build}; SHA256 {digest}')
+          with open(os.environ['GITHUB_ENV'], 'a') as out:
+              out.write(f'IOS_VERSION={ios_version}\nIOS_BUILD={ios_build}\n')
           PY
-      - name: Publish verified release
+      - name: Stage and publish iOS Release
         shell: bash
         run: |
           set -euo pipefail
+          BUILD_SHA=$(git rev-parse HEAD)
+          RUN_URL="https://github.com/$GH_REPO/actions/runs/${GITHUB_RUN_ID}"
+
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo 'Release already exists; refusing to overwrite it.' >&2
+            echo "Release $RELEASE_TAG already exists; refusing to overwrite." >&2
             exit 1
           fi
-          cat > notes.md <<EOF
-          iOS ${RELEASE_TAG#v} · 未签名 IPA（最低 iOS 16+ · 支持侧载 / iPad）
 
-          - 修复 Xcode 编译失败：分类请求 session 遮蔽、数值类型歧义、时长表达式推导超时。
-          - 苹果 CMS 分类独立分页、完整分类刷新、错误提示与父分类空结果说明。
-          - 小说新增「发现好书」，读取导入书源的 exploreUrl / ruleExplore，支持文本、JSON 和 JS 生成栏目。
-          - 同步更新 README、Android 功能与固定签名发布流程。
+          TITLE="i短剧 iOS ${IOS_VERSION} (${RELEASE_TAG})"
+          INSTALL="- **iOS**：包内版本 ${IOS_VERSION} build ${IOS_BUILD}（IPA 未签名，最低 iOS 16，请自签或巨魔安装）。"
 
-          IPA 未签名，需自行重签侧载。推荐来自用户导入书源，不内置第三方榜单。
-          验证：双端默认打包 Actions 成功；IPA 包结构、平台、版本及 SHA-256 均已校验。可选模拟器回归单独运行，本轮不宣称真机验证通过。
+          if [ -f "docs/releases/${RELEASE_TAG}.md" ]; then
+            cp -- "docs/releases/${RELEASE_TAG}.md" ios-notes.md
+            printf '\n---\n%s\n\n请选择 Assets 中的 `.ipa` 安装包，不要下载 Source code。SHA-256 见附件。\n构建源码：%s\n自动构建：%s\n' "$INSTALL" "$BUILD_SHA" "$RUN_URL" >> ios-notes.md
+          else
+            cat > ios-notes.md <<EOF
+          $TITLE
 
-          源码：$BUILD_SHA
-          构建：https://github.com/$GH_REPO/actions/runs/$BUILD_RUN
-          文件校验见 SHA256SUMS.txt。
+          $INSTALL
+
+          请选择 Assets 中的 \`.ipa\` 安装包，不要下载 Source code。SHA-256 见附件。
+          构建源码：$BUILD_SHA
+          自动构建：$RUN_URL
           EOF
-          gh release create "$RELEASE_TAG" dist/*.ipa dist/SHA256SUMS.txt --target "$BUILD_SHA" \
-            --title "i短剧 iOS ${RELEASE_TAG#v}" --notes-file notes.md --prerelease
+          fi
+
+          gh release create "$RELEASE_TAG" dist/ios/* --target "$BUILD_SHA" --title "$TITLE" --notes-file ios-notes.md --draft
+          gh release view "$RELEASE_TAG" --json assets > ios-assets.json
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          assets = {a['name']: a for a in json.load(open('ios-assets.json'))['assets']}
+          for file in pathlib.Path('dist/ios').iterdir():
+              asset = assets[file.name]
+              assert asset['size'] == file.stat().st_size
+              digest = asset.get('digest')
+              if digest:
+                  assert digest == 'sha256:' + hashlib.sha256(file.read_bytes()).hexdigest()
+          PY
+
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease=false

@@ -336,6 +336,7 @@ struct PlayerScreen: View {
                 owner: statusBarOwner,
                 hidden: landscape || !controlsVisible || panel == .danmaku,
                 style: .lightContent,
+                homeIndicatorAutoHidden: true,
                 animated: false
             )
         }
@@ -348,6 +349,7 @@ struct PlayerScreen: View {
                 owner: statusBarOwner,
                 hidden: landscape || !controlsVisible || panel == .danmaku,
                 style: .lightContent,
+                homeIndicatorAutoHidden: true,
                 animated: false
             )
             UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
@@ -360,6 +362,7 @@ struct PlayerScreen: View {
                 owner: statusBarOwner,
                 hidden: hideBar,
                 style: .lightContent,
+                homeIndicatorAutoHidden: true,
                 animated: true
             )
         }

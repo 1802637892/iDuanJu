@@ -16,10 +16,12 @@ final class StatusBarGate: ObservableObject {
         let owner: UUID
         var hidden: Bool
         var style: UIStatusBarStyle?
+        var homeIndicatorAutoHidden: Bool = false
     }
 
     @Published private(set) var hidden = false
     @Published private(set) var styleOverride: UIStatusBarStyle? = nil
+    @Published private(set) var homeIndicatorAutoHidden = false
 
     private var baseHidden = false
     private var overrides: [Override] = []
@@ -44,22 +46,50 @@ final class StatusBarGate: ObservableObject {
         refreshAppearance(animated: false, reason: "attach")
     }
 
-    func acquire(owner: UUID, hidden: Bool, style: UIStatusBarStyle?, animated: Bool = false) {
+    func acquire(
+        owner: UUID,
+        hidden: Bool,
+        style: UIStatusBarStyle?,
+        homeIndicatorAutoHidden: Bool = false,
+        animated: Bool = false
+    ) {
         if let idx = overrides.firstIndex(where: { $0.owner == owner }) {
             overrides[idx].hidden = hidden
             overrides[idx].style = style
+            overrides[idx].homeIndicatorAutoHidden = homeIndicatorAutoHidden
         } else {
-            overrides.append(Override(owner: owner, hidden: hidden, style: style))
+            overrides.append(
+                Override(
+                    owner: owner,
+                    hidden: hidden,
+                    style: style,
+                    homeIndicatorAutoHidden: homeIndicatorAutoHidden
+                )
+            )
         }
         recomputeAndRefresh(animated: animated, reason: "acquire")
     }
 
-    func update(owner: UUID, hidden: Bool, style: UIStatusBarStyle?, animated: Bool = true) {
+    func update(
+        owner: UUID,
+        hidden: Bool,
+        style: UIStatusBarStyle?,
+        homeIndicatorAutoHidden: Bool = false,
+        animated: Bool = true
+    ) {
         if let idx = overrides.firstIndex(where: { $0.owner == owner }) {
             overrides[idx].hidden = hidden
             overrides[idx].style = style
+            overrides[idx].homeIndicatorAutoHidden = homeIndicatorAutoHidden
         } else {
-            overrides.append(Override(owner: owner, hidden: hidden, style: style))
+            overrides.append(
+                Override(
+                    owner: owner,
+                    hidden: hidden,
+                    style: style,
+                    homeIndicatorAutoHidden: homeIndicatorAutoHidden
+                )
+            )
         }
         recomputeAndRefresh(animated: animated, reason: "update")
     }
@@ -83,8 +113,12 @@ final class StatusBarGate: ObservableObject {
     private func recomputeAndRefresh(animated: Bool, reason: String) {
         let nextHidden = overrides.last?.hidden ?? baseHidden
         let nextStyle = overrides.last(where: { $0.style != nil })?.style
+        let nextHomeIndicatorAutoHidden = overrides.last?.homeIndicatorAutoHidden ?? false
         if hidden != nextHidden { hidden = nextHidden }
         if styleOverride != nextStyle { styleOverride = nextStyle }
+        if homeIndicatorAutoHidden != nextHomeIndicatorAutoHidden {
+            homeIndicatorAutoHidden = nextHomeIndicatorAutoHidden
+        }
         // Always sync UIKit status bar appearance even when Swift values appear unchanged so
         // UIKit recovers immediately if a transition/rotation left status bar state stale.
         refreshAppearance(animated: animated, reason: reason)
@@ -94,11 +128,14 @@ final class StatusBarGate: ObservableObject {
         let apply = {
             if let host = self.hostController {
                 host.setNeedsStatusBarAppearanceUpdate()
+                host.setNeedsUpdateOfHomeIndicatorAutoHidden()
             }
             for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
                 for win in scene.windows {
                     win.rootViewController?.setNeedsStatusBarAppearanceUpdate()
                     win.rootViewController?.presentedViewController?.setNeedsStatusBarAppearanceUpdate()
+                    win.rootViewController?.setNeedsUpdateOfHomeIndicatorAutoHidden()
+                    win.rootViewController?.presentedViewController?.setNeedsUpdateOfHomeIndicatorAutoHidden()
                 }
             }
         }
@@ -222,7 +259,8 @@ final class StatusBarHostVC<Content: View>: UIViewController {
     override var preferredStatusBarStyle: UIStatusBarStyle { StatusBarGate.shared.resolvedStatusBarStyle }
     override var prefersStatusBarHidden: Bool { StatusBarGate.shared.hidden }
     override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation { .fade }
-    override var childForHomeIndicatorAutoHidden: UIViewController? { hosting }
+    override var childForHomeIndicatorAutoHidden: UIViewController? { nil }
+    override var prefersHomeIndicatorAutoHidden: Bool { StatusBarGate.shared.homeIndicatorAutoHidden }
     override var childForScreenEdgesDeferringSystemGestures: UIViewController? { hosting }
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { OrientationGate.currentMask }
 }

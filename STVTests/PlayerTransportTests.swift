@@ -905,6 +905,7 @@ import MediaPlayer
         try await Task.sleep(for: .milliseconds(700))
 
         XCTAssertEqual(mgr.statusBarStyle, .lightContent, "Black player in Light mode MUST have white (.lightContent) status bar icons")
+        XCTAssertTrue(StatusBarGate.shared.homeIndicatorAutoHidden, "Player must enable root home-indicator auto-hide")
 
         // Verify the underlying NavigationStack root VC stays light (prevents black flash during back-swipe)
         func findNav(_ vc: UIViewController) -> UINavigationController? {
@@ -934,6 +935,7 @@ import MediaPlayer
         try await Task.sleep(for: .milliseconds(500))
         XCTAssertFalse(mgr.isStatusBarHidden)
         XCTAssertEqual(mgr.statusBarStyle, .darkContent, "Popping player in Light mode must restore darkContent status bar")
+        XCTAssertFalse(StatusBarGate.shared.homeIndicatorAutoHidden, "Popping player must restore home indicator visibility")
 
         // 5. Switching app appearance to Dark mode updates both status bar style and root hosting trait
         AppThemeStore.shared.appearance = .dark
@@ -958,24 +960,28 @@ import MediaPlayer
 
         let playerA = UUID()
         let playerB = UUID()
-        StatusBarGate.shared.acquire(owner: playerA, hidden: true, style: .lightContent, animated: false)
+        StatusBarGate.shared.acquire(owner: playerA, hidden: true, style: .lightContent, homeIndicatorAutoHidden: true, animated: false)
         XCTAssertTrue(StatusBarGate.shared.hidden)
+        XCTAssertTrue(StatusBarGate.shared.homeIndicatorAutoHidden)
         XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .lightContent)
 
         // Player B opens (e.g. season switch) before Player A's onDisappear runs
-        StatusBarGate.shared.acquire(owner: playerB, hidden: false, style: .lightContent, animated: false)
+        StatusBarGate.shared.acquire(owner: playerB, hidden: false, style: .lightContent, homeIndicatorAutoHidden: true, animated: false)
         XCTAssertFalse(StatusBarGate.shared.hidden)
+        XCTAssertTrue(StatusBarGate.shared.homeIndicatorAutoHidden)
         XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .lightContent)
 
         // Player A's delayed release must NOT wipe Player B's active override
         StatusBarGate.shared.release(owner: playerA, animated: false)
         XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .lightContent)
         XCTAssertFalse(StatusBarGate.shared.hidden)
+        XCTAssertTrue(StatusBarGate.shared.homeIndicatorAutoHidden)
 
         // Releasing Player B restores Light-mode .darkContent & visible status bar
         StatusBarGate.shared.release(owner: playerB, animated: false)
         XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .darkContent)
         XCTAssertFalse(StatusBarGate.shared.hidden)
+        XCTAssertFalse(StatusBarGate.shared.homeIndicatorAutoHidden)
     }
 }
 

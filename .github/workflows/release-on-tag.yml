@@ -9,6 +9,7 @@ on:
     tags:
       - 'v*'
       - '!v*-android'
+      - '!v*-ios'
   workflow_dispatch:
     inputs:
       tag:
