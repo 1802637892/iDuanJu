@@ -723,6 +723,9 @@ extension AppControllerSourcesExt on AppController {
 
   Future<void> quitApp() async {
     try {
+      await persistMiniWindowBounds();
+    } catch (_) {}
+    try {
       await videoPlayer.stop();
       await musicPlayer.stop();
     } catch (_) {}

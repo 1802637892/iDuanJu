@@ -16,6 +16,7 @@ extension _PlayerScreenMiniWindowExt on _PlayerScreenState {
     return MouseRegion(
       onHover: (_) => _flashChrome(),
       onEnter: (_) => _flashChrome(),
+      cursor: chrome ? SystemMouseCursors.basic : SystemMouseCursors.none,
       child: Listener(
         onPointerSignal: (sig) {
           if (sig is PointerScrollEvent && _miniSheet == _MiniSheet.none) {

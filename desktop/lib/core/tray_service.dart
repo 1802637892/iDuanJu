@@ -124,6 +124,9 @@ class TrayService with TrayListener, WindowListener {
 
   Future<void> _forceExit() async {
     try {
+      await ctrl.persistMiniWindowBounds();
+    } catch (_) {}
+    try {
       await trayManager.destroy();
     } catch (_) {}
     // macOS removes the status item asynchronously on the platform thread; exiting immediately

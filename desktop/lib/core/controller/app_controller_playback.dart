@@ -344,6 +344,7 @@ extension AppControllerPlaybackExt on AppController {
     }
 
     final ep = line.episodes[epIdx];
+    final resumeMs = _resumePositionMs(detail.sid, epIdx);
     try {
       final PlayResult playRes;
       if (cacheValid) {
@@ -391,7 +392,7 @@ extension AppControllerPlaybackExt on AppController {
             'episodeCount': line.episodes.length,
             'episodeNames': line.episodes.map((e) => e.name).toList(),
             'isFavorited': isFavorited(detail.sid),
-            'positionMs': 0,
+            'positionMs': resumeMs,
             'rate': playbackSpeed,
             'isVertical': verticalDramaMode,
           });
@@ -404,6 +405,13 @@ extension AppControllerPlaybackExt on AppController {
           );
           if (_disposed || gen != _playGen) return;
           await videoPlayer.setRate(playbackSpeed);
+          if (resumeMs > 0) {
+            await Future<void>.delayed(const Duration(milliseconds: 220));
+            if (_disposed || gen != _playGen) return;
+            try {
+              await videoPlayer.seek(Duration(milliseconds: resumeMs));
+            } catch (_) {}
+          }
           _openingVideo = false;
           _flushPendingOpenError(gen);
           _checkMarkFirstFrameReady();
@@ -411,7 +419,7 @@ extension AppControllerPlaybackExt on AppController {
           // Start warming upcoming episodes in parallel once current stream is opened
           _schedulePrebufferNextEpisodes(gen);
         }
-        await _saveCurrentProgress(Duration.zero);
+        await _saveCurrentProgress(Duration(milliseconds: resumeMs));
       }
     } catch (e) {
       if (_disposed || gen != _playGen) return;
@@ -932,26 +940,14 @@ extension AppControllerPlaybackExt on AppController {
             ? settings.miniWindowHeight.toDouble()
             : 640.0;
         await windowManager.setSize(Size(savedW, savedH));
-        if (settings.miniWindowWidth > 0 &&
-            settings.miniWindowHeight > 0 &&
-            (settings.miniWindowX != 0 || settings.miniWindowY != 0)) {
+        if (settings.miniWindowWidth > 0 && settings.miniWindowHeight > 0) {
           await windowManager.setPosition(
             Offset(settings.miniWindowX.toDouble(), settings.miniWindowY.toDouble()),
           );
         }
       } else {
         // Remember where/size the mini window was so the next 9:16 session reopens identically.
-        final miniBounds = await windowManager.getBounds();
-        unawaited(
-          updateSettings(
-            settings.copyWith(
-              miniWindowWidth: miniBounds.width.round(),
-              miniWindowHeight: miniBounds.height.round(),
-              miniWindowX: miniBounds.left.round(),
-              miniWindowY: miniBounds.top.round(),
-            ),
-          ),
-        );
+        unawaited(persistMiniWindowBounds());
         miniDramaWindowMode = false;
         await windowManager.setAlwaysOnTop(false);
         await windowManager.setMinimumSize(const Size(960, 640));
@@ -965,6 +961,24 @@ extension AppControllerPlaybackExt on AppController {
     } catch (e) {
       showToast('窗口模式切换失败：$e');
     }
+  }
+
+  /// Leaving mini mode saves its bounds; quitting while still in mini mode has to save them too,
+  /// so callers must run this before the window is destroyed.
+  Future<void> persistMiniWindowBounds() async {
+    if (!miniDramaWindowMode) return;
+    try {
+      final b = await windowManager.getBounds();
+      if (b.width <= 0 || b.height <= 0) return;
+      await updateSettings(
+        settings.copyWith(
+          miniWindowWidth: b.width.round(),
+          miniWindowHeight: b.height.round(),
+          miniWindowX: b.left.round(),
+          miniWindowY: b.top.round(),
+        ),
+      );
+    } catch (_) {}
   }
 
   Future<void> toggleBossHide() async {
@@ -991,6 +1005,20 @@ extension AppControllerPlaybackExt on AppController {
         (settings.musicResumePolicy == 'smart' && elapsed.inMinutes <= 3)) {
       musicPlayer.play();
     }
+  }
+
+  /// Saved position of this episode, or 0 when it should start over. Nearly finished episodes
+  /// and live channels never resume.
+  int _resumePositionMs(String sid, int epIdx) {
+    if (activeLiveChannelTitle != null) return 0;
+    final saved = history
+        .where((h) => h.sid == sid && h.epIndex == epIdx)
+        .firstOrNull;
+    if (saved == null) return 0;
+    final ms = (saved.sec * 1000).round();
+    if (ms <= 3000) return 0;
+    if (saved.dur > 0 && saved.sec / saved.dur >= 0.95) return 0;
+    return ms;
   }
 
   Future<void> _saveCurrentProgress(
