@@ -1,9 +1,17 @@
 package app.iduanju.ui.home
 
+import android.app.Activity
+import android.app.KeyguardManager
+import android.content.Context
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.iduanju.ui.components.*
 import dev.chrisbanes.haze.hazeSource
 
@@ -366,11 +374,45 @@ fun HomeScreen(onOpenDetail: (String) -> Unit, onSearch: () -> Unit = {}, onPlay
                 val selectedPage = pager.currentPage.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
                 val hasCustomChannels = allManageable.size > 7 || allManageable.size > pages.size || settings.homeFolders.isNotEmpty()
                 val channelBtnLabel = if (hasCustomChannels) "频道 · ${allManageable.size}" else "频道"
-                val selectFolderAction: (app.iduanju.data.HomeFolder, List<HomePageRef>) -> Unit = { f, members ->
-                    if (f.locked && f.id !in settings.unlockedFolderIds) {
-                        settings.markFolderUnlocked(f.id, true)
-                        homeToast = "已解锁「${f.name}」文件夹"
+                var pendingAuthAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+                val credentialLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.StartActivityForResult(),
+                ) { result ->
+                    val action = pendingAuthAction
+                    pendingAuthAction = null
+                    if (result.resultCode == Activity.RESULT_OK) {
+                        action?.invoke()
+                    } else {
+                        homeToast = "身份验证未通过，文件夹保持锁定"
                     }
+                }
+                val lifecycleOwner = LocalLifecycleOwner.current
+                DisposableEffect(lifecycleOwner) {
+                    val obs = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_STOP) {
+                            settings.relockFolders()
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(obs)
+                    onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+                }
+                fun requireDeviceAuth(title: String, desc: String, onVerified: () -> Unit) {
+                    val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                    @Suppress("DEPRECATION")
+                    val intent = if (km?.isDeviceSecure == true) {
+                        km.createConfirmDeviceCredentialIntent(title, desc)
+                    } else {
+                        null
+                    }
+                    if (intent != null) {
+                        pendingAuthAction = onVerified
+                        credentialLauncher.launch(intent)
+                    } else {
+                        homeToast = "设备未设置锁屏密码，已直接通过验证"
+                        onVerified()
+                    }
+                }
+                fun enterFolder(f: app.iduanju.data.HomeFolder, members: List<HomePageRef>) {
                     if (members.any { it.key == current.key }) {
                         editingFolder = f
                     } else {
@@ -382,6 +424,35 @@ fun HomeScreen(onOpenDetail: (String) -> Unit, onSearch: () -> Unit = {}, onPlay
                             val idx = updated.indexOfFirst { it.key == targetPage.key }
                             if (idx >= 0) jumpToPage(idx)
                         }
+                    }
+                }
+                val selectFolderAction: (app.iduanju.data.HomeFolder, List<HomePageRef>) -> Unit = { f, members ->
+                    if (f.locked && f.id !in settings.unlockedFolderIds) {
+                        requireDeviceAuth(
+                            title = "解锁私密文件夹",
+                            desc = "请验证指纹、面容或锁屏密码以打开「${f.name}」",
+                        ) {
+                            settings.markFolderUnlocked(f.id, true)
+                            homeToast = "已解锁「${f.name}」文件夹"
+                            enterFolder(f, members)
+                        }
+                    } else {
+                        enterFolder(f, members)
+                    }
+                }
+                val toggleFolderLockAction: (app.iduanju.data.HomeFolder) -> Unit = { f ->
+                    if (f.locked && f.id !in settings.unlockedFolderIds) {
+                        requireDeviceAuth(
+                            title = "关闭隐私锁",
+                            desc = "请验证身份以关闭「${f.name}」的隐私锁",
+                        ) {
+                            settings.updateFolder(f.copy(locked = false))
+                            homeToast = "已关闭「${f.name}」隐私锁"
+                        }
+                    } else {
+                        val nextLocked = !f.locked
+                        settings.updateFolder(f.copy(locked = nextLocked))
+                        homeToast = if (nextLocked) "已为「${f.name}」开启隐私锁" else "已关闭「${f.name}」隐私锁"
                     }
                 }
                 if (metrics.useRail) {
@@ -402,6 +473,7 @@ fun HomeScreen(onOpenDetail: (String) -> Unit, onSearch: () -> Unit = {}, onPlay
                                 onNewFolderWithSource = { seedKey -> createFolderSeedKey = seedKey; showCreateFolder = true },
                                 onRenameSource = { renamingPage = it },
                                 onSearchFolder = { fid -> SearchFolderJump.folderId = fid; onSearch() },
+                                onToggleFolderLock = toggleFolderLockAction,
                                 onToast = { homeToast = it },
                             )
                         }
@@ -494,6 +566,7 @@ fun HomeScreen(onOpenDetail: (String) -> Unit, onSearch: () -> Unit = {}, onPlay
                         onNewFolderWithSource = { seedKey -> createFolderSeedKey = seedKey; showCreateFolder = true },
                         onRenameSource = { renamingPage = it },
                         onSearchFolder = { fid -> SearchFolderJump.folderId = fid; onSearch() },
+                        onToggleFolderLock = toggleFolderLockAction,
                         onToast = { homeToast = it },
                     )
                     activeFolderEntry?.let { fe ->

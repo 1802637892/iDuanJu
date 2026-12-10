@@ -72,6 +72,7 @@ struct STVApp: App {
                     #endif
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                    SourceGate.shared.relock()
                     Task {
                         await AppBackup.writeAutoBackupIfNeeded()
                         await WebDAVSync.shared.autoSyncIfNeeded()

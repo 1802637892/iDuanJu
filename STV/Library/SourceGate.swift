@@ -339,7 +339,7 @@ final class SourceGate: ObservableObject {
         let fid = "f_" + UUID().uuidString.prefix(8).lowercased()
         let folder = HomeFolder(id: fid, name: finalName, icon: icon, sourceKeys: normKeys, lastActiveKey: normKeys.first, locked: locked)
         homeFolders.append(folder)
-        if locked { unlockedFolderIDs.insert(fid) }
+        if locked { unlockedFolderIDs.remove(fid) }
         saveFolders()
 
         let token = "folder:" + fid
@@ -376,6 +376,11 @@ final class SourceGate: ObservableObject {
         }
         homeFolders[idx] = copy
         homeFolders.removeAll { $0.sourceKeys.isEmpty }
+        if copy.locked {
+            unlockedFolderIDs.remove(copy.id)
+        } else {
+            unlockedFolderIDs.remove(copy.id)
+        }
         homeHidden.subtract(normKeys)
         d.set(homeHidden.sorted(), forKey: Self.homeHiddenKey)
         saveFolders()

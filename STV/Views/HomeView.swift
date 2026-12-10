@@ -187,8 +187,9 @@ struct HomeView: View {
                     insertNearKey: creatingFolderSeedKey
                 )
                 refreshSources()
-                if let firstKey = f.sourceKeys.first, let target = sources.first(where: { $0.key == firstKey }) {
-                    source = target
+                    if !f.locked, let firstKey = f.sourceKeys.first, let target = sources.first(where: { $0.key == firstKey }) {
+                        source = target
+                    }
                 }
             }
         }
@@ -495,11 +496,19 @@ struct HomeView: View {
         }
 
         Button {
-            var copy = folder
-            copy.locked.toggle()
-            gate.updateFolder(copy)
-            refreshSources()
-            homeToast = copy.locked ? "已为「\(folder.name)」开启隐私锁" : "已关闭「\(folder.name)」隐私锁"
+            Task {
+                if folder.locked && !gate.isFolderUnlocked(folder) {
+                    guard await gate.unlockFolder(folder.id) else {
+                        homeToast = "身份验证未通过，无法关闭隐私锁"
+                        return
+                    }
+                }
+                var copy = folder
+                copy.locked.toggle()
+                gate.updateFolder(copy)
+                refreshSources()
+                homeToast = copy.locked ? "已为「\(folder.name)」开启隐私锁" : "已关闭「\(folder.name)」隐私锁"
+            }
         } label: {
             Label(folder.locked ? "关闭隐私锁" : "开启 Face ID 隐私锁", systemImage: folder.locked ? "lock.open" : "lock")
         }
@@ -1069,11 +1078,8 @@ struct HomeView: View {
                                                     Button {
                                                         DS.tick()
                                                         withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
-                                                            var copy = visibleItems
-                                                            copy.removeAll { $0.key == item.key }
-                                                            copy.insert(item, at: 0)
-                                                            sources = copy
-                                                            gate.setHomeOrder(copy.map(\.key))
+                                                            gate.pinTopBarToken(item.key, allVisibleTokens: topEntries.map(\.token))
+                                                            refreshSources()
                                                         }
                                                     } label: {
                                                         Image(systemName: "arrow.up.to.line")
@@ -1236,37 +1242,44 @@ struct HomeView: View {
                             }
                         }
 
-                        if !filteredVisible.isEmpty {
+                        let filteredTopEntries: [HomeTopEntry] = topEntries.filter { entry in
+                            guard !q.isEmpty else { return true }
+                            switch entry {
+                            case .source(let s):
+                                return s.label.localizedCaseInsensitiveContains(q)
+                            case .folder(let f, let members):
+                                return f.name.localizedCaseInsensitiveContains(q)
+                                    || members.contains { $0.label.localizedCaseInsensitiveContains(q) }
+                            }
+                        }
+                        if !filteredTopEntries.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {
-                                    Text("首页顶栏顺序（\(filteredVisible.count)）")
+                                    Text("首页顶栏顺序（\(filteredTopEntries.count)）")
                                         .dsFont(13, .semibold, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
                                     Spacer()
-                                    Text("按住右侧 ≡ 拖动排序")
+                                    Text("点击置顶或按住右侧 ≡ 拖动排序")
                                         .dsFont(11.5, relativeTo: .caption).foregroundStyle(STVTheme.tertiary)
                                 }
-                                HomeSourceOrderRows(
-                                    sources: filteredVisible,
+                                HomeTopEntryOrderRows(
+                                    entries: filteredTopEntries,
+                                    isUnlocked: { gate.isFolderUnlocked($0) },
                                     onChange: { updatedSubset in
-                                        if q.isEmpty && (channelFilter == "全部" || channelFilter == "首页显示") {
-                                            sources = updatedSubset
-                                            gate.setHomeOrder(updatedSubset.map(\.key))
+                                        if q.isEmpty {
+                                            gate.setHomeOrder(updatedSubset.map(\.token))
                                         } else {
-                                            let subsetKeys = Set(updatedSubset.map(\.key))
+                                            let subsetTokens = Set(updatedSubset.map(\.token))
                                             var iter = updatedSubset.makeIterator()
-                                            let merged = visibleItems.map { subsetKeys.contains($0.key) ? (iter.next() ?? $0) : $0 }
-                                            sources = merged
-                                            gate.setHomeOrder(merged.map(\.key))
+                                            let merged = topEntries.map { subsetTokens.contains($0.token) ? (iter.next() ?? $0) : $0 }
+                                            gate.setHomeOrder(merged.map(\.token))
                                         }
+                                        refreshSources()
                                     },
-                                    onPinToTop: { item in
-                                        var copy = visibleItems
-                                        copy.removeAll { $0.key == item.key }
-                                        copy.insert(item, at: 0)
-                                        sources = copy
-                                        gate.setHomeOrder(copy.map(\.key))
+                                    onPinToTop: { entry in
+                                        gate.pinTopBarToken(entry.token, allVisibleTokens: topEntries.map(\.token))
+                                        refreshSources()
                                     },
-                                    onHideFromHome: { item in
+                                    onHideSource: { item in
                                         DS.tick()
                                         withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
                                             gate.setHomeHidden(item.key, hidden: true)

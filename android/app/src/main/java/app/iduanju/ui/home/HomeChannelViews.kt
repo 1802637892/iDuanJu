@@ -274,16 +274,22 @@ internal fun ChannelSheet(
                         onPickKey(key, sub)
                     },
                     onPinToTop = { key ->
-                        val next = visibleItems.map { it.key }.toMutableList()
-                        next.remove(key)
-                        next.add(0, key)
-                        settings.updateHomeOrder(next)
+                        val topTokens = homeTopBarEntries(allItems).map { it.token }
+                        settings.pinTopBarToken(key, topTokens)
                     },
                 )
             } else {
+                val topEntries = homeTopBarEntries(allItems)
+                val filteredTop = if (q.isEmpty()) topEntries else topEntries.filter { entry ->
+                    when (entry) {
+                        is HomeTopEntry.Source -> entry.page.label.lowercase().contains(q)
+                        is HomeTopEntry.Folder -> entry.folder.name.lowercase().contains(q) ||
+                            entry.members.any { it.label.lowercase().contains(q) }
+                    }
+                }
                 ChannelOrderBody(
-                    visibleItems = visibleItems,
-                    filteredVisible = filteredVisible,
+                    topEntries = topEntries,
+                    filteredTop = filteredTop,
                     hiddenItems = hiddenItems,
                     importedItems = importedItems,
                     onJumpToHiddenWorkbench = {
@@ -697,8 +703,8 @@ private fun ChannelWorkbenchBody(
 
 @Composable
 private fun ChannelOrderBody(
-    visibleItems: List<HomePageRef>,
-    filteredVisible: List<HomePageRef>,
+    topEntries: List<HomeTopEntry>,
+    filteredTop: List<HomeTopEntry>,
     hiddenItems: List<HomePageRef>,
     importedItems: List<HomePageRef>,
     onJumpToHiddenWorkbench: () -> Unit,
@@ -723,18 +729,18 @@ private fun ChannelOrderBody(
         }
     }
 
-    if (filteredVisible.isNotEmpty()) {
-        var draggingKey by remember { mutableStateOf<String?>(null) }
+    if (filteredTop.isNotEmpty()) {
+        var draggingToken by remember { mutableStateOf<String?>(null) }
         var dragOffsetY by remember { mutableFloatStateOf(0f) }
-        val latestVisible by rememberUpdatedState(visibleItems)
-        val latestFiltered by rememberUpdatedState(filteredVisible)
+        val latestTop by rememberUpdatedState(topEntries)
+        val latestFiltered by rememberUpdatedState(filteredTop)
         val rowHeightPx = with(LocalDensity.current) { 52.dp.toPx() }
         val haptic = LocalHapticFeedback.current
 
-        fun onDragDelta(itemKey: String, dy: Float) {
+        fun onDragDelta(itemToken: String, dy: Float) {
             dragOffsetY += dy
             val filt = latestFiltered
-            val curFiltIdx = filt.indexOfFirst { it.key == itemKey }
+            val curFiltIdx = filt.indexOfFirst { it.token == itemToken }
             if (curFiltIdx < 0) return
             val targetFiltIdx = when {
                 dragOffsetY > rowHeightPx * 0.52f && curFiltIdx + 1 < filt.size -> curFiltIdx + 1
@@ -742,30 +748,34 @@ private fun ChannelOrderBody(
                 else -> -1
             }
             if (targetFiltIdx >= 0) {
-                val full = latestVisible
-                val fromFull = full.indexOfFirst { it.key == itemKey }
-                val toFull = full.indexOfFirst { it.key == filt[targetFiltIdx].key }
+                val full = latestTop
+                val fromFull = full.indexOfFirst { it.token == itemToken }
+                val toFull = full.indexOfFirst { it.token == filt[targetFiltIdx].token }
                 if (fromFull >= 0 && toFull >= 0) {
                     val next = full.toMutableList()
                     val tmp = next[fromFull]; next[fromFull] = next[toFull]; next[toFull] = tmp
-                    settings.updateHomeOrder(next.map { it.key })
+                    settings.updateHomeOrder(next.map { it.token })
                     dragOffsetY += if (targetFiltIdx > curFiltIdx) -rowHeightPx else rowHeightPx
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 }
             }
         }
 
-        DisposableEffect(Unit) { onDispose { draggingKey = null; dragOffsetY = 0f } }
+        DisposableEffect(Unit) { onDispose { draggingToken = null; dragOffsetY = 0f } }
 
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("首页顶栏顺序（${filteredVisible.size}）", color = c.secondary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                Text("拖动右侧 ≡ 或长按整行排序", color = c.tertiary, fontSize = 11.5.sp)
+                Text("首页顶栏顺序（${filteredTop.size}）", color = c.secondary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text("点击置顶或拖动右侧 ≡ 排序", color = c.tertiary, fontSize = 11.5.sp)
             }
             Column(Modifier.fillMaxWidth().dsCard(16.dp)) {
-                filteredVisible.forEachIndexed { idx, item ->
-                    key(item.key) {
-                        val isDragging = draggingKey == item.key
+                filteredTop.forEachIndexed { idx, entry ->
+                    key(entry.token) {
+                        val isDragging = draggingToken == entry.token
+                        val label = when (entry) {
+                            is HomeTopEntry.Source -> entry.page.label
+                            is HomeTopEntry.Folder -> entry.folder.name
+                        }
                         Box(
                             Modifier.fillMaxWidth().height(52.dp)
                                 .zIndex(if (isDragging) 10f else 0f)
@@ -779,12 +789,12 @@ private fun ChannelOrderBody(
                                         .background(c.card).border(1.5.dp, c.accent, RoundedCornerShape(14.dp))
                                     else Modifier,
                                 )
-                                .pointerInput(item.key) {
+                                .pointerInput(entry.token) {
                                     detectDragGesturesAfterLongPress(
-                                        onDragStart = { draggingKey = item.key; dragOffsetY = 0f; haptic.performHapticFeedback(HapticFeedbackType.LongPress) },
-                                        onDrag = { change, dragAmount -> change.consume(); onDragDelta(item.key, dragAmount.y) },
-                                        onDragEnd = { draggingKey = null; dragOffsetY = 0f },
-                                        onDragCancel = { draggingKey = null; dragOffsetY = 0f },
+                                        onDragStart = { draggingToken = entry.token; dragOffsetY = 0f; haptic.performHapticFeedback(HapticFeedbackType.LongPress) },
+                                        onDrag = { change, dragAmount -> change.consume(); onDragDelta(entry.token, dragAmount.y) },
+                                        onDragEnd = { draggingToken = null; dragOffsetY = 0f },
+                                        onDragCancel = { draggingToken = null; dragOffsetY = 0f },
                                     )
                                 },
                         ) {
@@ -802,40 +812,68 @@ private fun ChannelOrderBody(
                                     modifier = Modifier.width(24.dp),
                                     textAlign = TextAlign.Center,
                                 )
+                                if (entry is HomeTopEntry.Folder) {
+                                    val lockedNow = entry.folder.locked && entry.folder.id !in settings.unlockedFolderIds
+                                    Icon(
+                                        folderIconVector(entry.folder.icon, lockedNow),
+                                        null,
+                                        tint = c.accent,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
                                 Text(
-                                    item.label,
+                                    label,
                                     color = if (isDragging) c.accent else c.text,
                                     fontSize = 15.sp,
-                                    fontWeight = if (isDragging) FontWeight.Bold else FontWeight.Medium,
+                                    fontWeight = if (isDragging || entry is HomeTopEntry.Folder) FontWeight.Bold else FontWeight.Medium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
                                 )
-                                if (item.kind.isImported) DSTag(item.kind.label)
-                                if (item.canHideFromHome) {
+                                when (entry) {
+                                    is HomeTopEntry.Folder -> {
+                                        val lockedNow = entry.folder.locked && entry.folder.id !in settings.unlockedFolderIds
+                                        DSTag(if (lockedNow) "隐私锁 · ${entry.members.size}" else "文件夹 · ${entry.members.size}")
+                                    }
+                                    is HomeTopEntry.Source -> {
+                                        if (entry.page.kind.isImported) DSTag(entry.page.kind.label)
+                                    }
+                                }
+                                if (idx > 0) {
                                     Box(
-                                        Modifier.size(34.dp).clip(CircleShape)
-                                            .pressClick(0.92f, label = "从首页收起 ${item.label}") { settings.setHomeHidden(item.key, true) },
+                                        Modifier.size(32.dp).clip(CircleShape)
+                                            .pressClick(0.92f, label = "置顶 $label") {
+                                                settings.pinTopBarToken(entry.token, latestTop.map { it.token })
+                                            },
                                         contentAlignment = Alignment.Center,
                                     ) {
-                                        Icon(Icons.Rounded.VisibilityOff, "从首页收起 ${item.label}", tint = c.secondary, modifier = Modifier.size(17.dp))
+                                        Icon(Icons.Rounded.VerticalAlignTop, "置顶 $label", tint = c.secondary, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                                if (entry is HomeTopEntry.Source && entry.page.canHideFromHome) {
+                                    Box(
+                                        Modifier.size(32.dp).clip(CircleShape)
+                                            .pressClick(0.92f, label = "从首页收起 $label") { settings.setHomeHidden(entry.page.key, true) },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(Icons.Rounded.VisibilityOff, "从首页收起 $label", tint = c.secondary, modifier = Modifier.size(17.dp))
                                     }
                                 }
                                 Box(
-                                    Modifier.size(40.dp, 52.dp).pointerInput(item.key) {
+                                    Modifier.size(40.dp, 52.dp).pointerInput(entry.token) {
                                         detectVerticalDragGestures(
-                                            onDragStart = { draggingKey = item.key; dragOffsetY = 0f; haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) },
-                                            onVerticalDrag = { change, dragAmount -> change.consume(); onDragDelta(item.key, dragAmount) },
-                                            onDragEnd = { draggingKey = null; dragOffsetY = 0f },
-                                            onDragCancel = { draggingKey = null; dragOffsetY = 0f },
+                                            onDragStart = { draggingToken = entry.token; dragOffsetY = 0f; haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) },
+                                            onVerticalDrag = { change, dragAmount -> change.consume(); onDragDelta(entry.token, dragAmount) },
+                                            onDragEnd = { draggingToken = null; dragOffsetY = 0f },
+                                            onDragCancel = { draggingToken = null; dragOffsetY = 0f },
                                         )
                                     },
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Icon(Icons.Rounded.DragHandle, "拖动排序 ${item.label}", tint = if (isDragging) c.accent else c.tertiary, modifier = Modifier.size(20.dp))
+                                    Icon(Icons.Rounded.DragHandle, "拖动排序 $label", tint = if (isDragging) c.accent else c.tertiary, modifier = Modifier.size(20.dp))
                                 }
                             }
-                            if (!isDragging && idx < filteredVisible.lastIndex) {
+                            if (!isDragging && idx < filteredTop.lastIndex) {
                                 Hairline(Modifier.align(Alignment.BottomCenter).padding(start = 40.dp))
                             }
                         }
@@ -885,6 +923,9 @@ internal fun ChannelBar(
     onNewFolderWithSource: (String) -> Unit,
     onRenameSource: (HomePageRef) -> Unit,
     onSearchFolder: (String) -> Unit,
+    onToggleFolderLock: (app.iduanju.data.HomeFolder) -> Unit = { f ->
+        IdjApp.instance.settings.updateFolder(f.copy(locked = !f.locked))
+    },
     onToast: (String) -> Unit,
 ) {
     val c = IdjThemeColors
@@ -1085,7 +1126,7 @@ internal fun ChannelBar(
                                 leadingIcon = { Icon(if (entry.folder.locked) Icons.Outlined.LockOpen else Icons.Outlined.Lock, null, modifier = Modifier.size(18.dp)) },
                                 onClick = {
                                     menuToken = null
-                                    settings.updateFolder(entry.folder.copy(locked = !entry.folder.locked))
+                                    onToggleFolderLock(entry.folder)
                                 },
                             )
                             DropdownMenuItem(
