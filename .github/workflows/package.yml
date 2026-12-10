@@ -146,7 +146,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          (cd desktop/rust && cargo test --locked)
+          (cd desktop/rust && cargo test --locked && cargo build --locked --release)
           (cd desktop && flutter pub get && flutter analyze && flutter test test/widget_test.dart)
       - name: Build macOS Intel release DMG
         shell: bash
@@ -170,6 +170,35 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop/rust
+      # The windows-2025 image no longer ships `unzip` in Git bash, which flutter-action needs to
+      # extract the SDK zip whenever the tool cache misses (always the case for tag runs).
+      - name: Provide unzip for Flutter SDK extraction
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v unzip >/dev/null 2>&1; then exit 0; fi
+          shim="$(cygpath -u "$RUNNER_TEMP")/unzip-shim"
+          mkdir -p "$shim"
+          cat > "$shim/unzip" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          archive=""
+          dest="."
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              -d) dest="$2"; shift 2 ;;
+              -*) shift ;;
+              *) archive="$1"; shift ;;
+            esac
+          done
+          if [ -x "/c/Program Files/7-Zip/7z.exe" ]; then
+            "/c/Program Files/7-Zip/7z.exe" x -y "-o${dest}" "${archive}" >/dev/null
+          else
+            tar xf "${archive}" -C "${dest}"
+          fi
+          SH
+          chmod +x "$shim/unzip"
+          echo "$RUNNER_TEMP\\unzip-shim" >> "$GITHUB_PATH"
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
