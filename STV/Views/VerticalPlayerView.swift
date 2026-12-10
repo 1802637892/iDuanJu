@@ -41,6 +41,8 @@ struct PlayerScreen: View {
     @AppStorage("stv.player.fill") private var fillScreen = false
     /// Technical info strip (⋯ → 技术信息).
     @AppStorage("stv.player.tech") private var showTech = true
+    /// Hide the centre 「第 X 集」 episode toast shown on switches/auto-advance.
+    @AppStorage("stv.player.hideEpisodeToast") private var hideEpisodeToast = false
     @State private var muted = false
     @State private var osd: String?
     @State private var verifyTarget: VerifyTarget?
@@ -179,7 +181,7 @@ struct PlayerScreen: View {
                             .frame(width: full.width, height: full.height)
                     }
                     let previewDanmaku = panel == .danmaku
-                    if danmakuAvailable, !inPiP, !speedMode,
+                    if danmakuAvailable, !inPiP,
                        (previewDanmaku || (danmaku.enabled && co.current != nil && co.readyIndex == co.current)) {
                         danmakuLayer(co.current ?? 0, full: full, ins: ins, previewActive: previewDanmaku)
                     }
@@ -381,9 +383,18 @@ struct PlayerScreen: View {
         }
         .compatOnChange(of: co.current) { new in
             scrubbing = false
+            // Auto-advance tears down the page that owns the active long-press recognizer, so its
+            // .ended never fires. Without this reset the "倍速播放中" HUD stays on screen while the
+            // next episode actually plays at normal speed (#104).
+            if speedMode {
+                speedMode = false
+                pendingLock = false
+                pendingCancel = false
+                co.restoreLockedOrNormal()
+            }
             if let new, co.channelList, co.episodes.indices.contains(new) {
                 LiveHooks.remember(co.episodes[new], in: series)
-                showOSD("\(new + 1)  \(co.episodes[new].title)")
+                if !hideEpisodeToast { showOSD("\(new + 1)  \(co.episodes[new].title)") }
                 return
             }
             if new != nil {
@@ -546,7 +557,9 @@ struct PlayerScreen: View {
                 .compatOnChange(of: co.current) { new in
                     if let new {
                         feed.y = CGFloat(new) * pageH
-                        if co.episodes.indices.contains(new), !co.isLive { showOSD("第\(displayEp(new))集") }
+                        if co.episodes.indices.contains(new), !co.isLive, !hideEpisodeToast {
+                            showOSD("第\(displayEp(new))集")
+                        }
                     }
                 }
                 .compatOnChange(of: co.readyIndex) { releaseHeldIfSettled() }
@@ -1022,6 +1035,7 @@ struct PlayerScreen: View {
                 showAutoNext: !co.isLive,
                 showAutoNextDrama: !series.source.isLongVideo && suppliedDetail == nil,
                 showTech: showTech,
+                hideEpisodeToast: hideEpisodeToast,
                 muted: muted,
                 showDanmaku: danmakuAvailable,
                 danmakuSummary: danmaku.summary,
@@ -1058,6 +1072,10 @@ struct PlayerScreen: View {
                 onToggleTech: {
                     showTech.toggle()
                     showOSD(showTech ? "技术信息：已显示" : "技术信息：已隐藏")
+                },
+                onHideEpisodeToast: { hide in
+                    hideEpisodeToast = hide
+                    if !hide { showOSD("切集集数提示：已显示") }
                 },
                 onToggleMute: {
                     muted.toggle()

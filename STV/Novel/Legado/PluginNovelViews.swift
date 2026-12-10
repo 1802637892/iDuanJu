@@ -533,7 +533,7 @@ struct PluginNovelDetailView: View {
         .fullScreenCover(item: $reading) { b in NovelReaderView(book: store.book(b.id) ?? b) }
         .sheet(isPresented: $showToc) { tocSheet }
         .sheet(isPresented: $showReviews) { ReviewsSheet(pluginID: pluginID, bookID: item.id, bookTitle: detail.title) }
-        .sheet(isPresented: $listening) {
+        .fullScreenCover(isPresented: $listening) {
             let startIdx = onShelf.flatMap { store.progress[$0.id]?.chapter } ?? 0
             PluginNovelAudioView(pluginID: pluginID, book: detail, chapters: chapters, startIndex: startIdx)
         }
@@ -907,6 +907,8 @@ struct PluginNovelAudioView: View {
     @State private var loadTask: Task<Void, Never>?
     @State private var loadToken = UUID()
     @State private var endObserver: NSObjectProtocol?
+    @State private var npToken: UUID?
+    @State private var audioClaimed = false
     private let ticker = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
     init(pluginID: String, book: PluginNovelItem, chapters: [PluginNovelChapter], startIndex: Int) {
@@ -1002,7 +1004,7 @@ struct PluginNovelAudioView: View {
                 if d.isFinite, d > 0 { duration = d }
                 if let e = player?.currentItem?.error { error = e.localizedDescription; playing = false }
             }
-            .onDisappear { cleanup() }
+            .onDisappear { cleanup(releaseAudio: true) }
         }
     }
 
@@ -1012,14 +1014,56 @@ struct PluginNovelAudioView: View {
         return String(format: "%02d:%02d", s / 60, s % 60)
     }
 
-    private func cleanup() {
+    private func cleanup(releaseAudio: Bool = false) {
         loadTask?.cancel()
         loadTask = nil
         loadToken = UUID()
         if let obs = endObserver { NotificationCenter.default.removeObserver(obs); endObserver = nil }
+        if let npToken { NovelNowPlaying.shared.detach(token: npToken); self.npToken = nil }
         player?.pause()
         player = nil
         playing = false
+        if releaseAudio, audioClaimed {
+            audioClaimed = false
+            MusicPlayerEngine.shared.leaveImmersive("novelAudio")
+            AppAudioArbiter.shared.release(.novelAudio)
+        }
+    }
+
+    private func claimAudio() {
+        guard !audioClaimed else { return }
+        audioClaimed = true
+        MusicPlayerEngine.shared.enterImmersive("novelAudio")
+        AppAudioArbiter.shared.claim(.novelAudio)
+    }
+
+    private func attachNowPlaying(_ p: AVPlayer, chapterIndex: Int) {
+        if let npToken { NovelNowPlaying.shared.detach(token: npToken) }
+        let token = UUID()
+        npToken = token
+        NovelNowPlaying.shared.attach(
+            token: token,
+            meta: .init(
+                title: chapters.indices.contains(chapterIndex) ? chapters[chapterIndex].title : book.title,
+                artist: book.title,
+                album: book.author,
+                artworkURL: book.cover
+            ),
+            state: {
+                let elapsed = p.currentTime().seconds
+                let duration = p.currentItem?.duration.seconds ?? 0
+                return (elapsed.isFinite ? max(0, elapsed) : 0,
+                        duration.isFinite ? max(0, duration) : 0,
+                        p.timeControlStatus == .playing)
+            },
+            actions: .init(
+                play: { p.play() },
+                pause: { p.pause() },
+                next: chapterIndex + 1 < chapters.count ? { go(chapterIndex + 1) } : nil,
+                previous: chapterIndex > 0 ? { go(chapterIndex - 1) } : nil,
+                seek: { p.seek(to: CMTime(seconds: $0, preferredTimescale: 600)); progress = $0 }
+            )
+        )
     }
 
     private func go(_ next: Int) {
@@ -1057,7 +1101,11 @@ struct PluginNovelAudioView: View {
                 tones = audio.tones
                 if audio.durationMs > 0 { duration = Double(audio.durationMs) / 1000.0 }
                 let item = AVPlayerItem(asset: asset)
+                // Signed CDN URLs expose no extension; the declared MIME already covers the format,
+                // and a forward buffer keeps a network wobble from stalling playback (#110).
+                item.preferredForwardBufferDuration = 12
                 let p = AVPlayer(playerItem: item)
+                p.automaticallyWaitsToMinimizeStalling = true
                 player = p
                 endObserver = NotificationCenter.default.addObserver(
                     forName: .AVPlayerItemDidPlayToEndTime,
@@ -1070,6 +1118,8 @@ struct PluginNovelAudioView: View {
                         playing = false
                     }
                 }
+                claimAudio()
+                attachNowPlaying(p, chapterIndex: targetIndex)
                 p.play()
                 playing = true
             } catch {

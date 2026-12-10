@@ -208,6 +208,9 @@ struct PlayerTouchCatcher: UIViewRepresentable {
     static func dismantleUIView(_ uiView: CatcherView, coordinator: Coordinator) {
         uiView.onWindowChanged = nil
         coordinator.mountPinch(in: nil)
+        // A page can be recycled while it still owns the press (auto-advance / swipe), which would
+        // otherwise leave the speed HUD stuck without an .ended callback.
+        coordinator.cancelSpeedIfNeeded()
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
@@ -321,6 +324,12 @@ struct PlayerTouchCatcher: UIViewRepresentable {
         }
 
         private var pinchDecided = false
+
+        func cancelSpeedIfNeeded() {
+            guard speedArmed else { return }
+            speedArmed = false
+            onSpeedEnded()
+        }
         @objc private func handlePinch(_ g: UIPinchGestureRecognizer) {
             if g.state == .began { pinchDecided = false }
             // Decide once, but never disable/re-enable the recognizer mid-stream: that can lose the

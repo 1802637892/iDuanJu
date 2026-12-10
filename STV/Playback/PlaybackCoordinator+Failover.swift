@@ -188,6 +188,7 @@ extension PlaybackCoordinator {
                 // an AVPlayerItem at `start > 0` (e.g. resuming from Favorites/History) so audio routing is live.
                 activateAudioSession()
                 let next = chooseEngine(i, src, container)
+                if let av = next as? AVPlayerEngine { av.prefersLowLatency = isLive }
                 switchEngine(to: next)
                 audioOptions = []; subtitleOptions = []; audioSelected = nil; subtitleSelected = nil
                 externalSubtitles.attach(chosen[i]?.subtitles ?? [], lan: chosen[i]?.lan)

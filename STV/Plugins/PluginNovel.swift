@@ -509,10 +509,36 @@ struct JSNovelProvider: Sendable {
 
 /// AVPlayer needs the plugin-declared request headers (Referer/UA) for hot-link protected audio.
 enum PluginNovelAudioRequest {
+    /// Maps the plugin-declared `format` (or the URL extension) to a MIME type.
+    /// Signed CDN audio URLs often carry no extension and answer `application/octet-stream`, which
+    /// left AVFoundation stuck at 0:00 for m4a/AAC sources (#109).
+    static func mimeType(format: String, url: URL) -> String? {
+        switch format.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "m4a", "mp4", "aac", "alac": return "audio/mp4"
+        case "mp3", "mpeg": return "audio/mpeg"
+        case "flac": return "audio/flac"
+        case "wav", "wave": return "audio/wav"
+        case "ogg", "oga", "opus": return "audio/ogg"
+        case "m4b": return "audio/mp4"
+        default: break
+        }
+        switch url.pathExtension.lowercased() {
+        case "m4a", "mp4", "aac", "m4b": return "audio/mp4"
+        case "mp3": return "audio/mpeg"
+        case "flac": return "audio/flac"
+        case "wav": return "audio/wav"
+        case "ogg", "opus": return "audio/ogg"
+        default: return nil
+        }
+    }
+
     static func asset(for audio: PluginNovelAudio) -> AVURLAsset? {
         guard let url = URL(string: audio.url) else { return nil }
         var options: [String: Any] = [:]
         if !audio.headers.isEmpty { options["AVURLAssetHTTPHeaderFieldsKey"] = audio.headers }
+        if #available(iOS 17.0, *), let mime = mimeType(format: audio.format, url: url) {
+            options[AVURLAssetOverrideMIMETypeKey] = mime
+        }
         return AVURLAsset(url: url, options: options.isEmpty ? nil : options)
     }
 }

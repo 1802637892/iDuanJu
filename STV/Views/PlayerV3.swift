@@ -838,6 +838,7 @@ struct MoreSettingsPopover: View {
     let showAutoNext: Bool
     let showAutoNextDrama: Bool
     let showTech: Bool
+    let hideEpisodeToast: Bool
     let muted: Bool
     let showDanmaku: Bool
     let danmakuSummary: String
@@ -854,6 +855,7 @@ struct MoreSettingsPopover: View {
     let onAutoNext: (Bool) -> Void
     let onAutoNextDrama: (Bool) -> Void
     let onToggleTech: () -> Void
+    let onHideEpisodeToast: (Bool) -> Void
     let onToggleMute: () -> Void
     let onCopyTitle: () -> Void
 
@@ -951,6 +953,7 @@ struct MoreSettingsPopover: View {
             if showAutoNextDrama {
                 optionSection("播完连刷推荐", items: [("开启", true), ("关闭", false)], selected: autoNextDrama, onSelect: onAutoNextDrama)
             }
+            optionSection("切集集数提示", items: [("显示", false), ("隐藏", true)], selected: hideEpisodeToast, onSelect: onHideEpisodeToast)
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("快捷操作").font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.6))

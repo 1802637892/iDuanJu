@@ -20,8 +20,12 @@ import UIKit
     let player: AVPlayer = {
         let p = AVPlayer()
         p.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+        // Never start early into a stutter; keep filling the forward buffer while paused/stalled.
+        p.automaticallyWaitsToMinimizeStalling = true
         return p
     }()
+    /// Live channels keep AVPlayer's default low-latency buffering; VOD buffers ahead (#110).
+    var prefersLowLatency = false
     private let view = Surface()
     var surface: UIView { view }
     private var statusObservation: NSKeyValueObservation?
@@ -78,6 +82,14 @@ import UIKit
         cancelReadyWait()
         player.currentItem?.cancelPendingSeeks()
         guard let item = PlaybackCoordinator.makeItem(src, stream: stream) else { throw URLError(.badURL) }
+        if case .file = src {
+            item.preferredForwardBufferDuration = 0
+        } else if prefersLowLatency {
+            item.preferredForwardBufferDuration = 0
+        } else {
+            // AVPlayer otherwise buffers only what it predicts it needs, which stalls on jittery CDNs.
+            item.preferredForwardBufferDuration = 12
+        }
         let itemURL: URL? = {
             switch src {
             case .file(let u), .direct(let u), .remote(let u, _): return u

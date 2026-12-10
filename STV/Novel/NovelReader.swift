@@ -312,7 +312,7 @@ struct NovelReaderView: View {
             NovelDownloadView(book: book, chapter: ref.chapter)
                 .stvSheetColorScheme(appColorScheme)
         }
-        .sheet(isPresented: $showPluginAudio) {
+        .fullScreenCover(isPresented: $showPluginAudio) {
             if let pid = PluginNovelSource.pluginID(from: book.sourceURL), let urls = book.chapterURLs {
                 let item = PluginNovelItem(id: book.bookURL ?? book.id, title: book.title, author: book.author ?? "", cover: book.coverURL ?? "")
                 let chs = zip(book.chapters, urls).enumerated().map { idx, pair in
