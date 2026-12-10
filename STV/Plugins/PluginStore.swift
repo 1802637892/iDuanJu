@@ -521,10 +521,20 @@ enum PluginInstaller {
     private final class NoRedirects:NSObject,URLSessionTaskDelegate,@unchecked Sendable {
         func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,newRequest request:URLRequest,completionHandler:@escaping(URLRequest?)->Void){completionHandler(nil)}
     }
+    static let allowInsecureKey = "stv.plugins.allowInsecureURLs"
+    /// Opt-in for self-hosted reverse proxies: http, custom ports, credentials, IP literals and LAN hosts.
+    static var allowInsecureURLs: Bool {
+        get { UserDefaults.standard.bool(forKey: allowInsecureKey) }
+        set { UserDefaults.standard.set(newValue, forKey: allowInsecureKey) }
+    }
     static func checkedDownloadURL(_ value:String) throws -> URL {
-        guard let url=URL(string:value),url.scheme=="https",let host=url.host,!host.isEmpty,
-              url.user==nil,url.password==nil,url.port==nil || url.port==443,!NetGuard.isIPLiteral(host) else {
-            throw PluginError.install("插件/订阅地址只支持无凭证的 HTTPS 公网域名和443端口")
+        guard let url=URL(string:value), let scheme=url.scheme?.lowercased(), scheme=="https" || scheme=="http", let host=url.host, !host.isEmpty else {
+            throw PluginError.install("插件/订阅地址无效")
+        }
+        if !allowInsecureURLs {
+            guard url.scheme=="https", url.user==nil, url.password==nil, url.port==nil || url.port==443, !NetGuard.isIPLiteral(host) else {
+                throw PluginError.install("插件/订阅地址只支持无凭证的 HTTPS 公网域名和443端口")
+            }
         }
         return url
     }
@@ -554,7 +564,9 @@ enum PluginInstaller {
                 data=fixture.body
                 response=HTTPURLResponse(url:u,statusCode:fixture.status,httpVersion:nil,headerFields:fixture.headers)!
             } else {
-                if await Task.detached(operation:{NetGuard.resolvesToBlocked(u.host!)}).value { throw PluginError.install("插件/订阅地址解析到本机或内网，已拒绝") }
+                if !allowInsecureURLs {
+                    if await Task.detached(operation:{NetGuard.resolvesToBlocked(u.host!)}).value { throw PluginError.install("插件/订阅地址解析到本机或内网，已拒绝") }
+                }
                 let (body,resp)=try await session.data(for:req)
                 guard let http=resp as? HTTPURLResponse else { throw PluginError.install("插件下载响应无效") }
                 data=body;response=http

@@ -1324,6 +1324,7 @@ class AppSettings {
   final int miniWindowHeight;
   final int miniWindowX;
   final int miniWindowY;
+  final bool allowInsecurePluginUrls;
   final Map<String, dynamic>? webdav;
 
   const AppSettings({
@@ -1364,6 +1365,7 @@ class AppSettings {
     this.miniWindowHeight = 0,
     this.miniWindowX = 0,
     this.miniWindowY = 0,
+    this.allowInsecurePluginUrls = false,
     this.webdav,
   });
 
@@ -1405,6 +1407,7 @@ class AppSettings {
     int? miniWindowHeight,
     int? miniWindowX,
     int? miniWindowY,
+    bool? allowInsecurePluginUrls,
     Map<String, dynamic>? webdav,
   }) =>
       AppSettings(
@@ -1445,6 +1448,7 @@ class AppSettings {
         miniWindowHeight: miniWindowHeight ?? this.miniWindowHeight,
         miniWindowX: miniWindowX ?? this.miniWindowX,
         miniWindowY: miniWindowY ?? this.miniWindowY,
+        allowInsecurePluginUrls: allowInsecurePluginUrls ?? this.allowInsecurePluginUrls,
         webdav: webdav ?? this.webdav,
       );
 
@@ -1486,6 +1490,7 @@ class AppSettings {
         'miniWindowHeight': miniWindowHeight,
         'miniWindowX': miniWindowX,
         'miniWindowY': miniWindowY,
+        'allowInsecurePluginUrls': allowInsecurePluginUrls,
         'webdav': webdav,
       };
 
@@ -1551,6 +1556,7 @@ class AppSettings {
         miniWindowHeight: (j['miniWindowHeight'] as num?)?.toInt() ?? 0,
         miniWindowX: (j['miniWindowX'] as num?)?.toInt() ?? 0,
         miniWindowY: (j['miniWindowY'] as num?)?.toInt() ?? 0,
+        allowInsecurePluginUrls: j['allowInsecurePluginUrls'] == true,
         webdav: j['webdav'] is Map ? Map<String, dynamic>.from(j['webdav'] as Map) : null,
       );
 }

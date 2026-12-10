@@ -1093,6 +1093,10 @@ pub struct AppSettings {
     pub mini_window_x: i32,
     #[serde(default)]
     pub mini_window_y: i32,
+    /// Opt-in for self-hosted reverse proxies: plugin/subscription URLs may use http, custom
+    /// ports, credentials, IP literals and LAN/loopback hosts.
+    #[serde(default)]
+    pub allow_insecure_plugin_urls: bool,
     #[serde(default)]
     pub webdav: Option<WebDavConfig>,
 }
@@ -1177,6 +1181,7 @@ impl Default for AppSettings {
             mini_window_height: 0,
             mini_window_x: 0,
             mini_window_y: 0,
+            allow_insecure_plugin_urls: false,
             webdav: None,
         }
     }

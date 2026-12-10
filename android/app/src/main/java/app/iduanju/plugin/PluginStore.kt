@@ -69,11 +69,19 @@ class PluginStore(private val ctx: Context,
     val logs = HashMap<String, ArrayDeque<String>>()
 
     init {
+        allowInsecureURLs = sp.getBoolean(ALLOW_INSECURE, false)
         try { val a = JSONArray(sp.getString(KEY, "[]")); for (i in 0 until a.length()) plugins.add(Installed.of(a.getJSONObject(i))) } catch (_: Exception) {}
         plugins.forEach {
             extraDomainsCache[it.id] = it.extraDomains
             refreshDanmakuCap(it.id)
         }
+    }
+
+    val allowInsecureImports: Boolean get() = sp.getBoolean(ALLOW_INSECURE, false)
+
+    fun setAllowInsecureImports(on: Boolean) {
+        sp.edit().putBoolean(ALLOW_INSECURE, on).apply()
+        allowInsecureURLs = on
     }
 
     private fun onMainSync(block: () -> Unit) {
@@ -679,6 +687,7 @@ class PluginStore(private val ctx: Context,
         private val NATIVE_BUNDLED_SKIP_IDS = setOf("com.iduanju.hongguo", "com.iduanju.huangguo")
         const val KEY = "stv.plugins.index"
         const val SUBS = "stv.plugins.subscriptions"
+        const val ALLOW_INSECURE = "stv.plugins.allowInsecureURLs"
         private val KNOWN_OPTIONAL_EXPORTS = listOf(
             "danmaku", "filterPanel", "peopleRank", "person", "suggestions",
             "charts", "playlists", "playlistDetail", "daily", "fm", "lyrics", "artist", "album", "accountPlaylists",
@@ -691,9 +700,12 @@ class PluginStore(private val ctx: Context,
         )
         private val http: okhttp3.OkHttpClient get() = app.iduanju.core.plugin.PluginInstallHttp.client
 
+        /** Opt-in for self-hosted reverse proxies: http, custom ports, credentials, IP literals and LAN hosts. */
+        @Volatile var allowInsecureURLs = false
+
         fun checkedDownloadURL(value:String):okhttp3.HttpUrl {
             val u=value.toHttpUrlOrNull()?:throw PluginException("E_INSTALL","插件地址无效")
-            if(u.scheme!="https"||u.username.isNotEmpty()||u.password.isNotEmpty()||u.port!=443||app.iduanju.core.util.NetGuard.isIPLiteral(u.host))throw PluginException("E_INSTALL","插件/订阅地址只支持无凭证的 HTTPS 公网域名和443端口")
+            if(!allowInsecureURLs&&(u.scheme!="https"||u.username.isNotEmpty()||u.password.isNotEmpty()||u.port!=443||app.iduanju.core.util.NetGuard.isIPLiteral(u.host)))throw PluginException("E_INSTALL","插件/订阅地址只支持无凭证的 HTTPS 公网域名和443端口")
             return u
         }
         /** Validate every redirect BEFORE fetching it; no implicit HTTPS downgrade or private target. */
@@ -701,7 +713,7 @@ class PluginStore(private val ctx: Context,
             var next=url
             for(hop in 0..5){
                 val u=checkedDownloadURL(next)
-                if(app.iduanju.core.util.NetGuard.resolvesToBlocked(u.host))throw PluginException("E_INSTALL","插件/订阅地址解析到本机或内网，已拦截")
+                if(!allowInsecureURLs&&app.iduanju.core.util.NetGuard.resolvesToBlocked(u.host))throw PluginException("E_INSTALL","插件/订阅地址解析到本机或内网，已拦截")
                 http.newCall(okhttp3.Request.Builder().url(u).build()).execute().use{r->
                     val location=r.header("Location")
                     if(r.code in listOf(301,302,303,307,308)&&location!=null){

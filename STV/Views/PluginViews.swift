@@ -432,6 +432,12 @@ struct PluginsView: View {
                         }
                         .accessibilityIdentifier("plugins.cms.add")
                     }
+                    Divider()
+                    Toggle("允许不安全的订阅/插件地址", isOn: Binding(
+                        get: { PluginInstaller.allowInsecureURLs },
+                        set: { PluginInstaller.allowInsecureURLs = $0 }
+                    ))
+                    .accessibilityIdentifier("plugins.allowInsecure")
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 15, weight: .bold))

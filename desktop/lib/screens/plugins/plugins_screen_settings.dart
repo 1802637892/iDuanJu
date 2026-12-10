@@ -128,6 +128,12 @@ extension _PluginsScreenSettingsExt on _PluginsScreenState {
                 value: ctrl.settings.enableMaccms,
                 onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(enableMaccms: v)),
               ),
+              _SettingSwitchRow(
+                title: '允许不安全的订阅/插件地址',
+                subtitle: '自建反代专用：允许 http、任意端口、地址内凭证、IP 与内网地址导入插件或订阅（默认关闭）',
+                value: ctrl.settings.allowInsecurePluginUrls,
+                onChanged: (v) => ctrl.updateSettings(ctrl.settings.copyWith(allowInsecurePluginUrls: v)),
+              ),
               const SizedBox(height: 24),
               const YMDoodleSectionHeader(title: '全局播放偏好与弹幕默认设置'),
               const SizedBox(height: 10),

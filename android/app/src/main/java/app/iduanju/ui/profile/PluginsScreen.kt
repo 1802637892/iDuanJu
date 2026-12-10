@@ -133,6 +133,7 @@ fun PluginsScreen(onBack: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var dialog by remember { mutableStateOf<String?>(null) }
     var addMenuOpen by remember { mutableStateOf(false) }
+    var allowInsecure by remember { mutableStateOf(store.allowInsecureImports) }
     var removing by remember { mutableStateOf<Pair<String, String>?>(null) }
     var confirmBatchDelete by remember { mutableStateOf(false) }
     var loginPluginId by remember { mutableStateOf<String?>(null) }
@@ -292,6 +293,12 @@ fun PluginsScreen(onBack: () -> Unit) {
                     enableCMS = ia.settings.enableCMS,
                     addMenuOpen = addMenuOpen,
                     onToggleAddMenu = { addMenuOpen = it },
+                    allowInsecure = allowInsecure,
+                    onToggleInsecure = { on ->
+                        store.setAllowInsecureImports(on)
+                        allowInsecure = on
+                        report(if (on) "已允许 http、任意端口、凭证、IP 与内网地址" else "已恢复只允许 HTTPS 公网域名 443 端口", null)
+                    },
                     onRefreshSub = { sub ->
                         if (!busy) run {
                             val updated = store.refreshSubscription(sub.url)
@@ -519,6 +526,8 @@ private fun PluginsTopBarTrailing(
     enableCMS: Boolean,
     addMenuOpen: Boolean,
     onToggleAddMenu: (Boolean) -> Unit,
+    allowInsecure: Boolean,
+    onToggleInsecure: (Boolean) -> Unit,
     onRefreshSub: (PluginSubscription) -> Unit,
     onDeleteSub: (PluginSubscription) -> Unit,
     onRefreshAll: () -> Unit,
@@ -552,6 +561,12 @@ private fun PluginsTopBarTrailing(
                     if (enableCMS) {
                         GlassMenuItem("添加采集站（苹果 CMS）", icon = ProfileIcons.server) { onToggleAddMenu(false); onOpenDialog("cms") }
                     }
+                    GlassMenuDivider()
+                    GlassMenuItem(
+                        "允许不安全的订阅/插件地址",
+                        selected = allowInsecure,
+                        detail = if (allowInsecure) "已开启" else "已关闭",
+                    ) { onToggleInsecure(!allowInsecure) }
                 }
             }
         }

@@ -265,7 +265,8 @@ impl CoreEngine {
     pub(super) async fn install_from_url(&self, url_str: &str) -> Result<Value, (String, String)> {
         let parsed =
             Url::parse(url_str).map_err(|_| ("E_PARSE".into(), "请输入有效的 HTTP/HTTPS 链接".into()))?;
-        if is_blocked_private_host(parsed.host_str().unwrap_or("")) {
+        let allow_insecure = self.store.read().state.settings.allow_insecure_plugin_urls;
+        if !allow_insecure && is_blocked_private_host(parsed.host_str().unwrap_or("")) {
             return Err(("E_PERMISSION".into(), "禁止从本机或内网地址导入插件".into()));
         }
         let client = crate::net_proxy::apply_proxy_policy(
@@ -345,10 +346,11 @@ impl CoreEngine {
             let mut cms_added = 0usize;
             if let Some(cms_arr) = val.get("cms").and_then(|v| v.as_array()) {
                 let mut s = self.store.write();
+                let allow_insecure = s.state.settings.allow_insecure_plugin_urls;
                 for c in cms_arr {
                     let api = normalize_maccms_api(&str_field(c.get("api")));
                     let Ok(u) = Url::parse(&api) else { continue };
-                    if is_blocked_private_host(u.host_str().unwrap_or("")) {
+                    if !allow_insecure && is_blocked_private_host(u.host_str().unwrap_or("")) {
                         continue;
                     }
                     let raw_key = str_field(c.get("key"));
