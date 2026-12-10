@@ -170,7 +170,7 @@ struct ActorView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.horizontal, 20)
                 } else {
-                    NumberedGrid(items: works, numbered: false).padding(.bottom, 30)
+                    NumberedGrid(items: works, numbered: false, rowLayout: false).padding(.bottom, 30)
                 }
             }
         }
