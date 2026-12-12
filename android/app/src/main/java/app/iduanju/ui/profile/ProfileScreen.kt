@@ -70,6 +70,17 @@ fun ProfileScreen(onOpenDetail: (String) -> Unit = {}) {
     var editUpdateMirror by remember { mutableStateOf(false) }
     var showReleaseList by remember { mutableStateOf(false) }
     var backupBusy by remember { mutableStateOf(false) }
+        // 所有文件访问：从系统设置页返回没有回调，必须在 ON_RESUME 重新读取
+    var allFilesGranted by remember { mutableStateOf(AllFilesAccess.isGranted(ctx)) }
+    val allFilesLifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(allFilesLifecycleOwner, ctx) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME)
+                allFilesGranted = AllFilesAccess.isGranted(ctx)
+        }
+        allFilesLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { allFilesLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     // Most rows sit far above the footer that shows the outcome, so it is also announced as a toast.
     val notify: (String) -> Unit = { message = it; GlassToast.show(it, long = true) }
 
@@ -222,6 +233,15 @@ fun ProfileScreen(onOpenDetail: (String) -> Unit = {}) {
             ) {
                 if (!backupBusy) importBackupLauncher.launch(arrayOf("*/*"))
             }
+            RowDivider()
+            SwitchRow(
+                title = "所有文件访问权限",
+                icon = ProfileIcons.download,
+                sub = "开启后可直接读写 /sdcard 任意路径：TVBox 本地配置与 ./ 引用、file:// 片源、" +
+                      "外部目录缓存清理。Android 11+ 需到系统设置手动打开",
+                on = allFilesGranted,
+                onChange = { AllFilesAccess.request(ctx) },
+            )
         }
     }
 
