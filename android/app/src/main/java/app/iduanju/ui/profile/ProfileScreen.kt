@@ -1,5 +1,6 @@
 package app.iduanju.ui.profile
 
+import app.iduanju.AllFilesAccess
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
