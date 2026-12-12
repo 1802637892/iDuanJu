@@ -7,6 +7,17 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Android 17+ local network access for NAS / LAN TVBox live sources & WebDAV -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <!-- ===== 新增：文件所有权 / 所有文件访问 =====
+         MANAGE_EXTERNAL_STORAGE 是「特殊权限」(appops)，只在 Android 11(API 30) 及以上有意义：
+         声明它只是让系统认识这项权限，真正的开关必须由代码跳到系统设置页让用户打开，
+         见 app/iduanju/AllFilesAccess.kt。READ/WRITE 两项只用于 Android 6~10 的回退分支。 -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="29" />
+    <!-- ========================================= -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
